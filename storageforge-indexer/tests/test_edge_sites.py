@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_edge import edgenet, edgesites, plans
+from storageforge_edge import edgeexits, edgenet, edgesites, plans
 from storageforge_edge import node as edgenode
 from storageforge_edge import site as edgesite
 
@@ -112,7 +112,7 @@ class Sites(SiteCase):
 
     def test_a_target_must_be_on_its_sites_allow_list_and_gets_a_port_of_its_own(self):
         self.add_site()
-        self.plan('resource-add', name='dns', domain='dns.example.org', protocol='udp')
+        self.plan('resource-add', name='dns', domain='dns.example.org', protocol='udp', port=5353)
         self.refused('target-add', 'not on home\'s allow list', resource='files', site='home', address='192.168.1.11', port=443)
         self.refused('target-add', 'not on home\'s allow list', resource='files', site='home', address='192.168.1.53', port=53)
         self.refused('target-add', 'not an IP address', resource='files', site='home', address='nas.lan', port=443)
@@ -144,7 +144,8 @@ class Sites(SiteCase):
                                           'address': '192.168.1.10', 'target_port': 443}])
         m = self.files_of('home')
         self.assertEqual((m['check'], m['reload']), (list(edgesites.CHECK), list(edgesites.RELOAD)))
-        self.assertIsNone(self.files_of('exit1')['check'], 'an exit\'s bundle is not the connector\'s')
+        self.assertEqual(self.files_of('exit1')['check'], list(edgeexits.CHECK), 'an exit\'s bundle is not the connector\'s')
+        self.assertTrue(any(f['path'] == 'exit/http/files.conf' for f in self.files_of('exit1')['files']))
         net = json.loads(next(f['content'] for f in m['files'] if f['path'] == edgenet.NET_FILE))
         self.assertEqual(sorted(p['name'] for p in net['peers']), ['exit1', 'exit2'])
 

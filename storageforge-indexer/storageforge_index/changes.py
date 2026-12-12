@@ -2318,6 +2318,7 @@ from . import steps_pqssh  # noqa: E402,F401  (ssh-pq-kex: sshd offers post-quan
 from . import steps_tunnels  # noqa: E402,F401  (a Cloudflare Tunnel and a Pangolin site, from a token in the vault)
 from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, ZeroTier, Nebula and OpenZiti, after steps_tunnels, whose helpers it uses)
 from . import steps_edge  # noqa: E402,F401  (the edge site connector as a compose service, after steps_tunnels, whose helpers it uses)
+from . import steps_edgeexit  # noqa: E402,F401  (the edge exit, its resources' checks and certificates, and its forwards on a Proxmox VE host)
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)
 from . import steps_netconsole  # noqa: E402,F401  (kernel messages over UDP to the controller)
 from . import steps_sfnetrules  # noqa: E402,F401  (sfnet-rules: default deny on the StorageForge network, after steps_infra, whose firewall tool it uses)

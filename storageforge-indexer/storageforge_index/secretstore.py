@@ -143,7 +143,7 @@ def make(v, conn, name: str, kind: str, length=None, policy: dict | None = None,
     if kind == WG_PSK and not internal:
         # one made here would be held to a peer that does not exist: never rotated, never given a new value
         raise SecretError(f'a WireGuard preshared key is made with its peer (Toolbox, WireGuard, Add a peer, or WinBox, New WireGuard Peer for a device) '
-                          f'or its StorageForge network pair, not on its own: kind is one of {", ".join(k["kind"] for k in kinds())}')
+                          f'or its storage network pair, not on its own: kind is one of {", ".join(k["kind"] for k in kinds())}')
     n = length_of(kind, length)
     if conn.scalar('SELECT COUNT(*) FROM device_credentials WHERE name = :n', {'n': name}):
         raise SecretError(f'there is already a secret or device credential named {name}: rotate it, or remove it first')
@@ -715,7 +715,7 @@ def wg_psk_why(row: dict, conn=None) -> str | None:
     if row.get('kind') != WG_PSK and not legacy:
         return None
     if row['name'].startswith('sfnet-psk-') or 'sfnet-link' in steps:
-        return ('a preshared key of a StorageForge network pair is renewed, not rotated: use New preshared keys on the network page '
+        return ('a preshared key of a storage network pair is renewed, not rotated: use New preshared keys on the network page '
                 '(POST /api/sfnet/psk), which makes a new key and stages both ends of the pair')
     if conn is not None and _for_device(conn, row):
         return ('a WireGuard peer\'s preshared key is renewed, not rotated: add the peer again in WinBox (Interfaces, WireGuard, New '

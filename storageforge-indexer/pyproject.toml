@@ -22,6 +22,7 @@ storageforge-mcp = "storageforge_index.mcp_server:main"
 storageforge-edge = "storageforge_edge.cli:main"
 storageforge-edge-node = "storageforge_edge.node:main"
 storageforge-edge-site = "storageforge_edge.site:main"
+storageforge-edge-exit = "storageforge_edge.exit:main"
 
 [tool.ruff]
 line-length = 160
@@ -33,5 +34,5 @@ select = ["E9", "F63", "F7", "F82"]    # syntax errors and code that cannot work
 include = ["storageforge_index*", "storageforge_edge*"]
 
 [tool.setuptools.package-data]
-storageforge_index = ["migrations/*/*.sql", "static/*", "static/locales/*", "catalog/*"]
+storageforge_index = ["migrations/*/*.sql", "static/*", "static/locales/*", "catalog/*", "notices/*"]
 storageforge_edge = ["static/*"]

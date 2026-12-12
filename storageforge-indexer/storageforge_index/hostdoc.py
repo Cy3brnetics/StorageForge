@@ -40,7 +40,7 @@ class Refused(ValueError):
     """A document past MAX_NODES or MAX_DEPTH, one that holds itself, or one with a type JSON has none of."""
 
 
-TOO_DEEP = f'it nests deeper than {MAX_DEPTH} levels, and StorageForge reads no deeper document from another machine'
+TOO_DEEP = f'it nests deeper than {MAX_DEPTH} levels, and the controller reads no deeper document from another machine'
 
 
 def load_yaml(text: str):
@@ -139,7 +139,7 @@ def _measure(root, parts, max_nodes: int | None) -> None:
                 size, depth = size + s, max(depth, d + 1)
             if max_nodes is not None and size > max_nodes:
                 raise Refused(f'it holds more than {max_nodes} values once its aliases are expanded, more than any configuration a '
-                              'host prints, so StorageForge leaves it out')
+                              'host prints, so the controller leaves it out')
             if depth > MAX_DEPTH:
                 raise Refused(TOO_DEEP)
             known[key] = (size, depth)
@@ -167,7 +167,7 @@ def _loader():
                 return f if math.isfinite(f) else None
 
             def refuse(self, node):
-                raise yaml.constructor.ConstructorError(None, None, f'{node.tag} is not a type JSON has: StorageForge reads a host\'s '
+                raise yaml.constructor.ConstructorError(None, None, f'{node.tag} is not a type JSON has: the controller reads a host\'s '
                                                         'YAML as text, numbers, true and false, lists and mappings', node.start_mark)
 
         HostLoader.add_constructor('tag:yaml.org,2002:float', HostLoader.construct_yaml_float)

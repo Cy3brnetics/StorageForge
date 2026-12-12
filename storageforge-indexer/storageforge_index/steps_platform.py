@@ -150,7 +150,7 @@ def _upid(text: str) -> str:
 
 def _ansible_refuse(what: str):
     def _refuse(t):
-        raise ValueError(f'{what} runs in the StorageForge controller through the platform API: not in an Ansible playbook')
+        raise ValueError(f'{what} runs in the controller through the platform API: not in an Ansible playbook')
     return _refuse
 
 

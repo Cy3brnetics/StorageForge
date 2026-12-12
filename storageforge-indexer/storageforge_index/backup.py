@@ -465,7 +465,7 @@ def _restore_pg(db: Database, source: str) -> dict:
                           f'SQLite): {(chk.stderr or chk.stdout).strip()[-200:]}')
     data, objects = _archive_names(chk.stdout)
     if not {'vault_meta', 'ssh_keys', 'schema_version'} <= data:
-        raise BackupError(f'{src} is not a StorageForge backup')
+        raise BackupError(f'{src} is not a backup made by this software')
     theirs = _dump_site(pg_restore, src, env)
     conn = db.connect()
     try:

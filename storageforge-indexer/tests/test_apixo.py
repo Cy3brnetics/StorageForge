@@ -138,7 +138,7 @@ class Read(Base):
         self.fake.routes.update(routes([p for p in READS if p['resource'] != 'backup-log']))
         got = apiread.read(self.db, self.conn, self.row)
         self.assertEqual([s['feature'] for s in got['readback']['short']], ['backup-logs'])
-        self.assertEqual(got['readback']['short'][0]['add'], 'read on backup-log in the StorageForge role')
+        self.assertEqual(got['readback']['short'][0]['add'], 'read on backup-log in the "StorageForge read" role')
         self.assertNotIn('backup-run', got['counts'])
 
     def test_a_redirect_to_another_server_is_not_followed_and_admin_at_install_is_refused(self):

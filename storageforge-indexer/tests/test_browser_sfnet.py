@@ -68,7 +68,7 @@ class BrowserSfnet(unittest.TestCase):
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_selector('html[data-route-ready]', state='attached')
         self.page.click('#tabbtn-infra')
-        self.page.click('#infrabox .seg button:has-text("StorageForge network")')
+        self.page.click('#infrabox .seg button:has-text("Storage network")')
         self.page.wait_for_selector('#sfn-summary, #sfn-none')
 
     def read(self, host, own, peers=None, waiting=None):
@@ -96,12 +96,12 @@ class BrowserSfnet(unittest.TestCase):
     def reload(self):
         # what is on the page now is marked, so that the wait is for what the reload draws and not for what was there
         self.page.evaluate("() => document.querySelectorAll('#sfn-summary, #sfn-none').forEach((e) => e.setAttribute('data-old', '1'))")
-        self.page.click('#infrabox .seg button:has-text("StorageForge network")')
+        self.page.click('#infrabox .seg button:has-text("Storage network")')
         self.page.wait_for_selector('#sfn-summary:not([data-old]), #sfn-none:not([data-old])')
 
     def test_from_nothing_the_network_is_made_members_are_added_and_the_plan_is_saved(self):
         self.sign_in()
-        self.assertIn('There is no StorageForge network yet', self.page.inner_text('#sfn-none'))
+        self.assertIn('There is no storage network yet', self.page.inner_text('#sfn-none'))
         self.page.click('button:has-text("Make the network")')
         self.page.wait_for_selector('#sfn-summary')
         self.assertIn('Range 10.203.0.0/20 · UDP port 51903 · mesh · interface sf0 · 0 members', self.page.inner_text('#sfn-summary'))

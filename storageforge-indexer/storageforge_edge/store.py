@@ -135,6 +135,25 @@ MIGRATIONS: list[str] = [
     ALTER TABLE edge_sites ADD COLUMN retired_at INTEGER;
     CREATE UNIQUE INDEX edge_targets_listen ON edge_targets (site, listen_port);
     """,
+    # 4: phase 4, the exit: each resource's access rules in order (accessrules.py's model, validated before it is stored) and the
+    # named rule lists they share; the public port of a TCP or UDP resource. The edge controller's own tables, not main's
+    # access_rules and access_lists: it runs without the main controller (owner's answer 9).
+    """
+    CREATE TABLE edge_lists (
+        name TEXT PRIMARY KEY,
+        entries_json TEXT NOT NULL DEFAULT '[]',
+        comment TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER,
+        updated_by TEXT
+    );
+    CREATE TABLE edge_rules (
+        resource TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        rule_json TEXT NOT NULL,                 -- {action, match, [groups], [close], [comment]}: no row matching is deny
+        PRIMARY KEY (resource, position)
+    );
+    ALTER TABLE edge_resources ADD COLUMN public_port INTEGER;
+    """,
 ]
 
 

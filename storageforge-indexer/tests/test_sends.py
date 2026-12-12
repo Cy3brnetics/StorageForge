@@ -908,7 +908,7 @@ class Checks(TwoHosts):
 
     def test_an_address_only_this_server_can_reach_is_crit(self):
         self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.5' WHERE hostname = 'pc'")
-        self.assertIn('only StorageForge can reach', self.levels(self.plan_items(source='/mnt/pool/s', dest_host='pc', dest='/mnt/x'), 'crit'))
+        self.assertIn('only the controller can reach', self.levels(self.plan_items(source='/mnt/pool/s', dest_host='pc', dest='/mnt/x'), 'crit'))
 
     def test_a_name_that_cannot_cross_is_crit_before_a_deploy_finds_out(self):
         self.assertIn('cannot go to another host', self.levels(self.plan_items(source='/mnt/pool/my snap', dest_host='pc', dest='/mnt/x'), 'crit'))

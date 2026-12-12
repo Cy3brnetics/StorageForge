@@ -1,0 +1,934 @@
+"""storageforge-edge-exit: the exit (the SF Edge design, "The exit"). It runs in its own container on an internet-facing host
+(docker/edge-exit/), as a node of kind exit (node.py): it enrols once with a one-time token, pulls signed bundles, brings the edge
+network up, and serves the resources the controller compiled for it (compile_nginx.py) with nginx, ModSecurity and the CRS, behind
+its own nftables table. Deny by default at every layer: the firewall, the access rules' verdict, the WAF.
+
+    run            what the container runs: the firewall locked down first (replies only), then join when it has not (the token from
+                   $STORAGEFORGE_EDGE_TOKEN or the file $STORAGEFORGE_EDGE_TOKEN_FILE), nginx started (with nothing to serve until
+                   the first bundle), the set in use brought back, then for ever: pull, and between pulls the exit's own upkeep
+                   (CrowdSec's decisions into the firewall, certificates, the GeoIP databases, the day, the logs' 14 days)
+    check DIR      a bundle's check: the configuration in DIR rendered for this exit and checked (nft -c, nginx -t) before the node
+                   takes the bundle
+    reload         a bundle's reload: the firewall loaded from the set in use, as one transaction, then nginx told to reload
+    cert issue D | list      a certificate now (HTTP-01 through this exit), or the state of each
+    route NAME     whether a resource is in the set in use, and its certificate (the edge-route step asks this)
+    pull-once      fetch, verify and apply the newest bundle now, and report
+    selftest       a sample set compiled and checked with this image's nginx: the image's build runs it
+    status         the node, the firewall's counters, the certificates
+
+What the bundle holds, under exit/: nginx.conf, common/, errors/, http/<resource>.conf, stream/<resource>.conf,
+modsec/<resource>.conf (compiled on the controller, with @...@ where this exit's own paths go), firewall.json (from which the table
+is made here, with the controller's address added when it is reached over the edge network), certs.json (the domains and the ACME
+settings) and authelia/access_control.yml (phase 6 hands it to the sign-in). The exit fills the @...@ in and writes the tree to its
+run folder: that is what nginx reads.
+
+Certificates are acme.sh's (Wolfi packages it; certbot is not): HTTP-01 on port 80 through this exit, an ECDSA P-256 key made here,
+never sent anywhere. A domain with no certificate yet gets a self-signed one of its own, so nginx starts and the check can be made;
+it is replaced as soon as the authority issues one, and renewed 30 days before it ends. A standby exit tries only when the domain
+points at it (the design's "ready except for the certificate").
+
+The logs (JSON access log, ModSecurity's audit log without bodies, a CrowdSec-shaped access log and the error log) are rotated each
+day and kept 14 days (owner's answer 17). The GeoIP databases are DB-IP Lite, fetched by the exit over HTTPS, no account, swapped in
+only when the new file opens (owner's answer 17).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from . import compile_nginx as cn, keys, node as edgenode, tokens
+
+DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
+DEFAULT_ROOT = '/etc/storageforge-edge'
+DEFAULT_RUN = '/run/storageforge-edge-exit'
+DEFAULT_LOGS = '/var/log/storageforge-edge-exit'
+LETSENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
+RENEW_DAYS = 30
+RETRY_AFTER = 3600                  # seconds before a failed certificate is tried again (6 hours on a standby)
+KEEP_DAYS = 14                      # owner's answer 17
+LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json')
+DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
+MMDB_MARKER = b'\xab\xcd\xefMaxMind.com'
+CROWDSEC_LAPI = 'http://127.0.0.1:8080'
+AUDIT_PORT = 9471                   # 127.0.0.1 only: where ModSecurity posts its audit entries (AuditSink)
+
+
+class ExitError(RuntimeError):
+    pass
+
+
+def _env(name: str, default: str) -> str:
+    return os.environ.get(name) or default
+
+
+def state_path(arg=None) -> Path:
+    return Path(arg or _env('STORAGEFORGE_EDGE_NODE_STATE', DEFAULT_STATE))
+
+
+def run_dir() -> Path:
+    path = Path(_env('STORAGEFORGE_EDGE_EXIT_RUN', DEFAULT_RUN))
+    path.mkdir(mode=0o711, parents=True, exist_ok=True)
+    return path
+
+
+def logs_dir() -> Path:
+    path = Path(_env('STORAGEFORGE_EDGE_EXIT_LOGS', DEFAULT_LOGS))
+    path.mkdir(mode=0o755, parents=True, exist_ok=True)
+    return path
+
+
+def audit_port() -> int:
+    return int(_env('STORAGEFORGE_EDGE_EXIT_AUDIT_PORT', str(AUDIT_PORT)))
+
+
+def _tool(name: str) -> str | None:
+    return shutil.which(_env(f'STORAGEFORGE_EDGE_EXIT_{name.upper().replace(".", "_")}', name))
+
+
+def _call(argv: list[str], timeout: int = 120, env: dict | None = None) -> tuple[int, str]:
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                              env={**os.environ, **(env or {})})
+    except FileNotFoundError:
+        return 127, f'{argv[0]}: no such program'
+    except subprocess.TimeoutExpired:
+        return 124, f'{argv[0]}: still running after {timeout} s'
+    return done.returncode, done.stdout.decode('utf-8', 'replace')[-2000:]
+
+
+def _write(path: Path, text: str | bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.new')
+    tmp.write_bytes(text if isinstance(text, bytes) else text.encode())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _nobody() -> tuple[int, int] | None:
+    """The uid and gid nginx's workers run as, when this runs as root (the container); None otherwise (a test)."""
+    user = _env('STORAGEFORGE_EDGE_EXIT_NGINX_USER', '')
+    if not user or os.geteuid() != 0:
+        return None
+    import grp
+    import pwd
+    u, _, g = user.partition(' ')
+    try:
+        return pwd.getpwnam(u).pw_uid, grp.getgrnam(g or u).gr_gid
+    except KeyError:
+        return None
+
+
+# ── the set: what a bundle brings, or the empty one before the first ─
+def empty_set() -> dict[str, str]:
+    """The files of an exit that serves nothing yet: the main configuration, the common pieces and the error pages, no resource."""
+    from . import edgeexits
+    return edgeexits.empty_files()
+
+
+def read_set(folder: Path) -> dict[str, str]:
+    """Every file under <folder>/exit/, by its path below exit/."""
+    base = Path(folder) / 'exit'
+    if not base.is_dir():
+        raise ExitError(f'{folder} holds no exit configuration (exit/)')
+    out = {}
+    for p in sorted(base.rglob('*')):
+        if p.is_file() and not p.is_symlink():
+            out[str(p.relative_to(base))] = p.read_text()
+    if 'nginx.conf' not in out:
+        raise ExitError('the exit configuration has no nginx.conf')
+    return out
+
+
+def _json(files: dict, name: str, default) -> dict:
+    try:
+        return json.loads(files.get(name) or '') if files.get(name) else default
+    except ValueError:
+        raise ExitError(f'exit/{name} is not JSON') from None
+
+
+def controller_addresses(state: Path) -> list[tuple[str, int]]:
+    try:
+        url = json.loads(keys.read_private(state / 'node.json', 1024 * 1024)).get('controller_url') or ''
+    except (OSError, ValueError, keys.EdgeSignError):
+        url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
+    parts = urllib.parse.urlsplit(url)
+    if not parts.hostname:
+        return []
+    port = parts.port or 443
+    try:
+        return [(str(ipaddress.ip_address(parts.hostname)), port)]
+    except ValueError:
+        pass
+    try:
+        return sorted({(a[4][0].split('%')[0], port) for a in socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)})
+    except OSError:
+        return []
+
+
+def firewall(files: dict, state: Path) -> str:
+    cfg = _json(files, 'firewall.json', {})
+    g = cfg.get('gate')
+    cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': controller_addresses(state)}
+    return cn.nft_ruleset(cfg)
+
+
+def certs_dir(state: Path) -> Path:
+    return state / 'certs'
+
+
+def ensure_placeholders(files: dict, state: Path) -> list[str]:
+    """A self-signed certificate for each domain that has none yet, so nginx can start and the authority can reach port 80."""
+    from . import tls
+    made = []
+    for d in _json(files, 'certs.json', {}).get('domains') or []:
+        domain = cn._domain(d['domain'])
+        folder = certs_dir(state) / domain
+        if not (folder / 'fullchain.pem').exists() or not (folder / 'key.pem').exists():
+            tls.make_self_signed(folder, [domain], cert_name='fullchain.pem', key_name='key.pem')
+            _write(folder / 'placeholder', 'self-signed until the authority issues one\n', 0o600)
+            made.append(domain)
+    return made
+
+
+def geoip_files(state: Path) -> tuple[str | None, str | None]:
+    g = state / 'geoip'
+    return (str(g / 'country.mmdb') if (g / 'country.mmdb').is_file() else None,
+            str(g / 'asn.mmdb') if (g / 'asn.mmdb').is_file() else None)
+
+
+def detect_ended(text: str, now: float) -> str:
+    """A resource's WAF file with block put back when its detect window has ended: the controller's next plan would do it, but the
+    exit does not wait for one (the design: detect is for at most 14 days, then block)."""
+    m = re.search(r'^# detect-until ([0-9]{1,12})\b', text, re.M)
+    if m and now >= int(m[1]):
+        return text.replace('SecRuleEngine DetectionOnly', 'SecRuleEngine On')
+    return text
+
+
+def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None = None, conf_path: Path | None = None) -> Path:
+    """The set written to out with this exit's paths filled in, plus what the exit writes itself (GeoIP, the day). conf_path is
+    where it will be read from (out, unless it is moved there after). Returns the nginx.conf to run."""
+    conf_path = Path(conf_path or out)
+    run, logs = run_dir(), logs_dir()
+    ids = _nobody()
+    acme = run / 'acme'
+    subs = {'@AUDIT@': f'http://127.0.0.1:{audit_port()}/audit', '@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
+            '@GROUPS@': _env('STORAGEFORGE_EDGE_EXIT_GROUPS', cn.GROUPS),
+            '@USER@': f'user {_env("STORAGEFORGE_EDGE_EXIT_NGINX_USER", "nobody nobody")};' if ids else ''}
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(mode=0o755, parents=True)
+    now = time.time()
+    for rel, text in files.items():
+        if rel.startswith('authelia/') or rel.endswith('.json'):
+            continue                                          # not nginx's
+        for k, v in subs.items():
+            text = text.replace(k, v)
+        if rel.startswith('modsec/'):
+            text = detect_ended(text, now)
+        _write(out / rel, text, 0o644)
+    for sub in ('http', 'stream'):
+        (out / sub).mkdir(mode=0o755, exist_ok=True)
+    country, asn = geoip_files(state)
+    _write(out / 'geoip.conf', cn.geoip_conf(country, asn))
+    _write(out / 'geoip-stream.conf', cn.geoip_conf(country, asn, stream=True))
+    _write(out / 'clock.conf', cn.clock_conf(today or dt.date.today()))
+    for d in (acme / '.well-known' / 'acme-challenge', run / 'tmp' / 'body', run / 'tmp' / 'proxy', run / 'tmp' / 'modsec'):
+        d.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if ids and d.parent.name == 'tmp':
+            os.chown(d, *ids)
+    for d in (acme, acme / '.well-known', acme / '.well-known' / 'acme-challenge'):
+        os.chmod(d, 0o755)
+    return conf_path / 'nginx.conf'
+
+
+# ── check and reload ────────────────────────────────────────────────
+def check(folder, state: Path, firewall_rights: bool = True) -> tuple[bool, str]:
+    """Renders the set into a scratch folder and asks nft -c and nginx -t. firewall_rights=False (the image's self-test, built with no
+    NET_ADMIN) lets nft's 'Operation not permitted' through as not checked; the exit itself always has the right."""
+    try:
+        files = read_set(Path(folder))
+        rules = firewall(files, state)
+        ensure_placeholders(files, state)
+    except (ExitError, cn.CompileError, OSError, ValueError, KeyError) as exc:
+        return False, str(exc)
+    said = [f'exit: {len([f for f in files if f.startswith("http/")])} http and {len([f for f in files if f.startswith("stream/")])} '
+            f'stream resource(s)']
+    work = run_dir() / f'.check-{os.getpid()}'
+    try:
+        conf = render(files, work, state)
+        (work / 'firewall.nft').write_text(rules)
+        nft = _tool('nft')
+        if nft:
+            code, out = _call([nft, '-c', '-f', str(work / 'firewall.nft')])
+            if code and not firewall_rights and 'Operation not permitted' in out:
+                said.append('firewall: nft -c needs NET_ADMIN, which this has not: not checked')
+            elif code:
+                return False, f'the firewall made from it is refused by nft -c:\n{out}'
+            else:
+                said.append('firewall: nft -c passed')
+        else:
+            said.append('firewall: no nft here, not checked')
+        nginx = _tool('nginx')
+        if nginx:
+            code, out = _call([nginx, '-e', 'stderr', '-t', '-q', '-c', str(conf)])
+            if code:
+                return False, f'the nginx configuration made from it is refused by nginx -t:\n{out}'
+            said.append('nginx: nginx -t passed')
+        else:
+            said.append('nginx: no nginx here, not checked')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return True, '; '.join(said)
+
+
+def load_firewall(rules: str) -> tuple[bool, str]:
+    nft = _tool('nft')
+    if not nft:
+        return False, 'there is no nft here: the firewall cannot be loaded'
+    path = run_dir() / 'firewall.nft'
+    _write(path, rules, 0o600)
+    code, out = _call([nft, '-f', str(path)])
+    if code == 0:
+        (run_dir() / 'crowdsec.resync').touch()                # the table was made anew: its ban sets are empty again
+    return (code == 0), (f'the firewall is loaded ({cn.TABLE})' if code == 0 else f'nft -f failed:\n{out}')
+
+
+def live_conf() -> Path:
+    return run_dir() / 'nginx'
+
+
+def nginx_running() -> bool:
+    pid = run_dir() / 'nginx.pid'
+    try:
+        os.kill(int(pid.read_text().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def put_live(files: dict, state: Path) -> Path:
+    """The set rendered into the run folder's nginx/, swapped in whole: nginx reads it at its next start or reload."""
+    live = live_conf()
+    new = live.with_name('nginx.new')
+    ensure_placeholders(files, state)
+    render(files, new, state, conf_path=live)
+    old = live.with_name('nginx.old')
+    if old.exists():
+        shutil.rmtree(old)
+    if live.exists():
+        os.rename(live, old)
+    os.rename(new, live)
+    shutil.rmtree(old, ignore_errors=True)
+    return live / 'nginx.conf'
+
+
+def nginx_reload() -> tuple[bool, str]:
+    nginx = _tool('nginx')
+    if not nginx:
+        return False, 'there is no nginx here'
+    if not nginx_running():
+        return True, 'nginx is not running yet: it reads this when it starts'
+    code, out = _call([nginx, '-e', 'stderr', '-c', str(live_conf() / 'nginx.conf'), '-s', 'reload'])
+    return (code == 0), ('nginx reloaded' if code == 0 else f'nginx -s reload failed:\n{out}')
+
+
+def current_set(state: Path, root: Path | None = None) -> dict[str, str] | None:
+    if root is None:
+        try:
+            root = Path(edgenode.Node(state).state['root'])
+        except (edgenode.NodeError, OSError, KeyError):
+            return None
+    cur = Path(root) / 'current'
+    if not (cur / 'exit').is_dir():
+        return None
+    return read_set(cur)
+
+
+def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
+    """The firewall and nginx from the set in use (or the empty set before the first bundle). The firewall first."""
+    try:
+        files = current_set(state, root) or empty_set()
+        rules = firewall(files, state)
+        put_live(files, state)
+    except (ExitError, cn.CompileError, OSError, ValueError) as exc:
+        return False, str(exc)
+    ok, said = load_firewall(rules)
+    if not ok:
+        return False, said
+    ok2, said2 = nginx_reload()
+    return ok2, f'{said}; {said2}'
+
+
+def lockdown() -> tuple[bool, str]:
+    return load_firewall(cn.lockdown_ruleset())
+
+
+# ── certificates ────────────────────────────────────────────────────
+def _cert_state(state: Path) -> dict:
+    try:
+        return json.loads((certs_dir(state) / 'state.json').read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _cert_save(state: Path, st: dict) -> None:
+    _write(certs_dir(state) / 'state.json', json.dumps(st, indent=1, sort_keys=True), 0o600)
+
+
+def cert_info(state: Path, domain: str) -> dict:
+    from cryptography import x509
+    folder = certs_dir(state) / domain
+    try:
+        cert = x509.load_pem_x509_certificate((folder / 'fullchain.pem').read_bytes())
+    except (OSError, ValueError):
+        return {'domain': domain, 'state': 'none'}
+    end = int(cert.not_valid_after_utc.timestamp())
+    placeholder = (folder / 'placeholder').exists()
+    return {'domain': domain, 'state': 'self-signed, waiting for the authority' if placeholder else 'issued', 'placeholder': placeholder,
+            'not_after': end, 'issuer': cert.issuer.rfc4514_string()[:120]}
+
+
+def points_here(domain: str, endpoint: str | None) -> tuple[bool, str]:
+    """Whether the domain resolves to this exit's public address (its endpoint), as HTTP-01 needs."""
+    if not endpoint:
+        return True, 'no public address is known for this exit: not checked'
+    try:
+        found = {a[4][0] for a in socket.getaddrinfo(domain, 80, type=socket.SOCK_STREAM)}
+    except OSError as exc:
+        return False, f'{domain} does not resolve: {exc}'
+    if endpoint in found:
+        return True, f'{domain} points at {endpoint}'
+    return False, f'{domain} points at {", ".join(sorted(found))}, not at this exit ({endpoint})'
+
+
+def acme_args(state: Path, cfg: dict) -> list[str]:
+    home = state / 'acme'
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = ['--home', str(home), '--config-home', str(home / 'data'), '--cert-home', str(home / 'certs'),
+           '--server', cfg.get('directory') or LETSENCRYPT, '--log', str(logs_dir() / 'acme.log'), '--log-level', '1']
+    ca = os.environ.get('STORAGEFORGE_EDGE_EXIT_ACME_CA_BUNDLE')
+    if ca:
+        out += ['--ca-bundle', ca]
+    return out
+
+
+def issue(state: Path, domain: str, cfg: dict, force: bool = False) -> tuple[bool, str]:
+    """A certificate for domain from the ACME authority, proved over HTTP-01 through this exit; installed and nginx reloaded."""
+    acme = _tool('acme.sh')
+    if not acme:
+        return False, 'acme.sh is not here'
+    cn._domain(domain)
+    webroot = run_dir() / 'acme'
+    common = acme_args(state, cfg)
+    argv = [acme, '--issue', '-d', domain, '-w', str(webroot), '--keylength', 'ec-384', *common]
+    if cfg.get('email'):
+        argv += ['--accountemail', cfg['email']]
+    if force:
+        argv.append('--force')
+    code, out = _call(argv, timeout=300)
+    if code not in (0, 2):              # 2: acme.sh's "not due for renewal", which is fine
+        return False, f'the authority did not issue a certificate for {domain} (acme.sh {code}):\n{out[-800:]}'
+    folder = certs_dir(state) / domain
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    code, out = _call([acme, '--install-cert', '-d', domain, '--ecc', '--key-file', str(folder / 'key.pem'),
+                       '--fullchain-file', str(folder / 'fullchain.pem'), *common], timeout=60)
+    if code != 0:
+        return False, f'the certificate for {domain} could not be put in place (acme.sh {code}):\n{out[-800:]}'
+    (folder / 'placeholder').unlink(missing_ok=True)
+    ok, said = nginx_reload()
+    return True, f'a certificate for {domain} is in place; {said}'
+
+
+def certs_once(state: Path, now: float | None = None, force: list[str] | None = None) -> list[str]:
+    """Each domain of the set in use that has no certificate from the authority, or one ending within 30 days, tried once (a failure
+    waits an hour, six on a standby). Returns what was said."""
+    now = now if now is not None else time.time()
+    files = current_set(state)
+    if not files:
+        return []
+    cfg = _json(files, 'certs.json', {})
+    meta = _json(files, 'exit.json', {})
+    st, said = _cert_state(state), []
+    for d in cfg.get('domains') or []:
+        domain, role = d['domain'], d.get('role', 'exit')
+        info = cert_info(state, domain)
+        due = info['state'] == 'none' or info.get('placeholder') or info.get('not_after', 0) - now < RENEW_DAYS * 86400
+        if not due and domain not in (force or []):
+            continue
+        last = st.get(domain) or {}
+        wait = RETRY_AFTER * (6 if role == 'standby' else 1)
+        if not last.get('ok', True) and now - last.get('at', 0) < wait and domain not in (force or []):
+            continue
+        here, why = points_here(domain, meta.get('endpoint'))
+        if not here:
+            st[domain] = {'ok': False, 'at': int(now), 'why': why}
+            said.append(why)
+            continue
+        ok, text = issue(state, domain, cfg, force=not info.get('placeholder') and info['state'] != 'none')
+        st[domain] = {'ok': ok, 'at': int(now), 'why': text.splitlines()[0][:300]}
+        said.append(text.splitlines()[0])
+    _cert_save(state, st)
+    return said
+
+
+# ── GeoIP: DB-IP Lite ────────────────────────────────────────────────
+def mmdb_ok(data: bytes) -> bool:
+    """A MaxMind DB file: its metadata marker in the last 128 KiB, and mmdblookup can open it where it is installed."""
+    if MMDB_MARKER not in data[-128 * 1024:]:
+        return False
+    tool = _tool('mmdblookup')
+    if not tool:
+        return True
+    with tempfile.NamedTemporaryFile(suffix='.mmdb') as f:
+        f.write(data)
+        f.flush()
+        code, _ = _call([tool, '--file', f.name, '--ip', '1.1.1.1'], timeout=30)
+    return code == 0
+
+
+def geoip_once(state: Path, now: float | None = None, fetch=None) -> list[str]:
+    """The country and ASN databases fetched again when older than 32 days (DB-IP publishes monthly), each swapped in only when the
+    new file opens. Off with STORAGEFORGE_EDGE_EXIT_GEOIP=off."""
+    if os.environ.get('STORAGEFORGE_EDGE_EXIT_GEOIP') == 'off':
+        return []
+    now = now if now is not None else time.time()
+    fetch = fetch or (lambda url: urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'edge-exit'}), timeout=60).read())
+    folder = state / 'geoip'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    said, changed = [], False
+    for kind, name in (('country', 'country.mmdb'), ('asn', 'asn.mmdb')):
+        path = folder / name
+        if path.exists() and now - path.stat().st_mtime < 32 * 86400:
+            continue
+        today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date()
+        months = [today.strftime('%Y-%m'), (today.replace(day=1) - dt.timedelta(days=1)).strftime('%Y-%m')]
+        for month in months:
+            try:
+                data = gzip.decompress(fetch(DBIP.format(kind=kind, month=month)))
+            except (OSError, ValueError, EOFError) as exc:
+                said.append(f'DB-IP {kind} {month}: {exc}')
+                continue
+            if not mmdb_ok(data):
+                said.append(f'DB-IP {kind} {month}: the file does not open as a MaxMind DB; the old one is kept')
+                continue
+            _write(path, data, 0o600)
+            said.append(f'DB-IP {kind} {month} is in use')
+            changed = True
+            break
+    if changed:
+        ok, text = reload(state)
+        said.append(text)
+    return said
+
+
+# ── CrowdSec's decisions into the firewall ──────────────────────────
+def _seconds(duration: str) -> int:
+    """'3h59m12.5s' as whole seconds (CrowdSec's Go durations), at least 1."""
+    total, num = 0.0, ''
+    units = {'h': 3600, 'm': 60, 's': 1}
+    i = 0
+    while i < len(duration):
+        c = duration[i]
+        if c.isdigit() or c == '.':
+            num += c
+        elif duration[i:i + 2] == 'ms':
+            total += float(num or 0) / 1000
+            num = ''
+            i += 1
+        elif c in units:
+            total += float(num or 0) * units[c]
+            num = ''
+        i += 1
+    return max(1, int(total))
+
+
+def bouncer_lines(answer: dict) -> list[str]:
+    """nft commands for a decisions stream answer: bans of single addresses added with their time left, deleted ones taken out."""
+    out = []
+    for verb, items in (('add', answer.get('new') or []), ('delete', answer.get('deleted') or [])):
+        for d in items:
+            if str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
+                continue
+            try:
+                ip = ipaddress.ip_address(str(d.get('value')))
+            except ValueError:
+                continue
+            s = f'crowdsec_v{ip.version}'
+            if verb == 'add':
+                out.append(f'add element inet {cn.TABLE} {s} {{ {ip} timeout {_seconds(str(d.get("duration") or "4h"))}s }}')
+            else:
+                out.append(f'delete element inet {cn.TABLE} {s} {{ {ip} }}')
+    return out
+
+
+def crowdsec_once(fetch=None) -> str | None:
+    """One poll of CrowdSec's local API (the crowdsec container shares this network namespace), the bans applied to the firewall's
+    sets. None when no bouncer key is given."""
+    key_file = os.environ.get('STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE')
+    if not key_file or not Path(key_file).is_file():
+        return None
+    key = Path(key_file).read_text().strip()
+    flag = run_dir() / 'crowdsec.resync'
+    startup = flag.exists() or not (run_dir() / 'crowdsec.synced').exists()
+    url = f'{_env("STORAGEFORGE_EDGE_EXIT_CROWDSEC_LAPI", CROWDSEC_LAPI)}/v1/decisions/stream?startup={"true" if startup else "false"}'
+    fetch = fetch or (lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={'X-Api-Key': key, 'User-Agent': 'edge-exit'}), timeout=10).read())
+    try:
+        answer = json.loads(fetch(url) or b'{}') or {}
+    except (OSError, ValueError) as exc:
+        return f'CrowdSec is not reachable: {exc}'
+    lines = bouncer_lines(answer)
+    nft = _tool('nft')
+    if lines and nft:
+        path = run_dir() / 'crowdsec.nft'
+        _write(path, '\n'.join(lines) + '\n', 0o600)
+        code, out = _call([nft, '-f', str(path)])
+        if code:
+            return f'nft refused CrowdSec\'s decisions: {out[:200]}'
+    flag.unlink(missing_ok=True)
+    (run_dir() / 'crowdsec.synced').touch()
+    return f'CrowdSec: {len(lines)} change(s)'
+
+
+# ── logs: 14 days ───────────────────────────────────────────────────
+def rotate_logs(today: dt.date | None = None) -> list[str]:
+    """Each log moved aside under yesterday's date and nginx reloaded (a reload also reopens ModSecurity's audit log); rotated files
+    older than 14 days removed."""
+    today = today or dt.date.today()
+    logs, said = logs_dir(), []
+    stamp = (today - dt.timedelta(days=1)).isoformat()
+    moved = False
+    for name in LOGS:
+        p = logs / name
+        if p.exists() and p.stat().st_size and not (logs / f'{name}.{stamp}').exists():
+            os.rename(p, logs / f'{name}.{stamp}')
+            moved = True
+    if moved:
+        said.append(nginx_reload()[1])
+    cutoff = today - dt.timedelta(days=KEEP_DAYS)
+    for p in logs.iterdir():
+        base, _, day = p.name.rpartition('.')
+        if base in LOGS:
+            try:
+                if dt.date.fromisoformat(day) < cutoff:
+                    p.unlink()
+                    said.append(f'{p.name} removed (older than {KEEP_DAYS} days)')
+            except ValueError:
+                pass
+    return said
+
+
+# ── the WAF's audit log, written without what the rules matched ─────
+AUDIT_KEEP = ('message', 'ruleId', 'file', 'lineNumber', 'severity', 'ver', 'tags')
+
+
+def audit_entry(raw: bytes) -> dict | None:
+    """One audit entry as the exit keeps it: who, when, the method, host and path (never the query string), the status, and each
+    rule that matched by id and message. What a rule matched ('match' and 'data', where a body's value can be) is dropped."""
+    try:
+        t = json.loads(raw)['transaction']
+    except (ValueError, KeyError, TypeError):
+        return None
+    req, resp = t.get('request') or {}, t.get('response') or {}
+    out = {'time': t.get('time_stamp'), 'id': t.get('unique_id'), 'client': t.get('client_ip'), 'blocked': bool(t.get('is_interrupted')),
+           'method': req.get('method'), 'host': req.get('hostname'), 'path': str(req.get('uri') or '').split('?', 1)[0],
+           'status': resp.get('http_code'),
+           'rules': [{k: (m.get('details') or {}).get(k) if k != 'message' else m.get('message') for k in AUDIT_KEEP}
+                     for m in t.get('messages') or []]}
+    return out
+
+
+class AuditSink:
+    """A listener on 127.0.0.1 that ModSecurity posts its audit entries to (SecAuditLogType HTTPS). Each is written to
+    modsec_audit.json as audit_entry() keeps it. If it is down, ModSecurity's post fails and nothing is written: never the raw entry."""
+
+    def __init__(self, port: int | None = None):
+        import http.server
+        import threading
+        path = lambda: logs_dir() / 'modsec_audit.json'      # noqa: E731 (the folder can be rotated under it)
+        lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length') or 0)
+                entry = audit_entry(self.rfile.read(min(n, 4 << 20))) if 0 < n else None
+                if entry is not None:
+                    with lock, open(path(), 'a') as f:
+                        f.write(json.dumps(entry, sort_keys=True) + '\n')
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', port or audit_port()), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, name='audit-sink', daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# ── run ─────────────────────────────────────────────────────────────
+def _token() -> str:
+    if os.environ.get('STORAGEFORGE_EDGE_TOKEN'):
+        return os.environ['STORAGEFORGE_EDGE_TOKEN'].strip()
+    path = os.environ.get('STORAGEFORGE_EDGE_TOKEN_FILE')
+    if path and Path(path).is_file():
+        return Path(path).read_text().strip()
+    raise ExitError('this exit has not joined yet: give it its one-time token in STORAGEFORGE_EDGE_TOKEN or the file named by '
+                    'STORAGEFORGE_EDGE_TOKEN_FILE')
+
+
+def start_nginx(out=sys.stderr) -> subprocess.Popen | None:
+    nginx = _tool('nginx')
+    if not nginx:
+        print('edge exit: no nginx here, nothing will be served', file=out)
+        return None
+    conf = live_conf() / 'nginx.conf'
+    return subprocess.Popen([nginx, '-e', 'stderr', '-c', str(conf), '-g', 'daemon off;'], stdin=subprocess.DEVNULL)
+
+
+class Upkeep:
+    """What the exit does between pulls, each at its own pace."""
+
+    def __init__(self, state: Path, out=sys.stderr):
+        self.state, self.out = state, out
+        self.last: dict[str, float] = {}
+        self.day = dt.date.today()
+
+    def due(self, what: str, every: float, now: float) -> bool:
+        if now - self.last.get(what, 0) >= every:
+            self.last[what] = now
+            return True
+        return False
+
+    def __call__(self, now: float | None = None) -> None:
+        now = now if now is not None else time.time()
+        said = []
+        try:
+            if self.due('crowdsec', 10, now):
+                said.append(crowdsec_once())
+            if dt.date.today() != self.day:
+                self.day = dt.date.today()
+                said += rotate_logs(self.day)
+                said.append(reload(self.state)[1])           # the day's map, and the WAF's detect end dates
+            if self.due('certs', 600, now):
+                said += certs_once(self.state, now)
+            if self.due('geoip', 86400, now):
+                said += geoip_once(self.state, now)
+        except (OSError, ValueError, ExitError, cn.CompileError) as exc:
+            said.append(f'upkeep: {exc}')
+        for s in said:
+            if s:
+                print(f'edge exit: {s}', file=self.out)
+
+
+def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
+    url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
+    ok, said = lockdown()
+    print(f'edge exit: locked down first: {said}', file=out)
+    if not ok and not os.environ.get('STORAGEFORGE_EDGE_EXIT_NO_FIREWALL'):
+        return 1
+    if not (state / 'node.json').exists():
+        if not url:
+            raise ExitError('this exit has not joined yet: set STORAGEFORGE_EDGE_URL to the edge controller, https://address:port')
+        n = edgenode.join(state, edgenode.http_transport(url), _token(), root, url)
+        print(f'edge exit: joined as {n.name}; the controller\'s key {n.state["controller_fingerprint"][:16]}… is pinned', file=out)
+        if n.state['kind'] != 'exit':
+            raise ExitError(f'the token was for a {n.state["kind"]}, not an exit')
+    n = edgenode.Node(state)
+    print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
+    AuditSink()
+    proc = start_nginx(out)
+
+    def _stop(*_):
+        if proc and proc.poll() is None:
+            proc.send_signal(signal.SIGQUIT)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _stop)
+    back = n.restore()
+    if back is not None:
+        print(f'edge exit: the edge network: {back[1]}', file=out)
+    upkeep = Upkeep(state, out)
+    transport = n.transport()
+    while True:
+        try:
+            result = n.pull_once(transport)
+            print(f'{n.name}: {"ok" if result["ok"] else "failed"}: {result["reason"].splitlines()[0]}', file=out)
+        except (OSError, ValueError, edgenode.NodeError) as exc:
+            print(f'{n.name}: the controller could not be reached: {exc}', file=out)
+        if proc and proc.poll() is not None:
+            print(f'edge exit: nginx stopped ({proc.returncode}): starting it again', file=out)
+            proc = start_nginx(out)
+        upkeep()
+        time.sleep(every)
+
+
+# ── selftest: the image checks the compiler against its own nginx ──
+def sample_set(now: int | None = None) -> dict[str, str]:
+    """A set with an HTTP resource that uses every kind of match, a second on HTTPS behind it, and a TCP one."""
+    now = now or int(time.time())
+    lists = {'office': ['192.0.2.0/24', 'country:DE', 'asn:3320'], 'empty': []}
+    web = {'name': 'web', 'domain': 'web.example.test', 'protocol': 'http', 'waf_mode': 'block', 'paranoia': 1, 'login': 'none',
+           'rate_limit': '20r/s', 'balance': 'least_conn', 'exclusions': [942100],
+           'targets': [{'address': '10.99.0.2', 'port': 20000, 'weight': 2, 'site': 'home'},
+                       {'address': '10.99.0.3', 'port': 20000, 'weight': 1, 'backup': True, 'site': 'lab'}],
+           'rules': [{'action': 'deny', 'match': {'source': ['203.0.113.0/24']}, 'close': True},
+                     {'action': 'deny', 'match': {'country': ['RU'], 'asn': [64512]}},
+                     {'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health', 'methods': ['GET', 'HEAD']}},
+                     {'action': 'allow', 'match': {'source': ['@office'], 'days': ['mon', 'tue'], 'hours': '22:00-06:30',
+                                                   'path': '/api/', 'hosts': ['web.example.test', '*.example.test']}},
+                     {'action': 'require-group', 'match': {'source': ['any'], 'path_regex': '^/admin(/|$)'}, 'groups': ['admins']},
+                     {'action': 'allow', 'match': {'source': ['@empty']}},
+                     {'action': 'allow', 'match': {'source': ['2001:db8::/32', '198.51.100.7']}}]}
+    app = {'name': 'app', 'domain': 'app.example.test', 'protocol': 'https', 'waf_mode': 'detect', 'detect_until': now + 86400,
+           'paranoia': 2, 'login': 'authelia', 'targets': [{'address': '10.99.0.2', 'port': 20001, 'site': 'home'}],
+           'rules': [{'action': 'allow', 'match': {'source': ['any']}}]}
+    empty = {'name': 'nothing', 'domain': 'nothing.example.test', 'protocol': 'http', 'targets': [], 'rules': []}
+    ssh = {'name': 'ssh', 'protocol': 'tcp', 'port': 2222, 'balance': 'ip_hash',
+           'targets': [{'address': '10.99.0.2', 'port': 20002, 'site': 'home'}],
+           'rules': [{'action': 'allow', 'match': {'source': ['192.0.2.0/24', '198.51.100.0/24'], 'hours': '08:00-18:00'}}]}
+    files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages('')}
+    for r in (web, app, empty):
+        files[f'http/{r["name"]}.conf'] = cn.http_conf(r, lists, now)
+        files[f'modsec/{r["name"]}.conf'] = cn.modsec_conf(r, now)
+    files['stream/ssh.conf'] = cn.stream_conf(ssh, lists)
+    files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists),
+                                         'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]]})
+    files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test')]})
+    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([web, app], lists))
+    return files
+
+
+def selftest(out=sys.stdout) -> int:
+    tmp = Path(tempfile.mkdtemp(prefix='edge-exit-selftest-'))
+    try:
+        os.environ.setdefault('STORAGEFORGE_EDGE_EXIT_RUN', str(tmp / 'run'))
+        os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
+        state = tmp / 'state'
+        state.mkdir()
+        for label, files in (('the sample set', sample_set()), ('the empty set', empty_set())):
+            folder = tmp / label.replace(' ', '-')
+            for rel, text in files.items():
+                _write(folder / 'exit' / rel, text)
+            ok, said = check(folder, state, firewall_rights=False)
+            print(f'{label}: {said}', file=out)
+            if not ok:
+                return 1
+        if _tool('nginx') is None:
+            print('selftest: no nginx here', file=out)
+            return 1
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ── status ──────────────────────────────────────────────────────────
+def status(state: Path) -> dict:
+    n = edgenode.Node(state)
+    out = {'node': n.name, 'kind': n.state['kind'], 'last_applied': n.state.get('last_applied'), 'last_failed': n.state.get('last_failed'),
+           'counters': None, 'certificates': [], 'geoip': [p is not None for p in geoip_files(state)]}
+    files = current_set(state) or {}
+    out['certificates'] = [cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []]
+    nft = _tool('nft')
+    if nft:
+        code, text = _call([nft, '-j', 'list', 'counters', 'table', 'inet', cn.TABLE])
+        if code == 0:
+            try:
+                out['counters'] = {c['counter']['name']: {'packets': c['counter']['packets'], 'bytes': c['counter']['bytes']}
+                                   for c in json.loads(text)['nftables'] if 'counter' in c}
+            except (ValueError, KeyError, TypeError):
+                pass
+    return out
+
+
+def route(state: Path, name: str) -> tuple[bool, str]:
+    files = current_set(state) or {}
+    rel = f'http/{name}.conf' if f'http/{name}.conf' in files else f'stream/{name}.conf' if f'stream/{name}.conf' in files else None
+    if rel is None:
+        return False, f'{name} is not in the set in use: the controller has not given this exit that resource yet'
+    said = [f'{name} is served ({rel})']
+    meta = _json(files, 'exit.json', {})
+    for r in meta.get('resources') or []:
+        if r.get('name') == name and r.get('domain'):
+            c = cert_info(state, r['domain'])
+            said.append(f'certificate: {c["state"]}')
+    return True, '; '.join(said)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog='storageforge-edge-exit', description='The exit.')
+    p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run', help='lock down, join once, then pull and serve for ever')
+    r.add_argument('--root', default=_env('STORAGEFORGE_EDGE_NODE_ROOT', DEFAULT_ROOT))
+    r.add_argument('--every', type=float, default=float(_env('STORAGEFORGE_EDGE_PULL_EVERY', '60')))
+    c = sub.add_parser('check', help='check a staged set (a bundle\'s check)')
+    c.add_argument('folder')
+    sub.add_parser('reload', help='the firewall and nginx from the set in use (a bundle\'s reload)')
+    ce = sub.add_parser('cert', help='certificates').add_subparsers(dest='sub', required=True)
+    ce.add_parser('issue', help='ask the authority for a certificate now').add_argument('domain')
+    ce.add_parser('list', help='each domain\'s certificate')
+    sub.add_parser('route', help='whether a resource is served here').add_argument('name')
+    sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
+    sub.add_parser('selftest', help='compile a sample and check it with this nginx')
+    sub.add_parser('status', help='the node, the firewall\'s counters and the certificates')
+    args = p.parse_args(argv)
+    state = state_path(args.state)
+    try:
+        if args.cmd == 'selftest':
+            return selftest()
+        if args.cmd == 'run':
+            return run(state, args.root, args.every)
+        if args.cmd == 'check':
+            ok, said = check(args.folder, state)
+            print(said)
+            return 0 if ok else 1
+        if args.cmd == 'reload':
+            ok, said = reload(state)
+            print(said)
+            return 0 if ok else 1
+        if args.cmd == 'cert':
+            if args.sub == 'list':
+                files = current_set(state) or {}
+                print(json.dumps([cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []], indent=1))
+                return 0
+            said = certs_once(state, force=[args.domain])
+            print('\n'.join(said) or f'{args.domain} is not a domain of the set in use')
+            return 0 if cert_info(state, args.domain).get('state') == 'issued' else 1
+        if args.cmd == 'route':
+            ok, said = route(state, args.name)
+            print(said)
+            return 0 if ok else 1
+        if args.cmd == 'pull-once':
+            n = edgenode.Node(state)
+            result = n.pull_once(n.transport())
+            print(json.dumps(result, indent=1))
+            return 0 if result['ok'] else 1
+        print(json.dumps(status(state), indent=1, sort_keys=True))
+        return 0
+    except (ExitError, edgenode.NodeError, cn.CompileError, tokens.TokenError, keys.EdgeSignError, OSError) as exc:
+        print(f'edge exit: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -165,7 +165,7 @@ class Template(unittest.TestCase):
                 self.assertNotIn('write_files', doc)
                 self.assertEqual(r.secrets, [])
                 said = ' '.join(t for _, t in r.notes)
-                self.assertIn("the password of deploy is vault secret web-admin-pw: StorageForge's own run sets it, and this export leaves "
+                self.assertIn("the password of deploy is vault secret web-admin-pw: the controller's own run sets it, and this export leaves "
                               'the account with a password nobody knows', said)
                 self.assertIn('the file /etc/app/token is vault secret app-token', said)
                 self.assertNotIn('web-admin-pw', r.files['user-data'].decode())
@@ -516,10 +516,10 @@ class NowhereElse(Base):
                           {'type': 'pve-vm', 'host': 'kvm', 'params': {'vmid': '106', 'name': 'app-01', 'source': 'image', 'image': 'debian13',
                                                                        'storage': 'local-lvm', 'ssh_key': KEY, 'cloudinit': 'web-base'}})
         text = wlexport.terraform(plan, conn=self.conn)
-        note = ("# the password of deploy is vault secret web-admin-pw: StorageForge's own run sets it, and this export leaves the account with a "
+        note = ("# the password of deploy is vault secret web-admin-pw: the controller's own run sets it, and this export leaves the account with a "
                 'password nobody knows')
         self.assertEqual(text.count(note), 3, text)
-        self.assertEqual(text.count("# the file /etc/app/token is vault secret app-token: StorageForge's own run writes it, and this export leaves "
+        self.assertEqual(text.count("# the file /etc/app/token is vault secret app-token: the controller's own run writes it, and this export leaves "
                                     'the file out'), 3)
         for value in (self.pw, self.tok):
             self.assertNotIn(value, text)

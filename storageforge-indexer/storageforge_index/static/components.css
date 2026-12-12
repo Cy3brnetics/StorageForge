@@ -102,15 +102,27 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
 .sf-prefs legend { color: var(--sf-muted); font-size: var(--sf-t2); padding: 0 var(--sf-s1); }
 .sf-prefs label { display: flex; align-items: center; gap: var(--sf-s2); cursor: pointer; }
 .sf-prefs input { accent-color: var(--sf-accent); margin: 0; }
+/* About (chrome.js sfAbout): a licence is read in the dialog itself */
+.sf-about .sf-licence { max-height: min(60vh, 520px); overflow: auto; white-space: pre-wrap; font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf-bg); border: 1px solid var(--sf-line); border-radius: var(--sf-radius); padding: var(--sf-s2) var(--sf-s3); margin: 0; }
+.sf-about-links { justify-content: flex-start; }
+/* This server's name and logo (chrome.js sfBrandingDialog) */
+.sf-branding fieldset { border: 1px solid var(--sf-line); border-radius: var(--sf-radius); margin: 0; padding: var(--sf-s2) var(--sf-s3) var(--sf-s3); display: flex; flex-direction: column; gap: var(--sf-s2); }
+.sf-branding legend { color: var(--sf-muted); font-size: var(--sf-t2); padding: 0 var(--sf-s1); }
+.sf-branding .sf-brand-preview { max-height: 40px; max-width: 160px; object-fit: contain; align-self: flex-start; }
 
 /* Unified 3-section Studio IDE sidebar shared across all signed-in workspaces: workspaces (top), page/fleet explorer (middle), account/status (bottom). */
 .sf-shell { display: grid; grid-template-columns: 256px minmax(0, 1fr); min-height: 100vh; }
 .sf-sidebar { background: var(--sf-panel); color: var(--sf-text); border-right: 1px solid var(--sf-line); position: sticky; top: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; overflow: hidden; font-family: var(--sf-sans); z-index: 6; }
 .sf-global { padding: 0 10px 8px; border-bottom: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.sf-brand { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 46px; padding: 6px 2px 4px; border-bottom: 1px solid color-mix(in srgb, var(--sf-line) 65%, transparent); margin-bottom: 2px; }
-.sf-brand img { flex: none; filter: drop-shadow(0 0 8px color-mix(in srgb, var(--sf-accent) 30%, transparent)); }
-.sf-brand b { font-size: 14.5px; font-weight: 650; letter-spacing: -.015em; white-space: nowrap; }
-.sf-brand .sf-site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--sf-panel-2); border: 1px solid var(--sf-line); }
+/* The head row: the operator's brand (chrome.js sfBrandSlot) when one is set, the site chip, and the small-screen menu button. With neither
+   brand nor site it is .bare and takes no room, so the page links come first. */
+.sf-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 2px 4px; }
+.sf-head:has(.sf-brand) { min-height: 46px; border-bottom: 1px solid color-mix(in srgb, var(--sf-line) 65%, transparent); margin-bottom: 2px; }
+.sf-head.bare { display: none; }
+.sf-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sf-brand .sf-brand-logo { flex: none; max-height: 28px; max-width: 120px; width: auto; height: auto; object-fit: contain; }
+.sf-brand b { font-size: 14.5px; font-weight: 650; letter-spacing: -.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sf-head .sf-site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--sf-panel-2); border: 1px solid var(--sf-line); }
 .sf-menu-toggle { display: none; margin-left: auto; }
 #sf-pages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; }
 #sf-pages .sf-btn { display: flex; align-items: center; gap: 6px; padding: 4px 7px; font-size: 11.5px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--sf-muted); border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background .12s, color .12s, border-color .12s; }
@@ -139,6 +151,7 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
   .sf-shell { grid-template-columns: minmax(0, 1fr); min-height: 100vh; }
   .sf-sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--sf-line); grid-template-rows: auto; overflow: visible; }
   .sf-menu-toggle { display: inline-flex; align-items: center; padding: 4px 9px; font-size: 12px; }
+  .sf-head.bare { display: flex; }
   .sf-sidebar:not([data-open]) #sf-pages, .sf-sidebar:not([data-open]) #sf-account { display: none !important; }
   .sf-sidebar[data-open] #sf-pages { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); }
   .sf-sidebar[data-open] .sf-account .sf-user { display: flex; flex-wrap: wrap; justify-content: flex-end; }

@@ -60,7 +60,7 @@ ENTRY_STEPS = ('wg-interface', 'wg-peer', 'unit-state', 'nebula', 'cloudflare-tu
 # what each risk label means, and what lessens it. Shown in the report before anything is staged
 RISKS = {
     'docker-socket': ('mounts the Docker socket', 'root on the host in effect', 'use a socket proxy that allows only what it needs'),
-    'privileged': ('privileged', 'the container can do what root on the host can', 'none: StorageForge refuses privileged entries'),
+    'privileged': ('privileged', 'the container can do what root on the host can', 'none: the controller refuses privileged entries'),
     'host-network': ('host network', 'it listens on every address the host has, past the container network', 'bind its ports to one address, and fence them'),
     'publishes-80-443': ('publishes 80/443', 'it takes the web ports, which another tool may want', 'put it behind the reverse proxy instead'),
     'runs-as-root': ('runs as root', 'a flaw in it is a flaw in root', 'the rootless container method where the entry has one'),
@@ -531,7 +531,7 @@ def load_entry(text: str) -> tuple[dict | None, list[str]]:
         from . import tbadapters
         adapter = panel.get('adapter')
         if adapter is not None and not _known(adapter, tbadapters.ADAPTERS):
-            problems.append(f'gui.panel.adapter: there is no adapter {adapter} in this version of StorageForge ({", ".join(sorted(tbadapters.ADAPTERS))})')
+            problems.append(f'gui.panel.adapter: there is no adapter {adapter} in this version ({", ".join(sorted(tbadapters.ADAPTERS))})')
         else:
             e['gui']['adapter'] = adapter
         api = panel.get('api')
@@ -1333,7 +1333,7 @@ def stage_remove(conn: Conn, host: str, tool_id: str, actor: str, with_data: boo
     host = host_name(conn, host)
     inst = install_of(conn, host, tool_id)
     if not inst or inst['managed_by'] != 'storageforge':
-        raise LookupError(f'{tool_id} was not installed on {host} by StorageForge: there is nothing of it here to remove')
+        raise LookupError(f'{tool_id} was not installed on {host} by the controller: there is nothing of it here to remove')
     tasks = [{'host': host, 'type': 'tool-remove', 'params': {'tool': tool_id, 'method': inst['method']}, 'note': 'its data stays'}]
     if with_data and inst['params'].get('data'):
         tasks.append({'host': host, 'type': 'tool-data-remove', 'params': {'tool': tool_id, 'confirm': tool_id}, 'note': 'moved to the host trash'})
@@ -1437,7 +1437,7 @@ def remove_words(conn: Conn, t: dict, data: bool = False) -> list[str]:
         return ['refused', f'{t["host"]} has not been scanned']
     inst = install_of(conn, host, p['tool'])
     if not inst or inst['managed_by'] != 'storageforge':
-        return ['refused', f'StorageForge has no record of installing {p["tool"]} on {host}']
+        return ['refused', f'StorageForge has no record of installing {p["tool"]} on {host}']     # a step's words stay as old plans hold them
     mk = inst['params']
     if data:
         return ['ok', f'{p["tool"]} as staged {inst["staged_by"] and "by " + inst["staged_by"]}', ','.join(mk.get('data') or [])]

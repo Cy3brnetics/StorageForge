@@ -396,7 +396,7 @@ function wlPanel() {
         { label: 'Update images', step: wlMakeStep('image-update', d.host, { runtime: d.runtime, stack: n.label }) },
         ...(isComposeRt && sfManaged ? [{ label: 'Remove stack…', danger: true, step: wlMakeStep('managed-workload-remove', d.host, { runtime: d.runtime, name: n.label }) }] : []),
       ]));
-      if (isComposeRt && !sfManaged) out.push(text('p', 'Not made by StorageForge: remove it where it was made.', 'muted small'));
+      if (isComposeRt && !sfManaged) out.push(text('p', 'Not made from here: remove it where it was made.', 'muted small'));
     }
   } else if (n.kind === 'note') {
     out.push(text('p', 'Nothing has read this host yet, so there is nothing to draw.', 'muted'), wlLink(wlScanHref(d.host), 'Scan it'));
@@ -407,7 +407,7 @@ function wlPanel() {
       const b = button('+ New VM', () => WL.onNew({ host: maker.host, runtime: 'xen' }), 'btn sm pri');
       b.disabled = !maker.create;
       if (!maker.create) b.setAttribute('aria-describedby', 'wl-maker-why');
-      out.push(el('div', { class: 'wl-actions' }, b), maker.create ? text('p', `A VM made here is made by StorageForge through ${maker.connection}'s API, from a VM template, with its cloud-init: nothing runs on a host.`, 'muted small')
+      out.push(el('div', { class: 'wl-actions' }, b), maker.create ? text('p', `A VM made here is made by the controller through ${maker.connection}'s API, from a VM template, with its cloud-init: nothing runs on a host.`, 'muted small')
         : el('p', { id: 'wl-maker-why', class: 'muted small' }, maker.why));
     }
   } else wlWorkloadPanel(n, out);
@@ -511,7 +511,7 @@ function wlWire() {
   try {
     const me = await getJSON('/api/me');
     setMe(me);
-    if (me.site) document.title = `${me.site} · Workloads · StorageForge`;
+    if (me.site) document.title = sfDocTitle(me.site, 'Workloads');
     if (!can('workloads.view')) { root.replaceChildren(text('p', 'Your account cannot see workloads: it needs the workloads.view permission.', 'st-failed')); return; }
     wlWire();
     if (can('plans.view') && typeof ciOpen === 'function') { $('#wl-ci').hidden = false; $('#wl-ci').addEventListener('click', () => ciOpen()); }     // cloudinitwiz.js

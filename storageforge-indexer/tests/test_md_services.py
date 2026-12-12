@@ -79,7 +79,7 @@ class Choose(unittest.TestCase):
         self.assertIn('sends data off', why['borgmatic.service'])
         self.assertIn('sends data off', why['postfix.service'])
         self.assertIn('shut out SSH', why['ufw.service'])          # a firewall with none of its rules
-        self.assertIn('StorageForge', why['sf-job-media.timer'])
+        self.assertIn('the controller', why['sf-job-media.timer'])
 
     def test_a_migration_takes_timers_backups_and_mail_too(self):
         take, _ = steps_services.choose(self.SV, timers=True)

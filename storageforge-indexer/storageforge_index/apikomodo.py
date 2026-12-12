@@ -147,7 +147,7 @@ def parse_containers(text: str) -> dict:
 def judge(admin: bool, perms: list[tuple[str, str, dict]], reads: dict, actions: list[str] | None = None, token: dict | None = None) -> dict:
     """perms: (resource type, name, {'level', 'specific'}) for each resource looked at."""
     from .apireadback import verdict
-    features = {f: {'ok': admin or bool(reads.get(f)), 'what': v['what'], 'on': reads.get(f) or [], 'add': 'Read on these resources for the StorageForge user group'} for f, v in READ.items()}
+    features = {f: {'ok': admin or bool(reads.get(f)), 'what': v['what'], 'on': reads.get(f) or [], 'add': 'Read on these resources for the controller\'s user group'} for f, v in READ.items()}
     wanted = {p for a in actions or [] for p in (GUIDE['actions'].get(a) or {}).get('privs', [])}
     over, extra = [], []
     if admin:

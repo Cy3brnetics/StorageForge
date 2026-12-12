@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Admin &amp; Vault · StorageForge</title>
+<title>Admin &amp; Vault</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/components.css">
@@ -57,7 +57,7 @@
       <section id="ad-sec-connections" class="stack" hidden>
         <div id="ad-ssh-connections" class="card stack">
           <h2>SSH bindings</h2>
-          <p class="muted small">Manage which SSH key StorageForge uses to scan a host, checksum files, or open its console.</p>
+          <p class="muted small">Manage which SSH key the controller uses to scan a host, checksum files, or open its console.</p>
           <a class="small" href="/admin#/keys">Manage vault SSH keys</a>
           <div id="ad-bindbar" class="pve-toolbar">
             <select id="ad-bindact" aria-label="Filter bindings by capability"><option value="">All actions</option><option value="scan">scan</option><option value="checksum">checksum</option><option value="console">console</option><option value="deploy">deploy</option></select>
@@ -102,13 +102,13 @@
 
         <div id="ad-deploy-connections" class="card stack">
           <h2>Signed deploy access</h2>
-          <p class="muted small">Set up the SSH account and runner that execute signed StorageForge scripts on a host.</p>
+          <p class="muted small">Set up the SSH account and runner that execute the controller's signed scripts on a host.</p>
           <div id="ad-deploy-setup"></div>
           <ul id="ad-deploy-hosts" class="dklist"></ul>
         </div>
         <div id="ad-platform-connections" class="card stack">
           <h2>Platform connections</h2>
-          <p class="muted small">Connect Proxmox VE, Backup Server, Datacenter Manager, or another supported platform. Accept its certificate before StorageForge sends the vault token. Connections are read-only until you enable actions.</p>
+          <p class="muted small">Connect Proxmox VE, Backup Server, Datacenter Manager, or another supported platform. Accept its certificate before the controller sends the vault token. Connections are read-only until you enable actions.</p>
           <p id="platformmsg" class="muted" role="status" hidden></p>
           <div id="platformbox" class="stack"></div>
         </div>
@@ -119,7 +119,7 @@
         <section id="agentbox" class="card" aria-live="polite" hidden></section>
         <div class="card stack">
           <h3>SSH certificates</h3>
-          <p class="muted small">A certificate authority kept in the vault. A host that trusts it lets StorageForge in with a certificate that lasts minutes and names one user on that host, and a certificate can be revoked. Keys in authorized_keys go on working: trusting the CA takes nothing away.</p>
+          <p class="muted small">A certificate authority kept in the vault. A host that trusts it lets the controller in with a certificate that lasts minutes and names one user on that host, and a certificate can be revoked. Keys in authorized_keys go on working: trusting the CA takes nothing away.</p>
           <p id="sshcamsg" class="muted" role="status" hidden></p>
           <div id="sshcabox" class="stack"></div>
         </div>

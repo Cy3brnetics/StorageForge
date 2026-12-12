@@ -46,7 +46,7 @@ class Plans(unittest.TestCase):
         after = p['changes'][0]['after']
         self.assertEqual((after['domain'], after['waf'], after['access']), ('files.example.org', 'block', plans.NOBODY))
         self.apply(p)
-        tcp = self.make('resource-add', {'name': 'ssh', 'domain': 'ssh.example.org', 'protocol': 'tcp'})
+        tcp = self.make('resource-add', {'name': 'ssh', 'domain': 'ssh.example.org', 'protocol': 'tcp', 'port': 2222})
         self.assertEqual(tcp['changes'][0]['after']['waf'], 'none (not HTTP)')
         for bad in ({'waf_mode': 'detect'}, {'waf_mode': 'detect', 'detect_days': 15}, {'waf_mode': 'off'}, {'login': 'basic'}):
             with self.assertRaises(plans.PlanError, msg=bad):

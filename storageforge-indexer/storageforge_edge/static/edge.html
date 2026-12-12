@@ -25,6 +25,7 @@
       <button data-tab="nodes" class="tab">Nodes</button>
       <button data-tab="tokens" class="tab">Tokens</button>
       <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="lists" class="tab">Rule lists</button>
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="network" class="tab">Network</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
@@ -62,11 +63,59 @@
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
       <label class="field">Domain <input name="domain" required placeholder="files.example.org"></label>
       <label class="field">Protocol <select name="protocol"><option>https</option><option>http</option><option>tcp</option><option>udp</option></select></label>
+      <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
       <button class="btn pri">Plan it</button>
     </form>
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
-      blocks from the start; detect is for tuning, at most 14 days. The exits' config is made from resources in a later phase.</p>
+      blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
+      https means the target speaks HTTPS; visitors always reach the exit over HTTPS.</p>
     <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exit</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+
+    <div id="ruleeditor" class="card" hidden>
+      <h2 id="ruletitle">Access rules</h2>
+      <p class="muted">Tried in order: the first rule that matches decides, and when none matches the answer is deny. There is no rule
+        that allows everyone unless you write one (from any), and it is marked public to everyone. Changes here are a draft until you
+        plan them.</p>
+      <p id="ruleaccess"></p>
+      <ul id="rulefindings" class="findings"></ul>
+      <table id="rules"><thead><tr><th>#</th><th>Then</th><th>From</th><th>When it matches</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
+      <form id="ruleform" class="grid" data-need="change">
+        <b id="ruleformtitle">Add a rule</b>
+        <label class="field">Then <select name="action"><option value="allow">allow</option><option value="allow-no-login">allow, no sign-in</option>
+          <option value="require-group">allow these groups after sign-in</option><option value="deny">deny</option></select></label>
+        <label class="check"><input type="checkbox" name="close"> close the connection (no answer) instead of 403</label>
+        <label class="field">From <input name="source" placeholder="203.0.113.0/24, @office, any"></label>
+        <label class="field">Countries <input name="country" placeholder="DE, FR"></label>
+        <label class="field">Networks (ASN) <input name="asn" placeholder="3320"></label>
+        <label class="field">Path starts with <input name="path" placeholder="/api/"></label>
+        <label class="field">Path is <input name="path_exact" placeholder="/health"></label>
+        <label class="field">Path matches <input name="path_regex" placeholder="^/admin(/|$)"></label>
+        <label class="field">Methods <input name="methods" placeholder="GET, HEAD"></label>
+        <label class="field">Host names <input name="hosts" placeholder="files.example.org"></label>
+        <label class="field">Days <input name="days" placeholder="mon, tue, wed, thu, fri"></label>
+        <label class="field">Hours <input name="hours" placeholder="08:00-18:00"></label>
+        <label class="field">Signed-in users <input name="users" placeholder="alice"></label>
+        <label class="field">Signed-in groups <input name="mgroups" placeholder="staff"></label>
+        <label class="field">Groups let through <input name="groups" placeholder="admins (allow these groups only)"></label>
+        <label class="field">Note <input name="comment" maxlength="200"></label>
+        <span class="row"><button class="btn">Put it in the draft</button> <button type="button" id="rulecancel" class="btn ghost">Cancel</button></span>
+      </form>
+      <p class="row" data-need="change"><button id="ruleplan" class="btn pri">Plan these rules</button>
+        <button id="ruleclose" type="button" class="btn ghost">Close</button></p>
+    </div>
+  </section>
+
+  <section id="tab-lists" class="tab-body" hidden>
+    <form id="listform" class="card grid" data-need="change">
+      <b>Make or change a rule list</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,39}" placeholder="office"></label>
+      <label class="field">Entries <textarea name="entries" rows="4" placeholder="203.0.113.0/24&#10;198.51.100.7&#10;country:DE&#10;asn:3320"></textarea></label>
+      <label class="field">Note <input name="comment" maxlength="200"></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <p class="muted">A rule names a list with @name in its From. Changing a list changes every rule that names it, on every exit, through
+      one plan; an empty list matches nobody. A list some rule names cannot be removed.</p>
+    <table id="lists"><thead><tr><th>List</th><th>Entries</th><th>Note</th><th>Used by</th><th>Changed</th><th></th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-sites" class="tab-body" hidden>
@@ -87,6 +136,8 @@
       <label class="field">Site <input name="site" required placeholder="home"></label>
       <label class="field">Address <input name="address" required placeholder="192.168.1.10"></label>
       <label class="field">Port <input name="port" required inputmode="numeric" placeholder="443"></label>
+      <label class="field">Weight <input name="weight" inputmode="numeric" placeholder="1"></label>
+      <label class="check"><input type="checkbox" name="backup"> backup: only when the others are down</label>
       <button class="btn pri">Plan it</button>
     </form>
     <table id="targets"><thead><tr><th>Resource</th><th>Site</th><th>Target</th><th>Listens on</th><th>Exits</th><th></th></tr></thead><tbody></tbody></table>
@@ -155,6 +206,16 @@
       <p class="muted">viewer: sees everything but the audit log. operator: and the audit log, and plans for tokens, nodes and resources.
         admin: and these settings.</p>
       <p id="signinurl" class="muted"></p>
+    </div>
+    <div class="card">
+      <h2>Certificates of published resources</h2>
+      <p class="muted">The exits get each resource's certificate from this ACME authority over HTTP-01, through port 80 of the exit,
+        and renew it 30 days before it ends. With no directory, Let's Encrypt. The email gets the authority's expiry warnings.</p>
+      <form id="acmeform" class="row" data-need="settings">
+        <label class="field">Account email <input name="email" type="email" maxlength="200"></label>
+        <label class="field">Directory <input name="directory" placeholder="https://acme-v02.api.letsencrypt.org/directory"></label>
+        <button class="btn pri">Plan it</button>
+      </form>
     </div>
     <div class="card">
       <h2>Certificate</h2>

@@ -142,7 +142,7 @@ class Rotation(Base):
 
     def test_a_wider_token_or_one_that_reads_less_is_not_taken(self):
         self.known[NEW] = {'/': PVE_ADMIN}
-        with self.assertRaisesRegex(apiconn.RotationRefused, 'more than StorageForge needs'):
+        with self.assertRaisesRegex(apiconn.RotationRefused, 'more than the controller needs'):
             apiconn.rotate(self.db, self.conn, self.row['conn_id'], NEW_ID, NEW, 'gabe')
         self.known[NEW] = {'/vms': {'VM.Audit': 1}}
         with self.assertRaisesRegex(apiconn.RotationRefused, 'cannot read what the old one reads') as caught:

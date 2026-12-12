@@ -129,7 +129,7 @@ def _check(conn, c, h, p, say):
         say('crit', f'{target} cannot be where netconsole sends: give the controller\'s address as this host reaches it')
     ok = _port(p['port'] or netconsole.DEFAULT_PORT, 'The controller port', say) & _port(p['source_port'] or netconsole.DEFAULT_SOURCE_PORT, 'The source port', say)
     if p['state'] == 'absent':
-        say('note', 'removes the netconsole target and the two files StorageForge wrote, and unloads netconsole if this step loaded it')
+        say('note', 'removes the netconsole target and the two files the controller wrote, and unloads netconsole if this step loaded it')
         return
     if not ok:
         return

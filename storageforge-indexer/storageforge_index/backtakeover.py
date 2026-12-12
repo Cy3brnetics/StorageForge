@@ -44,11 +44,11 @@ def _host_path(repo: str, hs: dict, host: str) -> tuple[dict, str] | None:
         return None
     where, path = m[1].strip('[]'), m[2]
     if not path.startswith('/') or path.startswith('/./') or path.startswith('/~'):
-        raise ValueError(f'{repo} is a folder under the login\'s home on {where}, which a job of StorageForge does not reach: make the step '
+        raise ValueError(f'{repo} is a folder under the login\'s home on {where}, which a job of the controller does not reach: make the step '
                          'by hand with the folder\'s full path')
     rh = moves.find_host(hs, where)
     if not rh:
-        raise ValueError(f'{repo} is on {where}, which StorageForge has not scanned: scan it and set up deploys there, so a job reaches the '
+        raise ValueError(f'{repo} is on {where}, which the controller has not scanned: scan it and set up deploys there, so a job reaches the '
                          'repository with a key of its own')
     if moves.host_slug(rh['name']) == moves.host_slug(host):
         return {'repo_kind': 'local', 'dst': {'host': host, 'path': path}}, path
@@ -81,7 +81,7 @@ def _target(spec: dict, repo: str, hs: dict, host: str) -> dict:
     """Where a repository the backup names is, as a backup step's options: repo_kind, dst, backend, backend_where. ValueError with why
     a step cannot reach it."""
     if '<hidden>' in repo:
-        raise ValueError(f'{repo} holds a password StorageForge only saw hidden: make the step by hand, with the password in the vault')
+        raise ValueError(f'{repo} holds a password the controller only saw hidden: make the step by hand, with the password in the vault')
     if repo.startswith('/'):
         return {'repo_kind': 'local', 'dst': {'host': host, 'path': repo}}
     tool = spec['tool']
@@ -147,9 +147,9 @@ def _load_import(conn: Conn, jid: str) -> dict:
     try:
         j = get(conn, jid)
     except (LookupError, ValueError):
-        raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup StorageForge did not deploy is taken over') from None
+        raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup the controller did not deploy is taken over') from None
     if not backadopt.is_import(j):
-        raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup StorageForge did not deploy is taken over')
+        raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup the controller did not deploy is taken over')
     t = j['spec'].get('taken_over')
     if t and not t.get('given_back'):
         raise ValueError(f'{j["name"]} is already taken over into Moves plan #{t["plan"]}: give it back first, or remove that plan')
@@ -207,12 +207,12 @@ def take_over(conn: Conn, jid: str, actor: str, *, key_secret: str | None = None
                 except ValueError as exc:
                     why.append(str(exc))
             if target is None:
-                raise ValueError('; '.join(why) or f'{x["name"]} names no repository StorageForge could read: make the step by hand')
+                raise ValueError('; '.join(why) or f'{x["name"]} names no repository the controller could read: make the step by hand')
             notes += [f'not taken: {w}' for w in why]
         src_arg = sources if x['id'] == jid else None
         folders = [str(p) for p in (src_arg if src_arg else spec.get('sources') or []) if str(p).strip()]
         if not folders:
-            raise ValueError(f'say which folder to back up: {x["name"]} names none StorageForge could read')
+            raise ValueError(f'say which folder to back up: {x["name"]} names none the controller could read')
         levels = spec.get('levels') or {}
         keep = {k: v for k, v in levels.items() if k in backuptools.KEEP}
         if set(levels) - set(keep):

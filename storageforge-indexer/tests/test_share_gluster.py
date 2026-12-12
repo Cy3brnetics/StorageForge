@@ -135,7 +135,7 @@ class GlusterShare(Fleet):
         self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.1' WHERE hostname = 'pc'")
         r, items = self.items(SOLO)
         self.assertEqual(r['crit'], 0, items)
-        self.assertTrue(any(lv == 'note' and 'StorageForge network (sf0)' in t for lv, t in items), items)
+        self.assertTrue(any(lv == 'note' and 'storage network (sf0)' in t for lv, t in items), items)
         shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
         # Report mode queues the phase -2 sfnet preview without mutating sfnet
         rep_items = shares.deploy_items(self.db, self.conn, 'nas', 'report', 'test')
@@ -169,7 +169,7 @@ class GlusterShare(Fleet):
         # Even with Tailscale present on both hosts, share traffic uses a dedicated sfnet (sf0) tunnel instead of Tailscale
         r, items = self.items(SOLO)
         self.assertEqual(r['crit'], 0, items)
-        self.assertTrue(any(lv == 'note' and 'StorageForge network (sf0)' in t for lv, t in items), items)
+        self.assertTrue(any(lv == 'note' and 'storage network (sf0)' in t for lv, t in items), items)
         shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
         app_items = shares.deploy_items(self.db, self.conn, 'nas', 'apply', 'test')
         self.assertEqual(app_items[0]['phase'], -2)

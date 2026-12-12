@@ -80,7 +80,7 @@ def pick_range(in_use) -> str:
         net = ipaddress.ip_network(candidate)
         if not any(net.overlaps(t) for t in taken):
             return candidate
-    raise NetworkError('every range StorageForge would pick is in use at this site: give it one')
+    raise NetworkError('every range the controller would pick is in use at this site: give it one')
 
 
 def pick_v6_range(in_use=()) -> str:
@@ -97,7 +97,7 @@ def pick_v6_range(in_use=()) -> str:
         net = ipaddress.ip_network(candidate)
         if not any(net.overlaps(t) for t in taken):
             return candidate
-    raise NetworkError('every IPv6 ULA range StorageForge would pick is in use at this site: give it one')
+    raise NetworkError('every IPv6 ULA range the controller would pick is in use at this site: give it one')
 
 
 def new(in_use=(), range_: str | None = None, topology: str = 'mesh', range6: str | bool | None = None,
@@ -345,7 +345,7 @@ def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage
         if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)):
             out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
                                                       'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
-                        'why': f'{p["host"]} is on the StorageForge network'})
+                        'why': f'{p["host"]} is on the storage network'})
     names = {k: m['host'] for m in network['members'] for k in (m['public_key'], m.get('next_public_key')) if k}
     for key in have:
         if key not in want:
@@ -443,7 +443,7 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
     except ValueError:
         raise NetworkError('directory payload is not valid JSON') from None
     if not isinstance(doc, dict) or doc.get('format') != 1 or not IFACE_RE.fullmatch(str(doc.get('network') or '')):
-        raise NetworkError('not a StorageForge management directory')
+        raise NetworkError('not a management directory of the storage network')
     if not isinstance(doc.get('seq'), int) or doc['seq'] < min_seq:
         raise NetworkError('stale directory sequence number')
     at = float(now if now is not None else time.time())

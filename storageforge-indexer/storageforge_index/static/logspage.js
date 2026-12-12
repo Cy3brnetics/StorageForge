@@ -14,7 +14,7 @@ function routeSync(replace = false) {
   try {
     const me = await getJSON('/api/me');
     setMe(me);
-    if (me.site) document.title = `${me.site} · Host Logs · StorageForge`;
+    if (me.site) document.title = sfDocTitle(me.site, 'Host Logs');
     if (!can('hostlogs.view')) {
       $('#logs-root').replaceChildren(text('p', 'Your account cannot view host logs.', 'st-failed'));
       return;

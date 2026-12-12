@@ -42,7 +42,7 @@ sfPaletteSource(() => {
   try {
     const [me] = await Promise.all([sfMe(), populateHostSelect($('#host'))]);
     setMe(me);
-    if (me.site) document.title = `${me.site} · Security Center · StorageForge`;
+    if (me.site) document.title = sfDocTitle(me.site, 'Security Center');
     secApplyHash();
     const sel = $('#host');
     if (sel && S.host) sel.value = S.host;

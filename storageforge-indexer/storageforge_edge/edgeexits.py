@@ -1,0 +1,226 @@
+"""Exits on the controller (the SF Edge design, "The exit", "Access rules" and "Load balancing and redundancy"): each resource's
+access rules and the shared rule lists, kept in the edge controller's own database, and what an exit's bundle holds, compiled from
+them (compile_nginx.py).
+
+    edge_rules   a resource's rules, in order, each as accessrules.validate makes it. No rule matching is deny
+    edge_lists   named rule lists (addresses, networks, ranges, country:XX, asn:N) that rules name as @name
+
+An exit serves every resource that names it as its exit or as its standby (resource-exit): the same route, rules, WAF and
+certificate request on both, so the standby can serve the moment DNS points at it. Each resource's targets are the site connectors'
+ports on the edge network (the connector forwards each to its one target on its own network), balanced by nginx with passive
+health checks (max_fails, fail_timeout), and a target marked backup only when the others are down.
+
+exit_files() is the exit's part of its bundle, under exit/; publish.py puts it in the bundle with the edge network's file, and the
+exit checks it (CHECK: nft -c and nginx -t on the set rendered for that exit) before it is swapped in, and reloads after (RELOAD).
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from storageforge_index import accessrules
+
+from . import brand, compile_nginx as cn, edgenet, edgesites, store
+
+CHECK = ('storageforge-edge-exit', 'check', '{staging}')
+RELOAD = ('storageforge-edge-exit', 'reload')
+ACME_KEY = 'acme'
+EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}')
+DIRECTORY = re.compile(r'https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?')
+
+
+class ExitConfError(ValueError):
+    """A rule, a list or a setting that cannot be taken."""
+
+
+# ── rules and lists ─────────────────────────────────────────────────
+def lists_full(conn) -> dict:
+    out = {}
+    for name, entries, comment, at, by in conn.execute('SELECT name, entries_json, comment, updated_at, updated_by FROM edge_lists ORDER BY name').fetchall():
+        out[name] = {'name': name, 'entries': json.loads(entries or '[]'), 'comment': comment or '', 'updated_at': at, 'updated_by': by}
+    return out
+
+
+def lists_of(conn) -> dict:
+    return {k: v['entries'] for k, v in lists_full(conn).items()}
+
+
+def rules_of(conn, resource: str) -> list[dict]:
+    return [json.loads(r[0]) for r in conn.execute('SELECT rule_json FROM edge_rules WHERE resource = ? ORDER BY position', (resource,)).fetchall()]
+
+
+def kind_of(conn, resource: str) -> str:
+    row = conn.execute('SELECT protocol FROM edge_resources WHERE name = ?', (resource,)).fetchone()
+    if not row:
+        raise ExitConfError(f'no resource {resource}')
+    return accessrules.kind_of(f'edge:{resource}', row[0])
+
+
+def check_rules(conn, resource: str, rules, lists: dict | None = None) -> list[dict]:
+    try:
+        return accessrules.validate_rules(rules, kind_of(conn, resource), lists if lists is not None else lists_of(conn))
+    except accessrules.AccessError as exc:
+        raise ExitConfError(str(exc)) from None
+
+
+def set_rules(conn, resource: str, rules: list[dict]) -> None:
+    """Inside the caller's transaction: the resource's rules replaced whole, in the order given (already checked)."""
+    conn.execute('DELETE FROM edge_rules WHERE resource = ?', (resource,))
+    for i, r in enumerate(rules, 1):
+        conn.execute('INSERT INTO edge_rules (resource, position, rule_json) VALUES (?, ?, ?)', (resource, i, json.dumps(r, sort_keys=True)))
+
+
+def used_by(conn, name: str) -> list[str]:
+    """The resources with a rule that names this list."""
+    out = set()
+    for resource, rule in conn.execute('SELECT resource, rule_json FROM edge_rules').fetchall():
+        if f'@{name}' in ((json.loads(rule).get('match') or {}).get('source') or []):
+            out.add(resource)
+    return sorted(out)
+
+
+def check_list(conn, name, entries, comment='') -> dict:
+    try:
+        rec = accessrules.validate_list(name, entries, comment)
+    except accessrules.AccessError as exc:
+        raise ExitConfError(str(exc)) from None
+    lists = {**lists_of(conn), rec['name']: rec['entries']}
+    for resource in used_by(conn, rec['name']):        # every resource that names it must still compile with what it now holds
+        check_rules(conn, resource, rules_of(conn, resource), lists)
+    return rec
+
+
+def set_list(conn, rec: dict, actor: str, now: int) -> None:
+    conn.execute('DELETE FROM edge_lists WHERE name = ?', (rec['name'],))
+    conn.execute('INSERT INTO edge_lists (name, entries_json, comment, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)',
+                 (rec['name'], json.dumps(rec['entries']), rec['comment'], now, actor))
+
+
+def rule_text(rule: dict) -> str:
+    """One line a person reads in a plan's diff."""
+    m = rule.get('match') or {}
+    parts = [rule['action'] + (' (close)' if rule.get('close') else '')]
+    for k in accessrules.FIELDS:
+        v = m.get(k)
+        if v not in (None, '', []):
+            parts.append(f'{k}={",".join(map(str, v)) if isinstance(v, list) else v}')
+    if rule.get('groups'):
+        parts.append(f'groups={",".join(rule["groups"])}')
+    if rule.get('comment'):
+        parts.append(f'# {rule["comment"]}')
+    return ' '.join(parts)
+
+
+# ── the ACME settings ───────────────────────────────────────────────
+def acme(conn) -> dict:
+    try:
+        return json.loads(store.get_setting(conn, ACME_KEY) or '{}')
+    except ValueError:
+        return {}
+
+
+def check_acme(email, directory) -> dict:
+    out = {}
+    if email:
+        if not EMAIL.fullmatch(str(email)):
+            raise ExitConfError('the ACME account email is an address, as you@example.net')
+        out['email'] = str(email)
+    if directory:
+        if not DIRECTORY.fullmatch(str(directory)):
+            raise ExitConfError('the ACME directory is an https:// address')
+        out['directory'] = str(directory)
+    return out
+
+
+# ── a resource as the compiler takes it ─────────────────────────────
+def resource_row(conn, name: str) -> dict | None:
+    row = conn.execute('SELECT name, domain, protocol, exit_host, standby_host, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
+                       'exclusions_json, public_port FROM edge_resources WHERE name = ?', (name,)).fetchone()
+    if not row:
+        return None
+    return {'name': row[0], 'domain': row[1], 'protocol': row[2], 'exit': row[3], 'standby': row[4], 'balance': row[5] or 'round_robin',
+            'waf_mode': row[6], 'detect_until': row[7], 'paranoia': row[8], 'login': row[9], 'rate_limit': row[10] or cn.DEFAULT_RATE,
+            'exclusions': json.loads(row[11] or '[]'), 'port': row[12]}
+
+
+def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dict:
+    """The resource on one exit: its rules and its targets as that exit reaches them (each site connector's edge network address
+    and the port it listens on for the target). A target whose site is not a peer of this exit yet is left out."""
+    res = resource_row(conn, name)
+    res['rules'] = rules_of(conn, name)
+    targets = []
+    for t in edgesites.targets(conn, resource=name):
+        m = edgenet.member(network, t['site']) if network else None
+        if not m or m['state'] != 'active' or (exit_, t['site']) not in links_ or t['listen_port'] is None:
+            continue
+        targets.append({'address': m['address'], 'port': t['listen_port'], 'weight': t['weight'] or 1, 'backup': t['backup'],
+                        'site': t['site'], 'target': edgesites.target_text(t['address'], t['port'], t['proto'])})
+    res['targets'] = targets
+    return res
+
+
+def resources_on(conn, exit_: str) -> list[str]:
+    return [r[0] for r in conn.execute('SELECT name FROM edge_resources WHERE exit_host = ? OR standby_host = ? ORDER BY name', (exit_, exit_)).fetchall()]
+
+
+def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None) -> dict[str, str] | None:
+    """{path under exit/: content} for one exit, or None when it is not an active exit of the edge network. A resource that does not
+    compile (a list taken away under it, say) is left out and named in exit.json; the others are served."""
+    now = int(now if now is not None else time.time())
+    me = edgenet.member(network, name) if network else None
+    if me is None or me['state'] != 'active' or me.get('kind') != 'exit':
+        return None
+    lists = lists_of(conn)
+    files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(brand.get(conn)['display_name'] or '')}
+    served, skipped, models = [], [], []
+    stream_ports, target_ports, domains = [], set(), []
+    for rname in resources_on(conn, name):
+        res = model(conn, network, links_, rname, name)
+        try:
+            if res['protocol'] in cn.HTTP_PROTOCOLS:
+                files[f'http/{rname}.conf'] = cn.http_conf(res, lists, now)
+                files[f'modsec/{rname}.conf'] = cn.modsec_conf(res, now)
+                domains.append({'domain': res['domain'], 'role': 'exit' if res['exit'] == name else 'standby'})
+            else:
+                files[f'stream/{rname}.conf'] = cn.stream_conf(res, lists)
+                stream_ports.append([res['protocol'], res['port']])
+        except (cn.CompileError, accessrules.AccessError, ValueError) as exc:
+            files.pop(f'http/{rname}.conf', None)
+            skipped.append({'name': rname, 'why': str(exc)[:300]})
+            continue
+        models.append(res)
+        target_ports |= {(t['address'], t['port']) for t in res['targets']}
+        served.append({'name': rname, 'domain': res.get('domain'), 'protocol': res['protocol'], 'role': 'exit' if res['exit'] == name else 'standby',
+                       'waf': cn.waf_mode(res, now) if res['protocol'] in cn.HTTP_PROTOCOLS else 'none (not HTTP)', 'targets': len(res['targets']),
+                       'access': cn.access_summary(res['rules'])})
+    g = cn.gate(models, lists)
+    files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
+                                         'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
+                                         'targets': sorted([a, p] for a, p in target_ports)}, sort_keys=True)
+    files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
+    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([m for m in models if m['protocol'] in cn.HTTP_PROTOCOLS], lists))
+    files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped}, sort_keys=True)
+    return files
+
+
+def empty_files() -> dict[str, str]:
+    """What an exit with no place on the network is given: nothing served, nothing let in but replies."""
+    return {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(''),
+            'firewall.json': json.dumps({'iface': 'sfe-00000000', 'gate': [[], []], 'stream': [], 'targets': []}, sort_keys=True),
+            'certs.json': json.dumps({'domains': []})}
+
+
+def bundle_files(conn, network, links_, name: str, now: int | None = None) -> list[tuple[str, int, str]] | None:
+    files = exit_files(conn, network, links_, name, now)
+    if files is None:
+        return None
+    return [(f'exit/{k}', 0o644, v) for k, v in sorted(files.items())]
+
+
+def findings(conn, name: str) -> list[dict]:
+    res = resource_row(conn, name)
+    if not res:
+        return []
+    res['rules'] = rules_of(conn, name)
+    return cn.findings(res, lists_of(conn))

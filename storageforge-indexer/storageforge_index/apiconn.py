@@ -368,7 +368,7 @@ def rotate(db, conn: Conn, conn_id, token_id: str, secret: str, actor: str, expi
             raise RotationRefused(f'the new token cannot read what the old one reads ({", ".join(lost)}): give it what the guide shows. The old token stays in place')
         if rb.get('verdict') == 'over' and old.get('verdict') != 'over':
             privs = sorted({str(o.get('priv', '')) for o in rb.get('over') or []})
-            raise RotationRefused(f'the new token can do more than StorageForge needs ({", ".join(privs[:8])}): narrow it as the guide shows. The old token stays in place')
+            raise RotationRefused(f'the new token can do more than the controller needs ({", ".join(privs[:8])}): narrow it as the guide shows. The old token stays in place')
     except Exception:
         conn.execute('DELETE FROM device_credentials WHERE name = :n', {'n': staged})
         raise

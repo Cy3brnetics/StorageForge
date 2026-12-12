@@ -104,7 +104,7 @@ def confirm(conn: Conn, host: str, port: int, fingerprint: str, actor: str) -> d
     pinned = known_host_keys(host, port, str(kh))
     if pinned:
         if fingerprint not in pinned:
-            raise ValueError(f'{fingerprint} is not the key StorageForge holds for {host}. If the host was reinstalled, '
+            raise ValueError(f'{fingerprint} is not the key the controller holds for {host}. If the host was reinstalled, '
                              f'run: storageforge-index hosts rekey <name>, then scan it')
     else:
         match = [k for k in offered(host, port) if k['fingerprint'] == fingerprint]

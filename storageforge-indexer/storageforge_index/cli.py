@@ -1126,8 +1126,23 @@ def cmd_sfnet(args) -> int:
         conn.close()
 
 
+def _branding_body(args) -> dict:
+    """site init's --display-name, --logo and --favicon as branding.save takes them. A file's type is read from its name: .svg or .png."""
+    body = {}
+    if getattr(args, 'display_name', None):
+        body['name'] = args.display_name
+    for kind in ('logo', 'favicon'):
+        path = getattr(args, kind, None)
+        if path:
+            ctype = {'.svg': 'image/svg+xml', '.png': 'image/png'}.get(Path(path).suffix.lower())
+            if not ctype:
+                raise SystemExit(f'--{kind} is an .svg or .png file')
+            body[kind] = {'type': ctype, 'data': base64.b64encode(Path(path).read_bytes()).decode('ascii')}
+    return body
+
+
 def cmd_site(args) -> int:
-    from . import backup, reset, site, users
+    from . import backup, branding, reset, site, users
     from .alerts import set_setting
     from .vault import POLICY_KEY, actor_name
     if args.site_cmd == 'archive':
@@ -1149,6 +1164,13 @@ def cmd_site(args) -> int:
                 set_setting(conn, POLICY_KEY, 'generate-only', actor_name())
                 _audit(db, conn2, v, 'site.created', name=args.name)
             conn2.close()
+            brand = _branding_body(args)
+            if brand:                          # what the web UI shows as its own name and logo (white label); left out, it shows none
+                try:
+                    shown = branding.save(conn, brand, actor_name())
+                except ValueError as exc:
+                    raise SystemExit(f'error: {exc} (the site is made: set it later in Preferences → Name and logo)') from None
+                print(f'The web UI shows {shown["name"]!r}' if shown['name'] else 'The web UI shows no name', '(with a logo)' if shown['logo'] else '')
             if not users.count(conn):
                 token = users.create_invite(conn, 'admin', 'site init', hours=72, note='first admin')[1]
                 print(f'First admin, once and within 3 days: https://<this machine>/enroll#{token}')
@@ -3174,7 +3196,11 @@ def build_parser() -> argparse.ArgumentParser:
     sts = st.add_subparsers(dest='site_cmd')
     sts.add_parser('show', help='its name and id (the default)')
     sts.add_parser('rename', help='change its name').add_argument('name')
-    sts.add_parser('init', help='name a new site, refuse imported keys, and print the first admin\'s link').add_argument('--name', required=True)
+    si = sts.add_parser('init', help='name a new site, refuse imported keys, and print the first admin\'s link')
+    si.add_argument('--name', required=True)
+    si.add_argument('--display-name', help='the name the web UI shows for your lab or company (none by default; Preferences → Name and logo)')
+    si.add_argument('--logo', metavar='FILE', help='an SVG or PNG logo for the web UI, at most 256 KiB')
+    si.add_argument('--favicon', metavar='FILE', help='an SVG or PNG browser tab icon, at most 64 KiB')
     sts.add_parser('status', help='name, hosts, last scan, open alerts and last backup, tab-separated')
     sts.add_parser('fingerprints', help='its key and host key fingerprints, to compare sites')
     sts.add_parser('archive', help='write the archive reset makes, changing nothing (stop the server first)').add_argument(

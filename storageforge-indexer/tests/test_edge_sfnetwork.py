@@ -24,7 +24,7 @@ class KeptUnderItsKey(unittest.TestCase):
         self.assertEqual(alerts.get_setting(self.conn, 'sfnet'), made)
         self.assertEqual(sfnetwork.load(self.conn), sfnetwork.load(self.conn, 'sfnet'))
         self.assertIsNone(sfnetwork.load(self.conn, 'sfedge'))
-        with self.assertRaisesRegex(sfnet.NetworkError, 'the StorageForge network already exists'):
+        with self.assertRaisesRegex(sfnet.NetworkError, 'the storage network already exists'):
             sfnetwork.create(self.conn, 'gabe')
 
     def test_two_networks_two_ranges_two_names_and_members_of_their_own(self):
@@ -46,14 +46,14 @@ class KeptUnderItsKey(unittest.TestCase):
             sfnetwork.create(self.conn, 'gabe', iface='sfe-0a1b2c3d')
         with self.assertRaisesRegex(ValueError, 'not a network'):
             sfnetwork.load(self.conn, 'hosts')
-        with self.assertRaisesRegex(sfnet.NetworkError, 'no StorageForge edge network yet'):
+        with self.assertRaisesRegex(sfnet.NetworkError, 'no edge network yet'):
             sfnetwork.join(self.conn, 'vps', 'gabe', key='sfedge')
 
     def test_the_interface_name_says_which_network_it_is(self):
         self.assertEqual(overlays.network_of('sfe-0a1b2c3d'), 'storageforge-edge')
         self.assertEqual(overlays.network_of('sf-0a1b2c3d'), 'storageforge')
         self.assertEqual(overlays.network_of('sf0'), 'storageforge')
-        self.assertEqual(overlays.label('storageforge-edge'), 'the StorageForge edge network')
+        self.assertEqual(overlays.label('storageforge-edge'), 'the edge network')
 
 
 if __name__ == '__main__':

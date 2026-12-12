@@ -169,7 +169,7 @@ def _check_cloudflared(conn, c, h, p, say):
     if not secret_ok(p, say):
         return
     if p['state'] == 'absent':
-        say('note', 'stops the tunnel StorageForge started here and removes its token file. The tunnel stays defined at Cloudflare, and cloudflared stays installed')
+        say('note', 'stops the tunnel the controller started here and removes its token file. The tunnel stays defined at Cloudflare, and cloudflared stays installed')
         return
     _secret_notes(h, p, say, 'tunnel token')
     say('note', 'needs cloudflared installed already, new enough to take --token-file (April 2025). An older one is refused, because it could only take the token as an argument')
@@ -179,7 +179,7 @@ def _check_newt(conn, c, h, p, say):
     if not secret_ok(p, say):
         return
     if p['state'] == 'absent':
-        say('note', 'stops the Newt StorageForge started here and removes its configuration. The site stays defined at the Pangolin server')
+        say('note', 'stops the Newt the controller started here and removes its configuration. The site stays defined at the Pangolin server')
         return
     if not SITE_ID.fullmatch(p['site_id']):
         say('crit', 'the site id is the one the Pangolin server shows for the site: letters and digits')

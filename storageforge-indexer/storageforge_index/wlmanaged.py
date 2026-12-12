@@ -35,7 +35,7 @@ def _m(by: str, how: str, level: str = 'warn') -> dict:
 def of_container(w: dict, units: set[str]) -> dict | None:
     labels = w.get('labels') or {}
     if labels.get('storageforge.managed') == 'true':
-        return _m('StorageForge', 'made by a StorageForge step', 'ok')
+        return _m('StorageForge', 'made by a step of a change plan', 'ok')
     if labels.get('PODMAN_SYSTEMD_UNIT'):
         unit = labels['PODMAN_SYSTEMD_UNIT']
         return _m('systemd', f'the Quadlet unit {w["quadlet"]} ({unit}) recreates it' if w.get('quadlet') else f'the unit {unit} runs it')
@@ -64,7 +64,7 @@ def of_vm(w: dict) -> dict | None:
     if others:
         return _m(others[0] if others[0].startswith(('oVirt', 'OpenStack')) else 'another tool', f'its libvirt metadata names {", ".join(sorted(set(others)))}')
     if 'https://storageforge.invalid/vm' in (w.get('metadata_ns') or []):
-        return _m('StorageForge', 'made by a StorageForge step', 'ok')
+        return _m('StorageForge', 'made by a step of a change plan', 'ok')
     return None
 
 

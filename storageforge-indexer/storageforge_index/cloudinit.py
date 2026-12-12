@@ -330,7 +330,7 @@ def _body(c: _Check, b, vault_keys) -> dict:
         if k not in BODY_FIELDS:
             c.err(f'{k} is not a field of a template')
     if b.get('schema', SCHEMA) != SCHEMA:
-        c.err(f'schema {b.get("schema")!r} is not one this StorageForge reads (schema {SCHEMA})')
+        c.err(f'schema {b.get("schema")!r} is not one this server reads (schema {SCHEMA})')
     out = {'schema': SCHEMA, 'note': c.text('Note', b.get('note') or '', 200)}
     params = _params(c, b.get('params'))
     out['hostname'] = c.fillable('Host name', b.get('hostname') or '{name}', _hostname_full())
@@ -402,7 +402,7 @@ def _body(c: _Check, b, vault_keys) -> dict:
             c.err(f'Host name: {out["hostname"]} needs domain: declare domain as a parameter with a default, or make it required')
     for where, s in _strings(b):
         if any(m in s for m in REFUSED_TEXT):
-            c.err(f'{where}: @@SF: and "@@ref " are StorageForge\'s own markers and cannot be in a template')
+            c.err(f'{where}: @@SF: and "@@ref " are the controller\'s own markers and cannot be in a template')
     return out
 
 
@@ -524,7 +524,7 @@ def _files(c, fs) -> list:
             c.err(f'Files, file {i}: a file needs its path')
         elif not PARAM_REF.search(path) or c.filled:
             if _refused_path(path):
-                c.err(f'{where}: StorageForge keeps that file (the accounts, sudo, root\'s and users\' SSH keys, and cloud-init\'s own): '
+                c.err(f'{where}: the controller keeps that file (the accounts, sudo, root\'s and users\' SSH keys, and cloud-init\'s own): '
                       'use the template\'s users instead')
             elif path in seen:
                 c.err(f'{where}: is written twice')
@@ -693,7 +693,7 @@ def fill_values(body: dict, name: str, values: dict | None) -> dict:
             errs.append(f'Parameters: the value of {k} is text')
             continue
         if any(m in v for m in REFUSED_TEXT):
-            errs.append(f'Parameters: the value of {k} holds @@SF: or "@@ref ", StorageForge\'s own markers')
+            errs.append(f'Parameters: the value of {k} holds @@SF: or "@@ref ", the controller\'s own markers')
         elif k != 'domain' and k not in params:
             errs.append(f'Parameters: the template does not declare {k}')
         elif k == 'domain' and k not in params and v and not _host_ok(v):
@@ -811,7 +811,7 @@ SECRET_REFUSED = {
     'pve-native': ('Proxmox VE', 'its own cloud-init options take a password only on the command line (--cipassword), where every process '
                                  'on the node sees it, and cannot carry a file'),
     'xo': ('Xen Orchestra', 'it keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads'),
-    'truenas': ('TrueNAS', 'StorageForge writes its seed over an SSH session of its own, and a vault secret reaches a host only on the signed '
+    'truenas': ('TrueNAS', 'The controller writes its seed over an SSH session of its own, and a vault secret reaches a host only on the signed '
                            "runner's stdin, released for that host and step, which TrueNAS does not take"),
 }
 # The Terraform and OpenTofu exports (wlexport.py, CT-10b), each rendered as the step it stands for. An export holds no secret: the parts
@@ -977,7 +977,7 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
     secrets_ = []
     for name, how, what in secret_uses(t):
         if not keep:
-            notes.append(('note', f"{what} is vault secret {name}: StorageForge's own run " +
+            notes.append(('note', f"{what} is vault secret {name}: the controller's own run " +
                           ('sets it, and this export leaves the account with a password nobody knows' if how == 'pwhash' else 'writes it, and this export leaves the file out')))
         elif (name, how) not in secrets_:
             secrets_.append((name, how))

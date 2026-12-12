@@ -1,12 +1,15 @@
 """Publishing: the next bundle for each node whose part of the edge network, or whose site files, changed.
 
 A node's bundle (bundles.py) is its whole set of files. Publishing manages some of them and keeps the rest as the node's last
-bundle had them (a file put there with `storageforge-edge bundle new`, say, until phase 4 writes the exits' own):
+bundle had them (a file put there with `storageforge-edge bundle new`, say):
 
     sfedge/net.json   every member that has a peer, or had the file before: its interface, address, port and peers, each peer's
                       preshared key sealed to it (edgenet.py)
     targets.conf      every site: its exits and the targets it forwards to, from which its connector makes its firewall and its
                       nginx (edgesites.py); a site's bundle is checked and reloaded by the connector (edgesites.CHECK, RELOAD)
+    exit/...          every exit: the nginx, ModSecurity and firewall configuration compiled from the resources it serves as their
+                      exit or standby, their access rules and the rule lists (edgeexits.py, compile_nginx.py); checked and reloaded
+                      by the exit (edgeexits.CHECK, RELOAD)
 
 A node whose files would be the same as in its last bundle gets none. A pair's preshared key is made here when it has none (sealed
 to both ends at once), and each one made is in the audit log by its pair and generation, never the key. Publishing runs after every
@@ -17,7 +20,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import edgenet, edgesites, store
+from . import edgeexits, edgenet, edgesites, store
 
 
 def _last(conn, node: str) -> dict | None:
@@ -49,6 +52,17 @@ def desired(ctl, conn, now: int | None = None) -> dict:
                 # a site the network has no place for (retired, not a member) keeps a targets.conf that forwards nothing
                 files[edgesites.TARGETS_FILE] = (0o644, conf if conf is not None else edgesites.off_text(name))
                 check, reload = list(edgesites.CHECK), list(edgesites.RELOAD)
+        if kind == 'exit':
+            had = any(p.startswith('exit/') for p in files)
+            # an exit that serves nothing and never did gets no exit files: it runs its own empty set until it has a resource
+            exit_files = edgeexits.bundle_files(conn, network, lk, name, now) if had or edgeexits.resources_on(conn, name) else None
+            if exit_files is not None or had:
+                # an exit the network has no place for keeps serving nothing: the empty set, which only closes connections
+                for p in [p for p in files if p.startswith('exit/')]:
+                    del files[p]
+                for p, mode, content in exit_files or [(f'exit/{k}', 0o644, v) for k, v in edgeexits.empty_files().items()]:
+                    files[p] = (mode, content)
+                check, reload = list(edgeexits.CHECK), list(edgeexits.RELOAD)
         if not files:
             continue
         want = sorted((p, m, c) for p, (m, c) in files.items())

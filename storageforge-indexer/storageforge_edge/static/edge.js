@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', lists: 'Rule lists', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -259,15 +259,140 @@ loaders.resources = async () => {
         const ex = prompt(`The exit ${r.name} is served from (empty for none)`, r.exit === '(none)' ? '' : r.exit);
         if (ex !== null) plan('resource-exit', { name: r.name, exit: ex.trim() });
       } }, 'Exit…'));
+      acts.append(el('button', { class: 'btn sm', onclick: () => tuneResource(r) }, 'Tune…'));
       acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
-    return [r.name, r.domain, r.protocol, r.exit + (r.standby !== '(none)' ? `, standby ${r.standby}` : ''), r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
+    acts.prepend(el('button', { class: 'btn sm', onclick: () => openRules(r.name) }, 'Rules…'));
+    return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, r.exit + (r.standby !== '(none)' ? `, standby ${r.standby}` : ''),
+      r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
   }));
 };
 $('#resourceform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
-  plan('resource-add', { name: f.elements.name.value, domain: f.domain.value, protocol: f.protocol.value });
+  const params = { name: f.elements.name.value, domain: f.domain.value, protocol: f.protocol.value };
+  if (f.port.value.trim()) params.port = Number(f.port.value);
+  plan('resource-add', params);
+});
+
+// How a resource is balanced, rate limited and how hard its WAF looks: one prompt each, empty to leave it as it is.
+function tuneResource(r) {
+  const params = { name: r.name };
+  const bal = prompt('Balancing across its targets: round_robin, least_conn or ip_hash (empty: leave it)', r.balance || '');
+  if (bal === null) return;
+  if (bal.trim()) params.balance = bal.trim();
+  if (r.protocol === 'http' || r.protocol === 'https') {
+    const rate = prompt('Requests a second (or a minute) from one address, as 20r/s or 300r/m (empty: leave it)', r['rate limit'] || '');
+    if (rate === null) return;
+    if (rate.trim()) params.rate_limit = rate.trim();
+    const p = prompt('WAF paranoia level, 1 to 4 (empty: leave it)', String(r.paranoia || ''));
+    if (p === null) return;
+    if (p.trim()) params.paranoia = Number(p);
+    const ex = prompt('CRS rule ids the WAF leaves out for it, separated by commas (empty: none)', (r['WAF exclusions'] || []).join(', '));
+    if (ex === null) return;
+    params.exclusions = splitList(ex).map(Number);
+  }
+  plan('resource-change', params);
+}
+
+// ── a resource's access rules: a draft, planned whole ───────────────
+const RULES = { name: null, draft: [], editing: null };
+const splitList = (text) => String(text || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+const MATCH_FIELDS = ['source', 'country', 'asn', 'methods', 'hosts', 'days', 'users'];
+const ACTIONS = { allow: 'allow', 'allow-no-login': 'allow, no sign-in', 'require-group': 'allow groups after sign-in', deny: 'deny' };
+
+function ruleWhen(m) {
+  const parts = [];
+  for (const [k, label] of [['country', 'country'], ['asn', 'network'], ['path', 'path from'], ['path_exact', 'path'], ['path_regex', 'path ~'],
+    ['methods', 'method'], ['hosts', 'host'], ['days', 'on'], ['hours', 'at'], ['users', 'user'], ['groups', 'group'], ['crowdsec', 'CrowdSec']]) {
+    const v = m[k];
+    if (v !== undefined && v !== '' && !(Array.isArray(v) && !v.length)) parts.push(`${label} ${Array.isArray(v) ? v.join(', ') : v}`);
+  }
+  return parts.join('; ') || 'always';
+}
+
+function drawRules() {
+  const editable = may('change');
+  fill($('#rules'), RULES.draft.map((r, i) => {
+    const m = r.match || {};
+    const acts = el('span', { class: 'row' });
+    if (editable) {
+      const move = (to) => { if (to < 0 || to >= RULES.draft.length) return; const [x] = RULES.draft.splice(i, 1); RULES.draft.splice(to, 0, x); drawRules(); };
+      acts.append(el('button', { class: 'btn sm ghost', onclick: () => move(i - 1) }, 'Up'), el('button', { class: 'btn sm ghost', onclick: () => move(i + 1) }, 'Down'),
+        el('button', { class: 'btn sm ghost', onclick: () => editRule(i) }, 'Edit'),
+        el('button', { class: 'btn sm ghost danger', onclick: () => { RULES.draft.splice(i, 1); drawRules(); } }, 'Remove'));
+    }
+    const then = (ACTIONS[r.action] || r.action) + (r.close ? ' (close)' : '') + (r.groups ? `: ${r.groups.join(', ')}` : '');
+    const from = (m.source || []).includes('any') ? 'anyone (public to everyone)' : (m.source || []).join(', ');
+    return [String(i + 1), then, from, ruleWhen(m), r.comment || '', acts];
+  }));
+  const tbody = $('#rules tbody');
+  tbody.append(el('tr', {}, el('td', {}, ''), el('td', {}, 'deny'), el('td', {}, 'everyone else'), el('td', { colspan: '3', class: 'muted' }, 'when no rule above matches')));
+}
+
+function editRule(i) {
+  RULES.editing = i;
+  const f = $('#ruleform');
+  f.reset();
+  $('#ruleformtitle').textContent = i === null ? 'Add a rule' : `Change rule ${i + 1}`;
+  if (i === null) return;
+  const r = RULES.draft[i];
+  const m = r.match || {};
+  f.elements.action.value = r.action;
+  f.elements.close.checked = !!r.close;
+  for (const k of MATCH_FIELDS) f.elements[k].value = (m[k] || []).join(', ');
+  for (const k of ['path', 'path_exact', 'path_regex', 'hours']) f.elements[k].value = m[k] || '';
+  f.elements.mgroups.value = (m.groups || []).join(', ');
+  f.elements.groups.value = (r.groups || []).join(', ');
+  f.elements.comment.value = r.comment || '';
+  f.scrollIntoView({ block: 'nearest' });
+}
+
+$('#ruleform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const match = {};
+  for (const k of MATCH_FIELDS) { const v = splitList(f[k].value); if (v.length) match[k] = k === 'asn' ? v.map(Number) : k === 'country' ? v.map((c) => c.toUpperCase()) : v; }
+  for (const k of ['path', 'path_exact', 'path_regex', 'hours']) if (f[k].value.trim()) match[k] = f[k].value.trim();
+  if (splitList(f.mgroups.value).length) match.groups = splitList(f.mgroups.value);
+  const rule = { action: f.action.value, match };
+  if (f.close.checked) rule.close = true;
+  if (splitList(f.groups.value).length) rule.groups = splitList(f.groups.value);
+  if (f.comment.value.trim()) rule.comment = f.comment.value.trim();
+  if (RULES.editing === null) RULES.draft.push(rule); else RULES.draft[RULES.editing] = rule;
+  editRule(null);
+  drawRules();
+});
+$('#rulecancel').addEventListener('click', () => editRule(null));
+$('#ruleclose').addEventListener('click', () => { $('#ruleeditor').hidden = true; RULES.name = null; });
+$('#ruleplan').addEventListener('click', () => plan('rules-set', { resource: RULES.name, rules: RULES.draft }));
+
+async function openRules(name) {
+  const data = await api('GET', `/api/rules/${encodeURIComponent(name)}`);
+  RULES.name = name;
+  RULES.draft = data.rules.map((r) => JSON.parse(JSON.stringify(r)));
+  $('#ruletitle').textContent = `Access rules of ${name} (${data.kind})`;
+  $('#ruleaccess').textContent = `As planned now: ${data.access}. Lists: ${data.lists.map((l) => `@${l}`).join(', ') || 'none yet'}.`;
+  $('#rulefindings').replaceChildren(...data.findings.map((x) => el('li', { class: x.level }, x.text)));
+  editRule(null);
+  drawRules();
+  $('#ruleeditor').hidden = false;
+  $('#ruleeditor').scrollIntoView({ block: 'start' });
+}
+
+// ── rule lists ──────────────────────────────────────────────────────
+loaders.lists = async () => {
+  const data = await api('GET', '/api/lists');
+  fill($('#lists'), data.lists.map((l) => [l.name, l.entries.join(', ') || 'empty: matches nobody', l.comment, l.used_by.join(', ') || 'nothing',
+    `${when(l.updated_at)} by ${l.updated_by || ''}`,
+    may('change') ? el('span', { class: 'row' },
+      el('button', { class: 'btn sm', onclick: () => { const f = $('#listform'); f.elements.name.value = l.name; f.entries.value = l.entries.join('\n'); f.comment.value = l.comment; f.scrollIntoView(); } }, 'Change…'),
+      el('button', { class: 'btn sm danger', onclick: () => plan('list-remove', { name: l.name }) }, 'Remove…')) : '']));
+};
+$('#listform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  plan('list-set', { name: f.elements.name.value, entries: splitList(f.entries.value), comment: f.comment.value });
 });
 
 const targetText = (t) => `${t.address.includes(':') ? `[${t.address}]` : t.address}:${t.port}/${t.proto}`;
@@ -299,7 +424,10 @@ $('#siteform').addEventListener('submit', (ev) => {
 $('#targetform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
-  plan('target-add', { resource: f.resource.value, site: f.site.value, address: f.address.value.trim(), port: Number(f.port.value) });
+  const params = { resource: f.resource.value, site: f.site.value, address: f.address.value.trim(), port: Number(f.port.value) };
+  if (f.weight.value.trim()) params.weight = Number(f.weight.value);
+  if (f.backup.checked) params.backup = true;
+  plan('target-add', params);
 });
 
 loaders.network = async () => {
@@ -350,6 +478,8 @@ function readB64(file) {
 loaders.settings = async () => {
   const s = await api('GET', '/api/settings');
   $('#brandform').elements.display_name.value = s.brand.display_name;
+  $('#acmeform').elements.email.value = (s.acme && s.acme.email) || '';
+  $('#acmeform').elements.directory.value = (s.acme && s.acme.directory) || '';
   fill($('#rolemap'), Object.entries(s.role_groups).map(([g, r]) => [g, r]));
   $('#signinurl').textContent = s.url ? `This page and its sign-in portal: ${s.url}` : 'No domain is set: the sign-in portal is not configured.';
   const dl = $('#certinfo');
@@ -368,6 +498,12 @@ $('#brandform').addEventListener('submit', async (ev) => {
     if (f.nofavicon.checked) params.favicon = ''; else if (f.favicon.files[0]) params.favicon = await readB64(f.favicon.files[0]);
   } catch (err) { say($('#banner'), err.message); return; }
   plan('brand-change', params);
+});
+
+$('#acmeform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('acme-set', { email: f.email.value.trim(), directory: f.directory.value.trim() });
 });
 
 loaders.crypto = async () => {

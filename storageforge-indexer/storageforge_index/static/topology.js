@@ -965,7 +965,7 @@ function renderEditor() {
       .filter((r) => { const f = shareSource(d, r); return f && f.host === doc.host && f.key === n.key; })
       .map((r) => `${d.host}:${r.mount}`));
     form.append(el('p', { class: 'muted' }, `Found by the scan in this host's ${n.ref.protocol === 'SMB' ? 'Samba config' : 'NFS exports'}. Edit takes it over: `
-        + 'the share wizard opens with it filled in, and deploying moves it into StorageForge\'s own file.'),
+        + 'the share wizard opens with it filled in, and deploying moves it into the controller\'s own file.'),
       el('p', {}, el('b', {}, 'Mounted by: '), clients.length ? clients.join(', ') : 'no scanned host'),
       el('div', { class: 'row' }, button('Edit in the share wizard…', () => takeOverShare(doc, n), 'btn sm')));
   } else if (n.kind === 'export') {

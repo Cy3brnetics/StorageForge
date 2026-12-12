@@ -29,6 +29,7 @@ HEAVY = {
     'test_browser_sfnet.BrowserSfnet',
     'test_browser_smoke.BrowserSmoke',
     'test_browser_workloads.BrowserWorkloads',
+    'test_browser_oldshares.BrowserOldShares',
     'test_sshcerts.BrowserSshCa',
     'test_secretstore.BrowserSecrets',
     'test_browser_platforms.BrowserPlatforms',
@@ -40,6 +41,10 @@ HEAVY = {
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
     'test_edge_site_image.SiteImage',  # the site connector's image enrolling with a controller container (skips without the two images named)
     'test_edge_authelia.AutheliaChecksIt',  # the pinned Authelia image, pulled when missing, validating the configuration init wrote
+    'test_edge_exit_image.RulesInNginx',  # the exit's image serving compiled rules to clients at addresses of their own (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
+    'test_edge_exit_image.AutheliaTakes',  # the pinned Authelia image validating the access_control an exit is given
+    'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01
+    'test_edge_exit_smoke.Smoke',         # controller, site connector, target, exit and clients in containers: published, allowed, denied, blocked
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker
@@ -311,6 +316,9 @@ MEDIUM = {
     'test_edge_net.RealWireGuard',          # the node's ip and wg commands, run by the kernel's WireGuard in a namespace of the test's own
     'test_edge_sites.RealNft',              # the site connector's firewall through the kernel's nft, in a namespace of the test's own
     'test_edge_sites.Step',                 # the edge-site step's bash, against a stand-in docker
+    'test_edge_exit.NftCheck',              # the exit's firewall tables through nft, checked and loaded in a namespace of the test's own
+    'test_edge_exit_steps.ExitStep',        # the edge-exit, edge-route and edge-cert steps' bash, against a stand-in docker
+    'test_edge_exit_steps.DnatOnAHost',     # the edge-dnat step and storageforge-fwrules through the kernel's nft, in a namespace of the test's own
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

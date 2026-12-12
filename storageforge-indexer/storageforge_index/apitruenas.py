@@ -91,20 +91,20 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
                  f'| jq -c {_q(shape)})"')
     key = json.dumps({'name': token, 'username': user, 'expires_at': when})
     return [
-        {'where': 'System, Shell in the TrueNAS web interface (a root shell)', 'say': 'Make a local user for StorageForge with no password and no shell, in a new group of its own name.',
+        {'where': 'System, Shell in the TrueNAS web interface (a root shell)', 'say': 'Make a local user for the controller with no password and no shell, in a new group of its own name.',
          'run': [f'midclt call user.create {_q(create_user)}']},
         {'where': 'the same shell', 'say': 'Give that group a privilege with only READONLY_ADMIN and no web shell. The same in the web interface: Credentials, Groups, Privileges, Add.',
          'run': [privilege]},
         {'where': 'the same shell, or Credentials, Users, storageforge, View API Keys, Add', 'say': f'Make a user-linked API key for it with an expiry date ({when[:10]}, a year from now). The key is shown once, in the "key" field: copy it for the next screen. Give it only over HTTPS: TrueNAS revokes a key that crosses plain HTTP.',
          'run': [f'midclt call api_key.create {_q(key)}']},
-        {'where': 'the same shell', 'say': 'Check the privilege: only READONLY_ADMIN, web_shell false. StorageForge reads the same back with auth.me after you enter the key.',
+        {'where': 'the same shell', 'say': 'Check the privilege: only READONLY_ADMIN, web_shell false. The controller reads the same back with auth.me after you enter the key.',
          'run': [f'midclt call privilege.query {_q(json.dumps([["name", "=", "StorageForge read"]]))}']},
     ]
 
 
 def action_steps(action: str, spec: dict, user: str) -> list[dict]:
     return [{'where': 'Credentials, Groups, Privileges in the TrueNAS web interface', 'say': (
-        f'To {spec["title"]}: add REPLICATION_ADMIN to the StorageForge privilege. It also lets the key change replication tasks and keychain '
+        f'To {spec["title"]}: add REPLICATION_ADMIN to the "StorageForge read" privilege. It also lets the key change replication tasks and keychain '
         'credentials (SSH keypairs used by replication): TrueNAS 25.10 no longer lets a privilege hold SNAPSHOT_WRITE alone, so this is its narrowest. Never FULL_ADMIN.'),
         'run': []}]
 
@@ -298,7 +298,7 @@ def judge(roles: list[str], web_shell, actions: list[str] | None = None, token: 
     for f, need in READ.items():
         ok = full_read or all(r in have for r in need['roles'])
         features[f] = {'ok': ok, 'what': need['what'], 'on': ['the appliance'] if ok else [],
-                       'add': f'READONLY_ADMIN on the privilege of the StorageForge group (it gives {", ".join(need["roles"])})'}
+                       'add': f'READONLY_ADMIN on the "StorageForge read" privilege of the controller\'s group (it gives {", ".join(need["roles"])})'}
     allowed = {r for a in actions or [] for r in (GUIDE['actions'].get(a) or {}).get('privs', [])}
     over = [{'path': 'the appliance', 'priv': r, 'admin': bool(ADMIN.fullmatch(r))} for r in sorted(have)
             if r != 'READONLY_ADMIN' and not r.endswith('_READ') and r not in allowed]

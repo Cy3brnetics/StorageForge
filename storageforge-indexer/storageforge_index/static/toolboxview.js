@@ -24,7 +24,7 @@ function tbStaged(got, what) {
     box.append(sfNode('span', { class: 'stack tbpsk' },
       sfNode('b', {}, 'The preshared key for the peer device, shown this once:'),
       sfNode('pre', { class: 'mono' }, got.psk.line),
-      sfNode('small', {}, `Put this line in the [Peer] section of the device's configuration. StorageForge keeps it in the vault as ${got.psk.name} and sends it only to this host's wg-peer step; it is not shown again.`)));
+      sfNode('small', {}, `Put this line in the [Peer] section of the device's configuration. The controller keeps it in the vault as ${got.psk.name} and sends it only to this host's wg-peer step; it is not shown again.`)));
   }
   tbMsg(box, true);
 }
@@ -96,7 +96,7 @@ function tbHostCard(host, tools) {
     const health = st ? st.health : inst ? (inst.status === 'staged' ? 'staged' : 'unknown') : 'unknown';
     card.append(sfNode('div', { class: 'tbrow', 'data-tool': t.tool },
       sfNode('b', {}, entry.name), ' ', sfNode('span', { class: tbLevel(health) }, TB_HEALTH[health] || health),
-      inst ? sfNode('span', { class: 'muted' }, ` · ${inst.method}, ${inst.status}`) : sfNode('span', { class: 'muted' }, ' · found, not installed by StorageForge'),
+      inst ? sfNode('span', { class: 'muted' }, ` · ${inst.method}, ${inst.status}`) : sfNode('span', { class: 'muted' }, ' · found, not installed from here'),
       ' ', button('Open', () => tbOpen(t.tool, host), 'btn ghost sm')));
   }
   return card;
@@ -267,7 +267,7 @@ async function tbToolView(id) {
     sfNode('p', {}, e.summary),
     sfNode('p', { class: 'muted small' }, `Licence: ${e.license || 'not stated'}. `,
       (e.labels || []).filter((l) => ['source-available', 'non-commercial'].includes(l.label)).map((l) => sfNode('span', { class: 'st-warn' }, `This tool ${l.means}. `)),
-      'It is made and licensed by its own authors, not by StorageForge, and its own licence applies. A signed catalog entry proves the entry is intact, not that the tool is endorsed.'),
+      'It is made and licensed by its own authors, not by the makers of this app, and its own licence applies. A signed catalog entry proves the entry is intact, not that the tool is endorsed.'),
     sfNode('p', { class: 'muted' }, `${e.category} · entry revision ${e.revision}${e.app_version ? ` · ${e.app_version}` : ''} · `, sfNode('span', { class: tbLevel(e.trust === 'refused' ? 'crit' : e.trust === 'unsigned' ? 'warn' : 'ok') }, TB_TRUST[e.trust] || e.trust),
       ` · ${e.lab} · shown as ${e.gui_level}`),
     sfNode('p', { class: 'muted' }, e.trust_why),

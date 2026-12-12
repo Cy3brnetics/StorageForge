@@ -10,7 +10,7 @@ import time
 from flask import jsonify, request, session
 from flask_login import current_user, login_required
 
-from . import alerts, clamav, deploy, hostaction, secplus, secscripts as sx, security, tbfeeds, webauthn
+from . import alerts, branding, clamav, deploy, hostaction, secplus, secscripts as sx, security, tbfeeds, webauthn
 
 
 def register(web, ctx):
@@ -55,7 +55,8 @@ def register(web, ctx):
     @step_up
     def api_webauthn_register_begin():
         host, _ = rp()
-        options, challenge = webauthn.register_options(current_user.username, host, [k['credential_id'] for k in webauthn.keys_of(conn(), current_user.username)])
+        options, challenge = webauthn.register_options(current_user.username, host, [k['credential_id'] for k in webauthn.keys_of(conn(), current_user.username)],
+                                                       branding.name(conn()))
         session['webauthn_challenge'] = challenge
         core.audit(conn(), actor(), 'security.webauthn.begin', 'ok', None, {})
         return jsonify(options)

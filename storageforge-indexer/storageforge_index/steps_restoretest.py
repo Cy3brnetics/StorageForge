@@ -219,7 +219,7 @@ def job_refusal(conn, jid: str, host: str | None = None) -> tuple[dict | None, s
     if method != 'backup':
         return None, f'{jid} is a {method} job, not a backup job'
     if spec.get('imported'):
-        return None, (f'{jid} is a backup StorageForge did not deploy: its key stays with its host\'s own setup. Take it over first, or '
+        return None, (f'{jid} is a backup the controller did not deploy: its key stays with its host\'s own setup. Take it over first, or '
                       'name its repository and a vault key')
     bk = spec.get('backup') or {}
     if spec.get('retain_of'):

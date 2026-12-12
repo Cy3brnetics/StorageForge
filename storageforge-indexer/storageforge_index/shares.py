@@ -22,7 +22,7 @@ import json
 import re
 import shlex
 
-from . import netshares, pqpolicy, site
+from . import netshares, oldshares, pqpolicy, site
 from .db import Conn, loads
 from .moves import _subtree_sql, find_host, host_slug, hosts, mount_of
 from .payloads import is_designed, share_key
@@ -347,6 +347,11 @@ def check(conn: Conn, host: str) -> dict:
         if is_designed(raw) and not deployable(raw):
             items.append({'export': -1, 'level': 'warn',
                           'text': f'{raw.get("protocol") or raw.get("proto") or "unknown"} {raw.get("name") or raw.get("path") or ""}: protocol is not deployable'})
+    for r in oldshares.queued(bp):
+        files = ', '.join(dict.fromkeys(e['file'] for e in r.get('edits') or []))
+        items.append({'export': -1, 'level': 'note', 'text': f'deploying removes the old share {r["protocol"]} '
+                      f'{r["name"] if r["protocol"] == "SMB" else r["path"]}{" for " + ", ".join(r["clients"]) if r.get("clients") else ""} '
+                      f'from the host\'s own {files} (after a backup)'})
     return {'host': srv['name'], 'address': srv['ssh_host'], 'exports': exports, 'items': items,
             'crit': sum(1 for x in items if x['level'] == 'crit'), 'warn': sum(1 for x in items if x['level'] == 'warn')}
 
@@ -385,7 +390,7 @@ def _host_overlays(conn: Conn, h: dict) -> dict[str, str]:
 def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str | None, str | None]:
     """The IP/host `ch` should use to reach `srv`, plus ('storageforge', client_sf0_ip) when routed over sfnet.
     When either host is a remote node (127.77.x.y tunnel) or the client is reached via an overlay (e.g. Tailscale 100.64.0.0/10)
-    while the server is on a LAN IP, bulk share traffic always uses a dedicated StorageForge network (sf0) tunnel rather than
+    while the server is on a LAN IP, bulk share traffic always uses a dedicated storage network (sf0) tunnel rather than
     Tailscale/other third-party overlays. Returns ('', None, None) if both hosts are not yet on sfnet so deploy_items() sets it up."""
     from . import overlays, remotes, sfnet, sfnetwork
     srv_tunnel = remotes.is_tunnel(srv.get('ssh_host'))
@@ -495,7 +500,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                     if 'insecure' in words:
                         say(i, 'note', f'insecure for {r["clients"]}: any local user there can connect, from any port')
                     if any(x.startswith('sec=krb5') for x in words):
-                        say(i, 'note', f'{r["clients"]} needs Kerberos set up on the server and client: StorageForge does not do that')
+                        say(i, 'note', f'{r["clients"]} needs Kerberos set up on the server and client: the controller does not do that')
                 nfs_rules(e)
             except ValueError as exc:
                 say(i, 'crit', str(exc))
@@ -558,7 +563,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 if e['proto'] == 'GLUSTER' and addr != srv['ssh_host']:
                     say(i, 'warn', f'GlusterFS volfiles advertise brick address {srv["ssh_host"]}: {ch["name"]} also needs a route to {srv["ssh_host"]} (e.g. a {overlays.label(ov_net)} subnet route) to reach the bricks')
             elif not addr:
-                say(i, 'note', f'{ch["name"]} will use a dedicated StorageForge network (sf0) tunnel to {srv["name"]}: deploying this share will automatically set up sf0 between them')
+                say(i, 'note', f'{ch["name"]} will use a dedicated storage network (sf0) tunnel to {srv["name"]}: deploying this share will automatically set up sf0 between them')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
             if need:
                 say(i, *package_check(conn, ch, need))
@@ -712,9 +717,9 @@ def validate(conn: Conn, host: str, body: dict, index: int | None = None, was: d
     items = check_exports(conn, hs, srv, exports, only=pos)
     if takeover and was:
         items.append({'export': pos, 'level': 'note', 'text': f'deploying moves this share out of the host\'s own '
-                      f'{"smb.conf" if proto(was) == "SMB" else "exports"} (its lines are commented out, after a backup) into StorageForge\'s file'})
+                      f'{"smb.conf" if proto(was) == "SMB" else "exports"} (its lines are commented out, after a backup) into the controller\'s own file'})
     else:
-        took = {share_key(x['takeover']) for x in exports if x.get('takeover')}
+        took = {share_key(x['takeover']) for x in exports if x.get('takeover')} | {share_key(x) for x in oldshares.queued(stored_blueprint(conn, srv['name']))}
         for x in raw:
             if not is_designed(x) and x.get('fromScan') and share_key(x) == share_key(e) and share_key(x) not in took:
                 items.append({'export': pos, 'level': 'crit', 'text': f'{srv["name"]} already shares this in its own config: '
@@ -745,6 +750,7 @@ def save_export(db, conn: Conn, host: str, body: dict, index: int | None, actor:
             raise ValueError(f'{srv["name"]} already has this share in its design: edit that one instead')
         index = next((i for i, x in enumerate(exports) if not is_designed(x) and share_key(x) == key), None)
         e['takeover'] = _takeover(was)
+        oldshares.drop_for_takeover(bp, was)     # taken over instead of removed
         if index is not None and share_key(e) == key:     # on the host already, as the scan found it; a new path or name is not yet
             e['fromScan'] = True
         if index is None:                       # a design saved before the scan found it: the share joins the list
@@ -867,18 +873,22 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
             lines.append(f'#       mounted on {mt["host"]}:{mt["path"]}')
     problems = [f'#   {x["level"].upper()}: {x["text"]}' for x in c['items'] if x['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in {**e_arrays, **c_arrays}.items())
+    from .graph import stored_blueprint
+    rm_decl, rm_lines = oldshares.script_parts(stored_blueprint(conn, c['host']))     # old shares to take out of the host's own config
+    lines += rm_lines
     if srv and allows is not None:      # what the client mounts of this server's shares allow of classical key exchange, as they are written
         mounted = {(find_host(hs, mt['host']) or {}).get('name') or mt['host'] for e in c['exports'] for mt in e['mounts']}
         for client in mounted | {(find_host(hs, h) or {}).get('name') or h for h in prev_clients or []} | set(allowed):
             allows[('share', srv['name'], client)] = allowed.get(client, [])
     return (SHARES_HEAD.format(host=one_line(c['host']), slug=host_slug(c['host']), date=now_text(),
                                shares=comments(lines, '#   (no exports in the design)'), problems=comments(problems, '#   none'))
-            + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n'
+            + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n{rm_decl}'
             + f'PREV_CLIENTS=({" ".join(q(host_slug(h)) for h in prev_clients or [])})\n'
             + f'P_HOST=({" ".join(q(h) for h, _ in peers)})\nP_IDX=({" ".join(q(i) for _, i in peers)})\n'
             + pqpolicy.shell_vars(conn)      # which servers an sshfs client may reach with classical key exchange too
             + SHARES_BODY_1 + HELPERS + KEX_SSH_FN + SHARES_BODY_2 + REMOTE
             + SHARES_BODY_3.replace('@@PACKAGES@@\n', PACKAGES + CIFS_KERNEL)
+                           .replace('@@REMOVE_OLD@@\n', oldshares.BASH)
                            .replace('@@SECRETS@@\n', secretstore.BASH)
                            .replace('@@FSTAB_ERRORS@@\n', FSTAB_ERRORS)
                            .replace('@@DRIVERS@@\n', netshares.BASH + ''.join(netshares.DRIVERS[k].bash for k in netshares.keys()))
@@ -952,8 +962,10 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
     if need_sfnet and mode == 'apply':
         sfnetwork.ensure_members(conn, [srv, *need_sfnet], actor, extra_allowed=gluster_extra)
     allows: dict = {}
+    from .graph import stored_blueprint
+    ran = oldshares.for_hash(stored_blueprint(conn, srv))     # the old shares this script removes: once the server ran it, they leave the design
     text = script(conn, srv, prev, allows=allows)
-    digest = design_hash(conn, srv)
+    digest = design_hash(conn, srv, ran)
 
     peers = sorted(set(clients) | (set(prev) - {srv}))     # the clients need the server, not each other
     sha = hashlib.sha256(text.encode()).hexdigest()[:16]   # as deploy.run records it: every host gets this same script
@@ -968,6 +980,9 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
                 pqallow.installed(c1, allows, who or srv, res['status'])
             if res['status'] != 'ok':       # steps left: the next apply must still see this design as not deployed
                 return
+            if who is None and ran:
+                with deploy.hook_conn(db) as c1:
+                    oldshares.prune(c1, srv, ran)
             c2 = db.connect()
             try:
                 for h in [srv, *peers]:
@@ -998,7 +1013,7 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
             sf_work = lambda c_work, out_work, _h=sf_hosts: sfnetwork.bootstrap_hosts(db, c_work, _h, actor, out_work)
         else:
             def sf_work(c_work, out_work, _h=sf_hosts):
-                out_work.append(f'== StorageForge network (sf0) setup for {", ".join(_h)} ==\n')
+                out_work.append(f'== Storage network (sf0) setup for {", ".join(_h)} ==\n')
                 out_work.append(f'  missing   no direct path between {srv} and {", ".join(need_sfnet)}: apply will automatically create/join sfnet and configure sf0 peers\n')
                 return 0
         items.append({'host': f'sfnet:{srv}', 'work': sf_work, 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': -2})
@@ -1175,11 +1190,15 @@ def share_secrets(conn: Conn, c: dict, hs: dict | None = None) -> dict[str, list
     return {h: w for h, w in out.items() if w}
 
 
-def design_hash(conn: Conn, host: str) -> str | None:
-    """A fingerprint of the host's designed shares: a deployment whose hash differs has changes not deployed yet."""
+def design_hash(conn: Conn, host: str, ran: list[dict] | None = None) -> str | None:
+    """A fingerprint of the host's designed shares: a deployment whose hash differs has changes not deployed yet. Old shares queued
+    for removal from the host's own config count too, until a deploy has run them (ran: the ones it carried, as after it)."""
+    from .graph import stored_blueprint
     try:   # whether a scan has found a share yet is not the design: saving the design after that scan must not ask for a deploy
         exports = [{**e, 'deployed': False} for e in design_exports(conn, host)]
-        return hashlib.sha256(json.dumps(exports, sort_keys=True).encode()).hexdigest()[:16]
+        removals = oldshares.for_hash(stored_blueprint(conn, host), ran)
+        body = {'exports': exports, 'remove_old': removals} if removals else exports     # with none, the hash it always had
+        return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
     except LookupError:
         return None
 
@@ -1190,7 +1209,7 @@ def designed_hosts(conn: Conn) -> list[str]:
     out = []
     for host, body in conn.all('SELECT hostname, body_json FROM host_storage_designs'):
         exports = (json.loads(body) or {}).get('exports') or []
-        if find_host(scanned, host) and any(is_designed(e) and deployable(e) for e in exports):
+        if find_host(scanned, host) and (any(is_designed(e) and deployable(e) for e in exports) or oldshares.queued(json.loads(body))):
             out.append(host)
     return out
 
@@ -1219,7 +1238,8 @@ SHARES_HEAD = r"""#!/usr/bin/env bash
 # Run it on the server and on each client (or from here with --host). It writes only its own files
 # (/etc/exports.d/storageforge.exports, /etc/samba/storageforge.conf, /etc/samba/credentials/*) and appends to
 # smb.conf (one include line) and fstab (after a backup). The only existing lines it edits are fstab lines it
-# wrote itself, when the design sets options for that mount.
+# wrote itself, when the design sets options for that mount, and, after a backup, the lines of a share the design
+# takes over (commented out) or removes from the host's own exports or smb.conf (matched on their exact content).
 set -euo pipefail
 
 """
@@ -1369,6 +1389,7 @@ take_over() {
     case $k in NFS\|*) take_nfs "${k#NFS|}" ;; SMB\|*) take_smb "${k#SMB|}" ;; esac
   done
 }
+@@REMOVE_OLD@@
 
 server_nfs() {
   local i body="# StorageForge NFS exports for $(uname -n). Written by shares-$SERVER.sh; edit the design, not this file."
@@ -1651,7 +1672,7 @@ DRIVER_KEYS=(@@DRIVER_KEYS@@)
 echo "${H}shares for $SERVER${N0} · $MODE on $(uname -n)"
 if [[ $ONLY != clients ]]; then
   if [[ $ME == "$SERVER" ]]; then
-    take_over; server_nfs; server_smb
+    remove_old; take_over; server_nfs; server_smb
     for k in ${DRIVER_KEYS[@]+"${DRIVER_KEYS[@]}"}; do "server_${k,,}" || true; done
   elif [[ " ${P_HOST[*]} " == *" $ME "* ]]; then      # a peer of a share on $SERVER (a GlusterFS brick): its part, before the server
     for i in "${!P_HOST[@]}"; do [[ ${P_HOST[$i]} == "$ME" ]] || continue

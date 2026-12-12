@@ -216,4 +216,6 @@ def merge_intent(scanned: dict, saved: dict | None) -> dict:
         out['planner'] = saved['planner']
     if saved.get('layout'):          # where the topology canvas puts the tables
         out['layout'] = saved['layout']
+    if saved.get('share_removals'):  # old shares the next shares deploy takes out of the host's own config (oldshares.py)
+        out['share_removals'] = saved['share_removals']
     return out

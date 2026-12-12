@@ -284,7 +284,7 @@ See [Remote nodes](remote-nodes.md).
 | `hosts keys [HOST]` | keys in `authorized_keys` from the last scan, against the vault; exit 1 if any is unknown |
 | `hosts allow-key FP [--note N]`, `hosts disallow-key FP` | accept a key that isn't in the vault, or undo that |
 | `site [show]`, `site rename NAME` | which client this database belongs to |
-| `site init --name NAME` | name a new site, refuse imported keys, print the first admin's link |
+| `site init --name NAME [--display-name NAME] [--logo FILE] [--favicon FILE]` | name a new site, refuse imported keys, print the first admin's link; optionally the name, logo and tab icon the web UI shows ([white label](web-ui.md#your-own-name-and-logo)) |
 | `site status` | name, hosts, last scan, open alerts and last backup, tab-separated |
 | `site fingerprints` | its key and host key fingerprints, to compare sites |
 | `site archive [--archive D]` | write the archive `reset` makes, changing nothing; stop the server first |

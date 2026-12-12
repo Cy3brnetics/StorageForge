@@ -56,7 +56,7 @@ async function vapiAccept(c, offered) {
 function vapiReadback(rb) {
   if (!rb) return null;
   const parts = [sfNode('span', { class: rb.verdict === 'exact' ? 'st-ok' : rb.verdict === 'over' ? 'st-failed' : 'st-warn' },
-    { exact: 'The token can do exactly what the guide asks.', short: 'The token lacks something a feature needs.', over: 'The token can do more than StorageForge needs.' }[rb.verdict])];
+    { exact: 'The token can do exactly what the guide asks.', short: 'The token lacks something a feature needs.', over: 'The token can do more than the controller needs.' }[rb.verdict])];
   for (const s of rb.short || []) parts.push(sfNode('span', { class: 'm' }, ` ${s.what}: add ${s.add}.`));
   if ((rb.over || []).length) parts.push(sfNode('span', { class: 'm' }, ` More than needed: ${rb.over.map((o) => `${o.priv} on ${o.path}`).join(', ')}.`));
   for (const n of rb.notes || []) parts.push(sfNode('span', { class: 'm' }, ` ${n}.`));

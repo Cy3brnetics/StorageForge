@@ -48,11 +48,11 @@ GUIDE = {
     'least': 'an organization API key (not a root key) whose permissions are only listSites, listResources, listTargets, listOrgDomains and listApiKeyActions',
     'role': 'listSites, listResources, listTargets, listOrgDomains, listApiKeyActions',
     'why_role': ('Each permission of a Pangolin key is one action. These five only list: the sites, the published resources with their targets '
-                 'and logins, the domains, and the key\'s own permissions, which is how StorageForge checks the key. None of them changes anything.'),
+                 'and logins, the domains, and the key\'s own permissions, which is how the controller checks the key. None of them changes anything.'),
     'scope': 'An organization key reaches its own organization only. A root key (Server Admin, API Keys) reaches every organization and is never needed.',
     'read': {f: {'what': v['what'], 'privs': [v['action']], 'paths': ['the organization']} for f, v in READ.items()},
     'actions': {},
-    'no_actions': 'No action is offered: StorageForge only reads what Pangolin publishes.',
+    'no_actions': 'No action is offered: the controller only reads what Pangolin publishes.',
     'admin': ['a root key', 'create, update or delete on API keys, users, roles, the organization or identity providers', 'getVirtualApiKey (it answers with a decrypted secret)'],
     'never': ['a root key', 'any create, update, set or delete permission', 'getVirtualApiKey'],
     'check': 'Organization, API Keys, the key, Permissions: only the five list permissions',
@@ -70,7 +70,7 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
          'run': []},
         {'where': 'the same screen', 'say': f'Pangolin shows the key once, as KEYID.SECRET. On the next screen the token ID is KEYID@{org} (the part before the dot, then the organization) and the token is the part after the dot. '
          'The Integration API must be on (the self-hosting guide, Integration API) and reached over HTTPS, usually at api.YOUR-DOMAIN.', 'run': []},
-        {'where': 'Organization, API Keys, the key', 'say': 'Check its permissions: only those five. StorageForge reads the same back through listApiKeyActions.', 'run': []},
+        {'where': 'Organization, API Keys, the key', 'say': 'Check its permissions: only those five. The controller reads the same back through listApiKeyActions.', 'run': []},
     ]
 
 

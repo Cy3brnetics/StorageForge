@@ -34,8 +34,8 @@ function renderNetScan(box, data) {
     if (cfg.enabled) ctl.append(button('Scan now', async () => { try { const r = await (await postJSON('/api/netscan/run', {})).json(); NS.scan = r.scan_id; msg.textContent = `Scanning ${r.targets.join(', ')}…`; clearTimeout(NS.timer); NS.timer = setTimeout(pollNetScan, 3000); } catch (err) { fail(err); } }, 'btn pri'));
     out.append(head, ctl);
   } else out.append(head);
-  out.append(text('p', 'A connect scan with nmap, only of the private networks named here. Nothing else in StorageForge sends a packet to find out what exists, and with this off nothing does.', 'small muted'));
-  if (!cfg.nmap) out.append(text('p', 'nmap is not installed where StorageForge runs.', 'st-warn small'));
+  out.append(text('p', 'A connect scan with nmap, only of the private networks named here. Nothing else in this server sends a packet to find out what exists, and with this off nothing does.', 'small muted'));
+  if (!cfg.nmap) out.append(text('p', 'nmap is not installed where the controller runs.', 'st-warn small'));
   out.append(msg);
   const scan = res.scan;
   if (data.scans?.length) {

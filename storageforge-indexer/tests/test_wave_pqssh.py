@@ -458,8 +458,7 @@ class SiteGuard(unittest.TestCase):
         'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host',     # help text
                    r'could not run ssh -Q kex'],                                               # a message: ssh -Q kex failed
         'cloudinit_keys.py': [r'spacewalk ssh ssh_authorized_keys'],                           # cloud-init's module names
-        'cryptoinventory.py': [r'ssh -Q kex', r"\('ssh', 'SSH'\)", r'served as sftp \'$',          # its row says ssh -Q kex failed; a section
-                               r'the ssh StorageForge starts here'],
+        'cryptoinventory.py': [r'ssh -Q kex', r"\('ssh', 'SSH'\)", r'served as sftp \'$'],         # its row says ssh -Q kex failed; a section
         'console.py': [r"\['ssh', '-F', '/dev/null', '-tt', '-p', str\(port\), \*kex", r"kind (not )?in \('ssh', 'serial'\)",
                        r"Session\(owner, host, 'ssh', "],                                       # a session's kind
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection

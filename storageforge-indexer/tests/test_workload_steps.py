@@ -140,7 +140,7 @@ class Check(Db):
         crit = [t for l, t in got if l == 'crit']
         self.assertTrue(any('lower-case' in t for t in crit))
         self.assertTrue(any('built from source' in t for t in crit))
-        self.assertTrue(any('set by StorageForge itself' in t for t in crit))
+        self.assertTrue(any('set by the controller itself' in t for t in crit))
         self.assertIn('crit', [l for l, _ in self.items('stack', runtime='docker', name='x', compose='hello')])
 
     def test_lxc_and_incus_checks(self):

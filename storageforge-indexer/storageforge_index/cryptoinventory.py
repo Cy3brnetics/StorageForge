@@ -41,10 +41,10 @@ RELEASE_KEY_ACTION_CI = ('Make an ML-DSA-87 release key (python -m storageforge_
                          'to CI\'s secrets in both forges (STORAGEFORGE_RELEASE_MLDSA_KEY), then the line it prints to {where} beside the '
                          'ssh-ed25519 line, and sign again with both keys: until CI has the seed, the images it publishes carry Ed25519 '
                          'alone, which a server that pinned the line refuses')
-HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange StorageForge allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
+HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange the controller allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
-                       'read-only access, or storageforge-index access script): it makes the ML-DSA-87 key, and StorageForge pins it.')
+                       'read-only access, or storageforge-index access script): it makes the ML-DSA-87 key, and the controller pins it.')
 
 
 def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '', **where) -> dict:
@@ -259,7 +259,7 @@ def _signatures(conn) -> list[dict]:
                    f'An operator signs a custom entry on their own machine with ssh-keygen -Y sign, which has no post-quantum signature yet. {ops} operator key(s).'))
     out.append(row('upstream-signatures', 'Signatures', 'Packages and downloads from upstream', 'OpenPGP (Docker\'s and the distributions\' repository keys, '
                    'Falco\'s key), minisign Ed25519', 'classical-no-pq',
-                   'The upstreams sign with these and publish no post-quantum signature yet. StorageForge checks what they publish, and pins '
+                   'The upstreams sign with these and publish no post-quantum signature yet. The controller checks what they publish, and pins '
                    'a SHA-256 beside it where it downloads a file itself.'))
     return out
 
@@ -310,21 +310,21 @@ def _ssh(conn, seen=None) -> list[dict]:
                    'takes the post-quantum names under strict (a client whose rclone is before 1.61, which ignores key_exchange, or has no post-quantum '
                    'name is refused at deploy), and the plan check of an '
                    'rclone mount to a remote of your own is critical under strict when its key_exchange is not post-quantum only. rclone serve '
-                   'sftp itself has no option to limit what it offers: anything outside StorageForge can still connect to it with classical key '
-                   'exchange, diffie-hellman-group14-sha1 included, so the share\'s clients field should name StorageForge\'s clients alone '
+                   'sftp itself has no option to limit what it offers: anything outside the controller can still connect to it with classical key '
+                   'exchange, diffie-hellman-group14-sha1 included, so the share\'s clients field should name the controller\'s clients alone '
                    '(it opens the port to them only).'))
     mine = o['controller']['pq']
     if mine:
-        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
+        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh the controller starts here knows.'))
     elif why := o['controller'].get('error'):
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'could not run ssh -Q kex', 'needs-action',
-                       f'StorageForge could not run `ssh -Q kex` here ({why}), so it cannot tell which key exchange its OpenSSH offers: no SSH '
+                       f'The controller could not run `ssh -Q kex` here ({why}), so it cannot tell which key exchange its OpenSSH offers: no SSH '
                        'connection is made until it can, and it is asked again in a few seconds.',
-                       'Check that the OpenSSH client here runs (`ssh -Q kex`), as the user StorageForge runs as.'))
+                       'Check that the OpenSSH client here runs (`ssh -Q kex`), as the user the controller runs as.'))
     else:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'no post-quantum key exchange', 'needs-action',
                        'The ssh here knows no post-quantum key exchange, so under the strict policy it reaches nothing.',
-                       'Upgrade OpenSSH here: StorageForge ' + pqpolicy.CONTROLLER_REMEDY + '.'))
+                       'Upgrade OpenSSH here: the controller ' + pqpolicy.CONTROLLER_REMEDY + '.'))
     out.extend(_remote_tunnel(conn))
     for ex in o['exceptions']:
         if ex['expired']:
@@ -363,7 +363,7 @@ def _ssh(conn, seen=None) -> list[dict]:
             out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, st['kex'], 'classical-exception',
                            f'Classical only. Exception by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}', **where))
         elif st['status'] in ('refused', 'classical'):
-            why = ('Classical only, and the strict policy refuses it with no exception: StorageForge does not reach it over SSH.' if st['status'] == 'refused' else
+            why = ('Classical only, and the strict policy refuses it with no exception: the controller does not reach it over SSH.' if st['status'] == 'refused' else
                    f'Classical only ({st["kex"]}): the prefer policy lets it through, flagged.')
             out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, ', '.join((offer.get('classical') or [])[:3]), 'needs-action', why,
                            f'{remedy} Or grant it an exception with a reason.', **where))
@@ -425,7 +425,7 @@ def _remote_tunnel(conn) -> list[dict]:
     old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
     # no count of the nodes here: this row has no machine on it and is shown to every security.view account, and the nodes are hosts,
     # shown only with hosts.view (each node installed before has its own row, which the web filters)
-    said = ('The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+    said = ('The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are the controller\'s. '
             'A remote node installed with a script from before that has a row of its own.')
     got = _tunnel_offer()
     classical = [k for k in (got or {}).get('offered') or [] if k not in pqpolicy.PQ_KEX and not pqpolicy.PSEUDO_KEX.match(k)]
@@ -480,7 +480,7 @@ def _installed(conn) -> list[dict]:
         r = row(f'ssh-kex-legacy:{g["host"]}', 'SSH', f'host {g["host"]}: scripts installed by an earlier version',
                 "OpenSSH's default key exchange, classical included", 'needs-action', title[0].upper() + title[1:] + '. ' + text,
                 'Deploy each of them again: the job\'s plan, the send, the task, the share or the schedule. A move plan: if '
-                'its script was run here with --install, run its new script with --install on this host, which replaces the units StorageForge '
+                'its script was run here with --install, run its new script with --install on this host, which replaces the units the controller '
                 'wrote; one deployed as jobs installed no units of its own; then acknowledge it. A change plan: apply a change plan on this '
                 'host that writes each restore test this row names again, or runs it with Run it again set to none; otherwise remove that '
                 'timer by hand (systemctl disable --now), then acknowledge; one whose restore tests are not known clears only by an '
@@ -556,7 +556,7 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
         kind = request_tls.get('kind')
         if kind == 'unknown':
             out.append(row('tls-session', 'TLS', 'This session', 'not known', 'needs-action', request_tls.get('text') or 'not known',
-                           'Reach StorageForge through its proxy (https), not through the tailnet: only a proxy that sets the TLS headers itself '
+                           'Reach this server through its proxy (https), not through the tailnet: only a proxy that sets the TLS headers itself '
                            '(STORAGEFORGE_PROXY_TLS_HEADERS, docs/operations.md "Post-quantum TLS") says which key exchange a connection used.'))
         else:
             out.append(row('tls-session', 'TLS', 'This session', request_tls.get('group') or '', _tls_status(request_tls.get('group'), kind), request_tls.get('text') or '',
@@ -565,7 +565,7 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
         status = _tls_status(h['group'], h['kind'])
         why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5'
                             + ('.' if h['group'] == 'X25519' else ', or in FIPS mode, which has no X25519.'),
-               'unknown': f'Its last {h["endpoint"]} report came with {h["group"] or "an unnamed group"}, which StorageForge does not know.'}.get(
+               'unknown': f'Its last {h["endpoint"]} report came with {h["group"] or "an unnamed group"}, which the controller does not know.'}.get(
             h['kind'], f'Its last {h["endpoint"]} report came with {h["group"]}.')
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
                        'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
@@ -596,7 +596,7 @@ def _tls_clients(conn) -> list[dict]:
     classical = [p for p in peers if p['state'] == 0]
     out = [row('tls-clients', 'TLS', 'The controller\'s own TLS clients (API connections, alert webhooks, the release check)',
                f'{", ".join(tlspeers.HYBRIDS)} offered first, then X25519, secp384r1, secp256r1', 'classical-no-pq' if classical else 'hybrid',
-               'The other end is someone else\'s server: StorageForge offers the hybrid groups first and takes what the server has, '
+               'The other end is someone else\'s server: the controller offers the hybrid groups first and takes what the server has, '
                f'and lists each endpoint below. {len(peers)} in use: {sum(1 for p in peers if p["state"] == 1)} take a hybrid group, '
                f'{len(classical)} do not, {sum(1 for p in peers if p["state"] is None)} not checked yet.')]
     for p in peers:
@@ -748,13 +748,13 @@ def _other(conn) -> list[dict]:
             f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
         row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
             f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s){rot_note} in the vault.'),
-        row('third-party-tools', 'Tools', 'Tools StorageForge installs, reads or plans', 'their own: age X25519, OpenVPN\'s easy-rsa RSA, SOPS and OpenBao OpenPGP, '
+        row('third-party-tools', 'Tools', 'Tools the controller installs, reads or plans', 'their own: age X25519, OpenVPN\'s easy-rsa RSA, SOPS and OpenBao OpenPGP, '
             'Kanidm WebAuthn, Beszel Ed25519', 'classical-no-pq',
             'Each tool decides its own algorithms, as its upstream ships it: the catalog installs it, the scans read its state, and a design can name '
-            'it. StorageForge makes none of their keys.'),
+            'it. The controller makes none of their keys.'),
         row('uefi-secure-boot', 'OS install', 'UEFI Secure Boot (shim, dbx, SBAT, kernel)', 'Authenticode SHA-256 with X.509 RSA-2048 keys (firmware chain)', 'classical-no-pq',
             'UEFI Secure Boot verifies loaders and kernels against the firmware\'s classical RSA-2048/SHA-256 chain (db, dbx, SBAT and sbverify). '
-            'UEFI has no post-quantum alternative; StorageForge only reads the firmware\'s chain and makes no Secure Boot keys.'),
+            'UEFI has no post-quantum alternative; the controller only reads the firmware\'s chain and makes no Secure Boot keys.'),
         row('nvme-auth-tls', 'Shares', 'NVMe over TCP authentication and TLS',
             'DH-HMAC-CHAP (dhgroup null default: symmetric HMAC-SHA512; optional classical ffdhe2048–8192) and TLS 1.3 PSK via tlshd',
             'classical-no-pq',
@@ -771,7 +771,7 @@ def _symmetric(conn) -> list[dict]:
             'Every private key and secret at rest. A quantum computer halves AES\'s strength at best, which leaves 128 bits.'),
         row('web-passwords', 'Accounts', 'Account passwords', 'scrypt (Werkzeug)', 'pq', 'A memory-hard hash; nothing in it is public-key crypto.'),
         row('audit-chain', 'Audit', 'Audit log chain', 'HMAC-SHA-256', 'pq', 'Each entry is chained to the one before with a key from the vault.'),
-        row('backup-files', 'Backups', 'StorageForge\'s own backups', 'AES-256-GCM, a key from the vault secret', 'pq', 'Database backups, chunk by chunk.'),
+        row('backup-files', 'Backups', 'This server\'s own backups', 'AES-256-GCM, a key from the vault secret', 'pq', 'Database backups, chunk by chunk.'),
         row('backup-tools', 'Backups', 'Backup jobs (restic, Borg, Kopia)', 'Their repository keys: AES-256 or ChaCha20-Poly1305 from a password', 'pq',
             'The repository key is a vault secret written to the host for the tool: symmetric only.'),
     ]
