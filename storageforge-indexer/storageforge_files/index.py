@@ -5,6 +5,8 @@ are StorageForge's; SF Files never crawls). The controller's side is storageforg
     listing(host, path, limit)   one folder from the index: {host, path, mount, scanned_at, indexed, entries: [...], more}
     search(params)               the controller's search, its fields as /api/search takes them
     duplicates(params)           folders.duplicate_folders, within the token's scope
+    refresh(body)                one folder just checked on its host, sent back to correct that folder of the index (owner's answer 12;
+                                 the token must be issued with write_back)
 
 Every answer is limited on the controller to the token's scope; SF Files then filters it again for the person asking (library.py).
 IndexUnavailable is raised when the controller cannot be asked or does not answer: browsing then falls back to live only.
@@ -52,6 +54,9 @@ class IndexClient:
     def duplicates(self, params: dict) -> dict:
         raise NotImplementedError
 
+    def refresh(self, body: dict) -> dict:
+        raise NotImplementedError
+
 
 class HttpIndex(IndexClient):
     def __init__(self, url: str, token: str, pin: str | None = None, cafile: str | None = None, user: str = '', timeout: int = TIMEOUT):
@@ -81,9 +86,10 @@ class HttpIndex(IndexClient):
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         return ctx
 
-    def get(self, route: str, params: dict | None = None):
+    def get(self, route: str, params: dict | None = None, body: dict | None = None):
         query = urlencode([(k, v) for k, vs in (params or {}).items() for v in (vs if isinstance(vs, list) else [vs]) if v is not None])
         path = posixpath.join(self.base or '/', API.lstrip('/'), route) + (f'?{query}' if query else '')
+        data = json.dumps(body).encode() if body is not None else None
         conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=self._context())
         try:
             conn.connect()
@@ -91,8 +97,10 @@ class HttpIndex(IndexClient):
                 der = conn.sock.getpeercert(binary_form=True)
                 if not der or hashlib.sha256(der).hexdigest() != self.pin:
                     raise IndexUnavailable("the controller's certificate is not the one pinned")
-            conn.request('GET', path, headers={'Authorization': f'Bearer {self.token}', 'Accept': 'application/json',
-                                               'X-SF-Files-User': self.user[:128]})
+            headers = {'Authorization': f'Bearer {self.token}', 'Accept': 'application/json', 'X-SF-Files-User': self.user[:128]}
+            if data is not None:
+                headers['Content-Type'] = 'application/json'
+            conn.request('GET' if data is None else 'POST', path, body=data, headers=headers)
             resp = conn.getresponse()
             body = resp.read(MAX_ANSWER + 1)
         except (OSError, http.client.HTTPException) as exc:
@@ -114,6 +122,9 @@ class HttpIndex(IndexClient):
     def duplicates(self, params):
         return self.get('duplicates', params)
 
+    def refresh(self, body):
+        return self.get('refresh', None, body)
+
 
 def _answer(status: int, body: bytes):
     if len(body) > MAX_ANSWER:
@@ -122,7 +133,7 @@ def _answer(status: int, body: bytes):
         data = json.loads(body or b'{}')
     except ValueError:
         raise IndexUnavailable(f'the controller answered {status} with something that is not JSON') from None
-    if status in (401, 403, 404, 400, 422):
+    if status in (401, 403, 404, 400, 409, 422, 429):
         raise IndexRefused(status, str((data or {}).get('error') or f'the controller refused ({status})'))
     if status != 200:
         raise IndexUnavailable(f'the controller answered {status}')
@@ -135,11 +146,11 @@ class SendIndex(HttpIndex):
     def __init__(self, send, token: str = 't', user: str = ''):
         self.send, self.token, self.user, self.base = send, token, user, ''
 
-    def get(self, route, params=None):
+    def get(self, route, params=None, body=None):
         query = urlencode([(k, v) for k, vs in (params or {}).items() for v in (vs if isinstance(vs, list) else [vs]) if v is not None])
-        status, body = self.send(f'{API}/{route}' + (f'?{query}' if query else ''),
-                                 {'Authorization': f'Bearer {self.token}', 'X-SF-Files-User': self.user})
-        return _answer(status, body)
+        status, answer = self.send(f'{API}/{route}' + (f'?{query}' if query else ''),
+                                   {'Authorization': f'Bearer {self.token}', 'X-SF-Files-User': self.user}, body)
+        return _answer(status, answer)
 
 
 class FakeIndex(IndexClient):
@@ -150,6 +161,7 @@ class FakeIndex(IndexClient):
         self.folders = folders or {}
         self.scanned_at = scanned_at or int(time.time()) - 3600
         self.down = down
+        self.refused = None             # a message: refresh() is refused with it (a token without write_back)
         self.calls: list[tuple] = []
 
     def _up(self, *call):
@@ -190,3 +202,9 @@ class FakeIndex(IndexClient):
     def duplicates(self, params):
         self._up('duplicates', dict(params))
         return {'groups': []}
+
+    def refresh(self, body):
+        self._up('refresh', body)
+        if self.refused:
+            raise IndexRefused(403, self.refused)
+        return {'host': body['host'], 'complete': body['complete'], 'added': 0, 'updated': 0, 'removed': 0, 'needs_scan': 0, 'same': 0}

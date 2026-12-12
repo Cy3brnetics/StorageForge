@@ -4,10 +4,12 @@
     GET  /api/files-index/v1/listing?host=&p=|path=&limit=   one folder from the index (p: the path's URL-safe base64)
     GET  /api/files-index/v1/search?...                  the search /api/search runs, its fields, filtered to the scope
     GET  /api/files-index/v1/duplicates?host=&min_files=&min_size=   folders.duplicate_folders, filtered to the scope
+    POST /api/files-index/v1/refresh {host, p, complete, at, user, entries}   one folder SF Files just checked on its host, applied
+         to that folder of the index only (filesindex.refresh; a token issued with write_back; 30 a minute per token and host)
          Authorization: Bearer <token>; no session. X-SF-Files-User names the person SF Files asks for (logged, not trusted).
 
     GET    /api/files-index/tokens                       the tokens (settings.manage; never a token or its hash)
-    POST   /api/files-index/tokens {name, hosts, paths, days}   a new token, shown once (settings.manage, password confirmed, audited)
+    POST   /api/files-index/tokens {name, hosts, paths, days, write_back}   a new token, shown once (settings.manage, password confirmed, audited)
     DELETE /api/files-index/tokens/<id>                  revoke one (settings.manage, password confirmed, audited)
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ from flask_login import login_required
 from . import filesindex
 
 PER_TOKEN = '600 per minute'
+REFRESH_LIMIT = '30 per minute'
 
 
 def search_query(q, hosts: list[str], arg_num):
@@ -136,6 +139,27 @@ def register(web, ctx):
                                 max(0, request.args.get('min_size', 1 << 20, type=int) or 0), limit=200)
         return jsonify(filesindex.filter_duplicates(s, got))
 
+    def token_host_key() -> str:
+        body = request.get_json(silent=True)
+        return token_key() + ':' + str((body or {}).get('host') if isinstance(body, dict) else '')[:253]
+
+    @web.post('/api/files-index/v1/refresh')
+    @limiter.limit(REFRESH_LIMIT, key_func=token_host_key)
+    def api_files_index_refresh():
+        s = scope()
+        if not s:
+            return refused()
+        body = request.get_json(silent=True)
+        try:
+            done = filesindex.refresh(conn(), s, body)
+        except filesindex.RefreshError as exc:
+            return jsonify(error=str(exc)), exc.status
+        changed = {k: done[k] for k in ('added', 'updated', 'removed', 'needs_scan') if done[k]}
+        if changed:
+            core.audit(conn(), f'files-index:{s["name"]}', 'files_index.refresh', 'ok', done['host'],
+                       {'path': done['path'], 'user': body.get('user'), 'complete': done['complete'], **changed})
+        return jsonify(done)
+
     # ── the tokens, for an admin ─────────────────────────────────────
     @web.get('/api/files-index/tokens')
     @login_required
@@ -147,9 +171,10 @@ def register(web, ctx):
     @password_confirmed
     def api_files_index_token_new():
         b = json_body()
-        token, row = filesindex.issue(conn(), b.get('name'), b.get('hosts'), b.get('paths'), b.get('days'), actor())
+        token, row = filesindex.issue(conn(), b.get('name'), b.get('hosts'), b.get('paths'), b.get('days'), actor(), b.get('write_back') is True)
         core.audit(conn(), actor(), 'files_index.token', 'ok', None, {'name': row['name'], 'id': row['id'], 'hosts': row['hosts'],
-                                                                      'paths': row['paths'], 'expires_at': row['expires_at']})
+                                                                      'paths': row['paths'], 'expires_at': row['expires_at'],
+                                                                      'write_back': row['write_back']})
         return jsonify(token=token, **row), 201
 
     @web.delete('/api/files-index/tokens/<token_id>')

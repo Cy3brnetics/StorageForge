@@ -140,11 +140,31 @@ class Library:
         entries, hidden = self._filter(rules, user, host, path, merged['entries'], vis)
         state = 'index-unavailable' if listing is None else 'truncated' if truncated else 'verified'
         counts = merged['counts']
+        write_back = None
         if listing is not None and not cached and any(counts.get(k) for k in ('new', 'gone', 'changed')):
             examples = [f'{e["state"]}: {e["name"]}' for e in merged['entries'] if e['state'] in ('new', 'gone', 'changed')][:50]
             store.record_disagreement(conn, host, paths.b64(path), f'authelia:{user["username"]}', counts, examples, listing.get('scanned_at'))
+            write_back = self.write_back(user, host, path, live, truncated, checked_at)
         return result | {'state': state, 'checked_at': checked_at, 'cached': cached, 'entries': entries, 'hidden': hidden,
-                         'counts': counts, 'cap': self.verifier.cap}
+                         'counts': counts, 'cap': self.verifier.cap, 'write_back': write_back}
+
+    def write_back(self, user: dict, host: str, path: bytes, live, truncated: bool, checked_at: int) -> dict:
+        """The folder just checked, sent back to correct StorageForge's index (owner's answer 12). The whole live listing, as the host
+        gave it (the controller checks it against the token's scope, not the person's rules); deletions only when it was complete.
+        Never fails the verify: what happened is in the answer."""
+        idx = self._index_for(user)
+        if idx is None:
+            return {'state': 'off'}
+        body = {'host': host, 'p': paths.b64(path), 'complete': not truncated, 'at': checked_at, 'user': f'authelia:{user["username"]}',
+                'entries': [{'n': paths.b64(e.name), 'type': e.type if e.type in ('file', 'dir', 'symlink') else 'other', 'size': e.size,
+                             'mtime': e.mtime, **({'target': paths.to_index(e.target)} if e.target is not None else {})} for e in live]}
+        try:
+            done = idx.refresh(body)
+        except index_mod.IndexUnavailable as exc:
+            return {'state': 'failed', 'why': str(exc)}
+        except index_mod.IndexRefused as exc:
+            return {'state': 'refused', 'why': str(exc)}
+        return {'state': 'sent', **{k: done.get(k, 0) for k in ('added', 'updated', 'removed', 'needs_scan')}}
 
     # ── search ───────────────────────────────────────────────────────
     def search(self, conn, user: dict, params: dict) -> dict:
