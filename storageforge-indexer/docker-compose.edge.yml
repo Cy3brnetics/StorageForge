@@ -1,0 +1,33 @@
+# SF Edge (alias SFProxy): the edge controller on its own (docs/superpowers/specs/2026-12-12-sf-edge-design.md).
+#   docker compose -f docker-compose.edge.yml up -d
+# It needs nothing else of StorageForge: beside the main controller, on a site or on an exit, it keeps its own database, signing
+# key and audit log in one volume. Make a node's token with
+#   docker compose -f docker-compose.edge.yml exec edge storageforge-edge token new --kind exit --name NAME
+# The API is published on this machine's loopback only. Nodes reach it over the sfedge network (a later release); until then,
+# publish it where nodes can reach it, on a trusted network: it has no TLS of its own yet.
+services:
+  edge:
+    build:
+      context: .
+      target: edge
+    image: storageforge-edge:0.6.12
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8470:8470"
+    volumes:
+      - sf-edge-data:/var/lib/storageforge-edge
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m, pids: 64 }
+    logging:
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+
+volumes:
+  sf-edge-data:
