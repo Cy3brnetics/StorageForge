@@ -19,6 +19,11 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     target-add        a target of a resource on a site, from the site's allow list
     target-remove     a target
     resource-exit     the exit (and standby exit) a resource is served from
+    rules-set         a resource's access rules, whole, in the order they are tried; no rule matching is deny
+    list-set          a named rule list (addresses, networks, ranges, country:XX, asn:N), made or changed: every resource whose
+                      rules name it changes with it
+    list-remove       a rule list no rule names
+    acme-set          the ACME account email and directory the exits get their certificates with      admin
 
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
@@ -29,8 +34,9 @@ object's "before" is no longer what it was, the plan is stale and refused, and a
 
 **Deny by default** (owner's answer 5): a new resource has no allow rule, so it serves nobody until one is added, and the diff says so
 in those words. Its WAF starts in block (the owner's default for open question 1); detect is something a person turns on for at
-most 14 days. TCP and UDP resources have no WAF: they are marked so. Resources are kept here now; the exit config made from them
-comes with phase 4, so applying one changes no node yet.
+most 14 days. TCP and UDP resources have no WAF: they are marked so. Every plan that changes what an exit serves (a resource, its
+rules, a list, its targets, its exit, the ACME settings, the display name its error pages show) is followed by a publish, and the
+exit gets its next bundle (edgeexits.py).
 
 A plan that changes who peers with whom on the edge network, or with which keys (PUBLISHES), is followed by a publish
 (publish.py): the nodes it touches get their next bundle in the same answer.
@@ -44,12 +50,16 @@ import time
 
 import base64
 
-from . import brand, edgenet, edgesites, store, tokens
+from storageforge_index import accessrules
+
+from . import brand, compile_nginx, edgeexits, edgenet, edgesites, store, tokens
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
-         'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
-PUBLISHES = ('node-remove', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
-PERMISSION = {k: ('settings' if k == 'brand-change' else 'change') for k in KINDS}
+         'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
+         'acme-set')
+PUBLISHES = ('node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
+             'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change')
+PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set') else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
@@ -58,6 +68,7 @@ MAX_DETECT_DAYS = 14
 RESOURCE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]')
 NOBODY = 'deny by default: no rule allows anyone yet, so it serves nobody'
+BALANCES = compile_nginx.BALANCES
 
 
 class PlanError(ValueError):
@@ -75,14 +86,37 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
     if what == 'resource':
-        row = conn.execute('SELECT domain, protocol, waf_mode, detect_until, login, state FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        row = conn.execute('SELECT domain, protocol, waf_mode, detect_until, login, state, balance, rate_limit, paranoia, exclusions_json, '
+                           'public_port FROM edge_resources WHERE name = ?', (name,)).fetchone()
         if not row:
             return None
-        out = {'domain': row[0], 'protocol': row[1], 'waf': row[2] if row[1] in ('http', 'https') else 'none (not HTTP)',
-               'login': row[4], 'state': row[5], 'access': NOBODY}
+        http = row[1] in ('http', 'https')
+        out = {'domain': row[0], 'protocol': row[1], 'waf': row[2] if http else 'none (not HTTP)',
+               'login': row[4], 'state': row[5], 'access': compile_nginx.access_summary(edgeexits.rules_of(conn, name)),
+               'balance': row[6] or 'round_robin'}
+        if http:
+            out['rate limit'] = row[7] or compile_nginx.DEFAULT_RATE
+            out['paranoia'] = row[8]
+            if json.loads(row[9] or '[]'):
+                out['WAF exclusions'] = json.loads(row[9])
+        else:
+            out['port'] = row[10]
         if row[2] == 'detect' and row[3]:
             out['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(row[3]))
         return out
+    if what == 'rules':
+        if not conn.execute('SELECT 1 FROM edge_resources WHERE name = ?', (name,)).fetchone():
+            return None
+        rules = edgeexits.rules_of(conn, name)
+        return {'rules': [f'{i}. {edgeexits.rule_text(r)}' for i, r in enumerate(rules, 1)] or '(none)',
+                'then': 'deny', 'access': compile_nginx.access_summary(rules)}
+    if what == 'list':
+        rec = edgeexits.lists_full(conn).get(name)
+        return {'entries': rec['entries'] or '(empty)', 'comment': rec['comment'] or '', 'used by': edgeexits.used_by(conn, name) or '(nothing)'} if rec else None
+    if what == 'settings' and name == 'acme':
+        a = edgeexits.acme(conn)
+        return {'account email': a.get('email') or '(none: the authority sends no expiry warnings)',
+                'directory': a.get('directory') or edgeexits_default_directory()}
     if what == 'exit':
         network = edgenet.load(conn)
         m = edgenet.member(network, name) if network else None
@@ -106,7 +140,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         if not rows:
             return None
         t = rows[0]
-        return {'listens on': f'port {t["listen_port"]} of the site\'s edge network address', 'exits that may reach it': t['exits'] or '(none yet)'}
+        return {'listens on': f'port {t["listen_port"]} of the site\'s edge network address', 'exits that may reach it': t['exits'] or '(none yet)',
+                'weight': t['weight'], 'backup': 'yes: only when every other target is down' if t['backup'] else 'no'}
     if what == 'route':
         row = conn.execute('SELECT exit_host, standby_host FROM edge_resources WHERE name = ?', (name,)).fetchone()
         if not row:
@@ -121,6 +156,11 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return {'display name': b['display_name'] or '(none: no name is shown)', 'logo': brand.fingerprint_of(b['logo']),
                 'favicon': brand.fingerprint_of(b['favicon'])}
     raise PlanError(f'no such kind of object: {what}')
+
+
+def edgeexits_default_directory() -> str:
+    from . import exit as exit_
+    return exit_.LETSENCRYPT + ' (the default)'
 
 
 def _change(conn, obj: str, after) -> dict:
@@ -168,10 +208,22 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError(f'there is a resource {name} already')
         if conn.execute('SELECT name FROM edge_resources WHERE domain = ?', (domain,)).fetchone():
             raise PlanError(f'{domain} is another resource\'s domain')
-        after = {'domain': domain, 'protocol': protocol, 'waf': 'block' if protocol in ('http', 'https') else 'none (not HTTP)',
-                 'login': 'none', 'state': 'new', 'access': NOBODY}
-        return ({'name': name, 'domain': domain, 'protocol': protocol}, [_change(conn, f'resource:{name}', after)],
-                f'add resource {name} ({protocol}://{domain})')
+        http = protocol in ('http', 'https')
+        after = {'domain': domain, 'protocol': protocol, 'waf': 'block' if http else 'none (not HTTP)',
+                 'login': 'none', 'state': 'new', 'access': NOBODY, 'balance': 'round_robin'}
+        kept = {'name': name, 'domain': domain, 'protocol': protocol}
+        if http:
+            after['rate limit'], after['paranoia'] = compile_nginx.DEFAULT_RATE, 1
+            if p.get('port') is not None:
+                raise PlanError('an HTTP resource is served on 443 (and 80 for its certificate): it has no port of its own')
+        else:
+            port = p.get('port')
+            if type(port) is not int or not 1 <= port <= 65535 or port in (80, 443):
+                raise PlanError('a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
+            if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
+                raise PlanError(f'{protocol} port {port} is another resource\'s')
+            kept['port'] = after['port'] = port
+        return (kept, [_change(conn, f'resource:{name}', after)], f'add resource {name} ({protocol}://{domain})')
     if kind == 'resource-change':
         name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
         before = current(conn, f'resource:{name}')
@@ -198,6 +250,32 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             if p['login'] != 'none' and not http:
                 raise PlanError('only an HTTP resource can have a login in front of it')
             kept['login'] = after['login'] = p['login']
+        if p.get('balance') is not None:
+            if p['balance'] not in BALANCES:
+                raise PlanError(f'the balance is one of {", ".join(BALANCES)}')
+            if p['balance'] == 'ip_hash' and any(t['backup'] for t in edgesites.targets(conn, resource=name)):
+                raise PlanError('ip_hash does not go with a backup target: remove the backup flag first')
+            kept['balance'] = after['balance'] = p['balance']
+        if p.get('rate_limit') is not None:
+            if not http:
+                raise PlanError('a rate limit is for HTTP resources')
+            try:
+                compile_nginx.rate(p['rate_limit'])
+            except compile_nginx.CompileError as exc:
+                raise PlanError(str(exc)) from None
+            kept['rate_limit'] = after['rate limit'] = p['rate_limit']
+        if p.get('paranoia') is not None:
+            if not http or type(p['paranoia']) is not int or not 1 <= p['paranoia'] <= 4:
+                raise PlanError('the paranoia level of an HTTP resource\'s WAF is 1 to 4')
+            kept['paranoia'] = after['paranoia'] = p['paranoia']
+        if p.get('exclusions') is not None:
+            ex = p['exclusions']
+            if not http or not isinstance(ex, list) or len(ex) > 200 or any(type(x) is not int or not 1 <= x <= 999999 for x in ex):
+                raise PlanError('WAF exclusions are a list of CRS rule ids, for an HTTP resource')
+            kept['exclusions'] = sorted(set(ex))
+            after.pop('WAF exclusions', None)
+            if kept['exclusions']:
+                after['WAF exclusions'] = kept['exclusions']
         if after == before:
             raise PlanError('that changes nothing')
         return kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
@@ -235,6 +313,11 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         after = {**before, 'asked to renew': f'{n} pair(s): new keys, sealed to both ends, at the next publish (right after this plan)'}
         return {'node': node} if node else {}, [_change(conn, 'net:keys', after)], \
             f'new preshared keys for {"every pair of " + node if node else "every pair"} on the edge network'
+    if kind in ('rules-set', 'list-set', 'list-remove', 'acme-set'):
+        try:
+            return _plan_rules(conn, kind, p)
+        except edgeexits.ExitConfError as exc:
+            raise PlanError(str(exc), 404 if str(exc).startswith('no ') else 400) from None
     if kind in SITE_KINDS:
         try:
             return _plan_site(conn, kind, p)
@@ -261,6 +344,46 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError('that changes nothing')
         return kept, [_change(conn, 'settings:brand', after)], 'change the display name and images'
     raise PlanError(f'no such kind of plan: {kind}')
+
+
+def _plan_rules(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
+    if kind == 'rules-set':
+        name = _need(p.get('resource'), 'the resource name', RESOURCE_NAME)
+        before = current(conn, f'rules:{name}')
+        if before is None:
+            raise PlanError(f'no resource {name}', 404)
+        rules = edgeexits.check_rules(conn, name, p.get('rules'))
+        after = {'rules': [f'{i}. {edgeexits.rule_text(r)}' for i, r in enumerate(rules, 1)] or '(none)', 'then': 'deny',
+                 'access': compile_nginx.access_summary(rules)}
+        if after == before and rules == edgeexits.rules_of(conn, name):
+            raise PlanError('that changes nothing')
+        res = edgeexits.resource_row(conn, name)
+        found = compile_nginx.findings({**res, 'rules': rules}, edgeexits.lists_of(conn))
+        if found:
+            after['findings'] = [f['text'] for f in found]
+        return {'resource': name, 'rules': rules}, [_change(conn, f'rules:{name}', after)], f'{len(rules)} access rule(s) for {name}, then deny'
+    if kind == 'list-set':
+        rec = edgeexits.check_list(conn, p.get('name'), p.get('entries'), p.get('comment') or '')
+        before = current(conn, f'list:{rec["name"]}')
+        after = {'entries': rec['entries'] or '(empty)', 'comment': rec['comment'], 'used by': edgeexits.used_by(conn, rec['name']) or '(nothing)'}
+        if after == before:
+            raise PlanError('that changes nothing')
+        return rec, [_change(conn, f'list:{rec["name"]}', after)], f'{"change" if before else "make"} rule list {rec["name"]}'
+    if kind == 'list-remove':
+        name = _need(p.get('name'), 'the list name', accessrules.LIST_NAME)
+        if not current(conn, f'list:{name}'):
+            raise PlanError(f'no list {name}', 404)
+        users = edgeexits.used_by(conn, name)
+        if users:
+            raise PlanError(f'list {name} is named by the rules of {", ".join(users)}: take it out of them first')
+        return {'name': name}, [_change(conn, f'list:{name}', None)], f'remove rule list {name}'
+    a = edgeexits.check_acme(p.get('email'), p.get('directory'))
+    before = current(conn, 'settings:acme')
+    after = {'account email': a.get('email') or '(none: the authority sends no expiry warnings)',
+             'directory': a.get('directory') or edgeexits_default_directory()}
+    if after == before:
+        raise PlanError('that changes nothing')
+    return a, [_change(conn, 'settings:acme', after)], 'the ACME account the exits get certificates with'
 
 
 SITE_KINDS = ('site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
@@ -302,9 +425,16 @@ def _plan_site(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
         if current(conn, obj):
             raise PlanError(f'{t["resource"]} has that target already')
         exits = [e for e in (current(conn, f'route:{t["resource"]}') or {}).values() if e != '(none)']
+        weight, backup = p.get('weight', 1), bool(p.get('backup'))
+        if type(weight) is not int or not 1 <= weight <= 100:
+            raise PlanError('a target\'s weight is 1 to 100')
+        res = edgeexits.resource_row(conn, t['resource'])
+        if backup and res['balance'] == 'ip_hash':
+            raise PlanError('a backup target does not go with ip_hash balancing: change the balance first')
         after = {'listens on': 'a port of the site\'s edge network address, picked when this plan is applied',
-                 'exits that may reach it': exits or '(none yet)'}
-        return ({k: t[k] for k in ('resource', 'site', 'address', 'port')}, [_change(conn, obj, after)],
+                 'exits that may reach it': exits or '(none yet)', 'weight': weight,
+                 'backup': 'yes: only when every other target is down' if backup else 'no'}
+        return ({**{k: t[k] for k in ('resource', 'site', 'address', 'port')}, 'weight': weight, 'backup': backup}, [_change(conn, obj, after)],
                 f'{t["resource"]} forwards to {edgesites.target_text(t["address"], t["port"], t["proto"])} on site {t["site"]}')
     if kind == 'target-remove':
         t = edgesites.check_target(conn, p.get('resource'), p.get('site'), p.get('address'), p.get('port'))
@@ -433,7 +563,7 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
-    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, sqlite3.IntegrityError) as exc:
+    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
@@ -464,8 +594,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return {'bundles_removed': bundles}
     if kind == 'resource-add':
         waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
-        conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by) "
-                     "VALUES (?, ?, ?, ?, 'none', 'new', ?, ?)", (p['name'], p['domain'], p['protocol'], waf, now, actor))
+        conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance) "
+                     "VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin')", (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port')))
         ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id']})
         return {}
     if kind == 'resource-change':
@@ -473,13 +603,37 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         if 'waf_mode' in p:
             sets += ['waf_mode = ?', 'detect_until = ?']
             args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
-        if 'login' in p:
-            sets.append('login = ?')
-            args.append(p['login'])
+        for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia')):
+            if k in p:
+                sets.append(f'{col} = ?')
+                args.append(p[k])
+        if 'exclusions' in p:
+            sets.append('exclusions_json = ?')
+            args.append(json.dumps(p['exclusions']))
         conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
         ctl.audit(conn, actor, 'resource-change', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
         return {}
+    if kind == 'rules-set':
+        edgeexits.set_rules(conn, p['resource'], p['rules'])
+        ctl.audit(conn, actor, 'rules-set', 'ok', p['resource'], {'rules': len(p['rules']), 'plan': plan['id'],
+                                                                  'access': compile_nginx.access_summary(p['rules'])})
+        return {}
+    if kind == 'list-set':
+        edgeexits.set_list(conn, p, actor, now)
+        ctl.audit(conn, actor, 'list-set', 'ok', p['name'], {'entries': len(p['entries']), 'plan': plan['id']})
+        return {}
+    if kind == 'list-remove':
+        if edgeexits.used_by(conn, p['name']):
+            raise edgeexits.ExitConfError(f'list {p["name"]} is named by a rule now')
+        conn.execute('DELETE FROM edge_lists WHERE name = ?', (p['name'],))
+        ctl.audit(conn, actor, 'list-remove', 'ok', p['name'], {'plan': plan['id']})
+        return {}
+    if kind == 'acme-set':
+        store.set_setting(conn, edgeexits.ACME_KEY, json.dumps(p, sort_keys=True))
+        ctl.audit(conn, actor, 'acme-set', 'ok', 'settings:acme', {'email': bool(p.get('email')), 'directory': p.get('directory'), 'plan': plan['id']})
+        return {}
     if kind == 'resource-remove':
+        conn.execute('DELETE FROM edge_rules WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_targets WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
         ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
@@ -524,8 +678,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return {'targets_removed': targets}
     if kind == 'target-add':
         listen = edgesites.free_listen_port(conn, p['site'])
-        conn.execute('INSERT INTO edge_targets (resource, site, address, port, listen_port) VALUES (?, ?, ?, ?, ?)',
-                     (p['resource'], p['site'], p['address'], p['port'], listen))
+        conn.execute('INSERT INTO edge_targets (resource, site, address, port, listen_port, weight, backup) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                     (p['resource'], p['site'], p['address'], p['port'], listen, p.get('weight', 1), int(bool(p.get('backup')))))
         ctl.audit(conn, actor, 'target-add', 'ok', p['resource'], {'site': p['site'], 'address': p['address'], 'port': p['port'],
                                                                     'listen_port': listen, 'plan': plan['id']})
         return {'listen_port': listen}

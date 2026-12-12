@@ -6,6 +6,7 @@ A rule is a dict:
     {'action': 'allow' | 'allow-no-login' | 'require-group' | 'deny',
      'match': {...what it matches, every key optional...},
      'groups': [...],          # require-group only: the Authelia groups let through
+     'close': True,            # deny on an HTTP resource only: the connection is closed with no answer (nginx's 444), not a 403
      'comment': '...'}
 
 and match holds, each condition and-ed with the others:
@@ -306,9 +307,18 @@ def validate(rule: dict, kind: str = 'sfnet', lists: dict | None = None) -> dict
             raise AccessError('groups are Authelia names: letters, digits and . _ @ + -')
     elif groups:
         raise AccessError('only require-group names groups to let through')
+    close = rule.get('close')
+    if close not in (None, False, True):
+        raise AccessError('close is true or false')
+    if close and action != 'deny':
+        raise AccessError('only a deny can close the connection without an answer')
+    if close and kind != 'http':
+        raise AccessError('close is for HTTP resources: a refused TCP or UDP connection is always dropped without an answer')
     rec = {'action': action, 'match': out}
     if groups:
         rec['groups'] = groups
+    if close:
+        rec['close'] = True
     comment = ' '.join(str(rule.get('comment') or '').split())[:200]
     if comment:
         rec['comment'] = comment

@@ -1,0 +1,132 @@
+# The exit, on an internet-facing machine (or a guest behind a Proxmox host's one public address, whose forwards the edge-dnat
+# step adds): it serves the resources the edge controller gives it, deny by default, behind a WAF, and reaches the services only
+# through the site connectors over WireGuard. Nothing but Docker is installed on the machine (owner's answer 16).
+#   1. On the edge controller, make a token for it (Tokens: an exit, or `token new --kind exit --name NAME`): shown once.
+#   2. Here, put the token in a file only you can read, and make the CrowdSec bouncer's key:
+#        install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
+#        printf 'STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n' "$(openssl rand -hex 32)" >> .env && chmod 0600 .env
+#   3. Start it, with the edge network's WireGuard port (the edge controller's Network tab, or `net show`):
+#        STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
+#   4. On the edge controller, give it its public address (Network: Endpoint, or `net endpoint NAME ADDRESS`).
+# Needs WireGuard in the Docker host's kernel (any since 5.6) and nf_tables.
+#
+#   exit      nginx with ModSecurity v3, the OWASP CRS and GeoIP2; acme.sh; WireGuard; nftables; the node. Its own network
+#             namespace: the firewall is this container's, not the machine's
+#   crowdsec  the CrowdSec engine, reading the exit's logs, in the exit's network namespace; the exit itself puts its bans into its
+#             firewall (no bouncer program is needed). The upstream image, pinned by digest: Wolfi does not package CrowdSec, a
+#             recorded supply-chain exception (docs/edge-exit.md)
+#   authelia  the sign-in in front of resources that ask for one: phase 6 wires it (profile login, not started yet)
+#
+# Settings, in .env beside this file or the environment:
+#   STORAGEFORGE_EDGE_URL           the edge controller, https://address:port (required to join)
+#   STORAGEFORGE_EDGE_WG_PORT       the edge network's UDP port (required)
+#   STORAGEFORGE_EDGE_CROWDSEC_KEY  the CrowdSec bouncer key, 64 hex digits (required; step 2 makes one)
+#   STORAGEFORGE_EDGE_TOKEN_FILE    the token's file on this machine (default ./edge-exit.token)
+#   STORAGEFORGE_EDGE_EXIT_IMAGE    the image (default storageforge-edgeexit:0.6.12, built from this repository's Dockerfile)
+#   TZ                              the time zone access rules with days and hours are read in (default UTC)
+name: edge-exit
+services:
+  exit:
+    build:
+      context: ../..
+      target: edgeexit
+    image: ${STORAGEFORGE_EDGE_EXIT_IMAGE:-storageforge-edgeexit:0.6.12}
+    restart: unless-stopped
+    read_only: true
+    user: "0:0"            # root, with the capabilities below and no others
+    cap_drop: [ALL]
+    # NET_ADMIN: its WireGuard interface and its own nftables table, in this container's network namespace only.
+    # SETUID, SETGID: nginx's workers drop to nobody.
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"     # nginx binds 80 and 443 without NET_BIND_SERVICE
+      net.ipv4.conf.all.src_valid_mark: "1"
+    ports:                 # 80 and 443 for visitors, the edge network's WireGuard port for the sites, and nothing else
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "${STORAGEFORGE_EDGE_WG_PORT:?set STORAGEFORGE_EDGE_WG_PORT to the edge network's port}:${STORAGEFORGE_EDGE_WG_PORT}/udp"
+    environment:
+      STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
+      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token
+      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key
+      TZ: ${TZ:-UTC}
+    secrets:
+      - edge-exit-token
+      - crowdsec-bouncer-key
+    volumes:
+      - edge-exit-state:/var/lib/storageforge-edge-exit     # its keys, its certificates' keys and the GeoIP databases: they never leave
+      - edge-exit-root:/etc/storageforge-edge               # the bundles it applied
+      - edge-exit-logs:/var/log/storageforge-edge-exit      # 14 days, rotated by the exit
+    tmpfs:
+      - /run/storageforge-edge-exit:rw,noexec,nosuid,nodev,size=64m,mode=0711
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 1g, pids: 256 }       # the CRS is loaded once per resource
+    logging: &logging
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+
+  crowdsec:
+    image: docker.io/crowdsecurity/crowdsec:v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42
+    restart: unless-stopped
+    network_mode: service:exit
+    depends_on: [exit]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      COLLECTIONS: crowdsecurity/nginx crowdsecurity/modsecurity crowdsecurity/http-cve
+      BOUNCER_KEY_edgeexit: ${STORAGEFORGE_EDGE_CROWDSEC_KEY:?set STORAGEFORGE_EDGE_CROWDSEC_KEY to 64 random hex digits}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - edge-exit-logs:/var/log/edge-exit:ro
+      - crowdsec-data:/var/lib/crowdsec/data
+      - crowdsec-config:/etc/crowdsec
+    configs:
+      - source: crowdsec-acquis
+        target: /etc/crowdsec/acquis.d/edge-exit.yaml
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512m, pids: 128 }
+    logging: *logging
+
+  authelia:
+    profiles: [login]      # phase 6: the sign-in in front of resources whose login is authelia
+    image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    restart: unless-stopped
+    network_mode: service:exit
+    depends_on: [exit]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - authelia-config:/config
+    logging: *logging
+
+configs:
+  crowdsec-acquis:
+    content: |
+      # the exit's logs, as CrowdSec reads them: the access log in nginx's own shape (no query string), and the error log, where
+      # ModSecurity's matches are written
+      filenames:
+        - /var/log/edge-exit/access.log
+        - /var/log/edge-exit/error.log
+      labels:
+        type: nginx
+
+secrets:
+  edge-exit-token:
+    file: ${STORAGEFORGE_EDGE_TOKEN_FILE:-./edge-exit.token}
+  crowdsec-bouncer-key:
+    environment: STORAGEFORGE_EDGE_CROWDSEC_KEY
+
+volumes:
+  edge-exit-state:
+  edge-exit-root:
+  edge-exit-logs:
+  crowdsec-data:
+  crowdsec-config:
+  authelia-config:

@@ -61,6 +61,28 @@ def _network_rows(conn) -> list[dict]:
     return out
 
 
+def _exit_rows(conn) -> list[dict]:
+    """The exits: what a visitor's browser meets. The key exchange is hybrid first; the public certificate is classical, as every
+    certificate a browser accepts is."""
+    from . import compile_nginx
+    exits = conn.execute("SELECT count(*) FROM edge_nodes WHERE kind = 'exit'").fetchone()[0]
+    served = conn.execute("SELECT count(*) FROM edge_resources WHERE protocol IN ('http', 'https') AND exit_host IS NOT NULL").fetchone()[0]
+    first = compile_nginx.GROUPS.split(':')[0]
+    return [
+        row('exit-tls', 'Exits', 'Visitors to a published resource (https)', f'TLS 1.2 and 1.3, {first} first, then classical groups', 'hybrid',
+            f'Each exit offers {compile_nginx.GROUPS.replace("/", ", then ")}: a browser that knows the hybrid group gets it, an older '
+            f'one falls back to classical. {served} HTTP resource(s) on {exits} exit(s). Recorded exception: the classical fallback stays, '
+            'or older visitors could not connect at all.'),
+        row('exit-certificate', 'Exits', 'Public certificates of published resources', 'ECDSA P-256 (ACME, HTTP-01)', 'classical-exception',
+            'Issued by a public authority (Let\'s Encrypt unless set otherwise) to a key made on the exit. Recorded exception: no public '
+            'authority issues a post-quantum certificate and no browser would accept one. Until the first is issued the exit serves a '
+            'self-signed ECDSA one.'),
+        row('exit-to-target', 'Exits', 'From the exit to a target (protocol https)', f'TLS 1.2 and 1.3, {first} first', 'hybrid',
+            'Inside the edge network\'s WireGuard tunnel; the exit offers the hybrid groups to a target that speaks TLS. The target\'s '
+            'certificate is not checked: the tunnel, with its preshared key, is what carries trust there.'),
+    ]
+
+
 def inventory(ctl, conn) -> dict:
     out = []
     nodes = conn.execute('SELECT kind, count(*) FROM edge_nodes GROUP BY kind').fetchall()
@@ -108,6 +130,7 @@ def inventory(ctl, conn) -> dict:
     out.append(row('sessions-audit', 'Symmetric crypto', 'Sign-in sessions and the audit chain', 'random session ids; HMAC-SHA256, 256-bit keys',
                    'pq', 'Authelia\'s session cookie is a random id held server-side; audit.key is 32 random bytes and never leaves the data folder.'))
     out += _network_rows(conn)
+    out += _exit_rows(conn)
 
     last = _json_setting(conn, 'last_backup')
     if not last:
@@ -129,7 +152,8 @@ def inventory(ctl, conn) -> dict:
 
 
 # A file (from storageforge-indexer/) → {primitive: the id of the row that covers it, or a tuple of ids}. inventory.py itself is skipped.
-SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')), ('docker/edge-site', ('.sh', '.yml')))
+SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')), ('docker/edge-site', ('.sh', '.yml')),
+        ('docker/edge-exit', ('.sh', '.yml')))
 SCAN_SKIP = ('storageforge_edge/inventory.py',)
 ACCOUNTED = {
     'storageforge_edge/__init__.py': {'ed25519': 'signing-key', 'x25519': 'psk-delivery'},
@@ -146,5 +170,7 @@ ACCOUNTED = {
     'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
     'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
+    'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target'), 'ecdh': 'exit-tls', 'nist-curve': ('exit-tls', 'exit-to-target')},
+    'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

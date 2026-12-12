@@ -311,6 +311,7 @@ MEDIUM = {
     'test_edge_net.RealWireGuard',          # the node's ip and wg commands, run by the kernel's WireGuard in a namespace of the test's own
     'test_edge_sites.RealNft',              # the site connector's firewall through the kernel's nft, in a namespace of the test's own
     'test_edge_sites.Step',                 # the edge-site step's bash, against a stand-in docker
+    'test_edge_exit.NftCheck',              # the exit's firewall tables through nft, checked and loaded in a namespace of the test's own
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

@@ -422,6 +422,85 @@ VOLUME ["/var/lib/storageforge-edge-site", "/etc/storageforge-edge"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-site-entrypoint"]
 
+# ── nginx-exit: the exit's nginx (SF Edge phase 4), from the same checked source as the nginx stage, with what the exit needs and
+# nothing else: TLS, HTTP/2, auth_request (the sign-in, phase 6), geo, map and limit_req (the access rules and rate limits), the
+# upstream balancers, and stream for TCP and UDP resources. Two modules are built in from source because Wolfi packages neither
+# (checked on 2026-12-12 against the wolfi-base apk index): the ModSecurity v3 connector, linked against Wolfi's own libmodsecurity
+# (package modsecurity), and the GeoIP2 module, linked against Wolfi's libmaxminddb. Both tarballs are pinned by checksum. The OWASP
+# Core Rule Set is Wolfi's package (owasp-modsecurity-crs-4), installed in the edgeexit stage. Scanners cannot see a binary built
+# here: it is bumped with the nginx stage, and the two modules with their own releases. README "Updating dependencies".
+FROM nginx AS nginx-exit
+ARG MODSECURITY_NGINX_VERSION=1.0.4
+ARG GEOIP2_MODULE_VERSION=3.4
+ADD --checksum=sha256:6bdc7570911be884c1e43aaf85046137f9fde0cfa0dd4a55b853c81c45a13313 \
+    https://github.com/owasp-modsecurity/ModSecurity-nginx/releases/download/v${MODSECURITY_NGINX_VERSION}/ModSecurity-nginx-v${MODSECURITY_NGINX_VERSION}.tar.gz /src-exit/modsecurity-nginx.tar.gz
+ADD --checksum=sha256:ad72fc23348d715a330994984531fab9b3606e160483236737f9a4a6957d9452 \
+    https://github.com/leev/ngx_http_geoip2_module/archive/refs/tags/${GEOIP2_MODULE_VERSION}.tar.gz /src-exit/geoip2.tar.gz
+RUN apk add --no-cache modsecurity libmaxminddb-dev \
+ && install -d /src-exit/modsecurity-nginx /src-exit/geoip2 \
+ && tar -xzf /src-exit/modsecurity-nginx.tar.gz -C /src-exit/modsecurity-nginx --strip-components=1 \
+ && tar -xzf /src-exit/geoip2.tar.gz -C /src-exit/geoip2 --strip-components=1 \
+ && cd /src \
+ && make clean \
+ && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/run/storageforge-edge-exit/nginx/nginx.conf \
+                --pid-path=/run/storageforge-edge-exit/nginx.pid --lock-path=/run/storageforge-edge-exit/nginx.lock \
+                --error-log-path=stderr --http-log-path=/dev/null \
+                --http-client-body-temp-path=/run/storageforge-edge-exit/tmp/body --http-proxy-temp-path=/run/storageforge-edge-exit/tmp/proxy \
+                --user=nobody --group=nobody \
+                --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module --with-stream \
+                --without-http_gzip_module --without-http_ssi_module --without-http_userid_module --without-http_autoindex_module \
+                --without-http_auth_basic_module --without-http_mirror_module --without-http_split_clients_module \
+                --without-http_referer_module --without-http_fastcgi_module --without-http_uwsgi_module \
+                --without-http_scgi_module --without-http_grpc_module --without-http_memcached_module \
+                --without-http_empty_gif_module --without-http_browser_module --without-http_charset_module \
+                --without-http_upstream_random_module --without-http-cache \
+                --without-stream_split_clients_module --without-stream_upstream_random_module \
+                --add-module=/src-exit/modsecurity-nginx --add-module=/src-exit/geoip2 \
+                --with-cc-opt='-O2 -fPIE -fstack-protector-strong -fstack-clash-protection -fcf-protection -D_FORTIFY_SOURCE=3' \
+                --with-ld-opt='-pie -Wl,-z,relro,-z,now,-z,noexecstack' \
+ && make -j"$(nproc)" \
+ && strip objs/nginx \
+ && install -D -m 0755 objs/nginx /out-exit/usr/bin/nginx
+
+# ── edgeexit: the exit, storageforge-edge-exit (docker/edge-exit/compose.yml). Internet-facing: nginx with ModSecurity v3, the OWASP
+# CRS and GeoIP2 (DB-IP Lite, fetched by the exit itself), acme.sh for its certificates (HTTP-01), WireGuard and nftables, and the
+# node that enrols once and pulls its signed bundles. It runs as root with NET_ADMIN (its WireGuard interface and its own nftables
+# table, in its own network namespace) and SETUID and SETGID (nginx's workers run as nobody), and no other capability; the ports
+# below 1024 are opened to it by the compose file's net.ipv4.ip_unprivileged_port_start, not by a capability. Wolfi throughout: the
+# packages are Wolfi's, and the two nginx modules Wolfi lacks are built in the nginx-exit stage, so no Debian exception was needed.
+# The image checks itself before it is done: `storageforge-edge-exit selftest` compiles a sample of resources and rules and runs
+# nginx -t on the result, so a configuration the compiler makes that this nginx would refuse fails the build.
+FROM ${BASE_IMAGE} AS edgeexit
+ARG VERSION=0.6.12
+LABEL org.opencontainers.image.title="Edge exit" \
+      org.opencontainers.image.description="Reverse proxy and WAF: serves published resources, deny by default, and forwards only over its tunnel" \
+      org.opencontainers.image.version="${VERSION}"
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
+        modsecurity modsecurity-config owasp-modsecurity-crs-4 libmaxminddb acme.sh openssl curl \
+        so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
+ && install -d -m 0700 /var/lib/storageforge-edge-exit /etc/storageforge-edge /run/storageforge-edge-exit \
+ && install -d -m 0755 /var/log/storageforge-edge-exit \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=build /opt/venv /opt/venv
+COPY --from=nginx-exit /out-exit/ /
+COPY --chmod=0755 docker/edge-exit/entrypoint.sh /usr/local/bin/storageforge-edge-exit-entrypoint
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STORAGEFORGE_EDGE_NODE_STATE=/var/lib/storageforge-edge-exit \
+    STORAGEFORGE_EDGE_NODE_ROOT=/etc/storageforge-edge \
+    STORAGEFORGE_EDGE_EXIT_RUN=/run/storageforge-edge-exit \
+    STORAGEFORGE_EDGE_EXIT_LOGS=/var/log/storageforge-edge-exit \
+    STORAGEFORGE_EDGE_EXIT_NGINX_USER="nobody nobody"
+RUN ["/usr/bin/nginx", "-V"]
+RUN ["/usr/sbin/nft", "--version"]
+RUN ["/usr/bin/wg", "--version"]
+RUN ["/opt/venv/bin/storageforge-edge-exit", "selftest"]
+VOLUME ["/var/lib/storageforge-edge-exit", "/etc/storageforge-edge", "/var/log/storageforge-edge-exit"]
+EXPOSE 80 443
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-exit-entrypoint"]
+
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
 # kept equal to the package and the compose image tags by tests/test_bughunt_rest_a.py

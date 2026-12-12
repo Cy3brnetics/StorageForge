@@ -20,6 +20,7 @@ storageforge-askpass = "storageforge_index.askpass:main"
 storageforge-edge = "storageforge_edge.cli:main"
 storageforge-edge-node = "storageforge_edge.node:main"
 storageforge-edge-site = "storageforge_edge.site:main"
+storageforge-edge-exit = "storageforge_edge.exit:main"
 
 [tool.ruff]
 line-length = 160

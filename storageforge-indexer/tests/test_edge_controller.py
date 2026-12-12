@@ -44,7 +44,7 @@ class RunsAlone(unittest.TestCase):
                                  timeout=120)
             self.assertEqual(out.returncode, 0, out.stderr)
             loaded = set(json.loads(out.stdout.strip().splitlines()[-1]))
-            self.assertEqual({m for m in loaded if m.startswith('storageforge_index')}, {'storageforge_index', 'storageforge_index.pqsign', 'storageforge_index.sfnet'})
+            self.assertEqual({m for m in loaded if m.startswith('storageforge_index')}, {'storageforge_index', 'storageforge_index.accessrules', 'storageforge_index.pqsign', 'storageforge_index.sfnet'})
             for main_part in ('server', 'db', 'vault', 'dbfactory', 'cli', 'users', 'deploy'):
                 self.assertNotIn(f'storageforge_index.{main_part}', loaded)
             self.assertEqual([p.name for p in Path(home).iterdir() if not p.name.startswith('tmp')], [],

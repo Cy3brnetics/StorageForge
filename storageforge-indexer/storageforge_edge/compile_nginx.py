@@ -1,0 +1,714 @@
+"""The exit's configuration, compiled from resources and their access rules into stock nginx, ModSecurity, nftables and Authelia
+configuration (the SF Edge design, "Access rules (deny by default)" and "The exit"). Pure functions: no database, no files. The
+controller compiles (edgeexits.py) and signs the result into the exit's bundle; the exit fills in where things are on its own disk
+(render) and checks it with nft -c and nginx -t before it is swapped in (exit.py).
+
+**Rules into nginx.** Each rule of a resource becomes one flag, "1" when every condition of the rule holds. Each condition is a geo or
+map block of its own (a source address, a country or ASN from GeoIP2, a path, a method, a Host, a day, a time of day), and a rule
+with several is a map over the concatenated condition flags that is "1" only for all of them. A final map over every rule's flag, in
+rule order, picks the first rule that matched with regular expressions tried in the order they are written (^1, ^01, ^001, ...), and
+its `default` is deny: no rule matching is a refusal. Its value is the verdict:
+
+    allow   on to the WAF, then the targets
+    login   the rule needs a sign-in (a require-group, a users or groups match, or any allow on a resource whose login is authelia).
+            Authelia decides (its access_control, below); until phase 6 wires auth_request, a login verdict is refused like deny
+    deny    403, with a plain page that names nothing
+    close   444: nginx closes the connection without an answer (a deny with close: true)
+
+There is no built-in rule that allows everyone: an allow with source any has to be written, and findings() marks it public to
+everyone. A resource with no allow rule serves nobody.
+
+**What nginx cannot see, and how it fails.** A country or ASN is "" when the exit has no GeoIP database yet or the address is in
+none: a deny that names a country or ASN then matches (fail closed), an allow does not. CrowdSec's bans are dropped by nftables
+before nginx sees the request, so `crowdsec: banned` never matches in nginx and `not-banned` always does. Users and groups are
+Authelia's to check: in nginx such a rule's verdict is login. Days come from $sfe_day, which the exit writes for the next year and
+the year past (clock_conf), and hours from $time_iso8601, both in the exit's time zone.
+
+**Addresses and CrowdSec into nftables.** The exit's table (nft_ruleset) holds CrowdSec's decisions (two sets the exit's bouncer
+fills, with timeouts) and drops those addresses before nginx; and when every allow rule of every resource on the exit names its
+addresses (no any, no country or ASN), the union of them as two more sets: on 443 and the stream ports, an address in none of them
+is dropped there, since no rule could ever let it through. Port 80 stays open to all: certificates are proved over it (HTTP-01),
+and everything else on it is a redirect to https or a closed connection.
+
+**Users and groups into Authelia** (authelia_access_control): default_policy deny, and per rule that needs a sign-in, a two_factor
+rule for its domain with its addresses, paths and methods, then, when it names users or groups, a deny with the same conditions,
+so a person who is not one of them is refused there instead of falling through to a later rule. Authelia cannot match a country,
+an ASN or a time of day: such a rule is broader in Authelia, but nginx has already checked those, so a request reaches Authelia's
+rule only through nginx's (stricter in Authelia, never looser).
+
+Every value that reaches a configuration file is checked by accessrules.validate before it is stored, and quoted again here.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import html
+import ipaddress
+import json
+import re
+
+from storageforge_index import accessrules
+
+TABLE = 'storageforge_edge_exit'
+CRS = '/etc/nginx/owasp-modsecurity-crs'
+MODSEC_RECOMMENDED = '/etc/modsecurity/modsecurity.conf-recommended'
+GROUPS = 'X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768/X25519:secp384r1:secp256r1'   # hybrid first, as docker/edge/nginx.conf
+BALANCES = ('round_robin', 'least_conn', 'ip_hash')
+DEFAULT_RATE = '20r/s'
+RATE = re.compile(r'([1-9][0-9]{0,4})r/(s|m)')
+LOG_RATE = '10/minute burst 20 packets'
+MAX_FAILS, FAIL_TIMEOUT = 3, '30s'
+HTTP_PROTOCOLS = ('http', 'https')
+CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not allowed', 408: 'Too slow', 413: 'Too large',
+         414: 'Too long', 429: 'Too many requests', 500: 'Something went wrong', 502: 'Not reachable', 503: 'Not available',
+         504: 'Not reachable in time'}
+VERDICTS = ('allow', 'login', 'deny', 'close')
+
+
+class CompileError(ValueError):
+    """A resource that cannot be compiled as it is, said plainly."""
+
+
+# ── quoting ──────────────────────────────────────────────────────────
+def q(text: str) -> str:
+    """A double-quoted nginx word: backslashes and quotes escaped (nginx turns \\\\ back into \\ and \\" into ")."""
+    s = str(text)
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in s):
+        raise CompileError(f'{s[:40]!r} holds a control character')
+    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def var(resource: str) -> str:
+    """The nginx variable stem of a resource: its name with - as _ (a name has only a-z, 0-9 and -)."""
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', resource or ''):
+        raise CompileError(f'{resource!r} is not a resource name')
+    return 'sfe_' + resource.replace('-', '_')
+
+
+def _domain(domain: str) -> str:
+    if not re.fullmatch(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]', domain or ''):
+        raise CompileError(f'{domain!r} is not a domain')
+    return domain
+
+
+def rate(text) -> tuple[str, int]:
+    """(nginx rate, burst) from '20r/s' or '600r/m'; the burst is twice the rate."""
+    m = RATE.fullmatch(str(text or DEFAULT_RATE))
+    if not m:
+        raise CompileError('a rate limit is N r/s or N r/m, as 20r/s')
+    return m[0], int(m[1]) * 2
+
+
+# ── hours and days ───────────────────────────────────────────────────
+def hours_regex(hours: str) -> str:
+    """A regular expression on $time_iso8601 (…THH:MM:SS…) that holds inside HH:MM-HH:MM as accessrules.in_window has it: from the
+    first minute to the last, the last at its :00 second only; across midnight when it ends before it starts."""
+    if not accessrules.HOURS.fullmatch(hours or '') or hours[:5] == hours[6:]:
+        raise CompileError(f'{hours!r} is not HH:MM-HH:MM')
+    lo = int(hours[:2]) * 60 + int(hours[3:5])
+    hi = int(hours[6:8]) * 60 + int(hours[9:11])
+    minutes, m = [], lo
+    while m != hi:
+        minutes.append(m)
+        m = (m + 1) % 1440
+    by_hour: dict[int, list[int]] = {}
+    for m in minutes:
+        by_hour.setdefault(m // 60, []).append(m % 60)
+    alts = []
+    for h in sorted(by_hour):
+        mins = by_hour[h]
+        if len(mins) == 60:
+            alts.append(f'{h:02d}:')
+        else:
+            alts.append(f'{h:02d}:(?:{"|".join(f"{x:02d}" for x in mins)})')
+    alts.append(f'{hi // 60:02d}:{hi % 60:02d}:00')
+    return 'T(?:' + '|'.join(alts) + ')'
+
+
+def clock_conf(today: dt.date, days_back: int = 7, days_ahead: int = 400) -> str:
+    """$sfe_day, the day of the week in the exit's time zone, from the date in $time_iso8601: a lookup over the days around today,
+    which the exit writes again every day (nginx has no day-of-the-week variable of its own)."""
+    lines = ['# the day of the week, for rules with days: written by the exit every day', 'map $time_iso8601 $sfe_date {',
+             '    default "";', '    "~^(?<sfe_d>[0-9]{4}-[0-9]{2}-[0-9]{2})" $sfe_d;', '}', 'map $sfe_date $sfe_day {', '    default "";']
+    for n in range(-days_back, days_ahead + 1):
+        d = today + dt.timedelta(days=n)
+        lines.append(f'    {d.isoformat()} {accessrules.DAYS[d.weekday()]};')
+    lines.append('}')
+    return '\n'.join(lines) + '\n'
+
+
+def geoip_conf(country_db: str | None, asn_db: str | None, stream: bool = False) -> str:
+    """$sfe_country and $sfe_asn from the exit's DB-IP Lite databases, or "" for both when it has none yet (the exit fetches them)."""
+    lines = ['# GeoIP2 from DB-IP Lite (CC BY 4.0, db-ip.com): written by the exit when it has the databases']
+    if country_db:
+        lines += [f'geoip2 {q(country_db)} {{', '    $sfe_country default= country iso_code;', '}']
+    else:
+        lines += ['map $remote_addr $sfe_country { default ""; }']
+    if asn_db:
+        lines += [f'geoip2 {q(asn_db)} {{', '    $sfe_asn default= autonomous_system_number;', '}']
+    else:
+        lines += ['map $remote_addr $sfe_asn { default ""; }']
+    return '\n'.join(lines) + '\n'
+
+
+# ── one rule into flags ──────────────────────────────────────────────
+def _nets(entries) -> list[str]:
+    out = []
+    for e in entries:
+        for n in accessrules._address(e):
+            out.append(str(n))
+    return out
+
+
+def _source_parts(src: list[str], lists: dict) -> tuple[list[str], list[str], list[str]]:
+    """(networks, countries, ASNs) a source names, the lists' entries spread out. Raises when a list is missing."""
+    nets, ccs, asns = [], [], []
+    for s in src:
+        if s.startswith('@'):
+            name = s[1:]
+            if name not in lists:
+                raise CompileError(f'a rule names list {name}, and there is no such list')
+            for e in lists[name]:
+                if e.startswith('country:'):
+                    ccs.append(e[8:])
+                elif e.startswith('asn:'):
+                    asns.append(e[4:])
+                else:
+                    nets += _nets([e])
+        elif s.startswith('member:'):
+            raise CompileError('member: is for the storage network, not an SF Edge resource')
+        else:
+            nets += _nets([s])
+    v4 = [str(n) for n in ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in nets if ':' not in n)]
+    v6 = [str(n) for n in ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in nets if ':' in n)]
+    return v4 + v6, sorted(set(ccs)), sorted(set(asns), key=int)
+
+
+def verdict_of(rule: dict, login: str) -> str:
+    """What nginx does with a request this rule decides."""
+    a, m = rule['action'], rule.get('match') or {}
+    if a == 'deny':
+        return 'close' if rule.get('close') else 'deny'
+    if a == 'require-group' or m.get('users') or m.get('groups'):
+        return 'login'
+    if a == 'allow-no-login':
+        return 'allow'
+    return 'login' if login == 'authelia' else 'allow'
+
+
+class _Blocks:
+    """The geo and map blocks of one resource, each condition one variable."""
+
+    def __init__(self, stem: str, stream: bool = False):
+        self.stem, self.stream, self.lines = stem, stream, []
+
+    def block(self, name: str, kind: str, source: str, entries: list[tuple[str, str]], extra: str = '') -> str:
+        v = f'${self.stem}_{name}'
+        self.lines.append(f'{kind} {source} {v} {{')
+        if extra:
+            self.lines.append(f'    {extra}')
+        self.lines.append('    default 0;')
+        self.lines += [f'    {k} {val};' for k, val in entries]
+        self.lines.append('}')
+        return v
+
+    def all_of(self, name: str, flags: list[str]) -> str:
+        """A variable that is 1 only when every flag is 1; a constant 1 for no flag at all."""
+        if not flags:
+            return '1'
+        if len(flags) == 1:
+            return flags[0]
+        src = q(''.join('${' + f[1:] + '}' for f in flags))
+        return self.block(name, 'map', src, [('1' * len(flags), '1')])
+
+    def any_of(self, name: str, flags: list[str]) -> str:
+        if len(flags) == 1:
+            return flags[0]
+        src = q(''.join('${' + f[1:] + '}' for f in flags))
+        return self.block(name, 'map', src, [(q('~1'), '1')])
+
+
+def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
+    """The flag of rule i (1-based): a variable, or the constant 1 or 0."""
+    m = rule.get('match') or {}
+    deny = rule['action'] == 'deny'
+    flags: list[str] = []
+    n = f'r{i}'
+    src = m.get('source') or []
+    if src and 'any' not in src:
+        nets, ccs, asns = _source_parts(src, lists)
+        parts = []
+        if nets:
+            parts.append(b.block(f'{n}_net', 'geo', '$remote_addr', [(x, '1') for x in nets]))
+        if ccs:
+            parts.append(b.block(f'{n}_cc', 'map', '$sfe_country', [(c, '1') for c in ccs] + ([('""', '1')] if deny else [])))
+        if asns:
+            parts.append(b.block(f'{n}_asn', 'map', '$sfe_asn', [(a, '1') for a in asns] + ([('""', '1')] if deny else [])))
+        if not parts:
+            return '0'                                   # a list with nothing in it: the rule matches nobody
+        flags.append(b.any_of(f'{n}_src', parts))
+    if m.get('country'):
+        flags.append(b.block(f'{n}_country', 'map', '$sfe_country', [(c, '1') for c in m['country']] + ([('""', '1')] if deny else [])))
+    if m.get('asn'):
+        flags.append(b.block(f'{n}_asnum', 'map', '$sfe_asn', [(str(a), '1') for a in m['asn']] + ([('""', '1')] if deny else [])))
+    if m.get('crowdsec') == 'banned':
+        return '0'                                       # dropped by nftables before nginx: nginx never sees one
+    if m.get('days'):
+        flags.append(b.block(f'{n}_day', 'map', '$sfe_day', [(d, '1') for d in m['days']]))
+    if m.get('hours'):
+        flags.append(b.block(f'{n}_hours', 'map', '$time_iso8601', [(q('~' + hours_regex(m['hours'])), '1')]))
+    if not b.stream:
+        if m.get('path'):
+            flags.append(b.block(f'{n}_path', 'map', '$uri', [(q('~^' + re.escape(m['path'])), '1')]))
+        if m.get('path_exact'):
+            flags.append(b.block(f'{n}_exact', 'map', '$uri', [(q('~^' + re.escape(m['path_exact']) + '$'), '1')]))
+        if m.get('path_regex'):
+            flags.append(b.block(f'{n}_regex', 'map', '$uri', [(q('~' + m['path_regex']), '1')]))
+        if m.get('methods'):
+            flags.append(b.block(f'{n}_method', 'map', '$request_method', [(q('~^(?:' + '|'.join(m['methods']) + ')$'), '1')]))
+        if m.get('hosts'):
+            flags.append(b.block(f'{n}_host', 'map', '$host', [(h, '1') for h in m['hosts']], extra='hostnames;'))
+    return b.all_of(n, flags)
+
+
+def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False) -> str:
+    """Every flag of a resource's rules, then ${stem}_verdict and ${stem}_rule: first match in rule order, deny by default."""
+    b = _Blocks(stem, stream)
+    flags = [_rule_flag(b, i, r, lists) for i, r in enumerate(rules, 1)]
+    verdicts = [verdict_of(r, login) for r in rules]
+    live = [(i, f, v) for i, (f, v) in enumerate(zip(flags, verdicts), 1)]
+    src = q(''.join('1' if f == '1' else '0' if f == '0' else '${' + f[1:] + '}' for _, f, _ in live)) if live else '""'
+    b.lines.append(f'# first match in rule order; no rule matching is deny')
+    for name, pick in (('verdict', lambda i, v: v), ('rule', lambda i, v: str(i))):
+        b.lines.append(f'map {src} ${stem}_{name} {{')
+        b.lines.append(f'    default {"deny" if name == "verdict" else "default"};')
+        for pos, (i, f, v) in enumerate(live):
+            if f == '0':
+                continue
+            b.lines.append(f'    {q("~^" + "0" * pos + "1")} {pick(i, v)};')
+        b.lines.append('}')
+    return '\n'.join(b.lines) + '\n'
+
+
+# ── a resource ───────────────────────────────────────────────────────
+def check_resource(res: dict) -> dict:
+    """The resource as compile takes it, its values checked again: what reaches a file is never trusted from the database alone."""
+    out = dict(res)
+    var(res['name'])
+    if res['protocol'] in HTTP_PROTOCOLS:
+        _domain(res['domain'])
+    elif res['protocol'] in ('tcp', 'udp'):
+        if type(res.get('port')) is not int or not 1 <= res['port'] <= 65535 or res['port'] in (80, 443):
+            raise CompileError(f'{res["name"]}: a TCP or UDP resource has a public port of its own, not 80 or 443')
+    else:
+        raise CompileError(f'{res["name"]}: no protocol {res["protocol"]!r}')
+    if (res.get('balance') or 'round_robin') not in BALANCES:
+        raise CompileError(f'{res["name"]}: the balance is one of {", ".join(BALANCES)}')
+    out['balance'] = res.get('balance') or 'round_robin'
+    if res.get('waf_mode') not in (None, 'block', 'detect', 'none'):
+        raise CompileError(f'{res["name"]}: the WAF mode is block or detect')
+    if type(res.get('paranoia', 1)) is not int or not 1 <= res.get('paranoia', 1) <= 4:
+        raise CompileError(f'{res["name"]}: the paranoia level is 1 to 4')
+    rate(res.get('rate_limit'))
+    for x in res.get('exclusions') or []:
+        if type(x) is not int or not 1 <= x <= 999999:
+            raise CompileError(f'{res["name"]}: a WAF exclusion is a rule id')
+    kind = accessrules.kind_of(f'edge:{res["name"]}', res['protocol'])
+    out['rules'] = accessrules.validate_rules(res.get('rules') or [], kind, None)
+    for t in res.get('targets') or []:
+        ipaddress.ip_address(t['address'])
+        if type(t['port']) is not int or not 1 <= t['port'] <= 65535 or type(t.get('weight', 1)) is not int or not 1 <= t.get('weight', 1) <= 100:
+            raise CompileError(f'{res["name"]}: a target is an address, a port and a weight of 1 to 100')
+    if out['balance'] == 'ip_hash' and any(t.get('backup') for t in res.get('targets') or []):
+        raise CompileError(f'{res["name"]}: a backup target does not go with ip_hash (nginx refuses it): use round_robin or least_conn')
+    return out
+
+
+def waf_mode(res: dict, now: int) -> str:
+    """block, or detect while its end date is ahead: past it, block comes back by itself (the next compile)."""
+    if res.get('waf_mode') == 'detect' and res.get('detect_until') and int(res['detect_until']) > now:
+        return 'detect'
+    return 'block'
+
+
+def _host(address: str) -> str:
+    return f'[{address}]' if ':' in address else address
+
+
+def upstream(stem: str, res: dict, stream: bool = False) -> str:
+    targets = res.get('targets') or []
+    lines = [f'upstream {stem} {{']
+    bal = res['balance']
+    if bal == 'least_conn':
+        lines.append('    least_conn;')
+    elif bal == 'ip_hash':
+        lines.append('    hash $remote_addr consistent;' if stream else '    ip_hash;')
+    for t in sorted(targets, key=lambda t: (t['address'], t['port'])):
+        lines.append(f'    server {_host(t["address"])}:{t["port"]} weight={t.get("weight", 1)} max_fails={MAX_FAILS} '
+                     f'fail_timeout={FAIL_TIMEOUT}{" backup" if t.get("backup") else ""};   # site {t.get("site", "?")}'
+                     + (f', target {t["target"]}' if t.get('target') else ''))
+    if not stream:
+        lines.append('    keepalive 16;')
+    lines.append('}')
+    return '\n'.join(lines) + '\n'
+
+
+def http_conf(res: dict, lists: dict, now: int) -> str:
+    """One HTTP resource: its rules' flags and verdict, its upstream, its rate limit, its https server and its port-80 server."""
+    res = check_resource(res)
+    stem, domain, name = var(res['name']), res['domain'], res['name']
+    r, burst = rate(res.get('rate_limit'))
+    has_targets = bool(res.get('targets'))
+    out = [f'# resource {name} ({res["protocol"]}://{domain}): written by the edge controller. Deny by default: what no rule below allows is refused.',
+           rule_blocks(stem, res['rules'], lists, res.get('login') or 'none'),
+           f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};']
+    if has_targets:
+        out.append(upstream(stem, res).rstrip('\n'))
+    scheme = 'https' if res['protocol'] == 'https' else 'http'
+    out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
+            f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
+            f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
+            '    include @CONF@/common/server.conf;', '    location / {',
+            f'        if (${stem}_verdict = close) {{ return 444; }}',
+            f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in (auth_request to Authelia) comes with phase 6',
+            f'        if (${stem}_verdict != allow) {{ return 403; }}',
+            '        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
+            f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;']
+    if has_targets:
+        out.append(f'        proxy_pass {scheme}://{stem};')
+        if scheme == 'https':
+            out += ['        proxy_ssl_server_name on;', f'        proxy_ssl_name {domain};',
+                    '        proxy_ssl_protocols TLSv1.2 TLSv1.3;', f'        proxy_ssl_conf_command Groups {GROUPS.replace("/", ":")};']
+    else:
+        out.append('        return 503;   # no target yet')
+    out += ['    }', '}',
+            'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
+            '    location / { return 301 https://$host$request_uri; }', '}']
+    return '\n'.join(out) + '\n'
+
+
+def stream_conf(res: dict, lists: dict) -> str:
+    """One TCP or UDP resource: its rules' flags and verdict, its upstream, and a server on its own port. A refused connection is
+    passed to sfe_closed, whose one server is down, so nginx closes it at once."""
+    res = check_resource(res)
+    stem, name = var(res['name']), res['name']
+    out = [f'# resource {name} ({res["protocol"]}, port {res["port"]}): written by the edge controller. Deny by default.',
+           rule_blocks(stem, res['rules'], lists, 'none', stream=True)]
+    if res.get('targets'):
+        out.append(upstream(stem, res, stream=True).rstrip('\n'))
+    out += [f'map ${stem}_verdict ${stem}_pass {{', f'    default sfe_closed;', f'    allow {stem if res.get("targets") else "sfe_closed"};', '}',
+            'server {', f'    listen {res["port"]}{" udp" if res["protocol"] == "udp" else ""};', f'    set $sfe_resource {name};',
+            f'    set $sfe_verdict ${stem}_verdict;', f'    proxy_pass ${stem}_pass;', '    proxy_connect_timeout 5s;', '}']
+    return '\n'.join(out) + '\n'
+
+
+def modsec_conf(res: dict, now: int) -> str:
+    """The resource's WAF: the package's recommended ModSecurity settings, then ours (the engine per resource, the audit log without
+    bodies), then the CRS with the resource's paranoia level and anomaly thresholds, and its exclusions last."""
+    res = check_resource(res)
+    mode = waf_mode(res, now)
+    p = res.get('paranoia', 1)
+    lines = [f'# the WAF of resource {res["name"]}: written by the edge controller',
+             f'Include {MODSEC_RECOMMENDED}',
+             f'SecRuleEngine {"On" if mode == "block" else "DetectionOnly"}',
+             *([f'# detect-until {int(res["detect_until"])}: past it the exit puts SecRuleEngine On back by itself'] if mode == 'detect' else []),
+             'SecRequestBodyAccess On', 'SecResponseBodyAccess On',
+             'SecResponseBodyMimeType text/plain text/html text/xml application/json',
+             # owner's answer 17: never a request or response body in a log. A H Z: who and when, the headers' summary line of
+             # each rule that matched (with its matched fragment), the end. No B (request headers: ModSecurity v3 cannot mask the
+             # Authorization or Cookie header), no C, I or J (request bodies), no E (the response body), no F (response headers).
+             'SecAuditEngine RelevantOnly', 'SecAuditLogRelevantStatus "^(?:5|4(?!04))"', 'SecAuditLogParts AHZ',
+             'SecAuditLogFormat JSON', 'SecAuditLogType Serial', 'SecAuditLog @LOGS@/modsec_audit.json',
+             'SecDebugLogLevel 0', 'SecTmpDir @RUN@/tmp/modsec', 'SecDataDir @RUN@/tmp/modsec',
+             f'SecAction "id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level={p}"',
+             'SecAction "id:900110,phase:1,pass,t:none,nolog,setvar:tx.inbound_anomaly_score_threshold=5,setvar:tx.outbound_anomaly_score_threshold=4"',
+             f'Include {CRS}/crs-setup.conf',
+             f'Include {CRS}/plugins/*-config.conf', f'Include {CRS}/plugins/*-before.conf',
+             f'Include {CRS}/rules/*.conf',
+             f'Include {CRS}/plugins/*-after.conf']
+    for x in sorted(set(res.get('exclusions') or [])):
+        lines.append(f'SecRuleRemoveById {x}')
+    return '\n'.join(lines) + '\n'
+
+
+# ── what every exit has ──────────────────────────────────────────────
+def main_conf() -> str:
+    """nginx.conf: the parts every exit has, with the resources' files included. @...@ are filled in by the exit (render)."""
+    return r"""# The exit's nginx: written by the edge controller, filled in by the exit. Every resource is a file of http/ or stream/.
+@USER@
+worker_processes auto;
+pid @RUN@/nginx.pid;
+error_log stderr warn;
+error_log @LOGS@/error.log warn;
+events { worker_connections 4096; }
+
+http {
+    server_tokens off;
+    default_type application/octet-stream;
+    client_body_temp_path @RUN@/tmp/body;
+    proxy_temp_path @RUN@/tmp/proxy;
+    client_max_body_size 100m;
+    keepalive_timeout 65s;
+    map_hash_bucket_size 128;
+    server_names_hash_bucket_size 128;
+    variables_hash_bucket_size 128;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ecdh_curve @GROUPS@;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:sfe_ssl:10m;
+    ssl_session_tickets off;
+    limit_req_status 429;
+    include @CONF@/geoip.conf;
+    include @CONF@/clock.conf;
+    map $http_upgrade $sfe_connection { default upgrade; "" ""; }
+    # one JSON line per request: never the query string, a cookie or an Authorization header; the path is $uri, without the query
+    log_format sfe_json escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","method":"$request_method",'
+        '"host":"$host","path":"$uri","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
+        '"upstream_time":"$upstream_response_time","tls":"$ssl_protocol","group":"$ssl_curve","request_id":"$request_id",'
+        '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict","rule":"$sfe_rule"}';
+    # the same requests as CrowdSec's nginx parser reads them, still without the query string and with no referrer
+    log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
+    access_log @LOGS@/access.json sfe_json;
+    access_log @LOGS@/access.log sfe_crowdsec;
+
+    include @CONF@/http/*.conf;
+
+    # no name we serve: port 80 answers certificate checks and closes the rest; 443 refuses the handshake. Nothing to see, no name.
+    server {
+        listen 80 default_server;
+        server_name _;
+        include @CONF@/common/acme.conf;
+        location / { return 444; }
+    }
+    server {
+        listen 443 ssl default_server;
+        ssl_reject_handshake on;
+    }
+}
+
+stream {
+    include @CONF@/geoip-stream.conf;
+    include @CONF@/clock.conf;
+    log_format sfe_stream escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","protocol":"$protocol",'
+        '"status":$status,"bytes_in":$bytes_received,"bytes_out":$bytes_sent,"session_time":"$session_time",'
+        '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict"}';
+    access_log @LOGS@/stream.json sfe_stream;
+    upstream sfe_closed { server 127.0.0.1:9 down; }
+    include @CONF@/stream/*.conf;
+}
+"""
+
+
+def common_files() -> dict[str, str]:
+    """The pieces every server includes."""
+    errors = '\n'.join(f'    error_page {c} /.sfe-error/{c}.html;' for c in CODES)
+    return {
+        'common/server.conf': '# every resource\'s https server: its error pages, which name nothing, and HSTS\n'
+                              f'{errors.replace("    ", "")}\n'
+                              'location ^~ /.sfe-error/ { internal; alias @CONF@/errors/; }\n'
+                              'add_header Strict-Transport-Security "max-age=31536000" always;\n',
+        'common/acme.conf': '# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
+                            'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n',
+        'common/proxy.conf': '# what goes to a target: who asked, never an identity header a visitor sent (the sign-in sets those, phase 6)\n'
+                             'proxy_http_version 1.1;\n'
+                             'proxy_set_header Host $host;\n'
+                             'proxy_set_header Upgrade $http_upgrade;\n'
+                             'proxy_set_header Connection $sfe_connection;\n'
+                             'proxy_set_header X-Forwarded-For $remote_addr;\n'
+                             'proxy_set_header X-Forwarded-Proto https;\n'
+                             'proxy_set_header X-Forwarded-Host $host;\n'
+                             'proxy_set_header X-Real-IP $remote_addr;\n'
+                             'proxy_set_header Remote-User "";\n'
+                             'proxy_set_header Remote-Groups "";\n'
+                             'proxy_set_header Remote-Name "";\n'
+                             'proxy_set_header Remote-Email "";\n'
+                             'proxy_connect_timeout 5s;\n'
+                             'proxy_read_timeout 300s;\n'
+                             'proxy_next_upstream error timeout;\n',
+    }
+
+
+def error_pages(display_name: str = '') -> dict[str, str]:
+    """errors/<code>.html (served as /.sfe-error/<code>.html): plain pages with no product name. With a display name set, it is the page's only name; with
+    none, there is no name at all (white-label, owner's answer 19)."""
+    name = html.escape(display_name or '')
+    out = {}
+    for code, text in CODES.items():
+        title = f'{text} · {name}' if name else text
+        out[f'errors/{code}.html'] = (
+            '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{title}</title><style>body{{font:16px/1.5 system-ui,sans-serif;margin:15vh auto;max-width:32rem;padding:0 1rem;color:#222}}'
+            'p{color:#666}</style></head>\n'
+            f'<body><h1>{text}</h1><p>{code}</p>' + (f'<p>{name}</p>' if name else '') + '</body></html>\n')
+    return out
+
+
+# ── nftables ─────────────────────────────────────────────────────────
+def gate(resources: list[dict], lists: dict) -> tuple[list[str], list[str]] | None:
+    """The only addresses any rule of these resources could let through, as (IPv4, IPv6) networks; None when some allow names any,
+    a country or an ASN (nftables cannot tell those), so nothing can be dropped before nginx."""
+    nets: list[str] = []
+    for res in resources:
+        for r in res.get('rules') or []:
+            if r['action'] not in accessrules.ALLOWS:
+                continue
+            src = (r.get('match') or {}).get('source') or ['any']
+            if 'any' in src:
+                return None
+            n, ccs, asns = _source_parts(src, lists)
+            if ccs or asns:
+                return None
+            nets += n
+    v4 = [str(x) for x in ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in nets if ':' not in n)]
+    v6 = [str(x) for x in ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in nets if ':' in n)]
+    return v4, v6
+
+
+def nft_ruleset(cfg: dict) -> str:
+    """The exit's own table (inet storageforge_edge_exit), deny by default in and through, and out on the edge network:
+
+        input    what the exit opened; CrowdSec's bans dropped; 80 from anyone; 443 and the stream ports from the addresses some
+                 rule could let through (all of them when a rule allows any, a country or an ASN); the edge network's WireGuard
+                 port; on the edge interface only replies; the rest counted, logged at a limited rate and dropped
+        output   on the edge interface only to its resources' targets (the site connectors' address and port) and the controller
+                 when it is reached over it; the rest counted, logged and dropped. Elsewhere out is open: certificates, DB-IP,
+                 CrowdSec's hub and the controller over the internet all need it
+        forward  nothing: the exit proxies, it never routes
+
+    cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)]}
+    """
+    iface = cfg.get('iface') or 'sfe-00000000'
+    if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
+        raise CompileError(f'{iface!r} is not an edge interface name')
+    L = [f'# the exit\'s firewall: written by the edge controller. Deny by default in, through, and out on {iface}.',
+         f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
+         '\tcounter dropped_in { comment "in: nothing allowed it" }', '\tcounter dropped_out { comment "out on the edge network: not a target" }',
+         '\tcounter dropped_forward { comment "through: the exit never routes" }', '\tcounter crowdsec_dropped { comment "banned by CrowdSec" }',
+         '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }']
+    g = cfg.get('gate')
+    if g is not None:
+        for fam, els in ((4, g[0]), (6, g[1])):
+            L.append(f'\tset allowed_v{fam} {{ type ipv{fam}_addr; flags interval; auto-merge;' + (f' elements = {{ {", ".join(els)} }}' if els else '') + ' }')
+    L += ['\tchain input {', '\t\ttype filter hook input priority filter; policy drop;', '\t\tiif "lo" accept',
+          '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
+          f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
+          '\t\tip saddr @crowdsec_v4 counter name "crowdsec_dropped" drop', '\t\tip6 saddr @crowdsec_v6 counter name "crowdsec_dropped" drop',
+          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept',
+          '\t\ticmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept',
+          '\t\ttcp dport 80 counter accept comment "http: certificates and the redirect to https"']
+    ports = [('tcp', 443)] + sorted(set((p, int(n)) for p, n in cfg.get('stream') or []))
+    for proto, port in ports:
+        if g is None:
+            L.append(f'\t\t{proto} dport {port} counter accept')
+        else:
+            L.append(f'\t\tip saddr @allowed_v4 {proto} dport {port} counter accept')
+            L.append(f'\t\tip6 saddr @allowed_v6 {proto} dport {port} counter accept')
+    wg = cfg.get('wg_port')
+    if wg:
+        L.append(f'\t\tudp dport {int(wg)} counter accept comment "the edge network\'s WireGuard"')
+    for port in cfg.get('devices_wg') or []:
+        L.append(f'\t\tudp dport {int(port)} counter accept comment "remote devices\' WireGuard"')
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop in: " level warn', '\t\tcounter name "dropped_in" drop', '\t}',
+          '\tchain output {', '\t\ttype filter hook output priority filter; policy accept;', '\t\toif "lo" accept',
+          '\t\tct state established,related accept']
+    for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('targets') or [])):
+        fam = 'ip6' if ':' in addr else 'ip'
+        L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "a target"')
+        L.append(f'\t\toifname "{iface}" {fam} daddr {addr} udp dport {port} counter accept comment "a target"')
+    for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('controller') or [])):
+        fam = 'ip6' if ':' in addr else 'ip'
+        L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "the edge controller"')
+    L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn',
+          f'\t\toifname "{iface}" counter name "dropped_out" drop', '\t}',
+          '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
+          f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}', '}']
+    return '\n'.join(L) + '\n'
+
+
+def lockdown_ruleset() -> str:
+    """What the exit loads before its first bundle: nothing in but replies; out open (it has to reach its controller)."""
+    return nft_ruleset({'iface': 'sfe-00000000', 'gate': ([], []), 'stream': [], 'targets': [], 'controller': []})
+
+
+# ── Authelia ─────────────────────────────────────────────────────────
+def authelia_access_control(resources: list[dict], lists: dict) -> dict:
+    """Authelia's access_control for the resources' users and groups: default_policy deny, one two_factor rule per rule nginx sends
+    to the sign-in, followed by a deny with the same conditions when it names users or groups."""
+    rules = []
+    for res in sorted(resources, key=lambda r: r['name']):
+        if res['protocol'] not in HTTP_PROTOCOLS:
+            continue
+        login = res.get('login') or 'none'
+        for r in res.get('rules') or []:
+            if verdict_of(r, login) != 'login':
+                continue
+            m = r.get('match') or {}
+            cond: dict = {'domain': [res['domain']]}
+            src = m.get('source') or []
+            if src and 'any' not in src:
+                nets, _, _ = _source_parts(src, lists)
+                if nets:
+                    cond['networks'] = nets
+            res_rx = []
+            if m.get('path'):
+                res_rx.append('^' + re.escape(m['path']))
+            if m.get('path_exact'):
+                res_rx.append('^' + re.escape(m['path_exact']) + r'(?:\?.*)?$')
+            if m.get('path_regex'):
+                res_rx.append(m['path_regex'])
+            if res_rx:
+                cond['resources'] = res_rx
+            if m.get('methods'):
+                cond['methods'] = list(m['methods'])
+            subject = [[f'user:{u}'] for u in m.get('users') or []] + [[f'group:{g}'] for g in (m.get('groups') or []) + (r.get('groups') or [])]
+            if subject:
+                rules.append({**cond, 'policy': 'two_factor', 'subject': subject})
+                rules.append({**cond, 'policy': 'deny'})
+            else:
+                rules.append({**cond, 'policy': 'two_factor'})
+    return {'default_policy': 'deny', 'rules': rules}
+
+
+def authelia_yaml(ac: dict) -> str:
+    """access_control as YAML (JSON is YAML: one dump, no YAML library needed)."""
+    return '# Authelia access_control for the exit\'s resources: written by the edge controller. Deny by default.\n' + \
+        json.dumps({'access_control': ac}, indent=2, sort_keys=True) + '\n'
+
+
+# ── findings ─────────────────────────────────────────────────────────
+def findings(res: dict, lists: dict) -> list[dict]:
+    """What wants a look on one resource: the shared engine's findings (public to everyone, allow-no-login on more than one path,
+    shadowed rules, empty lists), and the exit's: no allow at all, a sign-in not wired yet, GeoIP that fails closed."""
+    rules = res.get('rules') or []
+    out = accessrules.findings(f'edge:{res["name"]}', rules, lists)
+    if not any(r['action'] in accessrules.ALLOWS for r in rules):
+        out.insert(0, {'level': 'note', 'rule': None, 'code': 'nobody', 'text': 'deny by default: no rule allows anyone, so it serves nobody'})
+    for i, r in enumerate(rules, 1):
+        m = r.get('match') or {}
+        if verdict_of(r, res.get('login') or 'none') == 'login':
+            out.append({'level': 'note', 'rule': i, 'code': 'login-later',
+                        'text': f'rule {i} needs a sign-in: until the sign-in is wired to the exit, it refuses (403)'})
+        if r['action'] == 'deny' and (m.get('country') or m.get('asn')):
+            out.append({'level': 'note', 'rule': i, 'code': 'geo-closed',
+                        'text': f'rule {i} denies by country or network: an address the GeoIP databases do not know is denied by it too'})
+        if m.get('crowdsec') == 'banned' and r['action'] != 'deny':
+            out.append({'level': 'warn', 'rule': i, 'code': 'crowdsec-banned',
+                        'text': f'rule {i} matches addresses CrowdSec banned: the exit drops those before nginx, so it never matches'})
+    return out
+
+
+def access_summary(rules: list[dict]) -> str:
+    """The one line a resource's page and plan show about who it serves."""
+    allows = [r for r in rules if r['action'] in accessrules.ALLOWS]
+    if not allows:
+        return 'deny by default: no rule allows anyone yet, so it serves nobody'
+    public = any('any' in ((r.get('match') or {}).get('source') or []) for r in allows)
+    return (f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, then deny' + (': public to everyone' if public else ''))
+
+
+def digest(files: dict[str, str]) -> str:
+    """A short fingerprint of a set of files, for the page and the plan's diff."""
+    h = hashlib.sha256()
+    for k in sorted(files):
+        h.update(k.encode() + b'\0' + files[k].encode() + b'\0')
+    return h.hexdigest()[:16]
