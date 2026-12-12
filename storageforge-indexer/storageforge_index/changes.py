@@ -2319,6 +2319,7 @@ from . import steps_tunnels  # noqa: E402,F401  (a Cloudflare Tunnel and a Pango
 from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, ZeroTier, Nebula and OpenZiti, after steps_tunnels, whose helpers it uses)
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)
 from . import steps_netconsole  # noqa: E402,F401  (kernel messages over UDP to the controller)
+from . import steps_sfnetrules  # noqa: E402,F401  (sfnet-rules: default deny on the StorageForge network, after steps_infra, whose firewall tool it uses)
 from . import steps_runtime  # noqa: E402,F401  (runtime-install: Docker, Podman, Incus, LXC, libvirt)
 from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a file a service reads)
 from . import steps_workloads  # noqa: E402,F401  (compose stacks, LXC containers and Incus instances, after steps_infra, whose firewall tool they use)

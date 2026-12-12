@@ -169,6 +169,9 @@ FRESH_PASSWORD = {
     ('DELETE', '/api/crypto/ssh/exceptions/<kind>/<name>'),
     ('POST', '/api/crypto/ssh/acknowledge'),     # drops what is stale of what a host's scripts allow (pqallow)
     ('POST', '/api/sfnet/directory'),
+    ('PUT', '/api/access-rules/lists/<name>'),          # a rule list, which every rule naming it follows at the next plan
+    ('DELETE', '/api/access-rules/lists/<name>'),
+    ('PUT', '/api/access-rules/rules/<scope>'),         # a scope's rules: what the next plan lets in
     ('POST', '/api/keys/rotation'),
     ('POST', '/api/keys/nebula/<ca>/rotate'),
     ('POST', '/api/keys/nebula/<ca>/issue-to-host'),
@@ -207,6 +210,8 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/os-install/plan'),             # saves plans and runs nothing
     ('POST', '/api/sfnet/plan'),                  # saves a plan and runs nothing
     ('POST', '/api/sfnet/directory/plan'),        # likewise
+    ('POST', '/api/sfnet/rules/plan'),            # likewise: the default deny on each member, loaded when the plan is deployed
+    ('POST', '/api/access-rules/evaluate'),             # a what-if against the rules: reads only
     ('POST', '/api/enclave/stepup'),              # the password itself, checked inside the key enclave: it is the step-up
     ('POST', '/api/enclave/stepup/begin'),        # a challenge for a security key
     ('POST', '/api/keys/ssh-ca/plan'),            # likewise
@@ -382,6 +387,7 @@ NOT_AUDITED = {
     'api_netmap_layout': 'moving a card on the network map: saved as it is dragged, a row each time would bury the log',
     'api_desktop_render': 'reads only: a profile in, the text of a configuration out',
     'api_dsl_whatif': 'reads only: rules against a copy of the facts',
+    'api_accessrules_evaluate': 'reads only: a packet or request against the access rules',
     'api_falco_simulate': 'reads only: simulates Falco YAML rules against recorded events',
     'api_login_webauthn_begin': 'issues a WebAuthn login challenge before sign-in',
     'api_map_whatif': 'reads only: a draft plan against a copy of the facts',
