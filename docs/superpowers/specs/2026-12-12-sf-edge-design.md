@@ -1038,8 +1038,14 @@ Every place the code departs from this spec, from the "As built" sections and an
     Authelia re-confirm.
 19. The main controller shows the edge's status, findings and backups, not the Edge page; changes are made on the edge's own page.
 20. ~~On an exit, the controller is published on the exit's address and `edge-dnat` can forward its port.~~ Closed: `edge-dnat`
-    never forwards it, and its nodes never use it. What remains: the page (for the operator, behind Authelia) is still published
-    on the address the wizard chose, `0.0.0.0` by default for a controller on an exit.
+    never forwards it, and its nodes never use it. ~~What remains: the page is still published on the address the wizard chose,
+    `0.0.0.0` by default for a controller on an exit.~~ Closed too: the page is published on the host's LAN address, or 127.0.0.1
+    when it has none, in every placement. A public address, or every address of a host with a public one, is a crit in the plan's
+    check and refused by the wizard unless the operator ticks "I want my management page on the internet", which makes it a
+    warning and a standing finding on both sides (`mgmt-public`, `edge-mgmt-public`). On an exit's host a table of its own
+    (`inet storageforge_edge_ui`) refuses the port to all but the bind's network, the edge network and the client network. From
+    away, people reach it as `edge-admin.edge.internal:8443` from a remote device (admin, operator or viewer owners only, turned on
+    by `admin-page-set`), through the exit and the edge network. Built, not lab-tested.
 21. Moving the controller is backup, restore and adoption by the same domain name, not a signed bundle; the wizard refuses another host.
 22. A new Proxmox VE guest is a plan of its own before the wizard runs again; an LXC guest is privileged for Docker.
 23. `edge-cert` and `edge-route` are a second plan after the first.
@@ -1048,10 +1054,15 @@ Every place the code departs from this spec, from the "As built" sections and an
 26. The management design's own departures: the controller is on `sfedge` through a sidecar (`link`, the site connector's image),
     not in its own container's namespace; it calls the exits, which the network section had no member for; a site reaches the
     controller through one exit (its relay), which forwards that traffic only; tokens carry the join information (`sfe2`) and the
-    bootstrap keys are derived from the token's secret; a site's token can only be made once an exit has joined. With the controller
-    on an exit guest behind a Proxmox VE host, its page and the main controller's admin link are no longer reached through the
-    host's public address (8470 is never forwarded): they use the guest's own address (a VPN, the LAN, or a name that resolves to it
-    where the main controller runs).
+    bootstrap keys are derived from the token's secret; a site's token can only be made once an exit has joined. ~~With the
+    controller on an exit guest behind a Proxmox VE host, its page and the main controller's admin link use the guest's own address
+    (a VPN, the LAN, or a name that resolves to it where the main controller runs).~~ Closed: the main controller reaches the edge
+    controller at the private address its page is published on when its host shares that network; otherwise its host is a
+    WireGuard device of the exit on the edge controller's host (`edge-admin-device`, `edge-admin-link`, keys in its vault), and its
+    requests go to the exit's client address and over the edge network to the edge controller's proxy, still signed (hybrid) and
+    checked against the pinned certificate. This needs an exit on the edge controller's host; for a controller on a site host or
+    beside the main controller, the LAN address is the way. It is three plans instead of one, as a plan's script is written once.
+    Built, not lab-tested.
 
 **Open items**
 
@@ -1079,6 +1090,10 @@ Every place the code departs from this spec, from the "As built" sections and an
     answer (the link switched the node's key and the node did not get its bundle) leaves the node unable to enrol again with the
     same token: make a new one. So does a first bundle that fails to apply (its bootstrap tunnel is gone by then, and the node has
     nothing else to reach the controller with); the node says so in its log and in `last_failed`.
+14. The page off the internet (deviations 20 and 26) has run in network namespaces on one machine (the guard with the kernel's nft,
+    refused and reached from a second namespace) and against an edge controller in the test process (the page for staff devices,
+    the main controller's requests through a byte relay standing in for the exit and the edge network); not in Docker end to end,
+    and not on hardware. Lab tier 30 has checks for it that have not run.
 
 ## Open questions for the owner
 

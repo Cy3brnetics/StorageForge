@@ -28,7 +28,10 @@ phone ──WireGuard──┘          ▲
 step at a time:
 
 1. **Placement**: where the edge controller runs. On an exit (the default: the management survives the loss of every site), on a site
-   host (it stays inside the network it serves), or beside the main controller (both are lost together with that machine).
+   host (it stays inside the network it serves), or beside the main controller (both are lost together with that machine). Its page
+   is published on the host's LAN address, or on 127.0.0.1 when it has none: never on the internet unless you tick **I want my
+   management page on the internet** (see [Its own page](#its-own-page-not-on-the-internet)). **This controller runs on** names the
+   host StorageForge itself runs on, so the wizard can tell whether it reaches that address.
 2. **Exits**: only hosts that can be one are selectable; the others are greyed with the reason (not scanned, its network not read,
    no public IPv4, 80/tcp, 443/tcp or the edge network's port in use, an unsupported distribution, an appliance, no way to install
    Docker). Each exit can be the standby of another and can
@@ -41,12 +44,15 @@ step at a time:
    some addresses). With no rule it serves nobody.
 5. **Review**: what the plan will do, then **Save the plan**.
 
-The answers become one ordinary plan (**Edge: set up**), checked against the index like any plan and installing nothing until it is
+The answers become ordinary plans, checked against the index like any plan and installing nothing until it is
 applied: the edge controller's container (with Docker first when the host has none), the enrolment of each node in the controller
 with a one-time token that goes from the controller into the vault and onto its host, never into the plan, its script or the audit
 log; each exit's container, then each site's (a site joins through an exit, so its token waits for one); the forwards on a Proxmox VE
 host (80, 443, the edge network's port and the devices' port, never 22, 8006 or the controller's port, under a rollback timer); and
-the first resource. The edge controller's step waits for its link to join the edge network before it makes any token, so no node is
+the first resource. When StorageForge reaches the edge controller over the edge network (below), two plans come first:
+**Edge: set up the edge controller** (its container, the exit on its host and StorageForge's own device there) and **Edge: this
+controller's tunnel to it** (on StorageForge's host); then **Edge: set up** with the rest. The wizard lists them in the order to apply
+them. The edge controller's step waits for its link to join the edge network before it makes any token, so no node is
 ever given the controller's address. A second plan (**Edge: the rest, once the exits have joined**) asks the exit for its
 certificate, checks that it serves the resource, and sets up a site on the controller's own host. A new Proxmox VE guest takes a plan of its
 own first: apply it, add the guest as a host and scan it, then run the wizard again and pick it.
@@ -74,14 +80,48 @@ or forwarded to it; only its page is published, for you, on the address you chos
   `storageforge-edge net endpoint EXIT PUBLIC-ADDRESS --controller PRIVATE-ADDRESS`.
 - **The management ports are never forwarded**: the Proxmox VE forwards refuse 22, 8006 and the controller's 8470 and 8471 whatever a
   plan asks, and no exit or site publishes them. Each node's firewall lets the controller's API out on the edge interface only.
-  With the controller on an exit guest behind a Proxmox VE host, its page and StorageForge's link to it use the guest's own
-  address (a VPN, the LAN, or a name that resolves to it where StorageForge runs), not the host's public address.
+  With the controller on an exit guest behind a Proxmox VE host, its page is published on the guest's own address, not the host's
+  public address.
 - **Nodes enrolled before** at the controller's URL move to its edge address with their next bundle, keep the URL only until a call
   over the edge network went through, and are refused at the URL after that. A node still pulling at the URL raises the
   `node-public-url` alert (in StorageForge: `edge-node-public-url`). A controller without a link (installed by hand before, not
   updated) still gives URL tokens and works as before.
 - **What remains of hairpin NAT**: none of it is needed for management. A browser in the LAN reaching a resource at the exit's public
   address behind a Proxmox VE host still needs the host's NAT reflection, which the forwards do not add.
+
+## Its own page: not on the internet
+
+The edge controller's page (and the admin API behind the same proxy) is published on one address of its host, and the deploy never
+picks every address or a public one:
+
+| Placement | Published on, by default | How StorageForge reaches it |
+| --- | --- | --- |
+| On an exit with a LAN address too | that LAN address | at that address, when StorageForge's host is on that network |
+| On an exit with a public address only | 127.0.0.1 | over the edge network, as a device of that exit (below) |
+| On a site host | its LAN address | at that address |
+| Beside StorageForge | its LAN address | at that address |
+
+A public address, or 0.0.0.0 or :: on a host that has a public one (or whose network has not been read), is a critical item in the
+plan's check and the wizard refuses it, unless you tick **I want my management page on the internet**. With it the check warns, and
+both sides keep a standing warning while it stays that way: `mgmt-public` on the edge controller's Monitoring tab and
+`edge-mgmt-public` in StorageForge's notification center.
+
+**On an exit's host**, the exit is on the internet: a table of its own (`inet storageforge_edge_ui`, loaded before Docker's
+forwarding and again at boot) refuses the page's port to everything but the network it is published on, the edge network and the
+remote devices. Nothing else on the host changes.
+
+**From elsewhere**, people reach the page from a remote device of an exit: turn on **This page from devices** under Remote devices on
+the edge controller's page, and every device of a person with the admin, operator or viewer role there reaches it as
+`https://edge-admin.edge.internal:8443/`, through the exit and over the edge network, behind the same sign-in with its second factor.
+Devices of anyone else are refused at the exit. See [Remote devices](edge-devices.md#the-edge-controllers-own-page).
+
+**StorageForge** reaches it at the address it is published on when its own host shares that network. When it cannot (an exit on the
+internet, StorageForge at home), its host becomes a WireGuard device of the exit on the edge controller's host: the key pair and
+preshared key are made into StorageForge's vault, the edge-admin-device step adds the device on the edge controller (the preshared
+key on standard input, sealed there to the exit), and the edge-admin-link step brings up `sfeadm0` on StorageForge's host with one
+address and one allowed address, the exit's client address. Its requests go there, as bytes over the edge network to the edge
+controller's proxy, still signed with its hybrid key and still checked against the pinned certificate. That device reaches the
+page whether or not it is turned on for people, and nothing else.
 
 ## The Edge view in StorageForge
 
@@ -94,8 +134,8 @@ page; the main controller reads and deploys.
   request and raises a critical finding until a security manager accepts the new one with their password.
 - **Findings** in the notification center: a resource open to everyone with no sign-in, a resource with more than one path that
   skips the sign-in, a rule that matched nothing for 30 days, a certificate near its expiry, a node that has not pulled for an hour,
-  a node still pulling at the controller's URL instead of over the edge network, a device not seen, the edge controller
-  unreachable, and a failed backup.
+  a node still pulling at the controller's URL instead of over the edge network, a device not seen, the edge controller's page
+  published on the internet, the edge controller unreachable, and a failed backup.
 - **Exposure.** The exposure view lists each resource published through the edge, with who can reach it (anyone, anyone after a
   sign-in, devices only, or nobody), and the infrastructure map draws it on the exit.
 - **The crypto inventory** gets a row for the link to the edge controller and the edge's own rows.
@@ -126,5 +166,7 @@ WireGuard client for devices), and the main controller's side against an edge co
 wizard. Lab tier 30 (`tests/lab/tiers_edge.py`, [KVM lab](kvm-lab.md)) is written for real hardware, a Proxmox VE exit with one
 public address, a site, a phone and Let's Encrypt's staging directory, and has not run; it has checks for the controller at home
 behind NAT, managing that exit over the edge network. Management over the edge network has run in Docker only, with a router
-container standing for the home NAT. The open items are at the end of the
+container standing for the home NAT. Keeping the edge controller's page off the internet (its default address, the guard of its port
+on an exit's host, the page for devices of its staff, and StorageForge over the edge network) is built and tested in this machine's
+network namespaces and against an edge controller in the test process, not on hardware and not end to end in Docker. The open items are at the end of the
 [design](superpowers/specs/2026-12-12-sf-edge-design.md#deviations-and-open-items).

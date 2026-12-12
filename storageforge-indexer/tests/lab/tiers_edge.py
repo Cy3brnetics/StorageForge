@@ -14,6 +14,7 @@ the lab's controller (sf-ctl) as the main controller. Without that file every ch
      "site":     {"ssh": "admin@site.lan", "target_port": 18330},
      "domains":  {"controller": "edge.example.net", "resource": "files.example.net", "home_controller": "edge.home.example.net"},
      "acme_email": "someone@example.net",
+     "main_host": "<sf-ctl as a scanned host, optional: without it, the wizard asks which host it runs on when it needs to>",
      "phone":    true}
 
 The operator's own set-up, as the owner runs it: a Proxmox VE host on the internet with one public IPv4 (the exit is a new Debian 13
@@ -30,12 +31,21 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
     edge-new-guest      the wizard's first stage: a plan with only a pve-ct step; applied, a running Debian 13 container on the Proxmox
                         host, which the tier then gives the lab's keys and sf-ctl scans
     edge-plan           the wizard's answers (controller on the exit, the exit behind the Proxmox host, the site with one allowed
-                        target, a first resource open to everyone) saved as one plan, and nothing installed before it is applied: no
-                        container on the guest or the site, no forward table on the Proxmox host
+                        target, a first resource open to everyone, and sf-ctl's host when edge-hardware.json names it as main_host)
+                        saved as plans, and nothing installed before they are applied: no container on the guest or the site, no
+                        forward table on the Proxmox host
     edge-deploy         the plan applied: the main controller's connection pinned and signed, every node pulling, the status green
     edge-no-token       no one-time token (sfe1. or sfe2.) in the plan, its script, the runs' output, the audit log or the container's log
     edge-forwards       the Proxmox host's table forwards 80, 443 and the edge network's port to the guest, and nothing on 22, 8006,
                         8470 or 8471 (the controller's API is reached over the edge network only)
+    edge-mgmt-private   the edge controller's page is published on the guest's own address, not 0.0.0.0 (docker port), the guard
+                        table (inet storageforge_edge_ui) is on the guest, the Proxmox host forwards no 8470, and the wizard refuses
+                        the page on the Proxmox host's public address without "I want my management page on the internet"
+    edge-mgmt-way       the main controller reaches the edge controller the way the plan says: at the guest's address, or (no shared
+                        network) over the edge network as a device of the exit (the connection's admin_url is the exit's client
+                        address, sfeadm0 is up on sf-ctl's host with one peer and one allowed address), and its status reads green
+    edge-admin-page     admin-page-set on, by the edge controller's command line: the exit's stream conf lets the client network's
+                        staff devices through to the page and nobody else (a device of a user with no role is not listed); off again
     edge-mgmt-tunnel    every node's last pull came over the edge network (tunnel_pull_at set, url_pull_at empty) and its node.json
                         names the controller's edge address
     edge-acme-staging   the ACME directory set to Let's Encrypt staging on the edge page's plan; the follow-up plan's edge-cert
@@ -88,7 +98,8 @@ import tiers as t  # noqa: F401  (for the path set-up, as the other tier files d
 STAGING = 'https://acme-staging-v02.api.letsencrypt.org/directory'
 MARKER = 'edge-lab-marker-7f3c'
 GUEST = 'sf-edge-exit'
-CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards', 'edge-mgmt-tunnel',
+CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards',
+          'edge-mgmt-private', 'edge-mgmt-way', 'edge-admin-page', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
           'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
           'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
@@ -217,9 +228,12 @@ def tier30(r):
                    'sites': [{'host': state['site'], 'allow': [f'{target_ip}:{port}']}],
                    'resource': {'name': 'labfiles', 'domain': dom['resource'], 'site': None, 'address': target_ip, 'port': port, 'rule': 'public'}}
         answers['resource']['site'] = re.sub(r'[^a-z0-9-]+', '-', state['site'].split('.')[0].lower()).strip('-')   # edgedeploy.node_name
+        if hwf.get('main_host'):
+            answers['controller']['main_host'] = hwf['main_host']
+        state['answers'] = answers
         made = api.post('/api/edge/plan', {'answers': answers})
         want(made['stage'] == 'deploy' and made['followup_id'], f'not a deploy plan with its follow-up: {made}')
-        state.update(plan=made['plan_id'], followup=made['followup_id'])
+        state.update(plan=made['plan_id'], followup=made['followup_id'], plans=[p['id'] for p in made.get('plans') or [{'id': made['plan_id']}]])
         want('sf-edge' not in hw(pve['ssh'], f'pct exec $(pct list | awk \'/{GUEST}/{{print $1}}\') -- docker ps -a --format "{{{{.Names}}}}" 2>/dev/null; true', check=False),
              'an edge container is on the guest before the plan is applied')
         want('sf-edge' not in hw(site['ssh'], 'docker ps -a --format "{{.Names}}" 2>/dev/null; true', check=False), 'an edge container is on the site before apply')
@@ -234,7 +248,8 @@ def tier30(r):
     def deploy():
         hw(site['ssh'], f'mkdir -p /tmp/edgelab && echo {MARKER} >/tmp/edgelab/index.html && cd /tmp/edgelab && '
                         f'(nohup python3 -m http.server {port} --bind {target_ip} >/dev/null 2>&1 &)')
-        state['runs'] = demo.deploy(api, 'changes', state['plan'], 'edge: set up')
+        state['runs'] = [demo.deploy(api, 'changes', pid, 'edge: set up') for pid in state['plans'][:-1]] if len(state['plans']) > 1 \
+            else demo.deploy(api, 'changes', state['plan'], 'edge: set up')
         api.post('/api/edge/refresh', {})
         edge = demo.wait('the edge status', lambda: (lambda e: e if e['status'].get('ok') else None)(api.get('/api/edge')), timeout=300)
         nodes = edge['nodes']
@@ -258,6 +273,47 @@ def tier30(r):
         want(not re.search(r'dport (22|8006|8470|8471)\b', table), f'a forward of 22, 8006 or the controller\'s port: {table}')
         return 'tcp 80 and 443 and the WireGuard port to the guest; not 22, 8006, 8470 or 8471'
     r.check('edge-forwards', state['pve'], forwards)
+
+    def mgmt_private():
+        ports = hw(f'sfadmin@{state["guest_ip"]}', 'docker port sf-edge-proxy-1 8443', check=False)
+        want(ports.strip() and '0.0.0.0' not in ports and '[::]' not in ports, f'the page is published on every address: {ports}')
+        want(state['guest_ip'] in ports or '127.0.0.1' in ports, f'the page is not on the guest\'s own address or loopback: {ports}')
+        guard = hw(f'sfadmin@{state["guest_ip"]}', 'nft list table inet storageforge_edge_ui', check=False)
+        want('dport 8470' in guard, f'no guard of the page\'s port on the guest (an exit runs there): {guard[:300]}')
+        table = hw(pve['ssh'], 'nft list table ip storageforge_edge_dnat', check=False)
+        want(not re.search(r'dport 8470\b', table), 'the Proxmox host forwards the page')
+        bad = {**state['answers'], 'controller': {**state['answers']['controller'], 'bind': pve['public']}}
+        try:
+            api.post('/api/edge/plan', {'answers': bad})
+            refused = ''
+        except Exception as exc:          # the API answers 400 with why
+            refused = str(exc)
+        want('on the internet' in refused, f'the page on a public address was not refused: {refused[:200]}')
+        return f'published on {ports.strip()}, guarded on the guest, a public address refused'
+    r.check('edge-mgmt-private', state['guest'], mgmt_private)
+
+    def mgmt_way():
+        edge = api.get('/api/edge')
+        conn = edge['connection'] or {}
+        want(edge['status'].get('ok'), f'the edge controller is not read: {edge["status"]}')
+        if conn.get('admin_url'):
+            link = demo.ssh('sf-ctl', 'sudo -n wg show sfeadm0 allowed-ips')
+            want(len(link.split('\n')) == 1 and link.strip().endswith('/32'), f'sfeadm0 has more than one peer or address: {link}')
+            return f'over the edge network, at {conn["admin_url"]} through exit {conn.get("admin_via")}'
+        return f'at {conn.get("url")}, the address it is published on'
+    r.check('edge-mgmt-way', 'sf-ctl', mgmt_way)
+
+    def admin_page():
+        g = f'sfadmin@{state["guest_ip"]}'
+        hw(g, f'{EDGE_CLI} plan new admin-page-set --set on=true --apply')
+        try:
+            conf = demo.wait('the page for devices', lambda: hw(g, f'{EXIT_EXEC} sh -c "cat /etc/storageforge-edge/current/exit/stream/_admin.conf"',
+                                                                 check=False) or None, timeout=180)
+            want('default sfe_closed' in conf and ':8443;' in conf, f'the exit does not serve the page for devices: {conf[:300]}')
+        finally:
+            hw(g, f'{EDGE_CLI} plan new admin-page-set --set on=false --apply', check=False)
+        return f'{conf.count("/32 1;")} device(s) let through to the page, everything else closed'
+    r.check('edge-admin-page', state['guest'], admin_page)
 
     def nodes_db(target):
         return [dict(zip(('name', 'kind', 'url', 'tunnel'), x)) for x in json.loads(hw(target, f'{EDGE_CLI.replace("storageforge-edge", "")} {EDGE_DB}').strip() or '[]')]
