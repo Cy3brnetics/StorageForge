@@ -1,0 +1,315 @@
+"""The exit's image, run by the real Docker, on a network made for the test and removed after it:
+
+    RulesInNginx    access rules compiled for a resource and served by the image's nginx, asked by clients at addresses of their own:
+                    the first rule that matches decides, no rule matching is deny, a close is no answer at all; the WAF blocks; a
+                    target that is down is passed over; no log holds a request body
+    AutheliaTakes   the access_control the controller writes for an exit, read by the pinned Authelia's validate-config
+    Pebble          acme.sh in the image getting a certificate from Pebble (Let's Encrypt's test authority) over HTTP-01 through
+                    the exit's own nginx
+
+The image is the caller's, built before:
+
+    docker build --target edgeexit -t edgeexit-test:1 .
+    STORAGEFORGE_TEST_EDGEEXIT_IMAGE=edgeexit-test:1 python -m unittest test_edge_exit_image
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from storageforge_edge import compile_nginx as cn
+from storageforge_edge import exit as ex
+
+IMAGE = os.environ.get('STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
+PEBBLE_IMAGE = 'ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef'
+PY = '/opt/venv/bin/python'
+
+# a target that answers 200 to anything, saying which target it is and what it was asked
+TARGET = r'''
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        self.rfile.read(n)
+        body = f'target {sys.argv[1]} {self.command} {self.path}'.encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    do_GET = do_POST = do_HEAD = answer
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(('0.0.0.0', 8080), H).serve_forever()
+'''
+
+# a client: curl for each request, its status (000 when the exit closed the connection with no answer)
+CLIENT = r'''
+import json, subprocess, sys
+out = []
+for host, method, path, body in json.loads(sys.argv[1]):
+    argv = ['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', '-X', method,
+            '--resolve', f'{host}:443:{sys.argv[2]}', f'https://{host}{path}']
+    if body:
+        argv += ['--data', body]
+    out.append(subprocess.run(argv, capture_output=True, text=True).stdout or '000')
+print(json.dumps(out))
+'''
+
+# the exit's nginx from a set in /set, as the exit runs it, without the firewall (that needs NET_ADMIN and is tested in test_edge_exit)
+SERVE = r'''
+import pathlib, subprocess, sys
+from storageforge_edge import exit as e
+state = pathlib.Path('/var/lib/storageforge-edge-exit')
+files = e.read_set(pathlib.Path('/set'))
+e.put_live(files, state)
+e.AuditSink()
+sys.exit(subprocess.call(['/usr/bin/nginx', '-e', 'stderr', '-c', str(e.live_conf() / 'nginx.conf'), '-g', 'daemon off;']))
+'''
+
+
+def docker(*args, check=True, timeout=180, input=None):
+    got = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=timeout, input=input)
+    if check and got.returncode != 0:
+        raise AssertionError(f'docker {" ".join(args)}: {got.stdout}{got.stderr}')
+    return got
+
+
+class DockerCase(unittest.TestCase):
+    """A network of the test's own (internal: nothing on it reaches out) with a free /24, and every container removed after."""
+
+    def setUp(self):
+        self.tag = secrets.token_hex(4)
+        self.net, self.containers = f'sfe-exit-test-{self.tag}', []
+        for _ in range(20):
+            third = secrets.randbelow(200) + 20
+            self.prefix = f'172.30.{third}'
+            if docker('network', 'create', '--internal', '--subnet', f'{self.prefix}.0/24', self.net, check=False).returncode == 0:
+                break
+        else:
+            self.skipTest('no free /24 for a test network')
+        self.addCleanup(self.clean)
+        self.tmp = Path(tempfile.mkdtemp(prefix='sfe-exit-image-'))
+        os.chmod(self.tmp, 0o755)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def clean(self):
+        if self.containers:
+            docker('rm', '-f', '-v', *self.containers, check=False)
+        docker('network', 'rm', self.net, check=False)
+
+    def run_container(self, name, ip, *args):
+        """args: docker run's options, then the image and its command."""
+        full = f'{self.net}-{name}'
+        self.containers.append(full)
+        docker('run', '-d', '--name', full, '--network', self.net, '--ip', f'{self.prefix}.{ip}', *args)
+        return full
+
+    def ask(self, ip, requests, exit_ip):
+        name = f'{self.net}-client{ip}'
+        got = docker('run', '--rm', '--name', name, '--network', self.net, '--ip', f'{self.prefix}.{ip}', '--entrypoint', PY, IMAGE,
+                     '-c', CLIENT, json.dumps(requests), f'{self.prefix}.{exit_ip}', timeout=300)
+        return json.loads(got.stdout.strip().splitlines()[-1])
+
+    def wait_for(self, what, test, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            if test():
+                return
+            time.sleep(0.5)
+        self.fail(f'{what} did not happen in {seconds} s')
+
+
+@unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class RulesInNginx(DockerCase):
+    def serve(self, files: dict) -> str:
+        folder = self.tmp / 'set' / 'exit'
+        for rel, text in files.items():
+            ex._write(folder / rel, text, 0o644)
+        for d in [self.tmp / 'set', *[p for p in folder.rglob('*') if p.is_dir()], folder]:
+            os.chmod(d, 0o755)
+        name = self.run_container('exit', 2, '--read-only', '--tmpfs', '/tmp', '--tmpfs', '/run/storageforge-edge-exit:mode=0711',
+                                  '--tmpfs', '/var/lib/storageforge-edge-exit:mode=0700', '--tmpfs', '/etc/storageforge-edge',
+                                  '--tmpfs', '/var/log/storageforge-edge-exit:mode=0755', '-v', f'{self.tmp / "set"}:/set:ro',
+                                  '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', '--entrypoint', PY, IMAGE, '-c', SERVE)
+        self.wait_for('the exit\'s nginx listening',
+                      lambda: docker('exec', name, 'sh', '-c', 'test -s /run/storageforge-edge-exit/nginx.pid', check=False).returncode == 0
+                      or docker('inspect', '-f', '{{.State.Running}}', name, check=False).stdout.strip() == 'false')
+        state = docker('inspect', '-f', '{{.State.Running}}', name).stdout.strip()
+        if state != 'true':
+            self.fail('the exit stopped: ' + docker('logs', name, check=False).stderr[-3000:])
+        return name
+
+    def logs(self, name):
+        return docker('exec', name, 'sh', '-c', 'cat /var/log/storageforge-edge-exit/*', check=False).stdout
+
+    def test_first_match_default_deny_close_waf_and_failover(self):
+        P = self.prefix
+        c1, c2, c3, c4, c5 = (f'{P}.{n}' for n in (21, 22, 23, 24, 25))
+        self.run_container('t1', 10, '--read-only', '--entrypoint', PY, IMAGE, '-c', TARGET, 't1')
+        rules = [{'action': 'deny', 'match': {'source': [c3]}, 'close': True},
+                 {'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health', 'methods': ['GET', 'HEAD']}},
+                 {'action': 'deny', 'match': {'source': [c2], 'path': '/private'}},
+                 {'action': 'allow', 'match': {'source': [c1, c2]}},
+                 {'action': 'allow', 'match': {'source': [c4], 'path_regex': '^/api/', 'hosts': ['web.example.test']}}]
+        # two targets: one is there, the other (.11) never answers, so nginx passes over it (max_fails)
+        web = {'name': 'web', 'domain': 'web.example.test', 'protocol': 'http', 'waf_mode': 'block', 'paranoia': 1, 'login': 'none',
+               'balance': 'round_robin', 'rules': rules,
+               'targets': [{'address': f'{P}.10', 'port': 8080, 'site': 'a'}, {'address': f'{P}.11', 'port': 8080, 'site': 'b'}]}
+        closed = {'name': 'closed', 'domain': 'closed.example.test', 'protocol': 'http', 'rules': [],
+                  'targets': [{'address': f'{P}.10', 'port': 8080, 'site': 'a'}]}
+        now = int(time.time())
+        files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(''),
+                 'http/web.conf': cn.http_conf(web, {}, now), 'modsec/web.conf': cn.modsec_conf(web, now),
+                 'http/closed.conf': cn.http_conf(closed, {}, now), 'modsec/closed.conf': cn.modsec_conf(closed, now),
+                 'certs.json': json.dumps({'domains': [{'domain': 'web.example.test'}, {'domain': 'closed.example.test'}]})}
+        exit_ = self.serve(files)
+        W = 'web.example.test'
+        table = {  # client: [(host, method, path, body), expected]
+            21: [((W, 'GET', '/', ''), '200'), ((W, 'GET', '/private/x', ''), '200'), ((W, 'GET', '/health', ''), '200'),
+                 ((W, 'GET', '/a', ''), '200'), ((W, 'GET', '/b', ''), '200'), ((W, 'GET', '/c', ''), '200'),
+                 (('closed.example.test', 'GET', '/', ''), '403'), (('other.example.test', 'GET', '/', ''), '000'),
+                 ((W, 'GET', '/?q=<script>alert(1)</script>', ''), '403'),
+                 ((W, 'GET', '/?file=../../../../etc/passwd', ''), '403'),
+                 ((W, 'POST', '/form', 'note=BODY-SECRET-7f3a9&comment=hello'), '200'),
+                 ((W, 'POST', '/form', 'note=BODY-SECRET-7f3a9&q=<script>alert(1)</script>'), '403')],
+            22: [((W, 'GET', '/', ''), '200'), ((W, 'GET', '/private/x', ''), '403'), ((W, 'GET', '/health', ''), '200')],
+            23: [((W, 'GET', '/', ''), '000'), ((W, 'GET', '/health', ''), '000')],
+            24: [((W, 'GET', '/', ''), '403'), ((W, 'GET', '/api/x', ''), '200'), ((W, 'GET', '/health', ''), '200'),
+                 ((W, 'POST', '/health', 'x=1'), '403')],
+            25: [((W, 'GET', '/', ''), '403'), ((W, 'GET', '/health', ''), '200'), ((W, 'HEAD', '/health', ''), '200')],
+        }
+        for ip, rows in table.items():
+            got = self.ask(ip, [list(r) for r, _ in rows], 2)
+            self.assertEqual(list(zip([r for r, _ in rows], got)), list(zip([r for r, _ in rows], [w for _, w in rows])), f'client .{ip}')
+        logs = self.logs(exit_)
+        self.assertNotIn('BODY-SECRET-7f3a9', logs, 'no request body in any log')
+        access = docker('exec', exit_, 'sh', '-c', 'cat /var/log/storageforge-edge-exit/access.*').stdout
+        self.assertNotIn('<script', access, 'no query string in the access logs')
+        self.assertNotIn('passwd', access)
+        self.assertNotIn('/.sfe-error/', access, 'the path asked for, not the error page\'s')
+        audit = [json.loads(l) for l in docker('exec', exit_, 'cat', '/var/log/storageforge-edge-exit/modsec_audit.json').stdout.splitlines()]
+        self.assertEqual(len(audit), 3, 'one entry per request a rule matched, none for what nginx refused itself')
+        self.assertEqual({r['ruleId'] for r in audit[0]['rules']} >= {'941100', '949110'}, True, audit[0])
+        self.assertIn('930120', {r['ruleId'] for r in audit[1]['rules']})
+        self.assertEqual([(a['path'], a['status'], a['blocked']) for a in audit], [('/', 403, True), ('/', 403, True), ('/form', 403, True)])
+        for matched in ('<script', 'alert(', 'passwd', 'BODY-SECRET'):
+            self.assertNotIn(matched, json.dumps(audit), 'what a rule matched is never kept')
+        lines = [json.loads(l) for l in docker('exec', exit_, 'cat', '/var/log/storageforge-edge-exit/access.json').stdout.splitlines() if l]
+        verdicts = {(l['client'].rsplit('.', 1)[1], l['path'], l['status']): (l['verdict'], l['rule']) for l in lines}
+        self.assertEqual(verdicts[('22', '/private/x', 403)], ('deny', '3'))
+        self.assertEqual(verdicts[('25', '/', 403)], ('deny', 'default'))
+        self.assertEqual(verdicts[('24', '/api/x', 200)], ('allow', '5'))
+        self.assertEqual({l['group'] for l in lines if l['tls']} - {'X25519MLKEM768'}, set(), 'curl here speaks the hybrid group')
+
+
+@unittest.skipUnless(shutil.which('docker'), 'needs docker')
+class AutheliaTakes(unittest.TestCase):
+    def test_the_pinned_authelia_takes_the_exit_access_control(self):
+        import yaml
+        from test_edge_authelia import PASSWORD, run_cli
+        from storageforge_edge import authelia
+        if docker('image', 'inspect', AUTHELIA_IMAGE, check=False).returncode != 0:
+            self.skipTest('the pinned Authelia image is not here (test_edge_authelia pulls it)')
+        lists = {'office': ['192.0.2.0/24', '2001:db8::/32']}
+        res = [{'name': 'web', 'domain': 'web.example.test', 'protocol': 'https', 'login': 'authelia',
+                'rules': [{'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health'}},
+                          {'action': 'allow', 'match': {'source': ['@office'], 'path': '/api/', 'methods': ['GET', 'POST']}},
+                          {'action': 'require-group', 'match': {'source': ['any'], 'path_regex': '^/admin(/|$)'}, 'groups': ['admins']},
+                          {'action': 'allow', 'match': {'source': ['any'], 'users': ['alice'], 'groups': ['staff']}}]},
+               {'name': 'none', 'domain': 'none.example.test', 'protocol': 'http', 'rules': []}]
+        ac = cn.authelia_access_control(res, lists)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'data'
+            code, _, err = run_cli('--data', str(data), 'init', '--domain', 'edge.example.test', '--port', '8470', '--admin', 'alice',
+                                   '--password-stdin', stdin=PASSWORD + '\n')
+            self.assertEqual(code, 0, err)
+            conf_path = data / 'authelia' / 'configuration.yml'
+            conf = yaml.safe_load(conf_path.read_text())
+            conf['access_control'] = ac
+            conf['session']['cookies'].append({'domain': 'example.test', 'authelia_url': 'https://auth.example.test',
+                                               'default_redirection_url': 'https://web.example.test/'})
+            conf_path.write_text(yaml.safe_dump(conf))
+            env = [a for k, v in authelia.env_for_container().items() for a in ('-e', f'{k}={v}')]
+            out = docker('run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{data / "authelia"}:/config:ro',
+                         '-v', f'{data}:/tls:ro', *env, '--entrypoint', 'authelia', AUTHELIA_IMAGE, 'validate-config', '--config',
+                         '/config/configuration.yml', check=False)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn('Configuration parsed and loaded successfully without errors', out.stdout + out.stderr)
+
+
+@unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class Pebble(DockerCase):
+    """Pebble on the test's network, resolving the resource's name to the exit; the exit's acme.sh asks it for a certificate and
+    proves the name over HTTP-01 through its own nginx, as it does with Let's Encrypt."""
+
+    def test_a_certificate_is_issued_through_the_exit_and_replaces_the_placeholder(self):
+        P = self.prefix
+        if docker('image', 'inspect', PEBBLE_IMAGE, check=False).returncode != 0 and \
+                docker('pull', PEBBLE_IMAGE, check=False, timeout=600).returncode != 0:
+            self.skipTest('the pinned Pebble image cannot be pulled here')
+        pebble = f'{self.net}-pebble'
+        self.containers.append(pebble)
+        # Pebble's challenge requests go to the exit's address for every name; no waiting between challenge and validation
+        conf = self.tmp / 'pebble.json'
+        conf.write_text(json.dumps({'pebble': {'listenAddress': '0.0.0.0:14000', 'managementListenAddress': '0.0.0.0:15000',
+                                               'certificate': '/test/certs/localhost/cert.pem', 'privateKey': '/test/certs/localhost/key.pem',
+                                               'httpPort': 80, 'tlsPort': 443, 'ocspResponderURL': '', 'externalAccountBindingRequired': False}}))
+        conf.chmod(0o644)
+        docker('run', '-d', '--name', pebble, '--network', self.net, '--ip', f'{P}.5', '--network-alias', 'pebble', '-e', 'PEBBLE_VA_NOSLEEP=1',
+               '-e', 'PEBBLE_WFE_NONCEREJECT=0', '--add-host', f'web.example.test:{P}.2', '-v', f'{conf}:/pebble.json:ro', PEBBLE_IMAGE,
+               '-config', '/pebble.json')
+        res = {'name': 'web', 'domain': 'web.example.test', 'protocol': 'http', 'rules': [], 'targets': []}
+        now = int(time.time())
+        files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(''),
+                 'http/web.conf': cn.http_conf(res, {}, now), 'modsec/web.conf': cn.modsec_conf(res, now),
+                 'certs.json': json.dumps({'directory': 'https://pebble:14000/dir', 'domains': [{'domain': 'web.example.test', 'role': 'exit'}]})}
+        folder = self.tmp / 'set' / 'exit'
+        for rel, text in files.items():
+            ex._write(folder / rel, text, 0o644)
+        for d in [self.tmp / 'set', folder, *[p for p in folder.rglob('*') if p.is_dir()]]:
+            os.chmod(d, 0o755)
+        exit_ = f'{self.net}-exit'
+        self.containers.append(exit_)
+        docker('run', '-d', '--name', exit_, '--network', self.net, '--ip', f'{P}.2', '--read-only', '--tmpfs', '/tmp',
+               '--tmpfs', '/run/storageforge-edge-exit:mode=0711', '--tmpfs', '/var/lib/storageforge-edge-exit:mode=0700',
+               '--tmpfs', '/etc/storageforge-edge', '--tmpfs', '/var/log/storageforge-edge-exit:mode=0755', '-v', f'{self.tmp / "set"}:/set:ro',
+               '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', '--entrypoint', PY, IMAGE, '-c', SERVE)
+        self.wait_for('the exit and Pebble', lambda: docker('exec', exit_, 'curl', '-sk', '-o', '/dev/null', f'https://{P}.5:14000/dir',
+                                                            check=False).returncode == 0, 60)
+        # Pebble's own test CA signs its API's certificate; the exit trusts it for this test only (STORAGEFORGE_EDGE_EXIT_ACME_CA_BUNDLE)
+        ca = docker('exec', pebble, 'cat', '/test/certs/pebble.minica.pem', check=False)
+        if ca.returncode != 0:
+            ca = docker('cp', f'{pebble}:/test/certs/pebble.minica.pem', str(self.tmp / 'minica.pem'), check=False)
+            ca_text = (self.tmp / 'minica.pem').read_text() if (self.tmp / 'minica.pem').exists() else ''
+        else:
+            ca_text = ca.stdout
+        self.assertIn('BEGIN CERTIFICATE', ca_text)
+        docker('exec', '-i', exit_, 'sh', '-c', 'cat > /tmp/minica.pem', input=ca_text)
+        script = (
+            'import pathlib, json; from storageforge_edge import exit as e\n'
+            'state = pathlib.Path("/var/lib/storageforge-edge-exit")\n'
+            'files = e.read_set(pathlib.Path("/set"))\n'
+            'cfg = json.loads(files["certs.json"])\n'
+            'print(e.cert_info(state, "web.example.test")["state"])\n'
+            'ok, said = e.issue(state, "web.example.test", cfg)\n'
+            'print(ok, said.splitlines()[0]); print(e.cert_info(state, "web.example.test"))\n')
+        out = docker('exec', '-e', 'STORAGEFORGE_EDGE_EXIT_ACME_CA_BUNDLE=/tmp/minica.pem', exit_, PY, '-c', script, check=False, timeout=300)
+        said = out.stdout + out.stderr
+        self.assertIn('self-signed, waiting for the authority', said)
+        self.assertIn('True a certificate for web.example.test is in place', said,
+                      said + docker('logs', '--tail', '15', pebble, check=False).stdout)
+        self.assertIn("'state': 'issued'", said)
+        self.assertIn('Pebble', said)
+        issuer = lambda: docker('exec', exit_, 'sh', '-c', 'echo | openssl s_client -connect 127.0.0.1:443 -servername web.example.test '  # noqa: E731
+                                '2>/dev/null | openssl x509 -noout -issuer', check=False).stdout
+        self.wait_for('nginx serving the new certificate (a reload is not instant)', lambda: 'Pebble' in issuer(), 20)
+        served = issuer()
+        self.assertIn('Pebble', served, 'nginx serves the new certificate after its reload')
+
+
+if __name__ == '__main__':
+    unittest.main()

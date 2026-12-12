@@ -65,6 +65,7 @@ LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.j
 DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
 MMDB_MARKER = b'\xab\xcd\xefMaxMind.com'
 CROWDSEC_LAPI = 'http://127.0.0.1:8080'
+AUDIT_PORT = 9471                   # 127.0.0.1 only: where ModSecurity posts its audit entries (AuditSink)
 
 
 class ExitError(RuntimeError):
@@ -89,6 +90,10 @@ def logs_dir() -> Path:
     path = Path(_env('STORAGEFORGE_EDGE_EXIT_LOGS', DEFAULT_LOGS))
     path.mkdir(mode=0o755, parents=True, exist_ok=True)
     return path
+
+
+def audit_port() -> int:
+    return int(_env('STORAGEFORGE_EDGE_EXIT_AUDIT_PORT', str(AUDIT_PORT)))
 
 
 def _tool(name: str) -> str | None:
@@ -222,7 +227,7 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
     run, logs = run_dir(), logs_dir()
     ids = _nobody()
     acme = run / 'acme'
-    subs = {'@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
+    subs = {'@AUDIT@': f'http://127.0.0.1:{audit_port()}/audit', '@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
             '@GROUPS@': _env('STORAGEFORGE_EDGE_EXIT_GROUPS', cn.GROUPS),
             '@USER@': f'user {_env("STORAGEFORGE_EDGE_EXIT_NGINX_USER", "nobody nobody")};' if ids else ''}
     if out.exists():
@@ -431,7 +436,7 @@ def issue(state: Path, domain: str, cfg: dict, force: bool = False) -> tuple[boo
     cn._domain(domain)
     webroot = run_dir() / 'acme'
     common = acme_args(state, cfg)
-    argv = [acme, '--issue', '-d', domain, '-w', str(webroot), '--keylength', 'ec-256', *common]
+    argv = [acme, '--issue', '-d', domain, '-w', str(webroot), '--keylength', 'ec-384', *common]
     if cfg.get('email'):
         argv += ['--accountemail', cfg['email']]
     if force:
@@ -628,6 +633,59 @@ def rotate_logs(today: dt.date | None = None) -> list[str]:
     return said
 
 
+# ── the WAF's audit log, written without what the rules matched ─────
+AUDIT_KEEP = ('message', 'ruleId', 'file', 'lineNumber', 'severity', 'ver', 'tags')
+
+
+def audit_entry(raw: bytes) -> dict | None:
+    """One audit entry as the exit keeps it: who, when, the method, host and path (never the query string), the status, and each
+    rule that matched by id and message. What a rule matched ('match' and 'data', where a body's value can be) is dropped."""
+    try:
+        t = json.loads(raw)['transaction']
+    except (ValueError, KeyError, TypeError):
+        return None
+    req, resp = t.get('request') or {}, t.get('response') or {}
+    out = {'time': t.get('time_stamp'), 'id': t.get('unique_id'), 'client': t.get('client_ip'), 'blocked': bool(t.get('is_interrupted')),
+           'method': req.get('method'), 'host': req.get('hostname'), 'path': str(req.get('uri') or '').split('?', 1)[0],
+           'status': resp.get('http_code'),
+           'rules': [{k: (m.get('details') or {}).get(k) if k != 'message' else m.get('message') for k in AUDIT_KEEP}
+                     for m in t.get('messages') or []]}
+    return out
+
+
+class AuditSink:
+    """A listener on 127.0.0.1 that ModSecurity posts its audit entries to (SecAuditLogType HTTPS). Each is written to
+    modsec_audit.json as audit_entry() keeps it. If it is down, ModSecurity's post fails and nothing is written: never the raw entry."""
+
+    def __init__(self, port: int | None = None):
+        import http.server
+        import threading
+        path = lambda: logs_dir() / 'modsec_audit.json'      # noqa: E731 (the folder can be rotated under it)
+        lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length') or 0)
+                entry = audit_entry(self.rfile.read(min(n, 4 << 20))) if 0 < n else None
+                if entry is not None:
+                    with lock, open(path(), 'a') as f:
+                        f.write(json.dumps(entry, sort_keys=True) + '\n')
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', port or audit_port()), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, name='audit-sink', daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 # ── run ─────────────────────────────────────────────────────────────
 def _token() -> str:
     if os.environ.get('STORAGEFORGE_EDGE_TOKEN'):
@@ -698,6 +756,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
             raise ExitError(f'the token was for a {n.state["kind"]}, not an exit')
     n = edgenode.Node(state)
     print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
+    AuditSink()
     proc = start_nginx(out)
 
     def _stop(*_):
@@ -766,14 +825,14 @@ def selftest(out=sys.stdout) -> int:
         os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
         state = tmp / 'state'
         state.mkdir()
-        files = sample_set()
-        folder = tmp / 'set'
-        for rel, text in files.items():
-            _write(folder / 'exit' / rel, text)
-        ok, said = check(folder, state, firewall_rights=False)
-        print(said, file=out)
-        if not ok:
-            return 1
+        for label, files in (('the sample set', sample_set()), ('the empty set', empty_set())):
+            folder = tmp / label.replace(' ', '-')
+            for rel, text in files.items():
+                _write(folder / 'exit' / rel, text)
+            ok, said = check(folder, state, firewall_rights=False)
+            print(f'{label}: {said}', file=out)
+            if not ok:
+                return 1
         if _tool('nginx') is None:
             print('selftest: no nginx here', file=out)
             return 1

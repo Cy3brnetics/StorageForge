@@ -73,7 +73,7 @@ def _exit_rows(conn) -> list[dict]:
             f'Each exit offers {compile_nginx.GROUPS.replace("/", ", then ")}: a browser that knows the hybrid group gets it, an older '
             f'one falls back to classical. {served} HTTP resource(s) on {exits} exit(s). Recorded exception: the classical fallback stays, '
             'or older visitors could not connect at all.'),
-        row('exit-certificate', 'Exits', 'Public certificates of published resources', 'ECDSA P-256 (ACME, HTTP-01)', 'classical-exception',
+        row('exit-certificate', 'Exits', 'Public certificates of published resources', 'ECDSA P-384 (ACME, HTTP-01)', 'classical-exception',
             'Issued by a public authority (Let\'s Encrypt unless set otherwise) to a key made on the exit. Recorded exception: no public '
             'authority issues a post-quantum certificate and no browser would accept one. Until the first is issued the exit serves a '
             'self-signed ECDSA one.'),

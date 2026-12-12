@@ -414,11 +414,13 @@ def modsec_conf(res: dict, now: int) -> str:
              *([f'# detect-until {int(res["detect_until"])}: past it the exit puts SecRuleEngine On back by itself'] if mode == 'detect' else []),
              'SecRequestBodyAccess On', 'SecResponseBodyAccess On',
              'SecResponseBodyMimeType text/plain text/html text/xml application/json',
-             # owner's answer 17: never a request or response body in a log. A H Z: who and when, the headers' summary line of
-             # each rule that matched (with its matched fragment), the end. No B (request headers: ModSecurity v3 cannot mask the
-             # Authorization or Cookie header), no C, I or J (request bodies), no E (the response body), no F (response headers).
-             'SecAuditEngine RelevantOnly', 'SecAuditLogRelevantStatus "^(?:5|4(?!04))"', 'SecAuditLogParts AHZ',
-             'SecAuditLogFormat JSON', 'SecAuditLogType Serial', 'SecAuditLog @LOGS@/modsec_audit.json',
+             # owner's answer 17: never a request or response body in a log. A H Z: who and when, each rule that matched, the
+             # end. No B (request headers: ModSecurity v3 cannot mask the Authorization or Cookie header), no C, I or J (request
+             # bodies), no E (the response body), no F (response headers). H still carries what a rule matched, which can be part
+             # of a body, so ModSecurity does not write the log itself: it posts each entry to the exit (AuditSink in exit.py),
+             # which drops the matched values and the query string and writes the rest. Only transactions a rule matched.
+             'SecAuditEngine RelevantOnly', 'SecAuditLogRelevantStatus "^$"', 'SecAuditLogParts AHZ',
+             'SecAuditLogFormat JSON', 'SecAuditLogType HTTPS', 'SecAuditLog @AUDIT@',
              'SecDebugLogLevel 0', 'SecTmpDir @RUN@/tmp/modsec', 'SecDataDir @RUN@/tmp/modsec',
              f'SecAction "id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level={p}"',
              'SecAction "id:900110,phase:1,pass,t:none,nolog,setvar:tx.inbound_anomaly_score_threshold=5,setvar:tx.outbound_anomaly_score_threshold=4"',
@@ -461,13 +463,15 @@ http {
     include @CONF@/geoip.conf;
     include @CONF@/clock.conf;
     map $http_upgrade $sfe_connection { default upgrade; "" ""; }
-    # one JSON line per request: never the query string, a cookie or an Authorization header; the path is $uri, without the query
+    # the path asked for, as sent and without the query string: what the logs show (an error page's internal redirect changes $uri)
+    map $request_uri $sfe_path { "~^(?<sfe_p>[^?]*)" $sfe_p; default "-"; }
+    # one JSON line per request: never the query string, a cookie or an Authorization header; the path is $sfe_path, without the query
     log_format sfe_json escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","method":"$request_method",'
-        '"host":"$host","path":"$uri","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
+        '"host":"$host","path":"$sfe_path","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
         '"upstream_time":"$upstream_response_time","tls":"$ssl_protocol","group":"$ssl_curve","request_id":"$request_id",'
         '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict","rule":"$sfe_rule"}';
     # the same requests as CrowdSec's nginx parser reads them, still without the query string and with no referrer
-    log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
+    log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $sfe_path $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
     access_log @LOGS@/access.json sfe_json;
     access_log @LOGS@/access.log sfe_crowdsec;
 
@@ -477,6 +481,9 @@ http {
     server {
         listen 80 default_server;
         server_name _;
+        set $sfe_resource "";          # the log's variables exist with no resource at all (a set anywhere declares them)
+        set $sfe_verdict "";
+        set $sfe_rule "";
         include @CONF@/common/acme.conf;
         location / { return 444; }
     }
@@ -494,6 +501,12 @@ stream {
         '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict"}';
     access_log @LOGS@/stream.json sfe_stream;
     upstream sfe_closed { server 127.0.0.1:9 down; }
+    server {                           # never reached: it declares the log's variables when no TCP or UDP resource does
+        listen unix:@RUN@/stream-none.sock;
+        set $sfe_resource "";
+        set $sfe_verdict "";
+        return "";
+    }
     include @CONF@/stream/*.conf;
 }
 """

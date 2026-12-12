@@ -223,7 +223,7 @@ class Certificates(Workdirs):
             self.assertEqual(issue[issue.index('-w') + 1], str(Path(os.environ['STORAGEFORGE_EDGE_EXIT_RUN']) / 'acme'))
             self.assertIn('--accountemail', issue)
             self.assertEqual(issue[issue.index('--server') + 1], ex.LETSENCRYPT)
-            self.assertEqual(issue[issue.index('--keylength') + 1], 'ec-256')
+            self.assertEqual(issue[issue.index('--keylength') + 1], 'ec-384')
             self.assertEqual(ex.cert_info(self.state, 'web.example.test')['state'], 'issued')
             self.calls.clear()
             ex.certs_once(self.state, now=1000.0 + 3600)
