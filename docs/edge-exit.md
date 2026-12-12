@@ -16,35 +16,43 @@ StorageForge manages, starts:
 | `exit` | nginx 1.31 (built from the same checked source as every StorageForge nginx) with the ModSecurity v3 connector and the GeoIP2 module; ModSecurity 3.0.17 and the OWASP CRS 4.31 as Wolfi packages; acme.sh for certificates; WireGuard; nftables; the node that pulls signed bundles and ships its logs; the CrowdSec bouncer (in Python, into the exit's own nftables sets); Authelia 4.39.28 for the sign-in, started only when the exit has a portal | the Dockerfile's `edgeexit` target, Wolfi throughout; the `authelia` binary is copied from the upstream image pinned by digest, a recorded supply-chain exception |
 | `crowdsec` | the CrowdSec engine, reading the exit's access and error logs, in the exit's network namespace | `crowdsecurity/crowdsec:v1.8.3`, pinned by digest: a recorded supply-chain exception, as Wolfi does not package CrowdSec |
 
-The exit publishes 80/tcp, 443/tcp and the edge network's WireGuard port, and nothing else. It runs as root inside its container with
+The exit publishes 80/tcp, 443/tcp and the edge network's WireGuard port, and nothing else; never the edge controller's API. It runs as root inside its container with
 every capability dropped but `NET_ADMIN` (its WireGuard interface and its own nftables table, in its own network namespace),
 `SETUID` and `SETGID` (nginx's workers run as `nobody`, Authelia as uid 10005) and `CHOWN` (their temporary folders); its root file
 system is read-only.
 
 ## Install
 
-1. On the edge controller, make a token for the exit (Tokens: an exit, or `storageforge-edge token new --kind exit --name exit1`). It
-   is shown once.
+1. On the edge controller, make a token for the exit with its public address (Tokens: an exit, or
+   `storageforge-edge token new --kind exit --name exit1 --endpoint 203.0.113.7`; an exit on the controller's own machine or behind
+   the same NAT also takes `--controller-endpoint` with the address the controller reaches it at). It is shown once.
 2. On the exit's machine (Docker with the compose plugin, WireGuard and nf_tables in the kernel):
 
         install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
         printf 'STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n' "$(openssl rand -hex 32)" >> .env && chmod 0600 .env
-        STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
+        STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
 
-   The WireGuard port is the edge network's (the Network tab, or `net show`).
-3. On the edge controller, give it the public address sites call it at (Network: Endpoint, or `net endpoint exit1 203.0.113.7`).
+   The WireGuard port is the edge network's (the Network tab, or `net show`). The controller calls the exit on that port, with the
+   key the token makes, and the exit enrols over that tunnel: it is never given the controller's address, and it reaches the
+   controller over the edge network only. Its WireGuard port has to reach it from the controller's machine, as from the sites.
 
-From StorageForge, the `edge-exit` step does steps 2 and 3's first half on a managed host: the token comes from the vault
+The exit's container forwards (`net.ipv4.ip_forward`) for one thing only: the sites that joined through it reach the controller's API
+through it, on the edge interface, and the controller answers them that way; its firewall's forward chain drops everything else.
+(A controller whose link has not joined its edge network makes the older kind of token: then also set `STORAGEFORGE_EDGE_URL`, and
+give the exit its public address afterwards, Network: Endpoint.)
+
+From StorageForge, the `edge-exit` step does step 2 on a managed host: the token comes from the vault
 (`storageforge-index vault send-secret`), lands in a file only root reads and never on a command line, and CrowdSec's key is made on
 the host once. `edge-exit` with state absent stops it and keeps its volumes (its keys and certificates); `edge-exit-purge` removes them.
 
 **Behind a Proxmox VE host with one public address**, the `edge-dnat` step forwards 80, 443 and the WireGuard port(s) to the exit's
 guest as the nftables table `ip storageforge_edge_dnat`, through `storageforge-fwrules`, always with a rollback timer. Port 22 and 8006
 are never forwarded: the plan is refused when saved, by its check, by the table's writer, by the script on the host and by
-`storageforge-fwrules`. The guest's default gateway has to be the host, and a Proxmox VE firewall that filters forwarded traffic has to
-let these ports through. TCP and UDP resources on other ports are not forwarded by it. When the edge controller runs in the same guest
-(the wizard's default placement, on an exit), `api_port` forwards its port (8470) too, so nodes and browsers reach its page and API
-there; nothing else of the guest is published.
+`storageforge-fwrules`. The edge controller's ports (8470 and 8471) are never forwarded either, even when the controller runs in the
+same guest (the wizard's default placement, on an exit): its nodes reach it over the edge network, and its link calls that exit at the
+guest's own address. A plan saved before this that still asks for `api_port` is refused. The guest's default gateway has to be the
+host, and a Proxmox VE firewall that filters forwarded traffic has to let these ports through. TCP and UDP resources on other ports
+are not forwarded by it.
 
 ## Publishing a resource
 
@@ -166,4 +174,5 @@ days of them: see [SF Edge: monitoring](edge-monitoring.md).
 Every part is built: remote devices are on [their page](edge-devices.md), and the deploy wizard (which can make the guest with `pct`
 or `qm`), the main controller's Edge view and the exposure ratings are on [SF Edge](edge.md). The exit has been built and run in containers on one machine with a controller, a site connector, a target and
 clients on a throwaway Docker network (including a sign-in through its portal), and with Pebble (Let's Encrypt's test authority) for
-certificates; nothing has run across the internet.
+certificates; nothing has run across the internet. Its enrolment over the edge network, called by a controller behind a router container
+that lets nothing start from the exit's side, has run in Docker the same way.

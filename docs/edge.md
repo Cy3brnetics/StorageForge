@@ -9,13 +9,14 @@ one machine, not lab-tested**: nothing has run across the internet yet.
 
 ```
 visitor ──https──► exit: nginx, WAF, access rules, sign-in ──sfedge (WireGuard)──► site connector ──► the service
-phone ──WireGuard──┘                                     ▲
-                       edge controller: plans, signed bundles, logs, alerts ◄── main controller (status, findings, backup)
+phone ──WireGuard──┘          ▲
+                              │ sfedge: the controller calls out to every exit; nodes enrol and pull over it only
+                       edge controller + its link: plans, signed bundles, logs, alerts ◄── main controller (status, findings, backup)
 ```
 
 | Part | What it is | Page |
 | :--- | :--- | :--- |
-| The edge controller | Its own container, database and page (sign-in through Authelia), with or without StorageForge. It plans every change, signs each node's config, keeps counts and sends alerts. Not needed at runtime: exits and sites keep serving what they have | [SF Edge on its own](edge-standalone.md) |
+| The edge controller | Its own container, database and page (sign-in through Authelia), with or without StorageForge. It plans every change, signs each node's config, keeps counts and sends alerts. Its **link** puts it on the edge network and calls out to every exit, so it can sit at home behind NAT with nothing forwarded to it. Not needed at runtime: exits and sites keep serving what they have | [SF Edge on its own](edge-standalone.md) |
 | Exits | A container per exit: nginx with the WAF, certificates over ACME, CrowdSec, the sign-in, the client network for devices. On a host with a public address, or a guest behind a Proxmox VE host's one address | [SF Edge: the exit](edge-exit.md) |
 | Sites | A container per local network: outbound only, it lets each exit reach only the targets on the site's allow list | [SF Edge on its own, Sites](edge-standalone.md#sites) |
 | Monitoring | Logs and status shipped from each node, counts for 14 days, the Visitors tab and map, alerts by webhook and email | [SF Edge: monitoring](edge-monitoring.md) |
@@ -35,6 +36,7 @@ step at a time:
    it, or a new Debian 13 LXC container or VM made by the plan; the step shows the forwards it will add on the Proxmox host.
 3. **Sites**: each with its allow list (`address:port`, `/udp` for UDP). A host with no container runtime gets the Toolbox's Docker
    install in the same plan.
+   A site on the edge controller's own host is set up by the second plan, once an exit has joined: a site enrols through one.
 4. **The first resource**, optional: its name, domain, exit, a target on a site, and a first rule (none, open to everyone, or from
    some addresses). With no rule it serves nobody.
 5. **Review**: what the plan will do, then **Save the plan**.
@@ -42,15 +44,44 @@ step at a time:
 The answers become one ordinary plan (**Edge: set up**), checked against the index like any plan and installing nothing until it is
 applied: the edge controller's container (with Docker first when the host has none), the enrolment of each node in the controller
 with a one-time token that goes from the controller into the vault and onto its host, never into the plan, its script or the audit
-log; each exit's and site's container; the forwards on a Proxmox VE host (80, 443, the edge network's port and the devices' port,
-never 22 or 8006, under a rollback timer); and the first resource. A second plan (**Edge: check the first resource**) asks the exit
-for its certificate and checks that it serves the resource, once the first one has run. A new Proxmox VE guest takes a plan of its
+log; each exit's container, then each site's (a site joins through an exit, so its token waits for one); the forwards on a Proxmox VE
+host (80, 443, the edge network's port and the devices' port, never 22, 8006 or the controller's port, under a rollback timer); and
+the first resource. The edge controller's step waits for its link to join the edge network before it makes any token, so no node is
+ever given the controller's address. A second plan (**Edge: the rest, once the exits have joined**) asks the exit for its
+certificate, checks that it serves the resource, and sets up a site on the controller's own host. A new Proxmox VE guest takes a plan of its
 own first: apply it, add the guest as a host and scan it, then run the wizard again and pick it.
 
 **Add hosts…**, **Move…** and **Remove…** use the same wizard from where things stand. Remove takes every node's container (its keys
 too, when destructive steps are allowed), the Proxmox forwards and the edge controller away, after one last backup, which stays on the
 main controller. Moving the edge controller to another host is refused until its backup is restored there by hand
 ([Moving the edge controller](edge-standalone.md#moving-the-edge-controller)).
+
+## How nodes reach the edge controller
+
+Over the edge network only. The controller's **link** (a small container beside it, from the site connector's image) is a member of
+the edge network with an address of its own, and calls out to every exit, at its public address, with a keepalive. Exits answer; they
+never call the controller and never learn any other address of it. A site reaches the controller through the exit it joined through,
+which forwards only that site's calls to the controller's API. So the controller can run at home, behind NAT, with nothing published
+or forwarded to it; only its page is published, for you, on the address you chose, behind the sign-in.
+
+- **Enrolment needs no address of the controller.** A token carries what the node needs: its own place on the edge network, the
+  controller's address and key there, and for a site the exit it joins through. The node's first tunnel is keyed from the token; it
+  enrols over that tunnel and takes its own keys at once. A token is still one-time and good for 24 hours. An exit's token needs its
+  public address (where the controller calls it), and a site's an exit that has joined, so exits come first; the wizard plans them in
+  that order.
+- **An exit beside the controller** (on the same host, or a guest behind the same Proxmox VE host) is called at its address as the
+  controller's host reaches it, its **controller endpoint**, which the wizard sets to the guest's address. By hand:
+  `storageforge-edge net endpoint EXIT PUBLIC-ADDRESS --controller PRIVATE-ADDRESS`.
+- **The management ports are never forwarded**: the Proxmox VE forwards refuse 22, 8006 and the controller's 8470 and 8471 whatever a
+  plan asks, and no exit or site publishes them. Each node's firewall lets the controller's API out on the edge interface only.
+  With the controller on an exit guest behind a Proxmox VE host, its page and StorageForge's link to it use the guest's own
+  address (a VPN, the LAN, or a name that resolves to it where StorageForge runs), not the host's public address.
+- **Nodes enrolled before** at the controller's URL move to its edge address with their next bundle, keep the URL only until a call
+  over the edge network went through, and are refused at the URL after that. A node still pulling at the URL raises the
+  `node-public-url` alert (in StorageForge: `edge-node-public-url`). A controller without a link (installed by hand before, not
+  updated) still gives URL tokens and works as before.
+- **What remains of hairpin NAT**: none of it is needed for management. A browser in the LAN reaching a resource at the exit's public
+  address behind a Proxmox VE host still needs the host's NAT reflection, which the forwards do not add.
 
 ## The Edge view in StorageForge
 
@@ -63,7 +94,8 @@ page; the main controller reads and deploys.
   request and raises a critical finding until a security manager accepts the new one with their password.
 - **Findings** in the notification center: a resource open to everyone with no sign-in, a resource with more than one path that
   skips the sign-in, a rule that matched nothing for 30 days, a certificate near its expiry, a node that has not pulled for an hour,
-  a device not seen, the edge controller unreachable, and a failed backup.
+  a node still pulling at the controller's URL instead of over the edge network, a device not seen, the edge controller
+  unreachable, and a failed backup.
 - **Exposure.** The exposure view lists each resource published through the edge, with who can reach it (anyone, anyone after a
   sign-in, devices only, or nobody), and the infrastructure map draws it on the exit.
 - **The crypto inventory** gets a row for the link to the edge controller and the edge's own rows.
@@ -92,5 +124,7 @@ recorded, visible exception in the crypto inventory with what would change it.
 Every phase has run in containers on one machine (controller, site connector, target, exit, clients, Pebble for certificates, a
 WireGuard client for devices), and the main controller's side against an edge controller on loopback and a Chromium run of the
 wizard. Lab tier 30 (`tests/lab/tiers_edge.py`, [KVM lab](kvm-lab.md)) is written for real hardware, a Proxmox VE exit with one
-public address, a site, a phone and Let's Encrypt's staging directory, and has not run. The open items are at the end of the
+public address, a site, a phone and Let's Encrypt's staging directory, and has not run; it has checks for the controller at home
+behind NAT, managing that exit over the edge network. Management over the edge network has run in Docker only, with a router
+container standing for the home NAT. The open items are at the end of the
 [design](superpowers/specs/2026-12-12-sf-edge-design.md#deviations-and-open-items).

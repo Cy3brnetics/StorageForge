@@ -13,28 +13,34 @@ hosts** tab, the wizard's questions answered with files for each host. [SF Edge]
 
 ## What runs
 
-`docker-compose.edge.yml` starts three containers:
+`docker-compose.edge.yml` starts four containers:
 
 | Container | What it does |
 | :--- | :--- |
 | `proxy` | nginx, the only published port. TLS 1.3 with hybrid post-quantum key exchange first, on a certificate made at the first start. It asks Authelia about every request for the page and its API and passes on who the user is; the nodes' signed API (`/api/v1/`) goes straight through, and no identity header gets through with it |
 | `authelia` | the sign-in: its users file, a second factor (an authenticator app or a security key), `default_policy: deny`, the edge domain open to `two_factor` for the mapped groups only. The image is pinned by digest |
-| `edge` | the controller (`storageforge-edge`): its database, its hybrid signing key, its audit log. It believes who the user is only from the proxy (`STORAGEFORGE_EDGE_TRUSTED_PROXIES`); a request with identity headers from anywhere else is refused, whatever it asks for |
+| `edge` | the controller (`storageforge-edge`): its database, its hybrid signing key, its audit log. It believes who the user is only from the proxy (`STORAGEFORGE_EDGE_TRUSTED_PROXIES`); a request with identity headers from anywhere else is refused, whatever it asks for. Its nodes' listener (8471) has the nodes' routes only and is reached inside the project only |
+| `link` | the controller's link to the edge network (the site connector's image, `link run`): its own WireGuard interface and nftables table in its own network namespace (`NET_ADMIN`). It calls out to every exit and passes the nodes' calls to the controller's API, at its edge network address, on to `edge:8471` as bytes (TLS end to end). It joins with a one-time token the controller writes to the `link` volume. Needs WireGuard in this machine's kernel |
 
 Every hop between them is TLS 1.3 too, with the same hybrid groups, on an internal certificate made at the first start that only
-they trust. Three volumes: the data (database, keys, audit), the certificates, and Authelia's configuration, users and database.
+they trust. Volumes: the data (database, keys, audit), the certificates, Authelia's configuration, users and database, and the link's
+token, keys (`sf-edge-link-state`) and bundles.
+
+Nodes never call the published port: they enrol and pull over the edge network only ([How nodes reach the edge
+controller](edge.md#how-nodes-reach-the-edge-controller)). Only the page is published, for you.
 
 ## Install
 
-You need Linux, git, Docker with the Compose plugin, and a name for the edge controller that browsers and nodes can resolve (a DNS
-record or a hosts-file line). The sign-in cookie is for that name, so an IP address does not do.
+You need Linux, git, Docker with the Compose plugin, WireGuard in the kernel (any since 5.6, for the link), and a name for the edge
+controller that your browser can resolve (a DNS record or a hosts-file line). The sign-in cookie is for that name, so an IP address
+does not do. Nothing has to be forwarded to this machine: it can sit at home behind NAT.
 
     curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --edge --domain edge.example.net
 
 | Option | Meaning |
 | :--- | :--- |
 | `--domain NAME` | the name it is reached by. Default: this machine's full host name, when it has a dot |
-| `--bind ADDR` | the address the proxy is published on. Default `127.0.0.1`, this machine only; give the LAN address, or `0.0.0.0`, for browsers and nodes elsewhere |
+| `--bind ADDR` | the address the page is published on. Default `127.0.0.1`, this machine only; give the LAN address for a browser elsewhere. Nodes do not use it |
 | `--port PORT` | the port. Default `8470` |
 | `--branch`, `--ref`, `--dir`, `--no-start` | as for the StorageForge install. `--edge` runs the `proxy` branch unless you name another |
 
@@ -131,7 +137,7 @@ into `replaced-<time>/` in the data volume, never deleted.
 
 | `.env` | Default | Meaning |
 | :--- | :--- | :--- |
-| `STORAGEFORGE_EDGE_DOMAIN` | none (required) | the name browsers and nodes use |
+| `STORAGEFORGE_EDGE_DOMAIN` | none (required) | the name browsers use (and nodes enrolled before the edge network) |
 | `STORAGEFORGE_EDGE_BIND` | `127.0.0.1` | the address the proxy is published on |
 | `STORAGEFORGE_EDGE_PORT` | `8470` | its port |
 | `STORAGEFORGE_EDGE_TLS_NAMES` | none | other names and addresses for the self-signed certificate |
@@ -146,7 +152,14 @@ members and pairs; from the controller's command line:
 
     docker compose -f docker-compose.edge.yml exec edge storageforge-edge net show
     docker compose -f docker-compose.edge.yml exec edge storageforge-edge net endpoint exit1 203.0.113.7     # where sites call exit1
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge net endpoint exit1 203.0.113.7 --controller 192.168.1.20
+                                                                  # ... and where this controller calls it, when not there
     docker compose -f docker-compose.edge.yml exec edge storageforge-edge net renew-psk                     # new preshared keys
+
+The controller is a member too, through its link: it calls every exit (at its endpoint, or its controller endpoint when the exit is
+on this machine or behind the same NAT and the router does not reflect), with a keepalive, and each site reaches it through the exit
+it joined through. `net show` prints the controller's address; `docker compose exec link storageforge-edge-site link status` the
+link's handshakes.
 
 ## Sites
 
@@ -158,12 +171,16 @@ The connector runs in a container on a machine of the site's network, from the D
 [docker/edge-site/compose.yml](../storageforge-indexer/docker/edge-site/compose.yml):
 
     install -m 0600 /dev/null edge-site.token && $EDITOR edge-site.token      # the token, one line
-    STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 docker compose -f compose.yml up -d
+    docker compose -f compose.yml up -d
 
-It opens no port. It locks its firewall down first, enrols, makes its keys in its own volume, and then pulls its bundles: its edge
-network interface, and `targets.conf`, from which it makes its nftables table and its nginx (stream). Its firewall lets in WireGuard
-from its exits and, on the edge interface, each exit to the ports of its own targets; it lets out WireGuard to the exits, each target
-`address:port`, the controller and DNS. Everything else is dropped, counted and logged at a limited rate
+A site joins through an exit that has joined already (the first by name, or `site add ... --via EXIT` on the command line): add the
+exits first. The token names that exit and everything else the connector needs; it is never given this controller's address.
+
+It opens no port. It locks its firewall down first, brings up a first tunnel to its exit keyed from the token, enrols over it, makes
+its keys in its own volume, and then pulls its bundles over the edge network: its edge network interface, and `targets.conf`, from
+which it makes its nftables table and its nginx (stream). Its firewall lets in WireGuard from its exits and, on the edge interface,
+each exit to the ports of its own targets; it lets out WireGuard to the exits, each target `address:port`, the controller's API on the
+edge interface only, and DNS. Everything else is dropped, counted and logged at a limited rate
 (`docker compose exec site storageforge-edge-site status` shows the counters). Retiring a site (`site retire home`) takes it off its
 exits and the controller; it is refused while a resource has its only targets there.
 
@@ -184,9 +201,12 @@ audited); applying it shows, once:
 | :--- | :--- |
 | each exit | `setup.sh` and `compose.yml`: the exit and CrowdSec, with the node's one-time token (24 hours) in a file only root reads |
 | each site | `setup.sh` and `compose.yml`: the site connector with its token; the site is added with its allow list when the plan is applied |
-| a Proxmox VE host in front of an exit | `nftables.nft`: the forwards of 80, 443 and the WireGuard ports to the guest, never 22 or 8006, to load with `nft -f` |
+| a Proxmox VE host in front of an exit | `nftables.nft`: the forwards of 80, 443 and the WireGuard ports to the guest, never 22, 8006 or 8470, to load with `nft -f` |
 
-Copy each host's files there, run `setup.sh` as root, and delete them once the node has joined. The tokens are in that one answer
+Each exit needs its public address (this controller calls it there to enrol it; an exit on this machine or behind the same NAT also
+takes a controller endpoint), and a kit with sites needs an exit that has joined: make the exits' kit first, the sites' once one has
+joined. No file names this controller's address. Copy each host's files there, run `setup.sh` as root, and delete them once the node
+has joined. The tokens are in that one answer
 only: never in the plan, its result or the audit log. The first resource is made on the Resources page once its exit has joined.
 From the command line: `storageforge-edge kit --answers answers.json --apply`.
 
@@ -211,8 +231,11 @@ volume. Move it by its backup:
 1. Take a backup (the main controller keeps the nightly ones in its backup folder under `edge/`, with the passphrase in its vault as
    `edge-backup-passphrase`) and stop the stack on the old host.
 2. Install it on the new host (`install.sh --edge --domain` the same name, `--no-start`) and restore the backup there, as above.
-3. Point the domain at the new host and start the stack. Nodes find it by name and check its certificate against the signed
-   statement they already trust.
+3. Copy the link's keys too: the volume `sf-edge-link-state` (and `sf-edge-link-root`) from the old host to the new one, for
+   example with `docker run --rm -v sf-edge-link-state:/v alpine tar -C /v -c .` piped into the same on the new host with `-x`. The
+   backup does not hold them, and the exits only answer the link's WireGuard key. Without them, enrol every node again
+   (`token new --replace`). Point the domain at the new host and start the stack. Nodes reach it over the edge network as before,
+   and check its certificate against the signed statement they already trust.
 4. Adopt it again from the main controller: on the new host `admin remove main` (the restored database trusts the old key, and a
    name is trusted once), then `admin token main`, and **Adopt** under Edge, which replaces the old connection. From then on it is an
    adopted install: the wizard adds and removes its nodes and leaves its container alone.
@@ -228,4 +251,5 @@ Visitors tabs, and sends alerts to a webhook or an email: [SF Edge: monitoring](
 
 Everything is built. Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
 the pinned Authelia's `validate-config`, the site connector's and the exit's images built and run against a controller container on a
-test network, and the rest unit-tested.
+test network, and the rest unit-tested. Management over the edge network (the link, enrolment with no URL, a site through its exit)
+has run in Docker with a router container standing for the home NAT, not across a real one. The link's keys are not in the backup.

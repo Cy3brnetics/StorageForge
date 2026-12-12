@@ -214,7 +214,8 @@ releases). It shares pure code with the main controller by importing the same mo
 | On an exit | Management survives the loss of every site | The exit's `sfedge` address, through WireGuard only |
 
 It never publishes its management on the internet by itself. Its UI listens on loopback and on its `sfedge` address (built so far:
-published on an address the operator chooses, loopback by default, `STORAGEFORGE_EDGE_BIND`). To reach it from
+published on an address the operator chooses, loopback by default, `STORAGEFORGE_EDGE_BIND`; its nodes' API is reached on its `sfedge`
+address only, through its link: "As built: management over the edge network"). To reach it from
 outside, it is published as one of its own resources, behind Authelia and an access rule, like any other.
 
 **How it changes exits and sites without the main controller.** The main controller changes hosts through SSH and its signed runner.
@@ -556,11 +557,10 @@ the operator's page):
 - **A new Proxmox VE guest is a plan of its own** (`Edge: new guest`, `pve-ct` or `pve-vm` with Debian 13), applied before the wizard
   runs again with the guest scanned. An LXC guest is made privileged, since Docker in an unprivileged container needs nesting the
   `pve-ct` step does not set; a VM avoids that.
-- **On an exit, the controller is published on the exit's address** (`0.0.0.0:8470` by default, the wizard's "Published on"), and
-  `edge-dnat` forwards its port when it shares a guest behind a Proxmox VE host (`api_port`). This departs from "It never publishes its
-  management on the internet by itself": nodes enrol and pull at the controller's URL (as built since phase 2, not over `sfedge`),
-  so they must reach it before the edge network exists. The page is behind Authelia with a second factor and the nodes' API takes
-  only signed requests; binding it to another address is the operator's choice in the wizard.
+- **On an exit, the controller's page is published on the exit's address** (`0.0.0.0:8470` by default, the wizard's "Published
+  on"), for the operator, behind Authelia with a second factor. Its nodes no longer use it: since "As built: management over the edge
+  network" below they enrol and pull over `sfedge` only, and `edge-dnat` never forwards the controller's port (it had `api_port`
+  until then).
 - **Moving the edge controller is by backup, restore and adoption**, not a signed bundle pointing nodes at a new address: the wizard
   refuses another host for a deployed controller and says how ([docs/edge-standalone.md](../../edge-standalone.md#moving-the-edge-controller)).
   Nodes find the new host by the same domain name. An adopted install's container is left to whoever installed it: the wizard adds
@@ -586,6 +586,61 @@ the operator's page):
   script and string table.
 - **The lab tier** is tier 30, the only one on the operator's own hardware (`$SFLAB_STATE/edge-hardware.json`), with Let's Encrypt's
   staging directory; every check is a skip without that file.
+
+### As built: management over the edge network
+
+The design's way, built late (before the release, not lab-tested): every call a node makes to its controller goes over `sfedge`, to
+the controller's own address there, and never to an address of the controller's on the internet or the LAN.
+
+- **The controller is a member of `sfedge`** through its **link** (`storageforge_edge/link.py`, the `link` service of
+  `docker-compose.edge.yml`, run from the site connector's image as `storageforge-edge-site link run`): a node of kind `controller`,
+  named `controller` (a reserved name), with its own address, WireGuard key, seal key and a preshared key per pair sealed like every
+  other (`seal.py`). It joins with a token the controller writes for it to a volume only the two mount (`/link/token`, 0640, group
+  10003; `bootstrap.link_token`, refreshed every minute while it has not joined), at the controller's **nodes' listener**
+  (`serve --nodes-listen 0.0.0.0:8471`, `create_app(nodes_only=True)`: the node routes and nothing else, on the certificate nodes pin),
+  which is reachable inside the compose project only.
+- **The controller calls out to every exit**, at the exit's public endpoint or, for an exit on the controller's own host or behind the
+  same NAT, its **controller endpoint** (`net endpoint EXIT ADDRESS --controller ADDRESS`), with `PersistentKeepalive = 25`. An exit
+  has no endpoint for the controller and never calls it: it answers. So the controller works from behind NAT with nothing published
+  or forwarded to it. Sites still call their exits.
+- **A site reaches the controller through an exit** (its **relay**: the exit it enrolled through, else the first of its exits by
+  name). The site's peer for that exit is trusted for the controller's `/32` too; the controller's peer for the exit for the relayed
+  sites' `/32`s; the exit forwards only those sites' TCP to the controller's API port and the answers back, on the edge interface
+  (`exit/firewall.json`'s `relay` and `controller_net`; the exit container has `net.ipv4.ip_forward=1`, its forward chain drops the rest).
+- **The link passes the API on as bytes**: nginx (stream, no TLS of its own) listens at the controller's edge network address, port
+  8470, and proxies to `edge:8471`. TLS is end to end, with the certificate the node pinned at enrolment. Its own nftables table
+  (`storageforge_edge_link`) lets in only WireGuard from the exits it calls and, on the edge interface only, the API port at its own
+  address; out, WireGuard to its exits, the controller beside it and DNS.
+- **Enrolment needs no URL** (tokens `sfe2.<secret>.<fingerprint>.<join information>`, `tokens.py`, `bootstrap.py`): once the link
+  has joined, every token for an exit or a site carries the node's name, kind and edge network address, the interface and port, and
+  the controller's address, API port and WireGuard key; a site's also names the exit it joins through, with its public endpoint and
+  key. The node's **bootstrap WireGuard key and preshared key are derived from the token's secret** (HKDF-SHA512); the controller puts
+  the node on the network with that public key when the token is made (`edgenet.pre_join`) and seals the bootstrap pair's key to the
+  pair's other end (the controller's link for an exit, the exit for a site). The node brings the bootstrap tunnel up, with a firewall
+  for it, enrols at `https://<controller's edge address>:8470` and gets its first bundle in the enrolment's answer, which replaces the
+  bootstrap key with the one it made and the pair's key with a new one. A token is still single-use, 24 hours, and stored as SHA-256;
+  an unused token's place on the network goes when the token does. An exit's token needs its public address (where it is called); a
+  site's needs an enrolled exit with one. A controller without a link (one installed by hand before this, and not updated) still
+  makes `sfe1` tokens, and its nodes enrol at its URL as before.
+- **SF-managed** (`edgedeploy.py`): `edge-controller` deploys the link too and waits for it to join (`link wait`) before it makes any
+  token; an exit on the controller's own host gets its token there with its endpoint (and, behind a Proxmox VE host, its guest address
+  as the controller endpoint); every other exit's `edge-enrol` carries its endpoint; the exits' hosts run before the sites' tokens are
+  asked for, and a site's `edge-enrol` waits (up to 300 seconds) for an exit to have joined. A site on the controller's own host is in
+  the second plan. No node step is given the controller's URL.
+- **Standalone** (`standalone.py`): the kit's compose files name no URL once the link has joined; each exit needs its public address
+  (and may have a controller endpoint), and a kit with sites needs an exit that has joined (the exits' kit first).
+- **The firewalls**: every node lets the controller's API out on the edge interface only, to the controller's edge address
+  (`edgesites.nft_ruleset(tunnel=...)`, `compile_nginx.nft_ruleset(controller_net, api_only)`); an exit drops the API port on every
+  other interface once it has no URL left to fall back to.
+- **Migration**: every bundle carries `sfedge/controller.json` once the link has joined. A node enrolled at the URL moves at its next
+  bundle (`Node.follow_controller`): it calls the edge address from then on and keeps the URL as a fallback, used only when the edge
+  address cannot be reached; the first answer over the edge network drops the fallback for good, and the node reloads its firewall
+  without the URL. The controller notes a pull at its own address (`edge_nodes.url_pull_at`) and raises `node-public-url` (and the
+  main controller's `edge-node-public-url`) while the link is up; once a node has pulled over the edge network, the controller's own
+  address refuses it (403). `tunnel-down` covers the controller's link and each exit too.
+- **Management ports are never forwarded** (`composefiles.NEVER`): 22, 8006, 8470 and 8471 are refused by the forwards' writer, the
+  plan's check, the step's validation and the host's script, and no node's compose file publishes them. A stored `edge-dnat` plan that
+  still asks for `api_port` is refused.
 
 ### The exit
 
@@ -959,7 +1014,9 @@ Every place the code departs from this spec, from the "As built" sections and an
 5. `peers.conf` and `targets.conf` are files of a signed bundle, not files a plan writes.
 6. The site connector also lets out the controller's API and DNS, and has `SETUID` and `SETGID`; its key is made in its own volume at
    enrolment.
-7. Nodes enrol and pull at the controller's URL, not over `sfedge`.
+7. ~~Nodes enrol and pull at the controller's URL, not over `sfedge`.~~ Closed: they enrol and pull over `sfedge` ("As built:
+   management over the edge network"). What remains of it: a controller with no link (installed by hand before, and not updated)
+   makes `sfe1` tokens and its nodes use its URL; the controller's link reaches the controller beside it over the compose network.
 8. Sites have allow lists of `address:port/protocol`; each target gets a port of its own on the site's edge address.
 9. The exit is Wolfi with the ModSecurity-nginx connector and the GeoIP2 module built in as static modules from checked tarballs (no
    Debian exception); certificates use acme.sh, not certbot; CrowdSec is the upstream image pinned by digest (a supply-chain
@@ -980,22 +1037,32 @@ Every place the code departs from this spec, from the "As built" sections and an
 18. The main controller connects as a signed hybrid admin client, with no bearer token; plans it asks for skip the edge's
     Authelia re-confirm.
 19. The main controller shows the edge's status, findings and backups, not the Edge page; changes are made on the edge's own page.
-20. On an exit, the controller is published on the exit's address (`0.0.0.0:8470` by default) and `edge-dnat` can forward its port:
-    contrary to "never publishes its management on the internet by itself" (see 7).
+20. ~~On an exit, the controller is published on the exit's address and `edge-dnat` can forward its port.~~ Closed: `edge-dnat`
+    never forwards it, and its nodes never use it. What remains: the page (for the operator, behind Authelia) is still published
+    on the address the wizard chose, `0.0.0.0` by default for a controller on an exit.
 21. Moving the controller is backup, restore and adoption by the same domain name, not a signed bundle; the wizard refuses another host.
 22. A new Proxmox VE guest is a plan of its own before the wizard runs again; an LXC guest is privileged for Docker.
 23. `edge-cert` and `edge-route` are a second plan after the first.
 24. The standalone kit leaves the first resource out.
 25. Edge alert levels are mapped to the main controller's (the edge's note becomes info).
+26. The management design's own departures: the controller is on `sfedge` through a sidecar (`link`, the site connector's image),
+    not in its own container's namespace; it calls the exits, which the network section had no member for; a site reaches the
+    controller through one exit (its relay), which forwards that traffic only; tokens carry the join information (`sfe2`) and the
+    bootstrap keys are derived from the token's secret; a site's token can only be made once an exit has joined. With the controller
+    on an exit guest behind a Proxmox VE host, its page and the main controller's admin link are no longer reached through the
+    host's public address (8470 is never forwarded): they use the guest's own address (a VPN, the LAN, or a name that resolves to it
+    where the main controller runs).
 
 **Open items**
 
 1. Open question 1 (does "block by default" cover the WAF, so a new resource's WAF blocks from the start) is still the owner's.
-2. **The edge controller in the homelab with exits on the internet**: exits must reach the controller's URL to enrol and pull, and the
-   spec's way (over `sfedge`, through the site's tunnel) is not built, so this placement needs a forward to the controller today. It
-   is the owner's own layout (Proxmox VE exit with one address, admin panel at home).
-3. Hairpin: an edge controller and an exit in the same guest behind a Proxmox VE host, reached at the public address from inside the
-   guest or the LAN, depends on the host's NAT reflection, which `edge-dnat` does not add.
+2. ~~**The edge controller in the homelab with exits on the internet**~~: built ("As built: management over the edge network"):
+   the controller calls out to the exits, nothing is forwarded to it. Not lab-tested: lab tier 30 has checks for it that have not run.
+3. Hairpin, what remains: management no longer needs it (an exit beside the controller is called at its controller endpoint, the
+   guest's own address when the wizard plans it). A browser or a visitor in the LAN reaching a resource at the exit's public address
+   behind a Proxmox VE host still depends on the host's NAT reflection, which `edge-dnat` does not add. A site and the controller
+   behind the same NAT as their exit need its controller endpoint set by hand (`net endpoint EXIT ADDRESS --controller ADDRESS`) when
+   the router does not reflect.
 4. The images must be pullable from a registry (`storageforge-edge/edgeproxy:<version>` by default, or the `edge.images` setting);
    no registry is published yet.
 5. Podman Quadlet for the site connector and the exit (Docker only).
@@ -1007,6 +1074,11 @@ Every place the code departs from this spec, from the "As built" sections and an
 11. `pve-firewall` for the guest through the Proxmox API connection is not wired; the operator opens the ports if it filters.
 12. Nothing is lab-tested. Lab tier 30 is written for real hardware and has not run; see its docstring for what it covers and leaves
     out (a standby exit, adoption, the controller in the homelab, a VM made by `pve-vm`).
+13. Management over the edge network is not live-tested: a Docker smoke test (`test_edge_exit_smoke.ManagementOverTheEdgeNetwork`)
+    runs it with a router container in between; real NAT, a Proxmox VE host and a real internet path have not. A lost enrolment
+    answer (the link switched the node's key and the node did not get its bundle) leaves the node unable to enrol again with the
+    same token: make a new one. So does a first bundle that fails to apply (its bootstrap tunnel is gone by then, and the node has
+    nothing else to reach the controller with); the node says so in its log and in `last_failed`.
 
 ## Open questions for the owner
 
