@@ -19,6 +19,7 @@ The code lives in [`storageforge-indexer/`](../storageforge-indexer). Its [READM
 | [SF Edge on its own](edge-standalone.md) | The edge controller without StorageForge (`install.sh --edge`, on the `proxy` branch): what runs, the first admin in Authelia, roles, plans and the re-confirm, white-label, certificates, backup. Built, not lab-tested |
 | [SF Edge: the exit](edge-exit.md) | The exit (on the `proxy` branch): nginx with ModSecurity and the OWASP CRS, access rules first-match and deny by default, rule lists, certificates over ACME, CrowdSec, the sign-in in front of resources (Authelia), the `edge-exit` and `edge-dnat` steps. Built, not lab-tested |
 | [SF Edge: monitoring](edge-monitoring.md) | What exits and sites ship to the edge controller (no bodies, no query strings), the Monitoring and Visitors tabs with the bundled map, bans, alerts by webhook and email. Built, not lab-tested |
+| [SF Edge: remote devices](edge-devices.md) | Phones and laptops on an always-on, zero-trust WireGuard tunnel to an exit, with the WireGuard app they have: keys pasted or made once (QR code), private resources under `edge.internal`, `device` and `user` rules, revoking, and each platform's always-on. Built, not lab-tested |
 | [Getting started](getting-started.md) | Install with Docker or pip, create an account, add a key, scan your first host, run the demo |
 | [Concepts](concepts.md) | How the parts fit together, and the rules every feature follows |
 
