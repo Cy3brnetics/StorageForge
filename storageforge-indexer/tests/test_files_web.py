@@ -116,6 +116,14 @@ class Search(unittest.TestCase):
         self.assertEqual(asked['host'], ['nas'])           # never asked about a host the person may not read
         self.assertEqual(self.f.transport.calls, [])        # and no host was touched
 
+    def test_a_search_is_narrowed_to_the_one_place_the_person_may_read(self):
+        self.f.browser('alice').get('/api/search?q=holiday')
+        self.assertEqual([c for c in self.f.index.calls if c[0] == 'search'][-1][1].get('under'), '/srv/media')
+        self.f.browser('alice').get('/api/search?q=holiday&under=/srv')
+        self.assertEqual([c for c in self.f.index.calls if c[0] == 'search'][-1][1].get('under'), '/srv/media')
+        self.f.browser('alice').get('/api/search?q=holiday&under=/srv/media/2024')
+        self.assertEqual([c for c in self.f.index.calls if c[0] == 'search'][-1][1].get('under'), '/srv/media/2024')
+
     def test_a_search_for_nothing_is_refused(self):
         self.assertEqual(self.f.browser('alice').get('/api/search').status_code, 400)
 

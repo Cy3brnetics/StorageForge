@@ -183,7 +183,7 @@ class Folder(unittest.TestCase):
         got = self.f.browser('alice').get(f'/api/verify?host=nas&p={paths.b64(b"/srv")}').get_json()
         self.assertEqual(got['access'], 'way')
         self.assertEqual([x['name'] for x in got['entries']], ['kept.txt'])
-        self.assertEqual(got['hidden'], 2)
+        self.assertNotIn('hidden', got)
 
 
 if __name__ == '__main__':

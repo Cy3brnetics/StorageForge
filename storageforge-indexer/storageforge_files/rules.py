@@ -137,3 +137,12 @@ def hosts_for(rules: list[dict], user: dict | None, names) -> list[str]:
 def text(rule: dict) -> str:
     return (f'{rule["action"]} {", ".join(rule["ops"])} for {", ".join(rule["who"])} on {", ".join(rule["hosts"])} '
             f'under {", ".join(rule["paths"])}' + (f'  ({rule["note"]})' if rule.get('note') else ''))
+
+
+def read_prefixes(rules: list[dict], user: dict | None, hosts) -> set[bytes]:
+    """The path prefixes an allow rule lets user read on any of hosts: where a search may look at all. Deny rules are not
+    subtracted here; every result is still decided path by path."""
+    if not role_allows(user, 'read'):
+        return set()
+    return {paths.of_index(p) for r in rules if r['action'] == 'allow' and 'read' in r['ops'] and _who(r, user)
+            and any(_host(r, h) for h in hosts) for p in r['paths']}

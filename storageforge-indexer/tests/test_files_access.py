@@ -94,10 +94,20 @@ class DenyByDefault(unittest.TestCase):
         self.assertTrue(top['entries'][0]['way'])
         srv = b.get(f'/api/folder?host=nas&p={paths.b64(b"/srv")}').get_json()
         self.assertEqual([e['name'] for e in srv['entries']], ['media'])       # not media-old: whole components
-        self.assertEqual(srv['hidden'], 2)
+        self.assertNotIn('hidden', srv)                                        # a way down says nothing of what else is there
         media = b.get(f'/api/folder?host=nas&p={paths.b64(b"/srv/media")}').get_json()
         self.assertEqual(media['access'], 'read')
         self.assertEqual(b.get(f'/api/folder?host=web&p={paths.b64(b"/")}').status_code, 403)
+
+    def test_a_folder_that_is_only_a_way_down_says_nothing_of_what_else_it_holds(self):
+        self.f.set_rules([allow('group:files-viewers', 'nas', '/srv/media')])
+        b = self.f.browser('alice', 'viewer')
+        for route in ('folder', 'verify'):
+            got = b.get(f'/api/{route}?host=nas&p={paths.b64(b"/srv")}').get_json()
+            self.assertEqual(got['access'], 'way', route)
+            for key in ('hidden', 'counts'):
+                self.assertNotIn(key, got, (route, key))
+            self.assertNotIn('more', got.get('index', {}), route)
 
     def test_the_first_matching_rule_decides(self):
         self.f.set_rules([deny('user:alice', 'nas', '/srv/media'), allow('*', '*', '/')])
