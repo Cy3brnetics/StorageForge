@@ -1,0 +1,278 @@
+# SF Edge: publish local services through an exit node, behind a WAF
+
+Date: 2026-12-12. A new feature, asked for by the owner on 2026-12-12, developed on the `proxy` branch (and `mcp-proxy` with the MCP
+server) until the owner merges it into `main`. Not yet placed in a version (open question 1). Line numbers and
+file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users work (migration 097); this spec takes 098.
+
+## Intent
+
+The owner's request of 2026-12-12: publish services that sit on local networks the way Pangolin does, but with the **exit node picked
+from the hosts StorageForge already manages**, a **new StorageForge network** carrying the traffic, the same shape of **site connector
+container** that Pangolin's Newt has, and a **WAF built from stock programs** that are installed from the distribution and configured by
+StorageForge, "to minimise workload and improve long term stability and compatibility with future tools".
+
+What Pangolin is made of, and what SF Edge puts in each place:
+
+| Part | Pangolin | SF Edge |
+| :--- | :--- | :--- |
+| Control and UI | Pangolin server (needed at runtime) | The controller: plans only. Not needed at runtime (rule 16) |
+| Tunnel termination | Gerbil (WireGuard) | Kernel WireGuard on the exit, on a network of its own (`sfedge`), through the existing `wg-interface` and `wg-peer` steps |
+| Reverse proxy | Traefik | nginx from the distribution (StorageForge's own proxy already, `docker/nginx.conf`) |
+| WAF | Traefik plugins and CrowdSec, optional | ModSecurity v3 + OWASP Core Rule Set from the distribution, always on, and CrowdSec with the nftables bouncer (already a Toolbox entry) |
+| Login in front of a resource | Badger | Authelia through nginx `auth_request` |
+| Site connector | Newt container (userspace WireGuard) | `storageforge-edge-site` container: stock wireguard-tools, nftables and nginx stream, outbound only |
+| Certificates | Traefik's ACME | certbot from the distribution, with its packaged renewal timer |
+| Visitor map and stats | Pangolin's logs, no map | nginx GeoIP2 module from the distribution, DB-IP Lite databases, counts per address and domain on the Edge page |
+
+### The owner's answers (2026-12-12)
+
+1. **Site connector:** StorageForge's own container, not Pangolin's Newt image. The existing `pangolin-site` step stays for sites
+   already on a Pangolin server.
+2. **WAF:** the owner gave a requirement rather than an engine: **incoming and outgoing traffic is logged and monitored.** This spec
+   takes nginx + ModSecurity + CRS + CrowdSec as the engine (the recommendation that was offered) and makes logging and monitoring in
+   both directions a goal of its own (section *Logging and monitoring*).
+3. **Login:** forward-auth to **Authelia**, from the Toolbox (the owner confirmed Authelia on 2026-12-12).
+4. **Exit nodes:** one per resource. Different resources may use different exits. Moving a resource to another exit is a plan.
+
+## Goals
+
+- **A second StorageForge network, `sfedge`**, separate from `sfnet` in range, port, interface name and keys. The owner's rule of
+  2026-11-16 (roadmap: *the StorageForge network carries only StorageForge-managed connections*) holds: public traffic never goes over
+  `sfnet`, and nothing of StorageForge's management goes over `sfedge`.
+- **Any managed host can be an exit**, chosen per resource from a list of candidates the controller works out: hosts with an address
+  the exposure engine (`exposure.py`) rates `any`, ports 80/tcp, 443/tcp and the edge's WireGuard port free, and a supported
+  distribution. A host that is not a candidate is listed with the reason.
+- **Any managed host with a container runtime can be a site**, including a remote node behind the SSH tunnel: the site connector only
+  dials out.
+- **A resource** is: a domain, an exit, a site, a target on the site's network (`address:port`), a protocol (`http`, `https`, `tcp`,
+  `udp`), a WAF mode (`detect` or `block`), a login (`none` or `authelia`), and a rate limit.
+- **The WAF is always there for HTTP resources.** ModSecurity with CRS at paranoia level 1 and anomaly threshold 5 by default.
+  A new resource starts in `detect` (DetectionOnly) and the page shows what `block` would have blocked, so false positives are found
+  before anyone is locked out. Per-resource rule exclusions, including CRS's own exclusion plugins (Nextcloud, WordPress and the rest).
+  TCP and UDP resources cannot have a WAF: they are marked *no WAF (not HTTP)* everywhere, with CrowdSec and rate limits only.
+- **Traffic in both directions is logged and monitored** (the owner's requirement, below).
+- **Post-quantum where it exists** (the PQ directive of 2026-12-03): every exit and site pair shares a WireGuard preshared key, made and
+  delivered exactly as `sfnetwork.py` does for `sfnet` (vault, bound to both hosts, on the runner's stdin). Public TLS offers
+  `X25519MLKEM768` first, on an exit whose OpenSSL is 3.5 or later. The classical fallback for browsers without it is a listed
+  exception in the crypto inventory, as browser certificates already are.
+- **What StorageForge makes outlives it (rule 16).** nginx, ModSecurity, certbot, CrowdSec, WireGuard and the site container all run
+  from files on their own hosts. With the controller gone for good, every resource keeps serving, renewing its certificate and logging.
+- **Exposure and security views know it.** Each resource's target is `any` in exposure, *public through SF Edge at
+  `https://domain`, exit X, WAF block/detect, login authelia/none*. A resource in `detect` for more than 14 days, or with login `none`
+  on a target the catalog marks `holds-credentials`, is a finding.
+
+## Non-goals
+
+- A Pangolin-compatible server. SF Edge does not speak Newt's protocol, and Newt cannot join `sfedge`.
+- More than one exit serving one resource at once, and automatic failover (owner's answer 4). A standby exit is post-1.0.
+- Wildcard certificates and DNS-01. v1 uses HTTP-01 only, so the domain's A or AAAA record must already point at the exit. The plan
+  check resolves it and refuses otherwise.
+- A WAF for TCP and UDP resources.
+- StorageForge accounts as the login for published resources (it would make every resource depend on the controller).
+- Custom builds of any program (a Caddy with Coraza, an nginx with modules not in the distribution). If a distribution has no package,
+  that distribution cannot be an exit in v1, and the candidate list says so.
+- Any change to the signed runner, the enclave or the secure channels (roadmap rule 5).
+
+## Anti-goals (would make it a failure even if it works)
+
+- **An exit that can reach anything on a site's network beyond the declared targets.** If an exit is taken over, the most it reaches is
+  `target:port` for the resources that use it, through the site's nginx. It never gets a route into the LAN.
+- Public traffic on `sfnet`, or `sfedge` reaching `sfnet`, the exit's own services, or the controller.
+- A private key leaving the host that made it: WireGuard keys (made on the exit and in the site container's volume) and TLS keys
+  (made by certbot on the exit) included.
+- A preshared key, a certificate key, an `Authorization` header, a cookie or a request body in a plan, a log StorageForge reads, an
+  audit row or a page.
+- A config change that leaves nginx down. Every `edge-route` change is checked with `nginx -t` before the reload, and the previous file
+  is put back when the check fails.
+
+## Design
+
+### The network: `sfedge`
+
+`sfnet.py` is already arithmetic over a plain dict with no database in it, and already has the hub topology. `sfedge` is a second
+dict of the same shape, kept under its own setting key (`sfedge`), in `hub` topology:
+
+- **Exits are hubs.** Each exit is trusted for the site addresses of its own resources and nothing more (not the whole range, unlike
+  an `sfnet` hub, because two sites never need to reach each other through an exit).
+- **Sites are spokes.** A site peers only with the exits its resources use, and trusts each for that exit's `/32`.
+- Its own range from `sfnet.CANDIDATES`, never one `sfnet` uses, its own port (`sfnet.new_port()`), and its own interface name,
+  `sfe-<8 hex>`. `overlays.INTERFACES` gains `('storageforge-edge', re.compile(r'sfe-[0-9a-f]{8}'))` ahead of the `sfnet` pattern, and
+  `overlays.LABELS` gains *the StorageForge edge network*.
+
+`sfnetwork.py`'s functions take the setting key as a parameter instead of the module constant `KEY`, so `edgenet.py` calls them for
+`sfedge`, not a copy of them. Directory signing (`directory_payload`) is not used for `sfedge`: exits have fixed public endpoints.
+
+### The site connector: `storageforge-edge-site`
+
+A new target in the existing `Dockerfile`, `edgesite`, beside `sfnet`, built from Wolfi (the same base as the other images, for the 0
+CVE line). It contains `wireguard-tools`, `nftables`, `nginx` with the stream module, and an entrypoint. It runs the way the `sfnet` link
+does: `read_only`, root with `NET_ADMIN` and no other capability, no published port, a volume for its key.
+
+At first start it makes its WireGuard key in its volume and writes the public half to a state file. A scan of the site host reads that
+file (a collector beside the `sfnet` link's), so the controller learns the key the same way it learns an `sfnet` member's. Its config
+is two files the plan writes into a second volume, read-only to the container:
+
+- `peers.conf`: the exits, their endpoints and public keys. Preshared keys come by the same vault path as `wg-peer`'s.
+- `targets.conf`: per resource, the port it listens on, **on its `sfedge` address only**, the target `address:port` it forwards to,
+  and the one exit address allowed to connect.
+
+nftables in the container enforces the boundary, whatever nginx is told:
+
+```
+input:   allow udp from the exit endpoints to the WireGuard port; allow from each exit's /32 to its resources' ports; drop+log the rest
+output:  allow to the exit endpoints (WireGuard); allow to each declared target address:port; drop+log the rest
+```
+
+A new plan step, `edge-site`, runs it as a Quadlet unit under root's Podman, or a compose service where the host runs Docker. It
+follows `t_pangolin_site`'s pattern for files and units (`steps_tunnels.py`): it looks before it acts, a rerun picks up where it
+stopped, and `state: absent` removes the unit and the config but keeps the key volume until a second, destructive step.
+
+### The exit
+
+All of it is from distribution packages. Each package is a Toolbox catalog entry, so it installs through the existing `tool-install`
+step and shows in the Toolbox like everything else:
+
+| Program | Package (Debian, Ubuntu) | Catalog entry |
+| :--- | :--- | :--- |
+| nginx | `nginx` | new: `nginx` (package method) |
+| ModSecurity v3 connector | `libnginx-mod-http-modsecurity` | new: `modsecurity-nginx` |
+| OWASP CRS | `modsecurity-crs` | same entry |
+| certbot | `certbot` | new: `certbot` |
+| CrowdSec, nftables bouncer | `crowdsec`, `crowdsec-firewall-bouncer-nftables` | existing: `crowdsec` |
+| Authelia | container, existing entry | existing: `authelia` |
+
+v1 supports exits on Debian 12 and 13 and Ubuntu 24.04 and later. Fedora, RHEL and Arch have no packaged nginx ModSecurity connector,
+so they are not candidates, with that as the reason (open question 3). PQ TLS needs OpenSSL 3.5, which Debian 13 has; an exit on Debian
+12 or Ubuntu 24.04 serves classical TLS only, and the crypto inventory lists it as an exception per exit.
+
+The new edge steps on the exit:
+
+- **`edge-exit`** (once per exit): `/etc/nginx/storageforge-edge/` and its include line; the shared WAF config
+  (`modsecurity.conf` from the package, `SecRuleEngine` set per resource, CRS `crs-setup.conf` with paranoia level and threshold);
+  JSON access and audit logs and their logrotate; the ACME webroot; an nftables table `storageforge_edge` (below); CrowdSec acquisition
+  for both logs, with the `crowdsecurity/nginx`, `crowdsecurity/modsecurity` and `crowdsecurity/http-cve` collections.
+- **`edge-cert`** (per domain): `certbot certonly --webroot` with a deploy hook that reloads nginx. The ACME account email is a
+  setting the operator fills in (Let's Encrypt sends expiry warnings there); no address is built into StorageForge. The plan check resolves the domain
+  first and refuses when it does not point at the exit.
+- **`edge-route`** (per resource): one server file, `/etc/nginx/storageforge-edge/<resource>.conf`. It holds TLS with the PQ group
+  list, HSTS, `limit_req`, `modsecurity on` and the resource's rule file, `auth_request` to Authelia when the login is `authelia`, and
+  `proxy_pass` to the site's `sfedge` address and port. TCP and UDP resources go in a `stream` file instead. The step checks with
+  `nginx -t`, reloads, and restores the previous file if the check fails.
+
+The exit's `storageforge_edge` nftables table:
+
+```
+forward:  sfe-* never forwards. The exit proxies, it does not route
+output:   on sfe-*, only to the site /32s and ports of this exit's resources; drop+log the rest
+input:    on sfe-*, only replies to the exit's own connections; nothing reaches the exit's own services or sf0 from sfedge
+```
+
+### Logging and monitoring (the owner's requirement)
+
+**Incoming**, on the exit:
+
+- nginx access log, one JSON line per request: time, resource, client address, method, host, path without its query string, status,
+  bytes in and out, upstream time, TLS protocol and group (the `pqtls.py` names), ModSecurity transaction id, and whether the WAF
+  blocked it or would have. Neither `Authorization`, `Cookie` nor the query string is logged; the query string is kept only when a rule
+  matched it, in the audit log.
+- ModSecurity audit log, JSON, `RelevantOnly`, parts `A H Z`: who, when, which rules matched, and the matched fragment. No request or
+  response bodies by default (open question 4). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
+- CrowdSec reads both logs and bans through the nftables bouncer. Its bans are reconciled with the host quarantine by the existing
+  feed (`tbfeeds.py`), so a never-quarantine address is not dropped.
+
+**Outgoing:**
+
+- Responses: CRS's response rules (950-959: SQL errors, stack traces, directory listings, source code) run in both modes and are logged,
+  so a backend leaking data shows up even when nothing blocks it. Bytes out per resource are in the access log.
+- Egress from the site container: every packet its nftables drops on output is logged and counted. It is the signal for a backend, or
+  the container, trying to reach something it was never given.
+- Egress from the exit on `sfe-*`: the same, for an exit trying to reach anything but its own resources' ports.
+
+**Visitors: addresses, countries, and a map** (the owner's addition of 2026-12-12). Every request is tied to its client address,
+the resource's domain, the country and the network (ASN) it comes from:
+
+- The lookup happens **on the exit**, in nginx, with the packaged GeoIP2 module (`libnginx-mod-http-geoip2`, Debian and Ubuntu) and
+  `.mmdb` country and ASN databases. Country code and ASN go into each JSON access-log line, so the logs are whole without the
+  controller (rule 16), and a resource can allow or deny countries in nginx (`geoip2` map, per resource, off by default).
+- The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) by default, fetched by a systemd timer on the
+  exit over HTTPS into `/var/lib/storageforge-edge/geoip/` and swapped in only when the new file opens (`mmdblookup` from the packaged
+  `mmdb-bin`). Where the owner has a MaxMind licence key in the vault, the packaged `geoipupdate` and GeoLite2 can be used instead
+  (open question 6). The page credits DB-IP, as its licence asks.
+- On the controller, the access-log lines are counted into `edge_visitors` (below): per address and resource, the first and last time
+  seen, requests, WAF matches, blocks, bytes, country and ASN. Counts, not the lines themselves.
+- The Edge page gets a **Visitors** tab: a world map shaded by requests per country (an inline SVG of Natural Earth's public-domain
+  country outlines, vendored; no map service is called); a table of addresses with their country, ASN, how many times each connected to
+  which domain, blocks, first and last seen, and whether CrowdSec has banned it; filters by domain, country and time; and per country,
+  which domains it reached. An address links to its CrowdSec decisions and to *ban*, *never ban* (the quarantine's never-quarantine
+  list) and *block this country on this resource*, each of which is a change plan.
+- Visitor rows are kept for the same retention as the logs (open question 5), then deleted. Addresses are personal data in most
+  jurisdictions; `docs/edge.md` says what is kept and for how long.
+
+**Into StorageForge.** The logs stay on their hosts, rotated there (14 days by default), and keep being written with the controller gone.
+StorageForge reads them as it reads other host logs (`hostlogs.py`, the agent's log plugin where an agent runs), with new log rules
+(`logrules.py`). An **Edge** page under Infrastructure, beside the StorageForge network page, shows per resource: state; DNS; certificate
+expiry; the exit-to-site handshake age; requests, WAF matches and blocks over 24 hours and 7 days; the top source addresses; CrowdSec
+bans; egress drops. New alerts: a certificate within 14 days of expiry, a handshake older than 3 minutes, a WAF block spike, any egress
+drop, a resource in `detect` for over 14 days, and ModSecurity turned off on the exit.
+
+### Data
+
+`sfedge` is a setting, as `sfnet` is. Resources get a table, migration `098_edge_resources.sql` for both SQLite and Postgres:
+
+```
+edge_resources(name PK, domain UNIQUE, exit_host, site_host, target, protocol, waf_mode, paranoia, login, rate_limit,
+               exclusions_json, geo_allow, geo_deny, state, created_at, created_by, updated_at, updated_by)
+edge_visitors(resource, address, country, asn, asn_name, first_seen, last_seen, requests, waf_matches, blocked, bytes_in,
+              bytes_out, PRIMARY KEY (resource, address))      -- counted from the exits' access logs, pruned at the retention
+```
+
+Every change goes through a change plan with the usual review, password and audit. Nothing reaches a host outside a plan.
+
+### Code
+
+| New | What |
+| :--- | :--- |
+| `edgevisitors.py` | access-log lines counted into `edge_visitors`, pruning, the per-country and per-address views |
+| `static/worldmap.svg` | Natural Earth country outlines (public domain), simplified |
+| `edgenet.py` | `sfedge` through `sfnetwork.py`'s functions with the setting key passed; exit candidates; resources; `plan()` |
+| `steps_edge.py` | `edge-exit`, `edge-cert`, `edge-route`, `edge-site` |
+| `routes_edge.py`, `static/edgeview.js` | the Edge page and its API |
+| `catalog/nginx.yaml`, `catalog/modsecurity-nginx.yaml`, `catalog/certbot.yaml` | the packages |
+| `Dockerfile` target `edgesite`, `docker/edge-site/` | the site connector |
+| `docs/edge.md` | the operator's page |
+
+Changed: `sfnetwork.py` (the setting key as a parameter), `overlays.py` (interface pattern and label), `exposure.py` (edge resources),
+`cryptoinventory.py` (edge PSK pairs, TLS group per exit, exceptions), `logrules.py`, `alerts.py`, `cli.py` (`storageforge-index edge …`).
+
+### Build order
+
+Each phase is its own commits, with unit tests on both databases, and each is *built, not lab-tested* until the lab tier runs.
+
+1. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py`, migration 098, interface naming, CLI. Tests: separate range and port
+   from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites.
+2. Site connector image and `edge-site` step. Tests: nftables rules from `targets.conf`; key made in place, never in a plan.
+3. Exit: catalog entries, `edge-exit`, `edge-cert`, `edge-route`. Tests: generated nginx passes `nginx -t` in a container; a failed
+   check restores the previous file; refused when DNS does not point at the exit.
+4. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
+   Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
+5. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.
+6. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
+   a target, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
+   controller stopped (everything keeps serving).
+
+## Open questions for the owner
+
+1. **Version.** The feature freeze is at 0.8.0, and 0.7.0's list is cleanup. Is SF Edge 0.7.x, or its own version before 0.8.0?
+2. **Name.** "SF Edge", with network `sfedge` and steps `edge-*`, or another name?
+3. **Exit distributions.** Debian and Ubuntu only in v1, or also Fedora, RHEL and Arch with Apache + `mod_security2` + CRS (packaged
+   there) as a second WAF backend? Same rules, twice the config to keep.
+4. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
+   request and response body capture for a limited time, for tuning?
+5. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
+6. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
+   (more accurate, needs a free MaxMind account and its licence key in the vault)?
+
+## Post-1.0
+
+A standby exit with DNS failover through a DNS API connection; DNS-01 and wildcard certificates; several active exits; Authentik,
+Keycloak or Pomerium as the login; the WAF's rule updates as a scheduled plan.
