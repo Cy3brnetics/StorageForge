@@ -1,10 +1,23 @@
 # StorageForge
 
-Map, plan and change the storage on a fleet of Linux machines from one place. StorageForge indexes every host over SSH with no agent (an optional agent is switched on per host), shows what it found as an editable topology, checks every plan against that index, and turns plans into scripts that report before they change anything.
+**The self-hosted control plane for homelabs and small businesses.** See, plan and change your Linux servers from one place: their storage, network, backups and workloads, from a controller that runs on your own hardware.
 
-Think of it as an SSH client with extras. What it sets up on a host belongs to that host: shares, pools, schedules, jobs, tunnels and firewall rules keep working when the controller is down, and still work if the controller and its database are gone for good.
+StorageForge connects to your machines over SSH, keeps an index of what each one holds, and turns every change into a plan you read before it runs: shares, pools, backups, firewall rules, WireGuard networks, containers and VMs. A host needs nothing installed to be scanned. What StorageForge sets up belongs to the host: it keeps working when the controller is switched off, and still works if the controller is gone for good.
 
 ![Topology view](docs/images/topology.jpg)
+
+## Who it's for
+
+- **Homelabs that have grown past one box:** a NAS, a hypervisor, some containers, a VPS or two, and a setup that lives in shell history and one person's memory.
+- **Small businesses with one or two people doing IT,** who need to know which data has only one copy, who can reach what, and what changed, without an enterprise suite or a cloud subscription.
+
+## Your infrastructure stays yours
+
+- **Self-hosted, with no account to make.** StorageForge runs as a Docker Compose stack on a machine you own, and there is no StorageForge cloud service to sign up to. Its index of your hosts stays in its own database, on that machine, and it contacts nothing outside your network on its own: the release check and every alert channel are off until you set them up.
+- **Ordinary tools, ordinary results.** A share it makes is an NFS or Samba share, a schedule is a systemd timer, a firewall rule is an nftables rule, a backup is a restic, Borg or Kopia repository. Stop using StorageForge and there is nothing to migrate away from.
+- **Open source under the [Apache License 2.0](LICENSE).** Read it, audit it, change it and run it. Everything this README describes is in the open-source code.
+- **Post-quantum key exchange on the channels it controls,** hybrid X25519 with ML-KEM-1024, and signatures paired with ML-DSA-87. Where a third-party protocol has no post-quantum option yet, the crypto inventory lists it as an exception instead of hiding it. See [Security](docs/security.md).
+- **Data protection is easier when the data never leaves.** Keeping your index and logs on premises helps you meet obligations such as the GDPR, but no tool makes you compliant by itself, and StorageForge doesn't claim to.
 
 ## What it is, and what it isn't
 
@@ -22,13 +35,13 @@ So it is about as safe as running those commands yourself, and the same care app
 
 It is released under the [Apache License, version 2.0](LICENSE), with no warranty. Releases up to and including 0.6.11 were released under the WTFPL, version 2, and stay available under it. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
 
-## Why it exists
+## Why a control plane
 
-Storage on a few Linux machines tends to live in shell history, an old wiki page and one person's memory. The questions that matter are hard to answer from there: which data has only one copy, which containers use this folder, will this copy fit, and what happens if this disk is missing when the job runs?
+Storage and networks on a handful of machines tend to live in shell history, an old wiki page and one person's memory. The questions that matter are hard to answer from there: which data has only one copy, which containers use this folder, will this copy fit, who can reach this share, and what happens if this disk is missing when the job runs?
 
 Monitoring tools show how full a disk is. Backup tools copy what you point them at. Configuration tools apply what you describe, but they don't know what is on the disk. StorageForge joins those up: it keeps a searchable record of what every host holds, and checks each plan against that record before anything runs.
 
-I built it because I wanted to use it, not because I wanted to maintain a storage tool. Please steal the idea, take whatever helps from the code and make a better one. Until someone does, I will keep developing this one.
+StorageForge is developed actively and in the open. It is young: read [Where it stands](#where-it-stands) before you trust it with data you can't lose.
 
 ## What it does
 
