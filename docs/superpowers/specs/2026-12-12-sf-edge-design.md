@@ -1,7 +1,7 @@
 # SF Edge (alias SFProxy): publish local services through an exit node, behind a WAF
 
 Date: 2026-12-12. A new feature, asked for by the owner on 2026-12-12, developed on the `proxy` branch (and `mcp-proxy` with the MCP
-server) until the owner merges it into `main`. Not yet placed in a version (open question 1). Line numbers and
+server) until the owner merges it into `main`. It ships as it is developed, with no version of its own: version tags are for `main` only (owner's answer 16). Line numbers and
 file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users work (migration 097); the edge controller's tables are in its own database (owner's answer 9), so only `access_rules` takes a migration on `main`.
 
 ## Intent
@@ -17,14 +17,14 @@ What Pangolin is made of, and what SF Edge puts in each place:
 | :--- | :--- | :--- |
 | Control and UI | Pangolin server (needed at runtime) | The edge controller, `storageforge-edge`: a container of its own that runs with or without the StorageForge stack, on an exit, a site or beside the main controller. Not needed at runtime either (rule 16) |
 | Tunnel termination | Gerbil (WireGuard) | Kernel WireGuard on the exit, on a network of its own (`sfedge`), through the existing `wg-interface` and `wg-peer` steps |
-| Reverse proxy | Traefik | nginx from the distribution (StorageForge's own proxy already, `docker/nginx.conf`) |
-| WAF | Traefik plugins and CrowdSec, optional | ModSecurity v3 + OWASP Core Rule Set from the distribution, always on, and CrowdSec with the nftables bouncer (already a Toolbox entry) |
+| Reverse proxy | Traefik | nginx, stock packages inside the exit's container (StorageForge's own proxy already, `docker/nginx.conf`) |
+| WAF | Traefik plugins and CrowdSec, optional | ModSecurity v3 + OWASP Core Rule Set, stock packages in the exit's container, always on, and CrowdSec with the nftables bouncer (already a Toolbox entry) |
 | Login in front of a resource | Badger | Authelia through nginx `auth_request` |
 | Access rules | Per-resource rules (IP, CIDR, path, country), allow by default | The same matches plus ASN, method and Authelia groups, ordered, **deny by default** |
 | Load balancing | Several targets per resource | nginx `upstream`: several targets on one or more sites, passive health checks, a standby exit |
 | Site connector | Newt container (userspace WireGuard) | `storageforge-edge-site` container: stock wireguard-tools, nftables and nginx stream, outbound only |
-| Certificates | Traefik's ACME | certbot from the distribution, with its packaged renewal timer |
-| Visitor map and stats | Pangolin's logs, no map | nginx GeoIP2 module from the distribution, DB-IP Lite databases, counts per address and domain on the Edge page |
+| Certificates | Traefik's ACME | certbot in the exit's container, renewed by the node's daily run |
+| Visitor map and stats | Pangolin's logs, no map | nginx GeoIP2 module in the exit's container, DB-IP Lite databases, counts per address and domain on the Edge page |
 
 ### The owner's answers (2026-12-12)
 
@@ -73,6 +73,10 @@ What Pangolin is made of, and what SF Edge puts in each place:
 15. **Remote devices in v1** (later the same day): "WireGuard only first, private services only, use edge.internal". v1 has
    WireGuard devices only (IKEv2 is post-1.0); a device reaches private services only, split tunnel, with no internet egress through
    the exit; private names are under `edge.internal`.
+16. **Versions and containers** (later the same day): "edge and mcp push as they are developed, version tagging is only relevant to
+   main; all exit nodes and site connectors should run as Docker containers". The `proxy`, `mcp` and `mcp-proxy` branches roll
+   forward with no version tags; releases are tagged on `main` only. Every exit, like every site connector and the edge controller,
+   runs as Docker containers: nothing is installed on an exit host but Docker (section *The exit*).
 
 ## Goals
 
@@ -88,8 +92,9 @@ What Pangolin is made of, and what SF Edge puts in each place:
   2026-11-16 (roadmap: *the StorageForge network carries only StorageForge-managed connections*) holds: public traffic never goes over
   `sfnet`, and nothing of StorageForge's management goes over `sfedge`.
 - **Any managed host can be an exit**, chosen per resource from a list of candidates the controller works out: hosts with an address
-  the exposure engine (`exposure.py`) rates `any`, ports 80/tcp, 443/tcp and the edge's WireGuard port free, and a supported
-  distribution. A host that is not a candidate is listed with the reason. **A guest whose hypervisor holds the public address** is a
+  the exposure engine (`exposure.py`) rates `any`, ports 80/tcp, 443/tcp and the edge's WireGuard port free, Docker (or the
+  Toolbox's Docker install offered first), and a kernel with WireGuard (Linux 5.6 or later, or the module). Any distribution will do:
+  nothing but Docker is installed on the host (owner's answer 16). A host that is not a candidate is listed with the reason. **A guest whose hypervisor holds the public address** is a
   candidate too: a VM or container on a Proxmox VE host with one public IPv4 address, reached through port forwards the plan puts on
   that host (owner's answer 11).
 - **Any managed host with a container runtime can be a site**, including a remote node behind the SSH tunnel: the site connector only
@@ -132,8 +137,9 @@ What Pangolin is made of, and what SF Edge puts in each place:
   single sign-on between the two is post-1.0.
 - Several edge controllers managing the same exits at once. One edge controller owns a set of exits and sites; moving them to another
   is a backup and restore (below).
-- Custom builds of any program (a Caddy with Coraza, an nginx with modules not in the distribution). If a distribution has no package,
-  that distribution cannot be an exit in v1, and the candidate list says so.
+- Custom builds of any program (a Caddy with Coraza, an nginx with modules no distribution packages). The exit's image is made of
+  stock distribution packages, as every StorageForge image is.
+- Anything installed on an exit host besides Docker (owner's answer 16).
 - Any change to the signed runner, the enclave or the secure channels (roadmap rule 5).
 
 ## Anti-goals (would make it a failure even if it works)
@@ -189,11 +195,9 @@ The edge controller has neither. Instead each exit and site runs a small node co
   checks the signature and the number, writes the files, runs `nginx -t`, and swaps them in, keeping the previous set. A change to a
   firewall goes through `storageforge-fwrules` with its rollback timer, confirmed only by the node's next successful pull. A node that
   cannot apply keeps the old config and says why at its next pull.
-- **Exits keep stock programs.** The node on an exit is a small root service (a systemd unit) that writes config for the distribution's
-  nginx, ModSecurity, CRS, certbot and CrowdSec and reloads them. When the main controller deploys the exit, it installs those packages
-  through the Toolbox and the node installs nothing. When SF Edge runs without StorageForge, `storageforge-edge-node join` installs
-  the same packages with the distribution's package manager, once, at enrolment, and says each one before it does. Either way they
-  are the distribution's packages, as before.
+- **Exits are containers, made of stock programs** (owner's answer 16). The node on an exit runs inside the exit's container, writes
+  config for that container's nginx, ModSecurity, CRS, certbot and CrowdSec, and reloads them. Nothing is installed on the exit host
+  but Docker, whether the main controller deployed it or not.
 
 **With the main controller.** After the deploy, the main controller treats the edge controller as a platform connection, like Proxmox VE
 or Pangolin (`api-connections`): a token that can only do what its role allows, a pinned certificate, read-back of what it holds.
@@ -228,7 +232,7 @@ ports, container runtime, whether it is a remote node behind NAT) and asks, one 
 3. **Which hosts are sites**, and on each, which local addresses and ports may be published (the site's allow list). Hosts with no
    container runtime are offered the Toolbox's Docker or Podman install first.
 4. **The first resource**, optional: a domain, an exit, a target, and an access rule, since with none it serves nobody.
-5. **Review:** one plan with every step in order, the edge controller's container, the Toolbox packages on each exit, the site
+5. **Review:** one plan with every step in order, the edge controller's container, each exit's containers, the site
    containers, the `sfedge` keys, the enrolment of each node, and the firewall changes each one makes, checked against the index like
    any plan. Nothing is installed before this plan is applied.
 
@@ -243,8 +247,8 @@ the edge controller's backup, and the wizard knows only what each node reports w
 - **The edge controller:** `curl -fsSL …/install.sh | sh -s -- --edge` installs only `storageforge-edge`, with
   `docker-compose.edge.yml`, on the machine it runs on. It prints the address of its UI and a one-time link for its first admin.
 - **Exits and sites join from its UI.** The edge controller's own wizard asks the same questions as the main controller's, but for
-  each host it gives a command to run there instead of a plan: `storageforge-edge-node join …` on an exit (which checks the
-  distribution and installs the packages), and a `docker run` or compose snippet for the site container. A Proxmox VE host's port
+  each host it gives a compose file instead of a plan, with the node's one-time token in it, to start there with
+  `docker compose up -d`. A Proxmox VE host's port
   forwards (answer 11) are given as the nftables lines to add, since the edge controller has no access to the Proxmox host.
 - **Adopted by StorageForge later.** On the main controller, Edge → **Adopt an existing SF Edge** takes the edge controller's address
   and an admin token, pins its certificate, scans the hosts its nodes run on (they must be reachable over SSH and bound to a vault
@@ -313,28 +317,32 @@ stopped, and `state: absent` removes the unit and the config but keeps the key v
 
 ### The exit
 
-All of it is from distribution packages. Each package is a Toolbox catalog entry, so it installs through the existing `tool-install`
-step and shows in the Toolbox like everything else:
+**An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
+starts. Nothing is installed on the host but Docker. The containers share one network namespace, the exit's own, so the firewall
+rules below are the container's, not the host's:
 
-| Program | Package (Debian, Ubuntu) | Catalog entry |
+| Container | What runs in it | Image |
 | :--- | :--- | :--- |
-| nginx | `nginx` | new: `nginx` (package method) |
-| ModSecurity v3 connector | `libnginx-mod-http-modsecurity` | new: `modsecurity-nginx` |
-| OWASP CRS | `modsecurity-crs` | same entry |
-| certbot | `certbot` | new: `certbot` |
-| CrowdSec, nftables bouncer | `crowdsec`, `crowdsec-firewall-bouncer-nftables` | existing: `crowdsec` |
-| Authelia | container, existing entry | existing: `authelia` |
+| `exit` | nginx with the ModSecurity v3 connector, the OWASP CRS and the GeoIP2 module; certbot; WireGuard (`sfe-*`, and `sfc-*` for remote devices); nftables; the node's pull loop | new Dockerfile target `edgeexit` |
+| `crowdsec` | the CrowdSec engine and its nftables bouncer, reading the `exit` container's logs from a shared volume, in its network namespace (`network_mode: service:exit`) | the same target, another entrypoint |
+| `authelia` | the login, when a resource asks for one | the Toolbox's `authelia` image, pinned by digest |
 
-v1 supports exits on Debian 12 and 13 and Ubuntu 24.04 and later. Fedora, RHEL and Arch have no packaged nginx ModSecurity connector,
-so they are not candidates, with that as the reason (open question 2). PQ TLS needs OpenSSL 3.5, which Debian 13 has; an exit on Debian
-12 or Ubuntu 24.04 serves classical TLS only, and the crypto inventory lists it as an exception per exit.
+The `exit` container runs as the `sfnet` container does: `NET_ADMIN` and no other capability, read-only root, its config and
+certificates in volumes. The host publishes only 80/tcp, 443/tcp, the edge's WireGuard port and the devices' WireGuard port. The
+host's kernel needs WireGuard (Linux 5.6 or later); any distribution with Docker will do.
+
+**The image is stock packages, as every StorageForge image is.** It is built on the Wolfi base with Wolfi's packages where Wolfi has
+them (nginx, certbot, wireguard-tools, nftables, CrowdSec). Where Wolfi lacks one (the ModSecurity connector built for that nginx, the
+CRS, the GeoIP2 module), the `edgeexit` target is built on `debian:13-slim` pinned by digest with Debian's packages instead, as a
+recorded exception to the Wolfi line, with its scan findings listed like the enclave kernel's. Phase 4 checks which packages exist
+and picks one base for the whole image, never a mix. Debian 13 has OpenSSL 3.5, so PQ TLS (`X25519MLKEM768`) works in either case.
 
 The new edge steps on the exit. The exit's node applies them from a signed bundle (section *The edge controller*), not the main
 controller's runner, so they work the same whether or not the main controller exists:
 
-- **`edge-exit`** (once per exit): `/etc/nginx/storageforge-edge/` and its include line; the shared WAF config
-  (`modsecurity.conf` from the package, `SecRuleEngine` set per resource, CRS `crs-setup.conf` with paranoia level and threshold);
-  JSON access and audit logs and their logrotate; the ACME webroot; an nftables table `storageforge_edge` (below); CrowdSec acquisition
+- **`edge-exit`** (once per exit): the exit's compose file and volumes; `/etc/nginx/storageforge-edge/` inside the container and
+  its include line; the shared WAF config (`modsecurity.conf` from the package, `SecRuleEngine` set per resource, CRS `crs-setup.conf` with paranoia level and threshold);
+  JSON access and audit logs and their rotation; the ACME webroot; an nftables table `storageforge_edge` (below); CrowdSec acquisition
   for both logs, with the `crowdsecurity/nginx`, `crowdsecurity/modsecurity` and `crowdsecurity/http-cve` collections.
 - **`edge-cert`** (per domain): `certbot certonly --webroot` with a deploy hook that reloads nginx. The ACME account email is a
   setting the operator fills in (Let's Encrypt sends expiry warnings there); no address is built into StorageForge. The plan check resolves the domain
@@ -344,16 +352,16 @@ controller's runner, so they work the same whether or not the main controller ex
   `proxy_pass` to the site's `sfedge` address and port. TCP and UDP resources go in a `stream` file instead. The step checks with
   `nginx -t`, reloads, and restores the previous file if the check fails.
 
-The exit's firewall is written by `storageforge-fwrules`, the program the `fw-rule` and `fw-fence` steps already put on hosts
-(`steps_infra.py`), through the shared rule engine (section *SF Net gets the same rules*), and with its rollback timer: a change that
-could cut StorageForge off is journalled with its undo, and only the plan's second signed run, which gets through only if the path still
-works, stops the timer. Its rules, all deny by default:
+The exit's firewall is the `exit` container's nftables, written by `storageforge-fwrules` (the program the `fw-rule` and `fw-fence`
+steps already put on hosts, `steps_infra.py`) inside the container, through the shared rule engine (section *SF Net gets the same
+rules*), with its rollback timer: a change is journalled with its undo, and only the node's next successful pull stops the timer.
+The host's own firewall is not touched beyond the ports Docker publishes. Its rules, all deny by default:
 
 ```
 forward:  sfe-* never forwards. The exit proxies, it does not route
 output:   on sfe-*, only to the targets' site /32s and ports of this exit's resources; drop+log the rest
-input:    80/tcp and 443/tcp from anywhere CrowdSec has not banned; the edge's WireGuard port; SSH only from StorageForge's own
-          paths (sfnet, or the addresses the plan names); on sfe-*, only replies to the exit's own connections; drop+log the rest
+input:    80/tcp and 443/tcp from anywhere CrowdSec has not banned; the edge's and the devices' WireGuard ports; on sfe-*, only
+          replies to the exit's own connections; drop+log the rest. SSH to the host is the host's business, not the container's
 ```
 
 ### Remote devices: an always-on, zero-trust VPN (owner's answer 14)
@@ -520,7 +528,7 @@ StorageForge network (`sfnet`, the storage and management network), and SF Edge 
   blocked it or would have. Neither `Authorization`, `Cookie` nor the query string is logged; the query string is kept only when a rule
   matched it, in the audit log.
 - ModSecurity audit log, JSON, `RelevantOnly`, parts `A H Z`: who, when, which rules matched, and the matched fragment. No request or
-  response bodies by default (open question 3). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
+  response bodies by default (open question 1). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
 - CrowdSec reads both logs and bans through the nftables bouncer. Its bans are reconciled with the host quarantine by the existing
   feed (`tbfeeds.py`), so a never-quarantine address is not dropped.
 
@@ -535,13 +543,13 @@ StorageForge network (`sfnet`, the storage and management network), and SF Edge 
 **Visitors: addresses, countries, and a map** (the owner's addition of 2026-12-12). Every request is tied to its client address,
 the resource's domain, the country and the network (ASN) it comes from:
 
-- The lookup happens **on the exit**, in nginx, with the packaged GeoIP2 module (`libnginx-mod-http-geoip2`, Debian and Ubuntu) and
+- The lookup happens **on the exit**, in nginx, with the GeoIP2 module in the exit's container and
   `.mmdb` country and ASN databases. Country code and ASN go into each JSON access-log line, so the logs are whole without the
   controller (rule 16), and a resource can allow or deny countries in nginx (`geoip2` map, per resource, off by default).
-- The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) by default, fetched by a systemd timer on the
-  exit over HTTPS into `/var/lib/storageforge-edge/geoip/` and swapped in only when the new file opens (`mmdblookup` from the packaged
-  `mmdb-bin`). Where the owner has a MaxMind licence key in the vault, the packaged `geoipupdate` and GeoLite2 can be used instead
-  (open question 5). The page credits DB-IP, as its licence asks.
+- The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) by default, fetched by the node's daily run inside
+  the exit's container over HTTPS into a volume, and swapped in only when the new file opens (`mmdblookup`). Where the owner has a
+  MaxMind licence key in the vault, `geoipupdate` and GeoLite2 can be used instead
+  (open question 3). The page credits DB-IP, as its licence asks.
 - On the controller, the access-log lines are counted into `edge_visitors` (below): per address and resource, the first and last time
   seen, requests, WAF matches, blocks, bytes, country and ASN. Counts, not the lines themselves.
 - The Edge page gets a **Visitors** tab: a world map shaded by requests per country (an inline SVG of Natural Earth's public-domain
@@ -549,7 +557,7 @@ the resource's domain, the country and the network (ASN) it comes from:
   which domain, blocks, first and last seen, and whether CrowdSec has banned it; filters by domain, country and time; and per country,
   which domains it reached. An address links to its CrowdSec decisions and to *ban*, *never ban* (the quarantine's never-quarantine
   list) and *block this country on this resource*, each of which is a change plan.
-- Visitor rows are kept for the same retention as the logs (open question 4), then deleted. Addresses are personal data in most
+- Visitor rows are kept for the same retention as the logs (open question 2), then deleted. Addresses are personal data in most
   jurisdictions; `docs/edge.md` says what is kept and for how long.
 
 **Into StorageForge.** The logs stay on their hosts, rotated there (14 days by default), and keep being written with the controller gone.
@@ -594,13 +602,13 @@ and `edge_audit` (hash-chained).
 | `edgenet.py` | `sfedge` through `sfnetwork.py`'s functions with the setting key passed; exit candidates; resources; `plan()` |
 | `steps_edge.py` | `edge-exit`, `edge-cert`, `edge-route` as the node applies them from a bundle; `edge-site` and the edge controller's deploy as main-controller plan steps |
 | `routes_edge.py`, `static/edgeview.js` | the Edge page and its API |
-| `catalog/nginx.yaml`, `catalog/modsecurity-nginx.yaml`, `catalog/certbot.yaml` | the packages |
+| `Dockerfile` target `edgeexit`, `docker/edge-exit/` | the exit's image: nginx, ModSecurity, CRS, GeoIP2, certbot, WireGuard, nftables, CrowdSec, the node |
 | `Dockerfile` target `edgesite`, `docker/edge-site/` | the site connector |
 | `docs/edge.md` | the operator's page |
 | `storageforge_edge/` | the edge controller: its app, database, accounts, audit, plans, bundles, enrolment, backup |
 | `Dockerfile` target `edge`, `docker-compose.edge.yml` | the edge controller's image and the compose file the deploy puts on its host |
 | `static/edgewizard.js`, `edgedeploy.py` | the main controller's deploy wizard and the plan it makes |
-| `install.sh --edge`, the edge controller's own wizard, `storageforge-edge-node join` | installing without StorageForge, and adopting such an install |
+| `install.sh --edge`, the edge controller's own wizard and the compose files it gives | installing without StorageForge, and adopting such an install |
 | `storageforge-edge-node` | the node service on exits, and the pull loop in the site container |
 | `edgeconnection.py` | the main controller's platform connection to an edge controller |
 
@@ -621,7 +629,7 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 2. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py` in the edge controller's own schema, interface naming, CLI. Tests: separate range and port
    from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites.
 3. Site connector image, `edge-site` step and site management. Tests: nftables rules from `targets.conf`; key made in place, never in a plan.
-4. Exit: catalog entries, `edge-exit`, `edge-cert`, `edge-route`, access rules compiled to nginx, several targets and `upstream`,
+4. Exit: the `edgeexit` image and its compose file, `edge-exit`, `edge-cert`, `edge-route`, access rules compiled to nginx, several targets and `upstream`,
    the standby exit. Tests: generated nginx passes `nginx -t` in a container; a failed
    check restores the previous file; refused when DNS does not point at the exit.
    An exit that is a guest on a Proxmox VE host with one public address (answer 11): the DNAT table on the host, with its rollback
@@ -637,8 +645,7 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 7. The deploy wizard and the main controller's connection to the edge controller: placement, exits, sites, enrolment, the Edge page
    inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
-   Then installing without StorageForge (`install.sh --edge`, the edge controller's own wizard, `join` installing the exit's
-   packages) and adopting such an install. Tests: an install made without StorageForge is adopted with no node re-enrolled and no
+   Then installing without StorageForge (`install.sh --edge`, the edge controller's own wizard, the compose files it gives for exits and sites) and adopting such an install. Tests: an install made without StorageForge is adopted with no node re-enrolled and no
    resource interrupted.
 8. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
    a target, an exit as a guest behind a Proxmox host's one address, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
@@ -646,18 +653,15 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 
 ## Open questions for the owner
 
-1. **Version.** The feature freeze is at 0.8.0, and 0.7.0's list is cleanup. Is SF Edge 0.7.x, or its own version before 0.8.0?
-2. **Exit distributions.** Debian and Ubuntu only in v1, or also Fedora, RHEL and Arch with Apache + `mod_security2` + CRS (packaged
-   there) as a second WAF backend? Same rules, twice the config to keep.
-3. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
+1. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
    request and response body capture for a limited time, for tuning?
-4. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
-5. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
+2. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
+3. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
    (more accurate, needs a free MaxMind account and its licence key in the vault)?
-6. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
+4. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
-7. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
+5. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
 
 ## Post-1.0
 
