@@ -6,13 +6,15 @@ import { PieceTable, decode, detectEol, detectIndent } from './editor/buffer.js'
 import { Highlighter, languageOf } from './editor/highlight.js';
 import { TextView } from './editor/view.js';
 import { HexView } from './editor/hex.js';
+import { Editor, lineDiff } from './editor/editor.js';
+import { EditView } from './editor/editview.js';
 
 const $ = id => document.getElementById(id);
 const B64_ROOT = 'Lw';
 const VERIFY_AFTER = 300, PREFETCH_AFTER = 150;
 // each page counts its folders on its own: two tabs of one person never cancel each other's checks
 const TAB = Array.from(crypto.getRandomValues(new Uint8Array(9)), b => b.toString(16).padStart(2, '0')).join('');
-const state = { host: null, p: B64_ROOT, gen: 0, folder: null, view: localStorage.getItem('sff.view') || 'list', prefetched: new Map(), abort: null };
+const state = { role: null, host: null, p: B64_ROOT, gen: 0, folder: null, view: localStorage.getItem('sff.view') || 'list', prefetched: new Map(), abort: null };
 
 function say(text) { const l = $('live'); l.textContent = ''; setTimeout(() => { l.textContent = text; }, 30); }
 
@@ -234,6 +236,13 @@ async function openFile(host, p, name) {
     const ind = detectIndent(text);
     $('viewer-info').textContent += `; ${encoding}${bom ? ' with BOM' : ''}, ${detectEol(text)}, ${ind.kind === 'tabs' ? 'tabs' : ind.size + ' spaces'}, ${lang}, ${buf.lineCount} lines`;
     new TextView(body, buf, new Highlighter(lang), { announce: say, label: name }).el.focus();
+    const loaded = r.headers.get('X-File-SHA256');
+    if ((state.role === 'editor' || state.role === 'admin') && loaded) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.textContent = 'Edit';
+      btn.addEventListener('click', () => { btn.remove(); startEditing(body, { host, p, name, text, encoding, bom, eol: detectEol(text), lang, loaded, indent: ind }); });
+      $('viewer-download').after(btn);
+    }
   } else {
     const fetchPage = async (offset, length) => {
       const r = await fetch(`/api/bytes?${new URLSearchParams({ host, p, offset, length })}`, { credentials: 'same-origin' });
@@ -244,6 +253,81 @@ async function openFile(host, p, name) {
     new HexView(body, st.size, fetchPage, { announce: say, label: name }).el.focus();
   }
   say(`Opened ${name}`);
+}
+
+// ── editing (phase 2): the engine, then a save through the guarded write path, its diff shown first ─────────
+function startEditing(body, f) {
+  const editor = new Editor(f.text, { eol: f.eol === 'mixed' ? 'LF' : f.eol });
+  const bar = document.createElement('div');
+  bar.className = 'ed-bar';
+  const state_ = document.createElement('span'); state_.className = 'note'; state_.setAttribute('role', 'status');
+  const save = document.createElement('button'); save.type = 'button'; save.textContent = 'Save…';
+  const findIn = Object.assign(document.createElement('input'), { type: 'search', placeholder: 'Find' });
+  findIn.setAttribute('aria-label', 'Find');
+  const replIn = Object.assign(document.createElement('input'), { type: 'text', placeholder: 'Replace with' });
+  replIn.setAttribute('aria-label', 'Replace with');
+  const re = Object.assign(document.createElement('input'), { type: 'checkbox' }), reLabel = document.createElement('label');
+  reLabel.append(re, ' .*');
+  reLabel.title = 'Regular expression';
+  const cs = Object.assign(document.createElement('input'), { type: 'checkbox' }), csLabel = document.createElement('label');
+  csLabel.append(cs, ' Aa');
+  csLabel.title = 'Match case';
+  const next = document.createElement('button'); next.type = 'button'; next.textContent = 'Next';
+  const all = document.createElement('button'); all.type = 'button'; all.textContent = 'Replace all';
+  bar.append(save, state_, findIn, reLabel, csLabel, next, replIn, all);
+  const area = document.createElement('div'); area.className = 'viewer-body';
+  body.replaceChildren(bar, area);
+  body.style.height = 'auto';
+  const opts = () => ({ regex: re.checked, caseSensitive: cs.checked });
+  const tell = () => { state_.textContent = editor.dirty ? 'Changed, not saved' : 'Saved'; };
+  const view = new EditView(area, editor, new Highlighter(f.lang), { announce: say, label: f.name, onCommand: cmd => {
+    if (cmd === 'save') save.click(); else if (cmd === 'find') findIn.focus(); else if (cmd === 'replace') replIn.focus();
+  } });
+  editor.onChange(tell); tell();
+  const guard = q => { try { editor.pattern(q, opts()); return true; } catch (e) { say(`Not a regular expression: ${e.message}`); return false; } };
+  next.addEventListener('click', () => { if (guard(findIn.value)) { say(editor.findNext(findIn.value, opts()) ? 'Found' : 'Not found'); view.focus(); } });
+  findIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); next.click(); } });
+  all.addEventListener('click', () => { if (guard(findIn.value)) say(`${editor.replaceAll(findIn.value, replIn.value, opts())} replaced`); });
+  save.addEventListener('click', () => reviewAndSave(editor, f, tell));
+  view.focus();
+}
+
+function reviewAndSave(editor, f, tell) {
+  const d = document.createElement('dialog');
+  d.setAttribute('aria-labelledby', 'save-title');
+  const h = document.createElement('h2'); h.id = 'save-title'; h.textContent = `Save ${f.name} on ${f.host}?`;
+  const pre = document.createElement('pre'); pre.className = 'diff';
+  const ops = lineDiff(editor.original, editor.text);
+  if (!ops.length) pre.textContent = 'Nothing changed.';
+  for (const o of ops) { const s = document.createElement('span'); s.className = o.kind === '+' ? 'add' : o.kind === '-' ? 'del' : '';
+    s.textContent = `${o.kind} ${o.text}\n`; pre.append(s); }
+  const note = document.createElement('p'); note.className = 'note'; note.setAttribute('role', 'status');
+  const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = 'Save';
+  const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
+  d.append(h, pre, note, ok, cancel);
+  document.body.append(d);
+  d.showModal();
+  cancel.addEventListener('click', () => { d.close(); d.remove(); });
+  let managedOk = false;
+  ok.addEventListener('click', async () => {
+    let bytes;
+    try { bytes = editor.encode(f.encoding, f.bom); } catch (e) { note.textContent = `✕ ${e.message}`; return; }
+    ok.setAttribute('aria-busy', 'true');
+    const r = await fetch('/api/write', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: f.host, p: f.p, sha256: f.loaded, content: b64(bytes), managed_ok: managedOk }) });
+    ok.removeAttribute('aria-busy');
+    const res = await r.json().catch(() => ({}));
+    if (r.ok) { f.loaded = res.sha256; editor.markSaved(); tell(); d.close(); d.remove(); say(`Saved${res.backup ? '; the old file is in the trash' : ''}`); return; }
+    if (r.status === 409 && res.managed) { managedOk = true; note.textContent = `! ${res.error}`; ok.textContent = 'Save anyway'; return; }
+    if (r.status === 409 && res.conflict) { note.textContent = `✕ Someone changed the file on ${f.host} since you opened it. Copy your changes, reopen it, and edit again.`; return; }
+    note.textContent = `✕ ${res.error || r.status}`;
+  });
+}
+
+function b64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 // ── search: StorageForge's ───────────────────────────────────────────
@@ -288,6 +372,7 @@ async function start() {
   try {
     const me = await api('/api/whoami');
     $('who').textContent = `${me.name || me.username} (${me.role})`;
+    state.role = me.role;
   } catch (e) { $('who').textContent = e.message; return; }
   fetch('/brand.json').then(r => r.json()).then(b => { if (b.display_name) { $('brand').textContent = b.display_name; $('brand').hidden = false; } }).catch(() => {});
   const hosts = await loadHosts().catch(e => { renderStatus(`✕ ${e.message}`); return []; });

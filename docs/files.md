@@ -26,6 +26,12 @@ StorageForge manages (its deploys wrote it) is warned about first: a change ther
 needs a fresh second factor, which SF Files cannot ask for yet, so it is refused. Every save is in the audit log with both digests.
 Otherwise the rules of a read hold: the roots, the deny list, no symlinks, no hard link to another owner's file.
 
+**Editing (phase 2).** An editor or an admin opens a text file and presses **Edit**: the editor engine of our own takes over the view
+(several carets with Alt+click, Ctrl+Alt+Up/Down, Ctrl+D and Ctrl+Shift+L; undo and redo grouped as VS Code groups them; find and
+replace, with regular expressions, case and their groups; typing through a hidden text box, so screen readers and IME composition
+work). **Save…** (Ctrl+S) shows what changes as a diff first, then saves through the guarded write path, in the encoding, line
+endings and byte order mark the file came with; a file someone else changed meanwhile is not overwritten.
+
 **Uploads (phase 2).** An upload is received into the container's staging volume, scanned there by the container's own ClamAV
 (`clamd`, its signatures kept new by `freshclam`), and copied to its host through the same guarded write path only when the scan
 says it is clean. Anything flagged, or that cannot be scanned (the scanner down, signatures older than 7 days, an encrypted archive,

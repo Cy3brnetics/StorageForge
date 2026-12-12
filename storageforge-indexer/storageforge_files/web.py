@@ -59,7 +59,9 @@ SECURITY_HEADERS = {
 INLINE_CSP = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
 PAGE = {'/': ('files.html', 'text/html'), '/files.js': ('files.js', 'text/javascript'), '/files.css': ('files.css', 'text/css'),
         '/editor/buffer.js': ('editor/buffer.js', 'text/javascript'), '/editor/view.js': ('editor/view.js', 'text/javascript'),
-        '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript')}
+        '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript'),
+        '/editor/editor.js': ('editor/editor.js', 'text/javascript'), '/editor/input.js': ('editor/input.js', 'text/javascript'),
+        '/editor/editview.js': ('editor/editview.js', 'text/javascript')}
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 WRITE_MOST = 8 << 20            # bytes a write through the page carries (the editor's files); uploads stream (the upload route)
 RAW_BODY = {'api_upload'}        # routes whose body is a file, not JSON: they need UPLOAD_HEADER instead (a header no other site can send

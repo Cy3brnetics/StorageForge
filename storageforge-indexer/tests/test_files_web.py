@@ -98,6 +98,14 @@ class OneFile(unittest.TestCase):
         self.assertEqual(self.b.get(self.url('bytes', b'/srv/a.txt')).status_code, 404)
         self.assertEqual(self.f.transport.calls, [])                 # none of that reached the host
 
+    def test_the_page_serves_every_module_of_the_editor(self):
+        import re
+        from storageforge_files.web import STATIC
+        for js in ('files.js', 'editor/editor.js', 'editor/editview.js'):
+            for mod in re.findall(r"from '\./(?:editor/)?([a-z]+\.js)'", (STATIC / js).read_text()):
+                url = f'/editor/{mod}'
+                self.assertEqual(self.f.browser(None).get(url).status_code, 200, url)
+
     def test_page_security_headers(self):
         r = self.f.browser(None).get('/')
         csp = r.headers['Content-Security-Policy']
