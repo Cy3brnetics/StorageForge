@@ -12,6 +12,10 @@ StorageForge verbindet sich per SSH mit Ihren Maschinen, führt einen Index dess
 
 ![Topologie-Ansicht](docs/images/topology.jpg)
 
+## Wofür es steht
+
+**Freiheit und Kontrolle über Ihre eigenen Rechner und Daten.** Das ist das Ziel jedes Projekts desselben Autors, und daraus folgt das Hauptziel von StorageForge: so universell wie möglich zu sein und an kein einzelnes System gebunden. Es arbeitet mit dem, was Sie schon betreiben: Linux-Distributionen (Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux), Dateisysteme und Volume-Manager (btrfs, ZFS, LVM, mdadm, LUKS, XFS), Hypervisoren und Speicher-Appliances (Proxmox VE, TrueNAS, XCP-ng, libvirt, Incus), Docker und Podman sowie Netzwerkgeräte (RouterOS, OpenWrt, OPNsense, Cisco IOS). Wo es etwas noch nicht kann, sagt die Dokumentation das. Auch hängt nichts, was es einrichtet, von StorageForge selbst ab: Hören Sie auf, es zu benutzen, und alles läuft als gewöhnliche Konfiguration der darunterliegenden Werkzeuge weiter. Die einzige Ausnahme ist ein Backup-Job, dessen Schlüssel Sie bei jedem Lauf freigeben lassen, nach Ihrer eigenen Wahl.
+
 ## Für wen es gedacht ist
 
 - **Homelabs, die über einen einzelnen Rechner hinausgewachsen sind:** ein NAS, ein Hypervisor, einige Container, ein oder zwei VPS und eine Einrichtung, die in der Shell-History und im Gedächtnis einer einzelnen Person lebt.
