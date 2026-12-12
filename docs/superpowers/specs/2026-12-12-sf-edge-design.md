@@ -9,9 +9,11 @@ bundles and the node's pull loop; 1b: TLS for its page and API, sign-in through 
 white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 and 3 are built on `proxy`, not
 lab-tested: the `sfedge` network (2) and sites with the site connector's image and the `edge-site` step (3). Phase 4, the exit, is
 built on `proxy`, not lab-tested: it has run in containers on one machine (controller, site connector, target, exit and clients on a
-throwaway network, and Pebble for certificates), never across the internet. Phases 5 to 8 are not started. Where phase 1b departs
-from what is written below, answers 18 and 19 say why, and the sections they touch say so; where phases 2 to 4 do, "As built in
-phases 2 and 3" and "As built in phase 4" say how.
+throwaway network, and Pebble for certificates), never across the internet. Phases 5 (logging, monitoring, alerts, the Visitors
+tab and map) and 6 (the sign-in through each exit's Authelia) are built on `proxy`, not lab-tested: they have run in the same
+containers on one machine, with a sign-in through the exit's portal. Phases 6a, 7 and 8 are not started. Where phase 1b departs
+from what is written below, answers 18 and 19 say why, and the sections they touch say so; where phases 2 to 6 do, "As built in
+phases 2 and 3", "As built in phase 4" and "As built in phases 5 and 6" say how.
 
 ## Intent
 
@@ -422,6 +424,59 @@ Where the exit departs from the sections below, and why ([docs/edge-exit.md](../
   forwards 80, 443 and the WireGuard port(s) only, never 22 or 8006. The guest made by `pct` or `qm` and the exposure ratings are not
   built yet.
 
+### As built in phases 5 and 6
+
+Where logging, monitoring and the sign-in depart from the sections below ([docs/edge-monitoring.md](../../edge-monitoring.md) and
+[docs/edge-exit.md](../../edge-exit.md#the-sign-in) are the operator's pages):
+
+- **Logs are shipped by the node, over its signed requests** (`logship.py`, `POST /api/v1/logs`), not by a log shipper: the same TLS
+  connection and hybrid Ed25519 + ML-DSA-87 envelope as its pulls. A batch (at most 2000 lines, 256 KiB) is kept on the node with the
+  place in each file it reads to, and sent again unchanged until the controller takes it; the controller takes each batch number
+  once, counting it in the same transaction, and refuses a node that sends more than once every 2 seconds. The node sends at most
+  every 30 seconds. So a line is counted once, and a node that was away catches up (or skips ahead, counted, past 32 MiB).
+- **The query string is never shipped, logged or kept**, not even when a rule matched it (stricter than "Logging and monitoring",
+  which kept it in the audit log): the exit already dropped it in phase 4, and the shipper cuts the path at `?` again. Nothing is an
+  exception, so nothing is recorded.
+- **The exit's drops are read from nftables set counters** (`drops.py`), not from the kernel log, which a container cannot read: the
+  dynamic sets keep the last addresses dropped with their counters. The site connector's egress drops are counted the same way.
+- **The controller keeps counts, not lines** (`edgevisitors.py`): `edge_visitors`, `edge_traffic` (hourly), `edge_paths` (daily),
+  `edge_waf` and `edge_rule_hits`; everything with an address in it, and every count, is pruned after 14 days, hourly. The rule
+  hits name no address and are kept, so "matched nothing for 30 days" can be told. Country and ASN are the exit's lookups.
+- **The map** is Natural Earth's 1:110m Admin 0 countries (public domain), simplified and projected once (equirectangular,
+  1000x500) into `storageforge_edge/static/worldmap.json` (174 countries by ISO A2, Antarctica left out), drawn in the page as SVG.
+  No tiles, CDNs or fonts. Natural Earth and DB-IP Lite are in THIRD_PARTY_NOTICES.
+- **Bans and never-ban are the controller's own lists** (`ban-set`, `never-ban-set`), sent to every exit in its firewall; the
+  never-ban list wins over CrowdSec's decisions and the operator's bans. The host-quarantine reconciliation through `tbfeeds.py` is
+  for phase 7, with the main controller's connection.
+- **Alerts** (`monitor.py`): node-silent, cert-expiring, tunnel-down, waf-spike, egress-drop, rule-unmatched and no-login-wide, with
+  thresholds set by an `alerts-set` plan. The tunnel's default is 300 seconds without a handshake, not 180: WireGuard re-keys every
+  two minutes, so 180 would flap. An alert is sent when it opens, each day it stays open, and when it clears, to a webhook (SSRF
+  guard, no redirects) and an email (SMTP, STARTTLS), naming no product. The SMTP password and webhook token are files on the
+  controller's host (`alerts secret`), not in the database or the backup. Alerts over classical TLS are a recorded exception in the
+  crypto inventory (`alerts-out`) once a channel is set.
+- **Authelia runs inside the exit's container**, as uid 10005, on 127.0.0.1:9091 over TLS (a self-signed certificate the exit makes),
+  not as a container of its own: the binary is copied from the upstream image pinned by digest (a recorded supply-chain exception;
+  it is linked against glibc, which Wolfi has). It starts only when the exit has a portal (`login-set`), and its configuration is
+  rendered from the set and checked with `authelia validate-config` (as its uid) before the set is taken. Its files are root's, in
+  its group, since the exit has no `CAP_DAC_OVERRIDE`: root writes them, Authelia reads them and writes only its own database and codes. The compose file's `authelia` service
+  and the `edge-exit` step's are gone.
+- **nginx asks it with `auth_request`** only when the access rules' verdict is `login`; allow-no-login and plain allows never reach
+  it. A 401 becomes a 302 to the portal. The portal is served by the exit like a resource (its own server block, certificate and WAF,
+  with the password field left out of the WAF's targets) on the domain the operator sets; the session cookie is for that domain
+  minus its first label, and a resource not under it refuses its sign-in rules (a finding says so).
+- **The people who sign in are the controller's resource users** (`edgelogin.py`, `storageforge-edge login user`), apart from its
+  admins, and their file is sealed (hybrid ML-KEM-1024) to each exit with a portal. Each exit keeps its own second-factor database,
+  so a person registers TOTP or a security key on each exit; the one-time codes for that go to a file on the exit
+  (`storageforge-edge-exit login codes`), as the exit has no mail server.
+- **Rules into Authelia**: `default_policy: deny`, `two_factor` per rule that needs a sign-in, and a deny after each that names users
+  or groups. A sign-in rule that also matches on what Authelia cannot see (country, ASN, days, hours, hosts, CrowdSec), before a
+  sign-in rule for other people, is refused: the resource is left out of the exit's set and a finding (`signin-blind`) says why,
+  rather than letting Authelia apply the wrong rule. Authelia's path rules see the query string too, so they can only refuse more.
+- **Identity headers**: `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a client are always cleared; a resource
+  that opts in (`forward_identity`) gets Authelia's. The access log names the user.
+- **White-label**: the portal shows the display name and logo (Authelia's `asset_path`) and no product name; Authelia's own
+  "Powered by Authelia" line may remain.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -751,7 +806,11 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    machine. See "As built in phase 4".
 5. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
+   **Built, not lab-tested** (2026-12-12): logs shipped and counted from an exit in containers on one machine. See "As built in
+   phases 5 and 6". The main controller's view of it is phase 7.
 6. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.
+   **Built, not lab-tested** (2026-12-12): Authelia's configuration passes `validate-config` in the image, and a sign-in through the
+   portal was run in containers (redirect, password and TOTP, a wrong group refused, a spoofed `Remote-User` cleared).
 6a. Remote devices: the `sfc-*` client network, device keys (pasted, or made once), QR and config downloads, private resources and
    the exit's DNS for them, `device` and `user` rule matches; WireGuard only (answer 15). Tests: a device's traffic cannot reach
    `sfe-*`, `sfnet` or a site LAN in nft's check mode; a private resource is not served on the public address; a revoked device's

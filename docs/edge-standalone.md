@@ -170,11 +170,15 @@ exits and the controller; it is refused while a resource has its only targets th
 
 An exit serves the resources it is given on the internet, deny by default and behind a WAF, and reaches them only through the site
 connectors: [SF Edge: the exit](edge-exit.md) has how to run one, publish a resource, write its access rules and rule lists, and get
-its certificates.
+its certificates, and put a sign-in in front of a resource.
+
+## Monitoring and alerts
+
+Exits and sites send their logs and status to the controller, which keeps counts for 14 days and shows them on the Monitoring and
+Visitors tabs, and sends alerts to a webhook or an email: [SF Edge: monitoring](edge-monitoring.md).
 
 ## What is not done yet
 
-The sign-in in front of a resource (until then a rule that needs one refuses), the Visitors tab and alerts, remote devices and the
-wizard. Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
+Remote devices, the wizard, and the main StorageForge controller's Edge page (phase 7). Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
 the pinned Authelia's `validate-config`, the site connector's and the exit's images built and run against a controller container on a
 test network, and the rest unit-tested.
