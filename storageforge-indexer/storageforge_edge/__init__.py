@@ -13,5 +13,6 @@ the main controller's database, vault or web app. docs/superpowers/specs/2026-12
     app.py       the API
     cli.py       storageforge-edge
     node.py      storageforge-edge-node: join, pull, verify, apply
+
+SF Edge has no version of its own: it is StorageForge's, storageforge_index.__version__.
 """
-__version__ = '0.1.0'

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from flask import Flask, jsonify, request
 
-from . import __version__, bundles
+from storageforge_index import __version__
+
+from . import bundles
 from .controller import Controller, Refused
 
 MAX_BODY = 1024 * 1024

@@ -1,11 +1,15 @@
 """storageforge-edge-node: the part of SF Edge on an exit or a site. It joins once, then pulls signed bundles and applies them.
 
+It runs inside the exit's container and inside the site connector's container: Docker is all an exit host has. So it installs
+nothing and knows no service manager. Where it writes (its state folder and the root) comes from its arguments or environment,
+and what checks and reloads the programs it configures (nginx -t, nginx -s reload, ...) comes from each bundle.
+
     <state>/           0700, $STORAGEFORGE_EDGE_NODE_STATE, /var/lib/storageforge-edge-node by default
         node.json      its name, kind, the controller's address and pinned key, its root, the last serial applied, the last failure
         signing.key    its hybrid key (keys.py), 0600, made here and never sent anywhere
         wg.key         its WireGuard private key, 0600, made here; only the public key leaves the host
 
-    <root>/            the only folder a bundle writes in, /etc/storageforge-edge by default
+    <root>/            the only folder a bundle writes in: --root at join, else $STORAGEFORGE_EDGE_NODE_ROOT, else /etc/storageforge-edge
         sets/<serial>/ one whole set of files per bundle: the one in use and the one before it are kept
         current        a symlink to sets/<serial>, swapped in one rename: what nginx and the rest include
         previous       a symlink to the set before
@@ -291,7 +295,8 @@ def main(argv=None) -> int:
     j = sub.add_parser('join', help='enrol with an edge controller, once')
     j.add_argument('url', help='the edge controller, http(s)://address:port')
     j.add_argument('token', nargs='?', default='-', help='the enrolment token; - or nothing reads it from standard input, out of the process list')
-    j.add_argument('--root', default=DEFAULT_ROOT, help=f'the folder bundles write in (default {DEFAULT_ROOT})')
+    j.add_argument('--root', default=os.environ.get('STORAGEFORGE_EDGE_NODE_ROOT') or DEFAULT_ROOT,
+                   help=f'the folder bundles write in (default $STORAGEFORGE_EDGE_NODE_ROOT or {DEFAULT_ROOT})')
     sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
     loop = sub.add_parser('pull', help='pull for ever')
     loop.add_argument('--every', type=float, default=60, help='seconds between pulls (default 60)')

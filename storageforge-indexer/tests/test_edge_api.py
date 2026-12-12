@@ -6,6 +6,8 @@ import json
 import time
 import unittest
 
+import storageforge_index
+
 from storageforge_edge import audit, cli, keys, tokens
 from storageforge_edge import node as edgenode
 
@@ -20,6 +22,7 @@ class RoundTrip(unittest.TestCase):
     def test_health_and_the_placeholder_page(self):
         health = self.e.client.get('/api/v1/health').get_json()
         self.assertEqual((health['ok'], health['fingerprint']), (True, self.e.ctl.fingerprint))
+        self.assertEqual(health['version'], storageforge_index.__version__, 'SF Edge has no version of its own')
         page = self.e.client.get('/')
         self.assertIn(b'SF Edge', page.data)
         self.assertEqual(page.headers['Cache-Control'], 'no-store')
