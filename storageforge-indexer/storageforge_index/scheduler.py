@@ -21,7 +21,7 @@ from . import site
 from . import changes, moves, receiving, schedscript, tasks
 from .confirm import jsonl_dicts
 from .db import Conn, epoch
-from .moves import find_host, host_slug, hosts, slug
+from .moves import find_host, host_slug, hosts
 from .scriptkit import HELPERS, longest_gap
 
 CRON_ALIASES = {

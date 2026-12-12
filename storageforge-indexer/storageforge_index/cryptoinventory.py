@@ -901,6 +901,7 @@ ACCOUNTED = {
     'storageforge_index/sfagent.py': {'ed25519': ('agent-signing', 'ssh-user-keys')},
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/sfnetwork.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
+    'storageforge_index/shares.py': {'nebula': 'nebula'},
     'storageforge_index/share_sftp.py': _SSH_KEYS,
     'storageforge_index/share_nvme.py': {'dh': 'nvme-auth-tls'},
     'storageforge_index/sshca.py': {'ed25519': 'ssh-ca', 'ecdsa': 'ssh-ca', 'rsa': 'ssh-ca', 'nist-curve': 'ssh-ca'},

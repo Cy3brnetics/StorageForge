@@ -26,7 +26,6 @@ import functools
 import hashlib
 import ipaddress
 import json
-import os
 import re
 import subprocess
 import tempfile

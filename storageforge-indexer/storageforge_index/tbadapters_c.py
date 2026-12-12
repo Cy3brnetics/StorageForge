@@ -14,7 +14,6 @@ Three kinds, so an entry needs no code of its own:
 """
 from __future__ import annotations
 
-import json
 import re
 import time
 

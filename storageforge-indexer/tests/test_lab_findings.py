@@ -385,8 +385,11 @@ class FstabVerify(Scripted):
         self.assertNotIn('/mnt/UsbSSD: [E]', out.split('put back')[1])      # only what the edit brought
         self.assertNotIn('sfnew', fstab)
 
-    def test_both_fstab_edits_use_it(self):
-        self.assertEqual(shares.SHARES_BODY_3.count('fstab_after "'), 2)
+    def test_every_fstab_edit_uses_it(self):
+        # new options, an updated source (6d15831) and a new line: each edit is checked after it is made
+        edits = len(re.findall(r'backup "\$fstab"; fstab_before\b', shares.SHARES_BODY_3))
+        self.assertEqual(edits, 3)
+        self.assertEqual(shares.SHARES_BODY_3.count('fstab_after "'), edits)
         self.assertNotIn('findmnt --verify --tab-file /etc/fstab >/dev/null', shares.SHARES_BODY_3)
 
 

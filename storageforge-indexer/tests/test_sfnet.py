@@ -173,7 +173,7 @@ case "$1 $3" in
 esac
 """)
         (self.tmp / 'wg').chmod(0o755)
-        self.env = {'PATH': f'{self.tmp}:{os.environ["PATH"]}'}
+        self.env = {'PATH': f'{self.tmp}:{os.environ["PATH"]}', 'SF_WG_DIR': str(self.tmp / 'wgdir')}
 
     def run_step(self, params):
         import re

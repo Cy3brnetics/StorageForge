@@ -14,7 +14,6 @@ of an answer and never raises: an entry it cannot read is dropped and counted, a
 """
 from __future__ import annotations
 
-import time
 
 from .apiparse import _b, _data, _f, _i, _items, _s
 

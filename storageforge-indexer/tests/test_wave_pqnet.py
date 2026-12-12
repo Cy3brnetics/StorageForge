@@ -287,7 +287,7 @@ const [files, expr] = [JSON.parse(process.argv[2]), process.argv[3]];
 const made = [];
 const el = (tag) => { const e = { tag, attrs: {}, kids: [], className: '', title: '', setAttribute(k, v) { this.attrs[k] = v; },
                                   append(...k) { this.kids.push(...k); }, addEventListener() {} }; made.push(e); return e; };
-const document = { createElement: el, querySelector: () => null, getElementById: () => null, addEventListener() {} };
+const document = { createElement: el, querySelector: () => null, getElementById: () => null, addEventListener() {}, documentElement: {} };
 const stub = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub });
 const sandbox = new Proxy({ document, window: { addEventListener() {} }, addEventListener() {}, setInterval() {}, setTimeout() {}, made, localStorage: { getItem: () => null }, sessionStorage: { getItem: () => null } }, {
   has: (t, k) => typeof k === 'string',
@@ -302,13 +302,13 @@ process.stdout.write(JSON.stringify(run(sandbox)));
 
 @unittest.skipUnless(shutil.which('node'), 'needs node (CI has it)')
 class Badge(unittest.TestCase):
-    """The badge of the account area, run as the browser runs chrome.js, with the DOM stood in for."""
+    """The badge of the account area, run as the browser runs chrome.js (after the catalogs and i18n.js), with the DOM stood in for."""
 
     def js(self, expr):
         with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as f:
             f.write(BADGE_HARNESS)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run(['node', f.name, json.dumps([str(STATIC / 'kernel.js'), str(STATIC / 'chrome.js')]), expr],
+        r = subprocess.run(['node', f.name, json.dumps([str(STATIC / n) for n in ('locales.js', 'i18n.js', 'kernel.js', 'chrome.js')]), expr],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)

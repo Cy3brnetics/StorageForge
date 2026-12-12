@@ -1,6 +1,6 @@
 # Views
 
-The main page has three views in the header and a rail of panels on the right. **Host** filters them all to one machine. The [Tasks view](planning.md#storage-tasks) is covered under Planning.
+The main page has three views in the header and a rail of panels on the right. The [Datacenter](#datacenter) page is the other way in: the whole estate on one page. **Host** filters them all to one machine. The [Tasks view](planning.md#storage-tasks) is covered under Planning.
 
 Full detail: [Web UI](../web-ui.md).
 
@@ -68,6 +68,21 @@ With nothing selected, the **Details** panel summarises the fleet: node counts, 
 ## Reports
 
 `storageforge-index export-markdown` writes an architecture report for indexed hosts, and `report` writes one from saved payloads with no index needed. Later sections are built from the same functions the API uses, so the report and the web UI agree. There is no web button for either.
+
+## Datacenter
+
+**Datacenter** in the sidebar (`/datacenter`, or Ctrl+K → *Go to Datacenter*) shows the whole estate on one page, read from the index. It needs `hosts.view`. Each section loads on its own, so a section that fails or that your account may not read says so and the rest still show.
+
+- **Fleet:** hosts in total, online, offline (the last scan could not reach it), stale (no scan for 7 days, or never scanned), pools and how many are degraded, disks and their S.M.A.R.T. warnings, and open alerts, which link to Notifications.
+- **Storage & data:** used and free space across the fleet, 3-2-1 protection counted per mount point (the same states as the [Structure graph](#structure)), the largest filesystems, the fastest-growing ones over the last 30 days of readings with when each fills up, and every pool with its layout and state.
+- **Hardware:** one row per host: status, OS, disks with their models, raw capacity, S.M.A.R.T. (only where the health collector runs, otherwise *not collected*), the hottest disk, use and last scan. Every column header is a button that sorts the table, and the column says which way it is sorted. CPU and memory are not part of a scan yet, so they are not shown.
+- **Jobs:** backup jobs, how many are failing or paused (`deploy.view`), and what is running, what failed lately and the latest scans, deploys, task and schedule runs (`logs.view`), with links to Scans, Deploy and Schedule.
+- **Logs:** the latest errors in the hosts' collected journals (`hostlogs.view`), each linking to [Host logs](../web-ui.md) filtered to it.
+- **Locations & notes:** machines grouped by site and room, sorted by rack and rack unit, each with a free-text note. These are typed here, not found by a scan. **Set location** or **Edit** opens a dialog for site, room, rack, rack unit (1–99) and the note, and needs `map.edit`, as the map's annotations do. Each change goes in the audit log as `datacenter.location`, with the note's length but not its text. Retiring a host removes its location. They are in the table `host_locations` (migration 97) and are backed up with the other things people type.
+
+**Landing page:** Preferences → **Landing page** → **Datacenter overview** makes it the page you land on when you sign in or open StorageForge in a new tab. The topology map stays the default. Following the **Topology** link still opens the map. The choice is kept per account in this browser, as the other preferences are.
+
+The page is translatable (`dc.*` keys in `static/locales/en.json`, see [Translating](../translating.md)) and works at narrow widths: tables scroll inside their card.
 
 ## Deep links
 

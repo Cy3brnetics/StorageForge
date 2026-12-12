@@ -1224,7 +1224,7 @@ function setUser(name, me = null) {
   user = name; sfUserName = name || '';
   const lock = $('#lock');
   if (lock) {
-    lock.textContent = name ? `Sign out ${name}` : 'Sign in';
+    lock.textContent = name ? t('chrome.signout.user', { user: name }) : t('chrome.signin');
     lock.classList.toggle('locked', !name);
   }
   $('#sessfield').hidden = !name;

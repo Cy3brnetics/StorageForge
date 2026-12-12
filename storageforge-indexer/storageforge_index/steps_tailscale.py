@@ -15,7 +15,7 @@ import shlex
 
 from . import changes
 from .changes import F
-from .secretstore import NAME, SECRET_DIR, secret_ok
+from .secretstore import SECRET_DIR, secret_ok
 
 TAGS = re.compile(r'tag:[a-z0-9][a-z0-9-]{0,62}(,tag:[a-z0-9][a-z0-9-]{0,62}){0,9}')
 HOSTNAME = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')

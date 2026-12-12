@@ -20,7 +20,7 @@ It also takes over what you already have, so it can be edited from one place:
 
 So it is about as safe as running those commands yourself, and the same care applies. Every script shows what it would do before it does anything, so read that before you apply. Keep backups, and a way into each machine besides SSH, as you would anyway. Run it on your LAN behind its TLS proxy rather than on the internet.
 
-It is released under the [WTFPL](LICENSE), version 2, with no warranty. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
+It is released under the [Apache License, version 2.0](LICENSE), with no warranty. Releases up to and including 0.6.11 were released under the WTFPL, version 2, and stay available under it. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
 
 ## Why it exists
 
