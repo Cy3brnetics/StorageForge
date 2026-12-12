@@ -180,22 +180,141 @@ def forecast(points: list[tuple[int, int]], total: int, window: int = 30 * 86400
     return max(0, round((total - last) / (slope * 86400)))
 
 
-def trends(conn, host: str | None = None, days: int = 30) -> list[dict]:
-    """Per real mount: its usage over the last days and when it fills up at this rate. A filesystem counts once."""
+UNION_FS = frozenset({'fuse.mergerfs', 'mergerfs', 'fuse.unionfs', 'fuse.unionfs-fuse', 'fuse.mhddfs'})   # a view over other mounts
+SAME_DISK_SLACK = 1 << 30        # two readings of one remote disk, taken at different times, are this close (or 0.1% of its size)
+
+
+def _base(source: str | None) -> str:
+    """'/dev/sda2[/@home]' → '/dev/sda2': findmnt names a subvolume or bind by its filesystem and the folder in brackets."""
+    return (source or '').split('[')[0]
+
+
+def mount_rows(conn) -> dict[tuple[str, str], dict]:
+    """{(hostname, mount point): what the last scan read of it}: source, filesystem type, device and state."""
+    return {(r['hostname'], r['mount_point']): r for r in conn.dicts(
+        """SELECT h.hostname, m.mount_point, m.source, m.filesystem_type AS fstype, m.dev_majmin AS majmin, m.fs_root, m.scan_state AS state
+           FROM mounts m JOIN hosts h ON h.host_id = m.host_id""")}
+
+
+def scanned_hosts(conn) -> set[str]:
+    return {r[0] for r in conn.all('SELECT hostname FROM hosts WHERE last_scanned_at IS NOT NULL')}
+
+
+def remote_of(row: dict | None, peers: dict[str, str], scanned: set[str]) -> dict | None:
+    """For a network mount: {'server': as the source names it, 'host': the scanned host it is, or None}. None for anything else."""
+    from .graph import _remote_host, server_host
+    from .remote import NETWORK_FS
+    if not row or (row.get('fstype') or '').lower() not in NETWORK_FS:
+        return None
+    server = _remote_host(_base(row.get('source'))) or '?'
+    known = server_host(server, peers)
+    return {'server': server, 'host': known if known in scanned else None}
+
+
+def _sum_points(series: list[list]) -> list[list]:
+    """Used space of several datasets of one pool, added up at each reading. Only from when all of them have one: a dataset that
+    appears later is no growth of the pool."""
+    start = max(pts[0][0] for pts in series)
+    times = sorted({t for pts in series for t, _ in pts if t >= start})
+    out = []
+    for t in times:
+        out.append([t, sum(next(u for at, u in reversed(pts) if at <= t) for pts in series)])
+    return out
+
+
+def usage(conn, days: int = 30) -> dict:
+    """Capacity as the fleet holds it, each filesystem once.
+
+    filesystems: one entry per real filesystem, with its usage over the last days and when it fills up. Mounted in several places
+      (btrfs subvolumes, the same device twice), it is one entry at one of them, the others in 'also'. The datasets of a ZFS pool share
+      its free space: one entry for the pool, used added up and the free space once. A network mount whose server is a host we scan is
+      left out, since that host's own mounts count those bytes; one from a server we do not scan counts once, fleet-wide, however many
+      exports, binds and clients show it ('server' names it; 'host' is a client it is mounted on).
+    elsewhere: what is mounted on a host but is not its own storage: network mounts ('server', and 'counted_on' the scanned host
+      holding it, or None), and union views such as mergerfs over the host's own disks ('view': True).
+    Mounts a scan no longer finds, and bind aliases, are left out."""
     import time
+    from .graph import peer_names
     since = int(time.time()) - days * 86400
     rows = conn.all("""SELECT h.hostname, u.mount_point, u.at, u.used_bytes, u.total_bytes FROM mount_usage u JOIN hosts h ON h.host_id = u.host_id
                          WHERE u.at >= :s ORDER BY h.hostname, u.mount_point, u.at""", {'s': since})
     series: dict[tuple, list] = {}
     for name, mp, at, used, total in rows:
-        if not host or name == host:
-            series.setdefault((name, mp), []).append((at, used, total))
-    out = []
+        series.setdefault((name, mp), []).append((at, used or 0, total or 0))
+    info, peers, scanned = mount_rows(conn), peer_names(conn), scanned_hosts(conn)
+    groups: dict[tuple, list] = {}
+    remote_groups: list[tuple[dict, list]] = []
+    elsewhere = []
     for (name, mp), pts in series.items():
-        total = pts[-1][2]
-        out.append({'host': name, 'mount': mp, 'used': pts[-1][1], 'total': total, 'points': [[t, u] for t, u, _ in pts],
-                    'days_left': forecast([(t, u) for t, u, _ in pts], total)})
-    return out
+        row = info.get((name, mp)) or {}
+        if row.get('state') in ('gone', 'bind-alias'):
+            continue
+        m = {'host': name, 'mount': mp, 'used': pts[-1][1], 'total': pts[-1][2], 'at': pts[-1][0], 'points': [[t, u] for t, u, _ in pts],
+             'fstype': row.get('fstype'), 'state': row.get('state'), 'part': '[' in (row.get('source') or '')}
+        fstype = (row.get('fstype') or '').lower()
+        rem = remote_of(row, peers, scanned)
+        if rem:
+            elsewhere.append({**m, 'server': rem['server'], 'counted_on': rem['host']})
+            if rem['host']:
+                continue
+            slack = max(SAME_DISK_SLACK, m['total'] // 1000)
+            g = next((g for k, g in remote_groups if k['server'] == rem['server'].lower() and k['total'] == m['total']
+                      and abs(g[0]['used'] - m['used']) <= slack), None)
+            if g is None:
+                remote_groups.append(({'server': rem['server'].lower(), 'total': m['total']}, g := []))
+            g.append({**m, 'server': rem['server']})
+            continue
+        if fstype in UNION_FS:
+            elsewhere.append({**m, 'server': None, 'counted_on': name, 'view': True})
+            continue
+        src = _base(row.get('source'))
+        if fstype == 'zfs' and src:
+            key = (name, 'zfs', src.split('/')[0])
+        elif row.get('majmin'):
+            key = (name, 'dev', row['majmin'])
+        elif src.startswith('/dev/'):
+            key = (name, 'src', src)
+        else:
+            key = (name, 'mnt', mp)
+        groups.setdefault(key, []).append(m)
+
+    def first(ms):           # the place to show it at: scanned before skipped, the whole before a folder of it, the newest reading, the shortest path
+        return sorted(ms, key=lambda m: (m['state'] == 'skipped', m['part'], -m['at'], len(m['mount']), m['host'], m['mount']))
+
+    out = []
+    for key, ms in groups.items():
+        ms = first(ms)
+        top = ms[0]
+        e = {'host': top['host'], 'mount': top['mount'], 'used': top['used'], 'total': top['total'], 'points': top['points'], 'fstype': top['fstype']}
+        if key[1] == 'zfs' and len(ms) > 1:
+            used = sum(m['used'] for m in ms)
+            e.update(used=used, total=used + max(m['total'] - m['used'] for m in ms), points=_sum_points([m['points'] for m in ms]))
+        e['also'] = [{'host': m['host'], 'mount': m['mount']} for m in ms[1:]]
+        out.append(e)
+    for _, ms in remote_groups:
+        ms = first(ms)
+        top = ms[0]
+        out.append({'host': top['host'], 'mount': top['mount'], 'used': top['used'], 'total': top['total'], 'points': top['points'],
+                    'fstype': top['fstype'], 'server': top['server'], 'also': [{'host': m['host'], 'mount': m['mount']} for m in ms[1:]]})
+    for e in out:
+        e.setdefault('server', None)
+        e['days_left'] = forecast([tuple(p) for p in e['points']], e['total'])
+    out.sort(key=lambda e: (e['host'], e['mount']))
+    for e in elsewhere:
+        for k in ('at', 'points', 'state', 'part'):
+            e.pop(k, None)
+        e.setdefault('view', False)
+    elsewhere.sort(key=lambda e: (e['host'], e['mount']))
+    return {'filesystems': out, 'elsewhere': elsewhere}
+
+
+def trends(conn, host: str | None = None, days: int = 30) -> list[dict]:
+    """Per real filesystem: its usage over the last days and when it fills up at this rate. A filesystem counts once (usage()):
+    with host, those mounted on that host, its own and any from a server that is not scanned."""
+    fs = usage(conn, days)['filesystems']
+    if host:
+        fs = [e for e in fs if e['host'] == host or any(a['host'] == host for a in e['also'])]
+    return fs
 
 
 # key: (label, idle W, active W, spin-up W per drive). Typical datasheet figures for the class, not measurements.

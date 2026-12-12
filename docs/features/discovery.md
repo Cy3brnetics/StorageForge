@@ -60,7 +60,7 @@ The [file map](views.md#files) shows the same duplicates visually. CLI: `dupes` 
 
 Also on the **Cleanup** panel:
 
-- **Capacity trend:** each mount's usage over 30 days and when it will fill at the current rate (`GET /api/capacity`). `STORAGEFORGE_FILLS_UP_DAYS` sets the warning.
+- **Capacity trend:** each filesystem's usage over 30 days and when it will fill at the current rate (`GET /api/capacity`). A filesystem counts once: btrfs subvolumes and binds are one, a ZFS pool's datasets share its free space, and a network mount counts on the host that holds it (one from a server that is not scanned counts once, fleet-wide). `STORAGEFORGE_FILLS_UP_DAYS` sets the warning.
 - **What changed in the last scan:** files added, changed and removed, grouped by folder (`GET /api/file-changes`, or `storageforge-index changes`).
 
 ## Docker and Podman

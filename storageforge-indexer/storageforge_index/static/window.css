@@ -318,6 +318,7 @@ button.pve-kpi:hover { border-color: var(--accent); background: var(--panel-2); 
 .dc-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; align-items: start; }
 .dc-cap { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 0; }
 .dc-bar { display: inline-block; width: 90px; max-width: 40%; height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); vertical-align: middle; overflow: hidden; }
+.dc-elsewhere { margin-top: 4px; } .dc-elsewhere ul { margin: 2px 0 0; padding-left: 16px; }
 .dc-fill { display: block; height: 100%; background: var(--protected); }
 .dc-fill.warn { background: var(--local-only); } .dc-fill.bad { background: var(--broken); }
 .dc-sort { all: unset; cursor: pointer; font: inherit; text-transform: inherit; letter-spacing: inherit; }
