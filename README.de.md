@@ -6,6 +6,17 @@
 
 # StorageForge
 
+**Vier Branches, eine Codebasis.** Jeder Branch ist `main` plus die Funktionen in seiner Zeile:
+
+| Branch | Was anders ist | Stand |
+| :--- | :--- | :--- |
+| [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | Die Basis: Speicher, Netzwerk, Backups, Workloads und Sicherheit. Alles darunter baut darauf auf. | Weitgehend stabil |
+| [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Dazu ein [MCP-Server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): KI-Assistenten und andere MCP-Clients können den Index lesen, Scans anfordern und Plan-Skripte erhalten, die nur berichten. Auf einem Host ändern sie nichts. | Gebaut und mit Unit-Tests geprüft |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Dazu SF Edge: Dienste aus Ihren lokalen Netzen über einen Exit-Knoten veröffentlichen, den Sie unter Ihren eigenen Hosts auswählen, mit Zugriffsregeln, die standardmäßig alles verweigern, Anmeldung über Authelia, Filterung von Anfragen und einer Karte, wer von wo verbindet. | Nur Entwurf, [die Spezifikation](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); noch kein Code |
+| [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Beides: der MCP-Server und SF Edge. | Folgt `mcp` und `proxy` |
+
+Unsicher? Nehmen Sie `main` oder das neueste Release. Der [Installer](#installation) nimmt `--branch mcp`, `proxy` oder `mcp-proxy`.
+
 **Die selbst gehostete Control Plane für Homelabs und kleine Unternehmen.** Sehen, planen und ändern Sie Ihre Linux-Server von einer zentralen Stelle aus: ihren Speicher, ihr Netzwerk, ihre Backups und Workloads – mit einem Controller, der auf Ihrer eigenen Hardware läuft.
 
 StorageForge verbindet sich per SSH mit Ihren Maschinen, führt einen Index dessen, was jede enthält, und macht aus jeder Änderung einen Plan, den Sie lesen, bevor er läuft: Freigaben, Pools, Backups, Firewall-Regeln, WireGuard-Netze, Container und VMs. Auf einem Host muss nichts installiert werden, um ihn zu scannen. Was StorageForge einrichtet, gehört dem Host: Es läuft weiter, wenn der Controller abgeschaltet ist, und funktioniert auch dann noch, wenn der Controller endgültig verschwunden ist.
@@ -220,12 +231,7 @@ Um es auszuprobieren, ohne einen echten Host anzufassen, führt `examples/demo/d
 - Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Releases werden als `vX.Y.Z` getaggt.
 - Vier Branches werden gepflegt, auf GitHub und auf dem Forgejo des Projekts:
 
-  | Branch | Was er ist | Stand |
-  | :--- | :--- | :--- |
-  | `main` | Die Basis: Speicher und das Grundlegende | Weitgehend stabil |
-  | `mcp` | `main` plus der [MCP-Server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): KI-Assistenten und andere MCP-Clients lesen den Index, fordern Scans an und erhalten Planskripte, die nur berichten, und ändern nichts auf einem Host | Gebaut und per Unit-Tests geprüft, nicht im Labor getestet |
-  | `proxy` | `main` plus SF Edge: Dienste in lokalen Netzen über einen Exit-Knoten veröffentlichen, der aus Ihren Hosts gewählt wird, über ein eigenes StorageForge-Netz, hinter einer WAF aus Standardpaketen der Distribution (nginx, ModSecurity mit dem OWASP Core Rule Set, CrowdSec), mit Authelia für Anmeldungen und einer Karte, wer sich von wo verbindet | In Planung: [die Spezifikation](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
-  | `mcp-proxy` | Beides zusammen | Folgt `mcp` und `proxy` |
+  Die vier Branches sind [oben auf dieser Seite](#storageforge) beschrieben.
 
   `main` wird in die anderen drei gemergt, während es sich weiterentwickelt, und `mcp-proxy` übernimmt `mcp` und `proxy`, während diese sich weiterentwickeln. Eine Funktion wandert erst nach `main`, wenn der Eigentümer es sagt.
 - Es ist für ein LAN hinter seinem TLS-Proxy gedacht. Veröffentlichen Sie es nicht im Internet. Der einzige Port, der dorthin zeigen darf, ist der optionale [Tunnel für Remote-Knoten](docs/remote-nodes.md).
