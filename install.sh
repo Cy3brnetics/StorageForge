@@ -307,6 +307,8 @@ $admin
 
 SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
+}
+
 # --auto-update: docker/update/storageforge-update as a systemd service and hourly timer, for this folder and channel. It installs
 # only a newer release tag of the channel, signed by a key in docker/update/release_signers (docs/operations.md, "Updates").
 auto_update() {
