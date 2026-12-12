@@ -115,7 +115,7 @@ jobs:
             docker-archive:/image.tar -o cyclonedx-json > /tmp/sbom/storageforge-runtime.cdx.json
           test -s /tmp/sbom/storageforge-runtime.cdx.json
       - name: Upload the SBOM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sbom-cyclonedx
           path: /tmp/sbom/storageforge-runtime.cdx.json
@@ -217,7 +217,7 @@ jobs:
             sh enclave/image/sign.sh --verify /tmp/enclave-arm64 enclave/image/allowed_signers
           fi
       - name: Upload enclave signatures
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: enclave-signatures
           path: |
