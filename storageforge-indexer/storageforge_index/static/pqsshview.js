@@ -130,7 +130,7 @@ async function pqPolicyCard(reload) {
     sfNode('td', {}, `${ex.granted_by}, ${pqDay(ex.granted_at)}`),
     sfNode('td', ex.expired ? { class: 'st-failed' } : {}, ex.expires_at ? `${ex.expired ? 'expired ' : ''}${pqDay(ex.expires_at)}` : 'no expiry'),
     sfNode('td', {}, manage ? pqBtn('Remove', async () => {
-      if (!(await confirmDialog({ title: `Remove the exception of ${ex.subject}?`, body: 'Under the strict policy, StorageForge then reaches it with post-quantum key exchange only, or not at all.', confirm: 'Remove', danger: true }))) return;
+      if (!(await confirmDialog({ title: `Remove the exception of ${ex.subject}?`, body: 'Under the strict policy, the controller then reaches it with post-quantum key exchange only, or not at all.', confirm: 'Remove', danger: true }))) return;
       try { await pqStepped(`/api/crypto/ssh/exceptions/${encodeURIComponent(ex.subject_type)}/${encodeURIComponent(ex.subject)}`, { method: 'DELETE' }); again(); } catch (err) { fail(err); }
     }, 'btn ghost sm') : '')));
   const exTable = exRows.length ? sfNode('table', { class: 'pq-exceptions' },
@@ -177,7 +177,7 @@ async function pqPolicyCard(reload) {
   }
   return sfNode('div', { class: 'card stack', id: 'pq-ssh-card' },
     pqT('h3', 'SSH key exchange'),
-    pqT('p', `Every SSH connection StorageForge opens, from here and from host to host, uses post-quantum key exchange (${(o.pq_kex || []).join(', ')}). `
+    pqT('p', `Every SSH connection the controller opens, from here and from host to host, uses post-quantum key exchange (${(o.pq_kex || []).join(', ')}). `
       + (o.controller && o.controller.error && !(o.controller.pq || []).length
         ? `This controller could not run ssh -Q kex (${o.controller.error}), so no SSH connection is made until it can.`
         : `This controller's ssh offers ${(o.controller && o.controller.pq || []).join(', ') || 'none of them: it needs OpenSSH 9.0 or later'}.`), 'muted small'),
@@ -186,7 +186,7 @@ async function pqPolicyCard(reload) {
     checkAll || o.probe_all ? sfNode('div', { class: 'row wrap' }, checkAll, allNote) : null,
     pqT('h4', 'Exceptions'),
     pqT('p', 'A host or device with an exception is reached with post-quantum key exchange first, then classical. A reason is required. '
-      + 'A host StorageForge has not scanned yet takes one for its address, which becomes the host\'s at its first scan. Where machines share an '
+      + 'A host the controller has not scanned yet takes one for its address, which becomes the host\'s at its first scan. Where machines share an '
       + 'address and port, an exception widens it only when every one of them has one.', 'muted small'),
     exTable, add);
 }

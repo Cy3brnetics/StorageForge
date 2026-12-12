@@ -159,7 +159,7 @@ class BrowserSmoke(unittest.TestCase):
     def test_the_exports_drawn_in_the_browser_really_download(self):
         self.page.click('#viewmode button[data-mode="map"]')
         self.page.wait_for_selector('#mpsvg g.k-listener')
-        for choice, name in (('png', 'storageforge-map.png'), ('drawn', 'storageforge-map.svg')):
+        for choice, name in (('png', 'network-map.png'), ('drawn', 'network-map.svg')):
             with self.page.expect_download(timeout=15000) as got:
                 self.page.select_option('select[aria-label="Export as"]', choice)
             self.assertEqual(got.value.suggested_filename, name)

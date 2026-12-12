@@ -578,7 +578,7 @@ async function hlRules() {
         { name: 'text', label: 'Text pattern', value: r.text || '*', maxlength: 600 },
         { name: 'note', label: 'Note (optional)', value: r.note || '', maxlength: 500 },
       ];
-      const f = await formDialog({ title: r.name, body: r.builtin ? 'A built-in rule: what it matches is StorageForge\'s, and follows the release. How many lines, in how long, and how loud are yours.' : means,
+      const f = await formDialog({ title: r.name, body: r.builtin ? 'A built-in rule: what it matches comes with the release, and follows it. How many lines, in how long, and how loud are yours.' : means,
         fields: [...customFields, ...baseFields] });
       if (f) again(() => api(`/api/hostlogs/rules/${r.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
         ...r,

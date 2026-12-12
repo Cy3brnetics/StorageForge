@@ -377,8 +377,8 @@ function renderScheduler() {
 
   // Verification controls
   const vPolicySel = el('select', {},
-    new Option('Comprehensive (Report + StorageForge Index state)', 'comprehensive'),
-    new Option('State only (StorageForge Index state)', 'state_only'),
+    new Option('Comprehensive (Report + index state)', 'comprehensive'),
+    new Option('State only (index state)', 'state_only'),
     new Option('Report only (Exit code & output regex)', 'report_only'),
     new Option('None (Skip verification)', 'none')
   );

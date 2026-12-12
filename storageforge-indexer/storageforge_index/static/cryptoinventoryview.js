@@ -64,7 +64,7 @@ async function cryptoInventoryCard() {
   const need = (inv.summary || {}).needs_action || 0;
   return el('div', { class: 'card stack', id: 'crypto-inventory-card' },
     text('h3', 'Crypto inventory'),
-    text('p', 'Every place StorageForge uses public-key crypto. By the owner\'s directive it is post-quantum everywhere, and classical only under '
+    text('p', 'Every place this server uses public-key crypto. By the owner\'s directive it is post-quantum everywhere, and classical only under '
       + 'an exception someone recorded or where no post-quantum option exists yet, with the reason. Read from what is recorded: nothing is probed.', 'muted small'),
     text('p', ciSummaryText(inv.summary), need ? 'st-failed small' : 'small'),
     ...(inv.sections || []).map(ciSection));

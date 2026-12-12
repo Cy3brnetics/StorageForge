@@ -174,7 +174,7 @@ function swRender() {
       s.host ? Object.assign(text('span', s.path ? `${s.host}:${s.path}` : s.host, 'fsk mono'), { title: s.path ? `${s.host}:${s.path}` : s.host }) : null, nav, el('span', { class: 'grow' }),
       button('Close', closeShareWizard, 'btn ghost sm')),
     SW.takeover ? el('p', { class: 'swnote small' }, `${s.host} serves this share from its own ${/^(SMB|CIFS)/i.test(SW.share.protocol || '') ? 'smb.conf' : '/etc/exports'}. `
-      + 'Saving puts it in the design; deploying then comments out its lines there (after a backup) and serves it from StorageForge\'s own file, so it is never shared twice.'
+      + 'Saving puts it in the design; deploying then comments out its lines there (after a backup) and serves it from the controller\'s own file, so it is never shared twice.'
       + (SW.share.unmanaged && SW.share.unmanaged.length ? ` These settings of it are not carried over, so add them back by hand after: ${SW.share.unmanaged.join(', ')}.` : '')) : null,
     el('div', { class: 'swbody' }, el('section', { id: 'swmain', class: 'stack' }), el('aside', { id: 'swchecks', class: 'stack' })),
     !SW.step && !s.path ? null : el('footer', { class: 'row swfoot' },
@@ -475,8 +475,8 @@ async function smLoad() {          // the checks and what is not deployed yet; t
   smRender();
 }
 function smState(doc, e) {
-  if (!e.designed && e.fromScan) return ['on the host only', 'unknown', 'Found by the scan in the host\'s own config. StorageForge did not deploy it and does not change it.'];
-  if (e.takeover && SM.pending.has(doc.host)) return ['taking over', 'local-only', 'In the design: deploy to move it out of the host\'s own config into StorageForge\'s file.'];
+  if (!e.designed && e.fromScan) return ['on the host only', 'unknown', 'Found by the scan in the host\'s own config. This server did not deploy it and does not change it.'];
+  if (e.takeover && SM.pending.has(doc.host)) return ['taking over', 'local-only', 'In the design: deploy to move it out of the host\'s own config into the controller\'s own file.'];
   if (e.fromScan) return ['deployed', 'protected', 'In the design and found on the host by the last scan.'];
   if (doc.sharesDeployed) return ['deployed', 'protected', 'Deployed from this design. The next scan of the host confirms it.'];
   return ['planned', 'local-only', 'In the design, not found on the host yet: deploy it, or scan again if it is already there.'];
@@ -534,7 +534,7 @@ function smRow(doc, i, e, chk) {
       scanOnly ? null : act('Remove', () => smRemove(doc, i, e), 'btn ghost sm danger')),
     el('dl', { class: 'smfacts' }, text('dt', 'Folder'), text('dd', e.path || '?', 'mono'), text('dt', 'Access'), text('dd', smAccess(e), 'mono'),
       text('dt', 'Mounted on'), text('dd', by.length ? by.join(', ') : 'no client', by.length ? 'mono' : 'muted')),
-    scanOnly ? text('p', 'In the host\'s own config. Edit takes it over: deploying moves it into StorageForge\'s file.', 'muted small') : null,
+    scanOnly ? text('p', 'In the host\'s own config. Edit takes it over: deploying moves it into the controller\'s own file.', 'muted small') : null,
     items.length ? el('ul', { class: 'mvcheck' }, ...items.map((x) => text('li', x.text, `lv-${x.level}`))) : null);
 }
 function smRender() {
