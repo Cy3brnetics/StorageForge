@@ -224,7 +224,7 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 ## Where it stands
 
 - **`main` is mostly stable** (the owner, 2026-12-12). It is the baseline: storage and the basics. Fixes land there first, and it is what to run if you follow a branch rather than a release. "Mostly" means what the [changelog](CHANGELOG.md) marks *built, not lab-tested* still hasn't met a real machine in the lab (see [How it is tested](#how-it-is-tested)).
-- Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Releases are tagged `vX.Y.Z`.
+- Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Releases are tagged `vX.Y.Z`, on `main` only: `mcp`, `proxy` and `mcp-proxy` ship as they are developed.
 - Four branches are maintained, on GitHub and on the project's Forgejo:
 
   The four branches are described at the [top of this page](#storageforge).
