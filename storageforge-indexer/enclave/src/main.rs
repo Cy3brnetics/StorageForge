@@ -808,12 +808,13 @@ fn mldsa87_sign(seed: &[u8; MLDSA87_SEED], data: &[u8]) -> Option<Vec<u8>> {
 /// One signature in SSH wire form: a string naming the algorithm, then a string holding the signature. An ML-DSA-87 key's is the
 /// raw signature instead: it is no SSH key, and the controller puts it into a block of its own (SFSIG-MLDSA87 v1).
 fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
-    use signature::{SignatureEncoding, Signer};
+    use signature::Signer;
     let (name, sig): (&[u8], Vec<u8>) = match secret {
         Secret::MlDsa87(seed) => return mldsa87_message(data).then(|| mldsa87_sign(seed, data)).flatten(),
         Secret::Ed25519(seed) => (b"ssh-ed25519", ed25519_dalek::SigningKey::from_bytes(seed).try_sign(data).ok()?.to_bytes().to_vec()),
         Secret::P256(d) => {
-            let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from_slice(d).ok()?.try_sign(data).ok()?;
+            let key = p256::ecdsa::SigningKey::from_slice(d).ok()?;
+            let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::try_sign(&key, data).ok()?;
             let (r, s) = sig.split_bytes();
             let mut both = Vec::new();
             ssh_mpint(&mut both, &r);
@@ -821,7 +822,8 @@ fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
             (b"ecdsa-sha2-nistp256", both)
         }
         Secret::P384(d) => {
-            let sig: p384::ecdsa::Signature = p384::ecdsa::SigningKey::from_slice(d).ok()?.try_sign(data).ok()?;
+            let key = p384::ecdsa::SigningKey::from_slice(d).ok()?;
+            let sig: p384::ecdsa::Signature = p384::ecdsa::signature::Signer::try_sign(&key, data).ok()?;
             let (r, s) = sig.split_bytes();
             let mut both = Vec::new();
             ssh_mpint(&mut both, &r);
@@ -829,17 +831,21 @@ fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
             (b"ecdsa-sha2-nistp384", both)
         }
         // an RSA key signs with the hash the agent protocol's flags ask for, SHA-512 when they ask for neither or both: never SHA-1.
-        // It signs with blinding (a random number from OsRng), which narrows what a signature's timing says of the private key; rsa 0.9's
-        // arithmetic is still not constant-time, so RUSTSEC-2023-0071 (Marvin) stays open until rsa 0.10. PKCS#1 v1.5: same bytes as without it.
+        // It signs with blinding (a random number from the system's RNG) on rsa 0.10's constant-time arithmetic (crypto-bigint), which closes
+        // RUSTSEC-2023-0071 (Marvin, GHSA-c38w-74pg-36hr). The secret numbers are read at the modulus' full width, so their own length
+        // does not set how long the arithmetic takes. PKCS#1 v1.5: the same bytes as without blinding.
         Secret::Rsa { n, e, d, p, q } => {
-            use signature::RandomizedSigner;
-            let big = |b: &[u8]| rsa::BigUint::from_bytes_be(b);
-            let private = rsa::RsaPrivateKey::from_components(big(n), big(e), big(d), vec![big(p), big(q)]).ok()?;
-            let mut rng = rand_core::OsRng;
+            use rsa::signature::{RandomizedSigner, SignatureEncoding};
+            let width = u32::try_from(n.len() * 8).ok()?;
+            let wide = |b: &[u8]| rsa::BoxedUint::from_be_slice(b, width).ok();
+            let half = |b: &[u8]| rsa::BoxedUint::from_be_slice(b, u32::try_from(b.len() * 8).ok()?).ok();
+            let public_e = rsa::BoxedUint::from_be_slice_vartime(e);
+            let private = rsa::PrivateKey::from_components(wide(n)?, public_e, wide(d)?, vec![half(p)?, half(q)?]).ok()?;
+            let mut rng = getrandom04::SysRng;
             if flags & 2 != 0 && flags & 4 == 0 {
-                (b"rsa-sha2-256", rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
+                (b"rsa-sha2-256", rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
             } else {
-                (b"rsa-sha2-512", rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
+                (b"rsa-sha2-512", rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
             }
         }
     };
@@ -1103,7 +1109,6 @@ impl State {
     /// A FIDO2 assertion, checked as webauthn.py checks one, against a public key the record holds and a challenge the enclave
     /// itself gave out and has not seen answered. The web app can neither make the challenge nor use an answer twice.
     fn fido_ok(&mut self, record: &Record, f: &Value) -> Result<bool, Refusal> {
-        use signature::Verifier;
         let (Some(id), auth, client, sig) = (f.get("id").and_then(Value::as_str), bytes(f, "authenticator_data", 1024)?, bytes(f, "client_data", 4096)?, bytes(f, "signature", 80)?) else {
             return bad("a fido assertion has id, authenticator_data, client_data and signature");
         };
@@ -1123,7 +1128,7 @@ impl State {
         let Ok(sig) = p256::ecdsa::Signature::from_scalars(r, s) else { return Ok(false) };
         let mut signed = auth.clone();
         signed.extend_from_slice(&Sha256::digest(&client));
-        Ok(key.verify(&signed, &sig).is_ok())
+        Ok(p256::ecdsa::signature::Verifier::verify(&key, &signed, &sig).is_ok())
     }
 
     /// Whether this request carries what the vault secret's holder would: the secret itself, derived and compared with the KEK
@@ -1308,7 +1313,7 @@ impl State {
         // what is sealed: an OpenSSH private key, or an ML-DSA-87 key's seed, from which the key is made again at each signature
         let (pem, public) = match algorithm {
             Some(algorithm) => {
-                let mut key = PrivateKey::random(&mut rand_core::OsRng, algorithm).or_else(|_| no("crypto", "the key could not be made"))?;
+                let mut key = PrivateKey::random(&mut rsa::rand_core::UnwrapErr(getrandom04::SysRng), algorithm).or_else(|_| no("crypto", "the key could not be made"))?;
                 key.set_comment(comment);
                 let pem = key.to_openssh(LineEnding::LF).or_else(|_| no("crypto", "the key could not be written"))?;
                 let public = key.public_key().to_openssh().or_else(|_| no("crypto", "the public key could not be written"))?;
@@ -2236,20 +2241,63 @@ mod tests {
         assert_eq!(Wire(&wire).string().unwrap(), b"ssh-ed25519");
     }
 
-    /// An RSA key signs with blinding (RUSTSEC-2023-0071), and the signature is still PKCS#1 v1.5's one deterministic answer:
+    /// ssh-key 0.7 makes each kind of key the enclave makes, from the system RNG, and writes it in OpenSSH's form that it reads back.
+    #[test]
+    fn ssh_key_makes_and_writes_every_kind_the_enclave_makes() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }, Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 }] {
+            let key = PrivateKey::random(&mut rsa::rand_core::UnwrapErr(getrandom04::SysRng), algorithm.clone()).unwrap();
+            let pem = key.to_openssh(LineEnding::LF).unwrap();
+            let again = PrivateKey::from_openssh(pem.as_bytes()).unwrap();
+            assert_eq!(again.public_key().to_openssh().unwrap(), key.public_key().to_openssh().unwrap());
+            assert_eq!(again.algorithm(), algorithm);
+        }
+    }
+
+    /// A P-256 and a P-384 key sign in SSH's form (two mpints) with p256 and p384 0.14, and the signature verifies under the public key.
+    #[test]
+    fn an_ecdsa_key_signs_and_the_signature_verifies() {
+        fn scalar(mpint: &[u8], size: usize) -> Vec<u8> {
+            let trimmed = if mpint.len() > size { &mpint[mpint.len() - size..] } else { mpint };
+            let mut out = vec![0u8; size - trimmed.len()];
+            out.extend_from_slice(trimmed);
+            out
+        }
+        let data = b"a challenge to sign";
+        let d256 = vec![0x11u8; 32];
+        let wire = sign_with(&Secret::P256(Zeroizing::new(d256.clone())), data, 0).unwrap();
+        let mut w = Wire(&wire);
+        assert_eq!(w.string().unwrap(), b"ecdsa-sha2-nistp256");
+        let mut both = Wire(w.string().unwrap());
+        let (r, s) = (scalar(both.string().unwrap(), 32), scalar(both.string().unwrap(), 32));
+        let sig = p256::ecdsa::Signature::from_scalars(<[u8; 32]>::try_from(r).unwrap(), <[u8; 32]>::try_from(s).unwrap()).unwrap();
+        let key = p256::ecdsa::SigningKey::from_slice(&d256).unwrap();
+        p256::ecdsa::signature::Verifier::verify(key.verifying_key(), data, &sig).unwrap();
+
+        let d384 = vec![0x22u8; 48];
+        let wire = sign_with(&Secret::P384(Zeroizing::new(d384.clone())), data, 0).unwrap();
+        let mut w = Wire(&wire);
+        assert_eq!(w.string().unwrap(), b"ecdsa-sha2-nistp384");
+        let mut both = Wire(w.string().unwrap());
+        let (r, s) = (scalar(both.string().unwrap(), 48), scalar(both.string().unwrap(), 48));
+        let sig = p384::ecdsa::Signature::from_scalars(<[u8; 48]>::try_from(r).unwrap(), <[u8; 48]>::try_from(s).unwrap()).unwrap();
+        let key = p384::ecdsa::SigningKey::from_slice(&d384).unwrap();
+        p384::ecdsa::signature::Verifier::verify(key.verifying_key(), data, &sig).unwrap();
+    }
+
+    /// An RSA key signs with blinding on rsa 0.10 (RUSTSEC-2023-0071), and the signature is still PKCS#1 v1.5's one deterministic answer:
     /// the same bytes the unblinded signer gives, and they verify under the public key, for both hashes the flags pick.
     #[test]
     fn an_rsa_key_signs_with_blinding_and_the_signature_verifies() {
+        use rsa::signature::{Signer, Verifier};
         use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-        use signature::{Signer, Verifier};
-        let private = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 1024).unwrap();
+        let private = rsa::PrivateKey::new(&mut rsa::rand_core::UnwrapErr(getrandom04::SysRng), 2048).unwrap();
         let primes = private.primes();
         let secret = Secret::Rsa {
-            n: private.n().to_bytes_be(),
-            e: private.e().to_bytes_be(),
-            d: Zeroizing::new(private.d().to_bytes_be()),
-            p: Zeroizing::new(primes[0].to_bytes_be()),
-            q: Zeroizing::new(primes[1].to_bytes_be()),
+            n: private.n().to_be_bytes_trimmed_vartime().to_vec(),
+            e: private.e().to_be_bytes_trimmed_vartime().to_vec(),
+            d: Zeroizing::new(private.d().to_be_bytes_trimmed_vartime().to_vec()),
+            p: Zeroizing::new(primes[0].to_be_bytes_trimmed_vartime().to_vec()),
+            q: Zeroizing::new(primes[1].to_be_bytes_trimmed_vartime().to_vec()),
         };
         let data = b"a challenge to sign";
         for (flags, name) in [(2u64, &b"rsa-sha2-256"[..]), (4, &b"rsa-sha2-512"[..]), (0, &b"rsa-sha2-512"[..])] {
@@ -2259,12 +2307,12 @@ mod tests {
             let sig = rsa::pkcs1v15::Signature::try_from(w.string().unwrap()).unwrap();
             let public = private.to_public_key();
             if name == b"rsa-sha2-256" {
-                rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public).verify(data, &sig).unwrap();
-                let plain = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private.clone()).sign(data);
+                rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(public).verify(data, &sig).unwrap();
+                let plain = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private.clone()).sign(data);
                 assert_eq!(plain, sig);
             } else {
-                rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(public).verify(data, &sig).unwrap();
-                let plain = rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private.clone()).sign(data);
+                rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::new(public).verify(data, &sig).unwrap();
+                let plain = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(private.clone()).sign(data);
                 assert_eq!(plain, sig);
             }
         }
