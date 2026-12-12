@@ -32,13 +32,13 @@ services:
       context: .
       target: runtime
       args: { EXTRAS: postgres }
-    image: storageforge-pg:0.6.11
+    image: storageforge-pg:0.6.12
 
   # The password travels as PGPASSWORD, which libpq reads, not inside the URL: a password with / or @ in it would need
   # percent-encoding there, and the URL is what the logs and error messages show.
   storageforge:
     build: *pg-build
-    image: storageforge-pg:0.6.11
+    image: storageforge-pg:0.6.12
     depends_on:
       init-secrets: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
@@ -50,7 +50,7 @@ services:
   # container's, and reaches it on 127.0.0.1, which reaches nothing else of the stack's.
   admin:
     build: *pg-build
-    image: storageforge-pg:0.6.11
+    image: storageforge-pg:0.6.12
     depends_on:
       init-secrets: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
