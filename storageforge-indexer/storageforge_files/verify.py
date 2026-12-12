@@ -13,8 +13,8 @@ A folder's own mtime is not compared: it changes whenever anything inside does.
 
 Verifier runs one check at a time per request, never recursive, with the limits of the design: per host at most PARALLEL at once and
 PER_HOST_MINUTE a minute, per person PER_USER_MINUTE a minute, a wait of at most WAIT seconds for a slot, then 'unreachable: busy'. A
-folder checked in the last REUSE seconds is answered from that check unless asked again. A newer request of the same person (a
-higher generation) cancels the older one still running: the person has moved on.
+folder checked in the last REUSE seconds is answered from that check unless asked again. A newer request from the same page (the
+same person and tab, a higher generation) cancels the older one still running: the person has moved on. Each tab counts on its own.
 """
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ class Verifier:
             return hit
         return None
 
-    def live(self, user: str, host: str, path: bytes, gen: int | None = None, fresh: bool = False):
+    def live(self, user: str, host: str, path: bytes, gen: int | None = None, fresh: bool = False, tab: str = ''):
         """(entries, truncated, checked_at, from_cache): the host's listing of the folder. Raises TransportError (unreachable, denied,
         notfound, cancelled, ...) or Busy."""
         if not fresh:
@@ -179,14 +179,17 @@ class Verifier:
                 return hit[1], hit[2], hit[3], True
         cancel = threading.Event()
         if gen is not None:
+            key = (user, tab)
             with self._lock:
-                prev = self._latest.get(user)
+                prev = self._latest.get(key)
                 if prev and prev[0] > gen:
                     raise TransportError('cancelled', 'a newer folder was asked for')
                 if prev and prev[0] < gen:
                     prev[1].set()                   # the person moved on: the older check is no longer wanted
-                self._latest[user] = (gen, cancel) if not prev or prev[0] != gen else prev
-                cancel = self._latest[user][1]
+                self._latest[key] = (gen, cancel) if not prev or prev[0] != gen else prev
+                cancel = self._latest[key][1]
+                while len(self._latest) > MAX_CACHE:
+                    self._latest.pop(next(iter(self._latest)))
         deadline = self.clock() + self.wait
         self._admit(user, host, deadline, cancel)
         slot = self._slot(host)

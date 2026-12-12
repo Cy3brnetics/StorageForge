@@ -108,6 +108,13 @@ class Loop(unittest.TestCase):
         with self.assertRaises(TransportError):
             v.live('alice', 'nas', b'/srv', gen=1)        # an answer for a folder the person has left is not wanted
 
+    def test_two_tabs_of_one_person_do_not_cancel_each_other(self):
+        v = Verifier(self.t, reuse=0)
+        v.live('alice', 'nas', b'/srv', gen=7, tab='tab-a')
+        v.live('alice', 'nas', b'/srv/b', gen=1, tab='tab-b')           # a newer tab starts counting from 1
+        with self.assertRaises(TransportError):
+            v.live('alice', 'nas', b'/srv', gen=6, tab='tab-a')          # within one tab, an older folder is still not wanted
+
     def test_at_most_the_cap_with_truncated_said(self):
         many = {f'/big/{i:05d}': ('file', 1, T, b'x') for i in range(30)} | {'/big': ('dir', 0, T, None)}
         v = Verifier(FakeTransport({'nas': many}), cap=10)
