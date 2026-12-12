@@ -3,11 +3,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --branch mcp
+#   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --auto-update
 #
 # It clones the repository, checks out the latest release (or the branch you name), builds the images and starts the stack
 # with Docker Compose, waits until the app is healthy, then prints what to do next. Run it again to upgrade: it fetches,
 # checks out the newest release or the branch head, and rebuilds. It installs nothing outside the folder it clones into and
-# Docker's own volumes, and it never installs Docker for you.
+# Docker's own volumes, and it never installs Docker for you. The one exception is --auto-update, which adds a systemd service
+# and timer (storageforge-update) that install each new signed release of the installation's branch.
 #
 # Licensed under the Apache License, version 2.0. Read it before you run it: curl -fsSL <url> -o install.sh && less install.sh
 set -eu
@@ -25,6 +27,8 @@ Usage: install.sh [options]
   --localhost      publish the web UI on 127.0.0.1 only, for a reverse proxy in front
   --port PORT      publish the web UI on this port (default 8443)
   --no-start       clone and configure, but do not build or start
+  --auto-update    also install a systemd timer that installs each new signed release of this branch
+                   (main, or the --branch you name), checked against the release key in the repository
   -h, --help       show this help
 
 Run it again at any time to upgrade to the newest release, or the newest commit of the branch.
@@ -36,7 +40,7 @@ warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 main() {
-    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1
+    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     while [ $# -gt 0 ]; do
         case $1 in
             --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir=$2; shift 2 ;;
@@ -46,6 +50,7 @@ main() {
             --localhost) localhost=1; shift ;;
             --port) [ $# -ge 2 ] || die "--port needs a value"; port=$2; shift 2 ;;
             --no-start) start=0; shift ;;
+            --auto-update) auto=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
@@ -89,11 +94,19 @@ main() {
         git -C "$dir" checkout --quiet "$branch" 2>/dev/null || git -C "$dir" checkout --quiet -b "$branch" "origin/$branch"
         git -C "$dir" merge --quiet --ff-only "origin/$branch" || die "the local $branch has changes of its own; update it by hand"
     else
-        target=${ref:-$(git -C "$dir" tag -l 'v[0-9]*' --sort=-v:refname | head -n 1)}
+        # main's releases only: vX.Y.Z or vX.Y.Z.N, not another branch's vX.Y.Z-mcp
+        target=${ref:-$(git -C "$dir" tag -l 'v[0-9]*' --sort=-v:refname | grep -Ex 'v[0-9]+(\.[0-9]+){2,3}' | head -n 1)}
         [ -n "$target" ] || die "no release tag found; use --branch main"
         git -C "$dir" checkout --quiet "$target"
     fi
     say "Using $target ($(git -C "$dir" rev-parse --short HEAD))"
+    # The branch whose releases this installation follows: the --branch, the branch of a --ref release tag, or main
+    channel=main
+    if [ -n "$branch" ]; then
+        channel=$branch
+    else
+        case $target in v*-mcp-proxy) channel=mcp-proxy ;; v*-mcp) channel=mcp ;; v*-proxy) channel=proxy ;; esac
+    fi
 
     # ── settings ─────────────────────────────────────────────────────────────────────────────────────────────────────────
     app=$dir/storageforge-indexer
@@ -108,13 +121,18 @@ main() {
     }
     [ "$localhost" -eq 1 ] && set_env STORAGEFORGE_HTTPS_BIND 127.0.0.1
     [ -n "$port" ] && set_env STORAGEFORGE_HTTPS_PORT "$port"
+    set_env STORAGEFORGE_UPDATE_CHANNEL "$channel"     # which releases the server tells you about
     if [ "$postgres" -eq 1 ]; then
         grep -q '^POSTGRES_PASSWORD=' "$env" || set_env POSTGRES_PASSWORD "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
         set_env COMPOSE_FILE docker-compose.yml:docker-compose.postgres.yml    # every later `docker compose` here takes both
     fi
 
+    auto_note=''
+    [ "$auto" -eq 0 ] || auto_update
+
     if [ "$start" -eq 0 ]; then
         say "Ready in $app. Start it with: cd $app && docker compose up -d --build"
+        [ "$auto" -eq 0 ] || say "Then turn on automatic updates with: ${SUDO:+$SUDO }systemctl enable --now storageforge-update.timer"
         exit 0
     fi
 
@@ -154,9 +172,50 @@ StorageForge $target is running in $app
 
      cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint
 
-Next: scan your first host (docs/install.md, section 3). To upgrade later, run this installer again.
+Next: scan your first host (docs/install.md, section 3). To upgrade later, run this installer again.$auto_note
 StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8). Keep it on your LAN, not on the internet.
 EOF
+}
+
+# --auto-update: docker/update/storageforge-update as a systemd service and hourly timer, for this folder and channel. It installs
+# only a newer release tag of the channel, signed by a key in docker/update/release_signers (docs/operations.md, "Updates").
+auto_update() {
+    units=${STORAGEFORGE_UNIT_DIR:-/etc/systemd/system}
+    command -v systemctl >/dev/null 2>&1 || die "--auto-update needs systemd (systemctl is missing)"
+    [ "$DOCKER" = docker ] || die "--auto-update runs Docker as the account that installed it, and yours reaches Docker only through sudo. Add it to the docker group, or run this as root."
+    signers=$app/docker/update/release_signers
+    [ -r "$signers" ] || die "$signers is missing: $target has no release signers, so no update could be checked. Use a newer release or branch."
+    SUDO=''
+    if [ ! -w "$units" ]; then
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; else die "cannot write to $units: run this as root"; fi
+    fi
+    say "Installing automatic updates of the $channel releases ($units/storageforge-update.timer)"
+    unit=$(mktemp)
+    cat > "$unit" <<UNIT
+# Installs the newest signed $channel release in $app (install.sh --auto-update). docs/operations.md "Updates".
+[Unit]
+Description=Install the newest release ($channel)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=$(id -un)
+Environment=STORAGEFORGE_DIR=$app
+Environment=STORAGEFORGE_UPDATE_CHANNEL=$channel
+Environment=STORAGEFORGE_UPDATE_SIGNERS=$signers
+ExecStart=$app/docker/update/storageforge-update apply
+UNIT
+    $SUDO install -m 644 "$unit" "$units/storageforge-update.service"
+    rm -f "$unit"
+    $SUDO install -m 644 "$app/docker/update/storageforge-update.timer" "$units/storageforge-update.timer"
+    $SUDO systemctl daemon-reload
+    if [ "$start" -eq 1 ]; then
+        $SUDO systemctl enable --now storageforge-update.timer
+        auto_note="
+Automatic updates are on: each hour, a newer signed $channel release is installed. Turn them off with:
+  ${SUDO:+$SUDO }systemctl disable --now storageforge-update.timer"
+    fi
 }
 
 main "$@"
