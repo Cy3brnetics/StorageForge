@@ -18,7 +18,13 @@ Authelia sign-in. Phase 1 is a **read-only explorer**:
   TOML, INI, nginx, systemd, Dockerfile, compose, Python, JavaScript, Markdown, SQL and HCL; Ctrl+F finds, Ctrl+G goes to a line),
   images, audio and video in the browser's own viewers (sandboxed), anything else as hex; and download. A PDF is a download only for now.
 
-Nothing in phase 1 writes to a host or to the index. There is no terminal, by the owner's decision, and Office documents are only
+**Saving a file (phase 2, the guarded write path).** An editor or an admin, where a rule allows `write`, saves one file at a time
+(`POST /api/write`). The host's helper checks the file is still the one whose SHA-256 was loaded and refuses the save otherwise
+(the page gets the hash it has now); it writes a temporary file in the same folder, flushes it, gives it the old file's owner and
+mode, copies the old file to `<root>/.storageforge-trash/<date>/<its whole path>`, and renames the new one over it in one step. A file
+StorageForge manages (its deploys wrote it) is warned about first: a change there is drift. Writing over someone else's change
+needs a fresh second factor, which SF Files cannot ask for yet, so it is refused. Every save is in the audit log with both digests.
+Otherwise the rules of a read hold: the roots, the deny list, no symlinks, no hard link to another owner's file. There is no terminal, by the owner's decision, and Office documents are only
 files (download and hex).
 
 ## Running it

@@ -14,16 +14,22 @@ path (library.py), deny by default.
     GET /api/bytes?host=&p=&offset=&length=   bytes of one file for the text and hex viewers (at most 8 MiB a request)
     GET /api/inline?host=&p=            an image, audio or video, typed by its bytes, sandboxed; Range for seeking
     GET /api/download?host=&p=          the file as an attachment, streamed
+    POST /api/write {host, p, sha256, content, managed_ok}   editors and admins: one file written through the guarded write path
+                                        (content base64; sha256 the hash at load, null for a new file; refused on a conflict)
     GET /api/audit, /api/disagreements  admins: the audit log, and what verifies found
     GET /api/settings                   admins: the inventory, the rules, the index client's state
 
-Phase 1 has no route that changes anything, on a host or here. Every read of a file's bytes is in the audit log (who, host, path,
-size, offset and length; never content).
+**Changes** (phase 2): a POST is refused when the browser says it came from another site (Sec-Fetch-Site, else Origin) and when it is
+not JSON, which a page on another site cannot send without the browser asking first (CSRF), as the edge controller and the main
+controller do. Every read of a file's bytes and every write is in the audit log (who, host, path, sizes, digests; never content).
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, request, stream_with_context
@@ -50,6 +56,7 @@ PAGE = {'/': ('files.html', 'text/html'), '/files.js': ('files.js', 'text/javasc
         '/editor/buffer.js': ('editor/buffer.js', 'text/javascript'), '/editor/view.js': ('editor/view.js', 'text/javascript'),
         '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript')}
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
+WRITE_MOST = 8 << 20            # bytes a write through the page carries (the editor's files); uploads stream (the upload route)
 SIGN_OUT = '/authelia/logout'
 MAX_BYTES = viewers.TEXT_MAX
 RANGE = re.compile(r'bytes=(\d{0,15})-(\d{0,15})')
@@ -97,7 +104,10 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         if need == 'public':
             return None
         if request.method in CHANGING:
-            return jsonify(error='nothing here changes anything yet'), 405
+            if not same_site():
+                return jsonify(error='this request came from another site'), 403
+            if not request.is_json:
+                return jsonify(error='send JSON (Content-Type: application/json)'), 415
         if not g.user:
             return jsonify(error='sign in required', signin=True), 401
         if not g.user['role']:
@@ -105,6 +115,20 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         if need not in g.user['permissions']:
             return jsonify(error=f'your account ({g.user["role"]}) may not do this'), 403
         return None
+
+    def same_site() -> bool:
+        fetch, origin = request.headers.get('Sec-Fetch-Site'), request.headers.get('Origin')
+        if fetch:
+            return fetch in ('same-origin', 'none')
+        if not origin:
+            return True
+        o, h = urlsplit(origin), urlsplit(f'//{request.host}')
+        return o.scheme == 'https' and o.hostname == h.hostname and (o.port or 443) == (h.port or 443)
+
+    @app.before_request
+    def body_limit():
+        if request.endpoint == 'api_write':
+            request.max_content_length = WRITE_MOST * 4 // 3 + 64 * 1024
 
     @app.after_request
     def headers(resp):
@@ -116,6 +140,10 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
     @app.errorhandler(Refused)
     def refused(exc: Refused):
         return jsonify(error=exc.message, **exc.extra), exc.status
+
+    @app.errorhandler(authn.SecondFactorPending)
+    def second_factor_pending(exc):
+        return jsonify(error=str(exc), second_factor=True), 403
 
     @app.errorhandler(paths.PathError)
     def bad_path(exc):
@@ -218,8 +246,51 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         size, chunks = library.transport.read(host, path, offset, length, actor=g.user['username'])
         body = b''.join(chunks)
         audit_read('file.view', host, path, size, offset, len(body))
+        extra = {'X-File-SHA256': hashlib.sha256(body).hexdigest()} if offset == 0 and len(body) == size else {}
         return Response(body, mimetype='application/octet-stream',
-                        headers={'X-File-Size': str(size), 'Content-Disposition': 'attachment', 'Content-Security-Policy': "sandbox; default-src 'none'"})
+                        headers={'X-File-Size': str(size), 'Content-Disposition': 'attachment', 'Content-Security-Policy': "sandbox; default-src 'none'",
+                                 **extra})
+
+    # ── one file, written (phase 2) ──────────────────────────────────
+    @route('/api/write', 'edit', ('POST',))
+    def api_write():
+        b = request.get_json(silent=True)
+        if not isinstance(b, dict):
+            raise Refused(400, 'send a JSON object')
+        host = b.get('host') if isinstance(b.get('host'), str) and store.HOST_NAME.fullmatch(b.get('host')) else None
+        if not host:
+            raise Refused(400, 'give host, a host name')
+        path = paths.unb64(b.get('p'))
+        loaded = b.get('sha256')
+        if loaded is not None and (not isinstance(loaded, str) or not re.fullmatch(r'[0-9a-f]{64}', loaded)):
+            raise Refused(400, 'sha256: the hash the file had when it was loaded, or null for a new file')
+        try:
+            content = base64.b64decode(b.get('content') or '', validate=True)
+        except (ValueError, TypeError):
+            raise Refused(400, 'content is base64') from None
+        if len(content) > WRITE_MOST:
+            raise Refused(413, f'a save is at most {WRITE_MOST} bytes')
+        if b.get('force'):
+            authn.require_fresh_second_factor(g.user, 'writing over a file someone else changed', b.get('proof'))
+        library.may_write(conn(), g.user, host, path)
+        managed = library.managed(g.user, host, path)
+        if managed and b.get('managed_ok') is not True:
+            raise Refused(409, 'StorageForge manages this file: a change here is drift, and its next deploy may put the file back. '
+                               'Save again to change it anyway.', managed=True)
+        detail = {'host': host, 'path': paths.display(path), 'size': len(content), 'old_sha256': loaded, 'managed': managed}
+        try:
+            done = library.transport.write(host, path, content, len(content), loaded, actor=g.user['username'])
+        except TransportError as exc:
+            store.audit(conn(), audit_key, actor(), 'file.write', f'refused: {exc.kind}', f'{host}:{paths.display(path)}', detail)
+            if exc.kind == 'conflict':
+                now = re.search(r'[0-9a-f]{64}', str(exc))
+                raise Refused(409, str(exc), conflict=True, sha256=now.group(0) if now else None) from None
+            raise
+        backup = paths.display(done['backup']) if done['backup'] else None
+        store.audit(conn(), audit_key, actor(), 'file.write', 'ok', f'{host}:{paths.display(path)}',
+                    detail | {'new_sha256': done['sha256'], 'backup': backup})
+        library.verifier.forget(host, paths.parent(path))
+        return jsonify(host=host, **paths.wire(path), size=done['size'], sha256=done['sha256'], backup=backup, managed=managed)
 
     def byte_range(size: int):
         m = RANGE.fullmatch(request.headers.get('Range') or '')

@@ -209,6 +209,18 @@ class ThroughSsh(_Tree):
         self.assertTrue(cert[2].startswith('sf-files:alice:'))
         self.assertEqual([p for p in self.tmp.iterdir() if p.name.startswith('sff-ssh-')], [])    # the key is gone after
 
+    def test_a_write_goes_over_ssh_with_its_content_on_standard_input(self):
+        import hashlib
+        target = self.root / 'a.txt'
+        got = self.t.write('nas', os.fsencode(target), b'new content', 11, hashlib.sha256(b'0123456789').hexdigest(), actor='erin')
+        self.assertEqual((target.read_bytes(), got['size']), (b'new content', 11))
+        self.assertEqual(Path(os.fsdecode(got['backup'])).read_bytes(), b'0123456789')
+        args = Path(self.env['SFF_ARGS']).read_text()
+        self.assertNotIn('new content', args)
+        with self.assertRaises(transport.TransportError) as caught:
+            self.t.write('nas', os.fsencode(target), b'x', 1, hashlib.sha256(b'0123456789').hexdigest())
+        self.assertEqual(caught.exception.kind, 'conflict')
+
     def test_reading_a_file_streams_it(self):
         size, chunks = self.t.read('nas', os.fsencode(self.root / 'a.txt'), 2, 5, actor='bob')
         self.assertEqual((size, b''.join(chunks)), (10, b'23456'))

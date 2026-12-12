@@ -1,4 +1,5 @@
-"""How SF Files reaches a host: ONE folder (not recursive, capped), one stat, one file (size-capped, streamed). Phase 1 has no write.
+"""How SF Files reaches a host: ONE folder (not recursive, capped), one stat, one file (size-capped, streamed), and the guarded write of one file
+(phase 2: write(), checked on the host against the hash taken at load, the old file kept in the host's trash).
 
     Transport             the interface
     SshTransport          SSH with a certificate of minutes from SF Files' own CA (sshcert.py) to the host's sf-files account, whose
@@ -72,6 +73,12 @@ class Transport:
         """(the file's size, an iterator of its bytes from offset, at most length)."""
         raise NotImplementedError
 
+    def write(self, host: str, path: bytes, content, size: int, loaded_sha256: str | None, actor: str = '') -> dict:
+        """Replace path with content (bytes, or a binary file object of exactly size bytes), only when the file's SHA-256 is still
+        loaded_sha256 (None: make a new file, refused when one is there). {size, sha256, backup (bytes path or None)}. TransportError
+        'conflict' when the file changed or is gone since it was loaded, with the hash it has now in the message."""
+        raise NotImplementedError
+
 
 # ── parsing what the helper says ────────────────────────────────────
 def parse_records(data: bytes) -> list[Entry]:
@@ -109,13 +116,28 @@ def split_answer(data: bytes) -> tuple[str, list[str], bytes]:
 
 
 def error_of(words: list[str], rest: bytes) -> TransportError:
-    kind = words[0] if words and words[0] in ('denied', 'notfound', 'notdir', 'notfile', 'symlink', 'bad', 'io') else 'bad'
+    kind = words[0] if words and words[0] in ('denied', 'notfound', 'notdir', 'notfile', 'symlink', 'bad', 'io', 'conflict', 'short',
+                                              'toolarge') else 'bad'
     why = rest.split(b'\n', 1)[0].decode('utf-8', 'replace')[:200]
     return TransportError(kind, why or kind)
 
 
-def request(op: str, path: bytes, *numbers: int) -> bytes:
-    return ' '.join([op, base64.b64encode(path).decode('ascii'), *(str(int(n)) for n in numbers)]).encode() + b'\n'
+def request(op: str, path: bytes, *numbers: int, word: str | None = None) -> bytes:
+    return ' '.join([op, base64.b64encode(path).decode('ascii'), *(str(int(n)) for n in numbers), *([word] if word else [])]).encode() + b'\n'
+
+
+def write_request(path: bytes, size: int, loaded_sha256: str | None) -> bytes:
+    want = loaded_sha256 or 'new'
+    if want != 'new' and (len(want) != 64 or any(c not in '0123456789abcdef' for c in want)):
+        raise TransportError('bad', 'the hash at load is 64 lower-case hex digits')
+    return request('write', paths.check(path), int(size), word=want)
+
+
+def write_answer(words: list[str]) -> dict:
+    if len(words) != 4 or words[0] != 'write' or not words[1].isdigit():
+        raise TransportError('bad', 'the host did not answer as the helper does')
+    backup = base64.b64decode(words[3])
+    return {'size': int(words[1]), 'sha256': words[2], 'backup': None if backup == b'-' else backup}
 
 
 # ── over SSH ────────────────────────────────────────────────────────
@@ -156,13 +178,18 @@ class SshTransport(Transport):
             raise
         return t, folder
 
-    def _start(self, host: str, req: bytes, actor: str):
+    def _start(self, host: str, req: bytes, actor: str, body=None):
         h = self._host(host)
         t, folder = self._session(h, actor)
         try:
             proc = t.stream('storageforge-files-helper', stdin=True)
             try:
                 proc.stdin.write(req)
+                if isinstance(body, (bytes, bytearray)):
+                    proc.stdin.write(body)
+                elif body is not None:
+                    while block := body.read(CHUNK):
+                        proc.stdin.write(block)
                 proc.stdin.close()
             except OSError:
                 pass
@@ -292,6 +319,26 @@ class SshTransport(Transport):
         return size, chunks()
 
 
+    def write(self, host, path, content, size, loaded_sha256, actor=''):
+        req = write_request(path, size, loaded_sha256)
+        t, folder, proc = self._start(host, req, actor, content)
+        idle = _Idle(proc, READ_IDLE)
+        try:
+            head = proc.stdout.readline(4096)
+            rest = proc.stdout.readline(4096)
+            err = proc.stderr.read(4096) if proc.stderr else b''
+            rc = proc.wait()
+        finally:
+            idle.stop()
+            self._finish(t, folder, proc)
+        if not head:
+            raise TransportError('unreachable', (_ssh_said(err) if rc == 255 else '') or f'{host} did not answer')
+        status, words, _ = split_answer(head)
+        if status == 'ERR':
+            raise error_of(words, rest)
+        return write_answer(words)
+
+
 class _Idle:
     """Kills proc when nothing was read from it for `seconds`; touch() after every read starts the wait again."""
 
@@ -389,3 +436,36 @@ class FakeTransport(Transport):
         data = v[3] if isinstance(v, tuple) else b''
         piece = data[offset:offset + length]
         return len(data), iter([piece[i:i + CHUNK] for i in range(0, len(piece), CHUNK)])
+
+    def write(self, host, path, content, size, loaded_sha256, actor=''):
+        import hashlib
+        import time as _time
+        data = bytes(content) if isinstance(content, (bytes, bytearray)) else content.read(size + 1)
+        self.calls.append(('write', host, path, actor, len(data), loaded_sha256))
+        write_request(path, size, loaded_sha256)          # the same checks as the real request
+        self._reach(host, path)
+        tree = self.files[host]
+        parent = paths.parent(path)
+        if parent != b'/' and (parent not in tree or self._entry(parent, tree[parent]).type != 'dir'):
+            raise TransportError('notdir', 'its folder is not there')
+        if len(data) != size:
+            raise TransportError('short', 'the content ended before its size')
+        old = tree.get(path)
+        backup = None
+        if old is not None:
+            e = self._entry(path, old)
+            if e.type == 'symlink':
+                raise TransportError('symlink', 'the path is a symlink')
+            if e.type != 'file':
+                raise TransportError('notfile', 'not a regular file')
+            have = hashlib.sha256(old[3] if isinstance(old, tuple) else b'').hexdigest()
+            if loaded_sha256 is None:
+                raise TransportError('conflict', 'a file of that name is there already')
+            if have != loaded_sha256:
+                raise TransportError('conflict', f'the file changed since it was loaded: {have}')
+            backup = b'/.storageforge-trash/' + _time.strftime('%Y-%m-%d').encode() + path
+            tree[backup] = old
+        elif loaded_sha256 is not None:
+            raise TransportError('conflict', 'the file is gone since it was loaded')
+        tree[path] = ('file', len(data), int(_time.time()), data)
+        return {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'backup': backup}

@@ -80,6 +80,15 @@ class Routes(unittest.TestCase):
         self.assertIn('files-index sf for alice', said)
         self.assertNotIn('\x1b', said)
 
+    def test_whether_storageforge_manages_a_file_is_asked_within_the_scope(self):
+        from storageforge_files import paths
+        h = {'Authorization': f'Bearer {self.token}'}
+        self.assertTrue(self.client.get(f'/api/files-index/v1/managed?host=nas&p={paths.b64(b"/etc/fstab")}', headers=h).get_json()['managed'])
+        self.assertFalse(self.client.get(f'/api/files-index/v1/managed?host=nas&p={paths.b64(b"/srv/a.txt")}', headers=h).get_json()['managed'])
+        narrow, _ = filesindex.issue(self.conn, 'narrow', ['*'], ['/srv'], 30, 'admin')
+        r = self.client.get(f'/api/files-index/v1/managed?host=nas&p={paths.b64(b"/etc/fstab")}', headers={'Authorization': f'Bearer {narrow}'})
+        self.assertEqual(r.status_code, 404)
+
     def test_wrong_tokens_from_one_address_are_limited_whatever_their_ending(self):
         codes = [self.client.get('/api/files-index/v1/hosts', headers={'Authorization': f'Bearer sffi_wrong{i:04d}'}).status_code for i in range(40)]
         self.assertIn(429, codes)
