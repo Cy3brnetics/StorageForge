@@ -58,6 +58,9 @@ In the order they came, verbatim, with what each decides.
    Downloads (from URLs and the FTP client) and new uploads are fetched or received on the StorageForge side, staged there,
    virus-scanned, and only clean files are copied to the target host; anything flagged or unscannable is quarantined and never
    copied. This replaces the first pass's "downloads run on the target host". Section *Staging and virus scanning*.
+11. "sf files container"
+   (Asked where staging and scanning happen.) In the SF Files container: it stages, runs its own ClamAV (`clamd` and `freshclam`)
+   and keeps the quarantine, so uploads and downloads keep working with the main controller down.
 
 ## Goals
 
@@ -480,14 +483,14 @@ A queue of downloads, per person, with progress and history:
   **bandwidth limits** per download and overall, **parallel limits** (3 at once per person, 8 overall, proposal), an optional
   **SHA-256** checked before the file is moved into place, **progress and history**, **per person** (an admin sees all), and
   **audited** (scheme and host of the URL, never its query string or credentials; target, size, digest).
-- **Where a download runs: through StorageForge** (answer 10, decided). The SF Files stack fetches it into its staging volume,
+- **Where a download runs: through StorageForge** (answers 10 and 11, decided). The SF Files container fetches it into its staging volume,
   scans it, and copies only a clean file to the target host through the helper (a temporary name in the target folder, renamed
   when complete and its SHA-256 checked on the host). Section *Staging and virus scanning*.
 - **SSRF guard:** a download may not reach an internal or metadata address unless an admin allows that destination: loopback,
   link-local (`169.254.0.0/16`, `fe80::/10`), RFC 1918, CGNAT, ULA, multicast, the stack's own networks and every managed host's
   addresses. The fetcher resolves the name, checks every address, and connects to that exact address (so DNS cannot change between
   the check and the connection); redirects are followed one at a time, each new location checked the same way. Because the fetch
-  runs in the SF Files stack, its own egress can also be limited (the compose file's network, as `docker/egress-firewall.sh` does
+  runs in the SF Files container, its own egress can also be limited (the compose file's network, as `docker/egress-firewall.sh` does
   for the main stack).
 
 ### Staging and virus scanning (answer 10)
@@ -498,21 +501,23 @@ write path): proposal, scanned when the content is not text (images, archives, a
 an admin setting can scan every save. **Cross-host copy and move between managed hosts**: proposal, not scanned (the bytes never left
 the managed network, and the hosts' own deployed ClamAV covers them), with an admin setting to scan them too.
 
-**Where staging happens: the SF Files stack (recommended), not the main controller.** A new service in `docker-compose.files.yml`,
-`scanner`: ClamAV's `clamd` and `freshclam`, reached only by the `files` container over a socket on an internal network, with no
-published port. The `files` container receives or fetches into a **staging volume**, streams each file to `clamd` (`INSTREAM`), and
-acts on the verdict. Why here:
+**Where staging happens: the SF Files container** (answer 11, decided). The `files` container receives or fetches into a
+**staging volume**, and runs its own ClamAV: `clamd` (on a Unix socket in its tmpfs, never on a network) and `freshclam` (updating
+the signatures into a volume of their own), started by its entrypoint under an unprivileged account of their own, with the
+container's memory limit raised for the signatures (about 1.5 GiB more). It streams each file to `clamd` (`INSTREAM`) and acts on
+the verdict. ClamAV comes from Wolfi's packages, pinned with the image, and is listed in `THIRD_PARTY_NOTICES.md` (GPL-2.0, run as
+a separate program). What carries over from `clamav.py`: the signature-age rule (`SIGNATURES_OLD`, 7 days), the signature-name
+check (`SIG_RE`), and the quarantine's model (below); its scripts are for hosts and are not run here.
 
-| | In the SF Files stack (recommended) | On the main controller |
-| :--- | :--- | :--- |
-| Controller down | uploads and downloads keep working (answer 2's separation; SF Files already opens files without it) | every upload and download stops |
-| Traffic | the bytes go outside → SF Files → host | outside → controller → host, or SF Files → controller → host (a hop more) |
-| What exists | a new `scanner` service (ClamAV's image or a Wolfi build, pinned; a supply-chain item for the crypto and notices inventories) | the controller has no scanner of its own either: `clamav.py` deploys ClamAV to hosts, it does not scan on the controller |
-| Quarantine | the staging volume's own quarantine folder | the controller's |
+| Trade-off | |
+| :--- | :--- |
+| Controller down | uploads and downloads keep working (answer 2's separation; SF Files already opens files without it) |
+| Traffic | outside → SF Files → host: one hop, through the container |
+| Cost | the container is bigger (ClamAV and its signatures) and needs the memory; `freshclam` needs outbound HTTPS to ClamAV's mirror (or a mirror the admin names) |
 
 The main controller still **knows about it**: each verdict on a flagged file is reported to the controller's ClamAV detections
 (`clamav.open_detection` and the notification center, through a later write route of the read API's family) so admins see one list;
-if the controller is down, the report is queued and sent later. Where staging happens is still asked as open question 11 to confirm.
+if the controller is down, the report is queued and sent later.
 
 **The flow.** Fetch or receive into `staging/<job>/<file>.part` (never under a name the person chose) → size and quota checks →
 SHA-256 (and the person's expected SHA-256, when given) → `clamd` scan → **clean**: copied to the target host through the helper,
@@ -592,14 +597,14 @@ Each phase is its own commits with unit tests, and each is *built, not lab-teste
    sidebar, index-first folder view with the live overlay, StorageForge's search, read-only viewers: text through the editor engine's
    first slice, image, PDF, audio/video, hex; download). `docs/files.md`.
 2. **The write path and the code editor:** the guarded write (hash, trash, atomic rename, audit, managed-file warning, re-confirm),
-   make folder, rename, delete; **upload, with staging, the `scanner` service and quarantine** (answer 10: an upload is scanned
+   make folder, rename, delete; **upload, with staging, the container's ClamAV and quarantine** (answer 10: an upload is scanned
    before it reaches a host, so the scanner comes with the first write that brings bytes from outside); the editor engine's editing, undo, cursors, find/replace, folding, minimap, palette,
    keybindings, split and diff; the workspace with tree, tabs and panes.
 3. **The other editors:** document formats with preview, structured config, CSV/TSV grid, hex editor.
 4. **The image editor.**
 5. **The FTP client:** outside servers as locations.
-6. **Jobs:** the download manager and cross-host copy/move on one queue, with staging, the `scanner` service and quarantine
-   (answer 10).
+6. **Jobs:** the download manager and cross-host copy/move on one queue, through the staging and scanning built in phase 2
+   (answers 10 and 11).
 7. **The library's later views** (tags, saved views, recent and favourites, duplicates view, thumbnails), the controller's wizard,
    the signed inventory and the `files-access` step; publishing through an exit.
 8. **Lab tier:** hosts with roots and a deny list, a symlink race, a non-UTF-8 tree, a 10 000-entry folder, the controller stopped,
@@ -633,10 +638,8 @@ client's servers and the SSRF guard.
    a text-only preview of `.odt` is about a week.
 10. **Tags across moves.** The index has no file identity that survives a move outside SF Files. Proposal: re-attach by name and
     size after the next scan; or tags only follow moves made in SF Files.
-11. **FTP, downloads and scanning.** Decided (answer 10): downloads, outside transfers and uploads go through StorageForge, are
-    scanned, and only clean files reach a host. Still to confirm: **staging and the scanner in the SF Files stack** (recommended, so
-    it works with the controller down) rather than on the main controller; the scanner's image (ClamAV's official image pinned by
-    digest, or a Wolfi build); scanning editor saves of non-text files (proposal: yes, configurable) and not host-to-host copies
+11. **FTP, downloads and scanning.** Decided (answers 10 and 11): downloads, outside transfers and uploads go through the SF Files
+    container, are scanned there by its own ClamAV, and only clean files reach a host. Still to confirm: scanning editor saves of non-text files (proposal: yes, configurable) and not host-to-host copies
     (proposal: no, configurable); staging limits (20 GiB a file, 10 GiB a person, 100 GiB in all) and quarantine kept 30 days.
     And: SFTP and FTPS, plain FTP only where an admin allows; credentials encrypted in SF Files' database; SSRF guard as above;
     5 retries; 3 at once per person, 8 overall.
