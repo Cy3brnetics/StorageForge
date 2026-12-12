@@ -42,6 +42,7 @@ ED_PUBLIC_LEN, ED_SIGNATURE_LEN = 32, 64
 NS_BUNDLE = 'storageforge-edge-bundle'
 NS_REQUEST = 'storageforge-edge-request'
 NS_ENROL = 'storageforge-edge-enrol'
+NS_TLS = 'storageforge-edge-tls'           # the statement that names the controller's TLS certificate (tls.py)
 
 
 class EdgeSignError(ValueError):

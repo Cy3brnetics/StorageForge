@@ -1,31 +1,41 @@
-"""The edge controller's API, a Flask app of its own. Nothing here is the main controller's app or touches its database.
+"""The edge controller's Flask app: the nodes' API here, the page and its API in web.py. Nothing here is the main controller's
+app or touches its database. It is served over TLS only (tls.py; storageforge-edge serve).
 
-    GET  /api/v1/health    up, and this controller's key fingerprint
+    GET  /api/v1/health    up, this controller's key fingerprint and its TLS certificate's
+    GET  /api/v1/tls       the certificate's SHA-256, signed with the controller's hybrid key: what a node pins it by
     POST /api/v1/enrol     a node joins with its token and public keys (controller.Controller.enrol)
     POST /api/v1/bundle    a node fetches its newest bundle, by a signed request
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
-    GET  /                 a placeholder until the Edge page comes
 
-There are no sessions or cookies yet: a node proves itself by its signature, and a person uses the CLI on the controller's host.
+A node proves itself by its signature on every request; no cookie is read for these routes, and the proxy in front strips the
+identity headers from them (a request that carries any from elsewhere is refused, as on every route: web.py).
 """
 from __future__ import annotations
 
 from flask import Flask, jsonify, request
+from flask_limiter import Limiter
+from werkzeug.exceptions import HTTPException
 
 from storageforge_index import __version__
 
-from . import bundles
+from . import access, bundles, tls, web
 from .controller import Controller, Refused
 
 MAX_BODY = 1024 * 1024
-PLACEHOLDER = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SF Edge</title></head>
-<body><h1>SF Edge</h1><p>The edge controller is running. Its web page comes in a later release; until then use
-<code>storageforge-edge</code> on this host.</p></body></html>"""
 
 
-def create_app(controller: Controller) -> Flask:
-    app = Flask('storageforge_edge')
-    app.config['MAX_CONTENT_LENGTH'] = MAX_BODY
+def create_app(controller: Controller, trusted: access.Trusted | None = None) -> Flask:
+    app = Flask('storageforge_edge', static_folder=None)
+    app.config.update(MAX_CONTENT_LENGTH=MAX_BODY)
+    trusted = trusted or access.Trusted()
+    limiter = Limiter(lambda: access.client_address(request.remote_addr, request.headers, trusted), app=app, storage_uri='memory://',
+                      headers_enabled=True)
+    needs = app.extensions.setdefault('sfedge_needs', {})
+    try:
+        cert_fp = controller.tls_fingerprint
+        tls_answer = tls.statement(controller.key, cert_fp)
+    except (OSError, tls.TlsError):
+        cert_fp, tls_answer = None, None
 
     def body():
         data = request.get_json(silent=True)
@@ -45,35 +55,41 @@ def create_app(controller: Controller) -> Flask:
     def too_big(_exc):
         return jsonify(error=f'a request is at most {MAX_BODY} bytes'), 413
 
-    @app.after_request
-    def headers(resp):
-        resp.headers['Cache-Control'] = 'no-store'
-        resp.headers['X-Content-Type-Options'] = 'nosniff'
-        resp.headers['Content-Security-Policy'] = "default-src 'none'"
-        return resp
+    @app.errorhandler(HTTPException)
+    def http_error(exc):
+        return jsonify(error=exc.description), exc.code
 
-    @app.get('/')
-    def index():
-        return PLACEHOLDER, 200, {'Content-Type': 'text/html; charset=utf-8'}
+    def node_route(rule, methods=('GET',)):
+        def wrap(view):
+            needs[view.__name__] = 'node'
+            return app.route(rule, methods=list(methods), endpoint=view.__name__)(limiter.exempt(view))
+        return wrap
 
-    @app.get('/api/v1/health')
+    @node_route('/api/v1/health')
     def health():
-        return jsonify(ok=True, service='storageforge-edge', version=__version__, fingerprint=controller.fingerprint)
+        return jsonify(ok=True, service='storageforge-edge', version=__version__, fingerprint=controller.fingerprint, tls_sha256=cert_fp)
 
-    @app.post('/api/v1/enrol')
+    @node_route('/api/v1/tls')
+    def tls_statement():
+        if not tls_answer:
+            raise Refused(503, 'this controller has no TLS certificate: run storageforge-edge init')
+        return jsonify(tls_answer)
+
+    @node_route('/api/v1/enrol', ('POST',))
     def enrol():
         with controller.connect() as conn:
             return jsonify(controller.enrol(conn, body()))
 
-    @app.post('/api/v1/bundle')
+    @node_route('/api/v1/bundle', ('POST',))
     def bundle():
         with controller.connect() as conn:
             return jsonify(bundle=controller.fetch_bundle(conn, body()))
 
-    @app.post('/api/v1/report')
+    @node_route('/api/v1/report', ('POST',))
     def report():
         with controller.connect() as conn:
             controller.take_report(conn, body())
         return jsonify(ok=True)
 
+    web.install(app, controller, limiter, trusted)
     return app

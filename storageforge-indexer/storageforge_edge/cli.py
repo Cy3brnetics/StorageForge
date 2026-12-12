@@ -1,24 +1,49 @@
 """storageforge-edge: the edge controller's command.
 
-    storageforge-edge init                                    the data folder, its keys and database (once; a rerun changes nothing)
+    storageforge-edge init [--domain D] [--port P] [--admin NAME] [--display-name N] [--logo F] [--favicon F] [--role-groups G=R,...]
+                           [--tls-name N]...    the data folder, its keys, certificates and database (a key or certificate that is
+                                                there is kept); with a domain, the sign-in service's configuration; with --admin,
+                                                its first user, in the admin group
+    storageforge-edge authelia user add NAME (--role R | --group G...) | passwd NAME | remove NAME | list
+                                                the sign-in service's users file (argon2id): break-glass, no sign-in needed
+    storageforge-edge authelia codes            the one-time codes it wrote (registering a second factor needs one)
+    storageforge-edge authelia config           its configuration, made again from the settings
+    storageforge-edge brand set [--display-name N] [--logo F | --no-logo] [--favicon F | --no-favicon]
     storageforge-edge token new --kind exit|site --name N     a one-time enrolment token, shown once, good for 24 hours
     storageforge-edge nodes list                              the enrolled nodes and how their last bundle went
     storageforge-edge bundle new --node N --file DEST=SRC[:MODE] [--check CMD] [--reload CMD]   the next signed bundle for a node
     storageforge-edge audit verify                            checks the audit log's hash chain
-    storageforge-edge serve [--listen 127.0.0.1:8470]         the API
+    storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
+    storageforge-edge crypto [--json]                         the crypto inventory
+    storageforge-edge backup --out FILE [--passphrase-file F | --recipient age1pq1...]
+    storageforge-edge restore FILE [--passphrase-file F | --identity F] [--force]
+    storageforge-edge serve [--listen 127.0.0.1:8470] [--internal]   the page and the API, over TLS (--internal: with the certificate
+                                                              only the reverse proxy trusts, as in the compose file)
+    storageforge-edge healthcheck [--listen ...] [--internal]  whether serve answers, its certificate pinned (Docker's HEALTHCHECK)
 
-The data folder is --data, else $STORAGEFORGE_EDGE_DATA, else /var/lib/storageforge-edge.
+The data folder is --data, else $STORAGEFORGE_EDGE_DATA, else /var/lib/storageforge-edge. What the command line changes is
+audited as cli:<the shell user>; it is for the controller's own host, where whoever runs it owns the data folder anyway, and it
+works with the sign-in service down (break-glass). The web page's changes go through plans (plans.py).
+
+A password is read from the terminal, twice, or with --password-stdin from one line of standard input: never from an argument, which
+the process list shows.
 """
 from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
+import http.client
 import json
+import os
 import shlex
+import socket
+import ssl
 import sys
+import threading
 import time
 
-from . import bundles, controller, keys, tokens
+from . import access, authelia, backup, brand, bundles, controller, inventory, keys, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -31,12 +56,126 @@ def _actor() -> str:
         return 'cli'
 
 
+def _read_password(args, prompt: str = 'Password') -> str:
+    if getattr(args, 'password_stdin', False):
+        return sys.stdin.readline().rstrip('\n')
+    first = getpass.getpass(f'{prompt} ({authelia.MIN_PASSWORD} characters or more): ')
+    if getpass.getpass('The same again: ') != first:
+        raise authelia.AutheliaError('the two passwords are not the same')
+    return first
+
+
+def _split(listen: str) -> tuple[str, int]:
+    host, _, port = listen.rpartition(':')
+    return host.strip('[]') or '0.0.0.0', int(port)
+
+
+def _url(listen: str) -> str:
+    host, port = _split(listen)
+    host = '127.0.0.1' if host in ('0.0.0.0', '::', '') else host
+    return f'https://{"[" + host + "]" if ":" in host else host}:{port}/'
+
+
+# ── init, the sign-in service's users, the brand ────────────────────
+def _image(path, what: str, ico: bool = False) -> bytes | None:
+    if path is None:
+        return None
+    with open(path, 'rb') as f:
+        return brand.check_image(f.read(brand.MAX_IMAGE + 1), what, ico)
+
+
 def _init(args) -> int:
-    ctl, made = Controller.init(args.data, _actor())
-    print(f'{"made" if made else "kept"} {ctl.path}; signing key {ctl.fingerprint} (Ed25519 + ML-DSA-87)')
+    groups = access.parse_mapping(args.role_groups) if args.role_groups else None
+    ctl, made = Controller.init(args.data, _actor(), args.tls_name, domain=args.domain, port=args.port, role_groups=groups,
+                                display_name=args.display_name, logo=_image(args.logo, 'logo'),
+                                favicon=_image(args.favicon, 'favicon', ico=True))
+    cert = tls.info(ctl.tls_dir)
+    print(f'{"made" if made else "kept"} {ctl.path}')
+    print(f'  signing key   {ctl.fingerprint} (Ed25519 + ML-DSA-87)')
+    print(f'  certificate   SHA-256 {cert["sha256_colons"]}')
+    print(f'                {cert["algorithm"]}, {"self-signed" if cert["self_signed"] else "yours"}, for {", ".join(cert["names"])}')
+    with ctl.connect() as conn:
+        url = ctl.public_url(conn)
+        mapping = access.mapping(conn)
+    if url:
+        print(f'  sign-in       {url}/authelia (configuration in {ctl.authelia_dir})')
+    else:
+        print('  sign-in       none: give --domain to configure the sign-in service', file=sys.stderr)
+    if args.admin:
+        if not url:
+            raise authelia.AutheliaError('--admin needs --domain: the first admin is a user of the sign-in service')
+        if any(u['username'] == args.admin for u in authelia.list_users(ctl.authelia_dir)):
+            print(f'there is a user {args.admin} already: --admin changed nothing', file=sys.stderr)
+        else:
+            group = next(g for g, r in sorted(mapping.items()) if r == 'admin')
+            authelia.add_user(ctl.authelia_dir, args.admin, _read_password(args, f'Password for {args.admin}'), [group], args.admin_email or '')
+            with ctl.connect() as conn, store.tx(conn):
+                ctl.audit(conn, _actor(), 'authelia-user-add', 'ok', args.admin, {'groups': [group], 'first': True})
+            print(f'  first admin   {args.admin}, in {group}: sign in at {url}/ and register a second factor (the one-time code it')
+            print('                asks for is in: storageforge-edge authelia codes)')
     return 0
 
 
+def _authelia(args, ctl: Controller) -> int:
+    where = ctl.authelia_dir
+    if args.sub == 'codes':
+        print(authelia.codes(where) or 'no one-time code has been written yet')
+        return 0
+    if args.sub == 'config':
+        with ctl.connect() as conn:
+            done = ctl.write_authelia(conn)
+        if done is None:
+            raise authelia.AutheliaError('no domain is set: storageforge-edge init --domain NAME')
+        print(f'{where / "configuration.yml"} made again; restart the sign-in service to take it (docker compose restart authelia)')
+        return 0
+    if args.usub == 'list':
+        rows = authelia.list_users(where)
+        if args.json:
+            print(json.dumps(rows, indent=1))
+        for u in [] if args.json else rows:
+            print(f'{u["username"]:<24} {",".join(u["groups"]):<32} {"disabled" if u["disabled"] else ""}')
+        if not rows and not args.json:
+            print('no user yet: storageforge-edge authelia user add NAME --role admin')
+        return 0
+    detail: dict = {}
+    if args.usub == 'add':
+        with ctl.connect() as conn:
+            mapping = access.mapping(conn)
+        groups = list(args.group or [])
+        if args.role:
+            groups.append(next((g for g, r in sorted(mapping.items()) if r == args.role), None) or '')
+        if not groups or not all(groups):
+            raise authelia.AutheliaError('give --role (a group mapped to it is used) or --group')
+        unmapped = [g for g in groups if g not in mapping]
+        if unmapped and not any(g in mapping for g in groups):
+            print(f'note: {", ".join(unmapped)} is given no role here, so this user is refused until a group of theirs is', file=sys.stderr)
+        authelia.add_user(where, args.name, _read_password(args, f'Password for {args.name}'), groups, args.email or '')
+        detail = {'groups': groups}
+    elif args.usub == 'passwd':
+        authelia.set_password(where, args.name, _read_password(args, f'New password for {args.name}'))
+    elif args.usub == 'remove':
+        authelia.remove_user(where, args.name)
+    with ctl.connect() as conn, store.tx(conn):
+        ctl.audit(conn, _actor(), f'authelia-user-{args.usub}', 'ok', args.name, detail)
+    print({'add': f'added {args.name}', 'passwd': f'new password for {args.name}',
+           'remove': f'removed {args.name}'}[args.usub] + ' (the sign-in service reads the file again by itself)')
+    return 0
+
+
+def _brand(args, ctl: Controller) -> int:
+    logo = b'' if args.no_logo else _image(args.logo, 'logo')
+    fav = b'' if args.no_favicon else _image(args.favicon, 'favicon', ico=True)
+    with ctl.connect() as conn:
+        with store.tx(conn):
+            brand.set_(conn, args.display_name, logo, fav)
+            ctl.audit(conn, _actor(), 'brand-change', 'ok', 'settings:brand',
+                      {'changed': sorted(k for k, v in (('display_name', args.display_name), ('logo', logo), ('favicon', fav)) if v is not None)})
+        ctl.after_brand(conn)
+        print(json.dumps(brand.public(conn)))
+    return 0
+
+
+# ── tokens, nodes, bundles, audit ───────────────────────────────────
 def _token(args, ctl: Controller) -> int:
     with ctl.connect() as conn:
         text = ctl.new_token(conn, args.name, args.kind, _actor(), replace=args.replace)
@@ -84,20 +223,185 @@ def _audit(args, ctl: Controller) -> int:
     return 0 if ok else 1
 
 
-def _serve(args, ctl: Controller) -> int:
-    import waitress
-    from .app import create_app
-    host, _, port = args.listen.rpartition(':')
-    print(f'storageforge-edge on http://{args.listen}, key {ctl.fingerprint[:16]}…', file=sys.stderr)
-    waitress.serve(create_app(ctl), host=host.strip('[]'), port=int(port), threads=8)
+# ── TLS ─────────────────────────────────────────────────────────────
+def _tls(args, ctl: Controller) -> int:
+    if args.sub == 'use':
+        fp = tls.use(ctl.tls_dir, args.cert, args.key)
+    elif args.sub == 'renew':
+        with ctl.connect() as conn:
+            domain = store.get_setting(conn, 'domain')
+        fp = tls.make_self_signed(ctl.tls_dir, tls.names_here([*args.tls_name, *([domain] if domain else [])]))
+    elif args.sub == 'check':
+        result = tls.check(args.address or os.environ.get('STORAGEFORGE_EDGE_CHECK_ADDRESS') or _url(args.listen).split('//')[1].rstrip('/'))
+        with ctl.connect() as conn, store.tx(conn):
+            tls.keep_check(conn, result)
+        word = {True: 'post-quantum', False: 'CLASSICAL'}.get(result['hybrid'], 'not known')
+        print(f'{result["address"]}: {word}{" (" + result["group"] + ")" if result["group"] else ""}: {result["note"]}')
+        return 0 if result['hybrid'] else 1
+    if args.sub in ('use', 'renew'):
+        with ctl.connect() as conn, store.tx(conn):
+            ctl.audit(conn, _actor(), 'tls-cert', 'ok', None, {'sha256': fp, 'self_signed': args.sub == 'renew'})
+        print('restart the proxy and serve (docker compose restart) to take it; nodes pin it again by the controller\'s signature', file=sys.stderr)
+    cert = tls.info(ctl.tls_dir)
+    if getattr(args, 'json', False):
+        print(json.dumps(cert, indent=1))
+        return 0
+    print(f'SHA-256  {cert["sha256_colons"]}')
+    print(f'key      {cert["algorithm"]} ({"self-signed" if cert["self_signed"] else cert["subject"]})')
+    print(f'names    {", ".join(cert["names"]) or "none"}')
+    print(f'until    {time.strftime("%Y-%m-%d", time.gmtime(cert["not_after"]))}')
     return 0
+
+
+def _crypto(args, ctl: Controller) -> int:
+    with ctl.connect() as conn:
+        inv = inventory.inventory(ctl, conn)
+    if args.json:
+        print(json.dumps(inv, indent=1))
+        return 0
+    for r in inv['rows']:
+        print(f'{r["status"]:<20} {r["area"]:<10} {r["item"]}: {r["mechanism"]}')
+        for line in (r['detail'], f'To do: {r["action"]}' if r['action'] else ''):
+            if line:
+                print(f'{"":<20} {line}')
+    return 0
+
+
+# ── backup and restore ──────────────────────────────────────────────
+def _passphrase(args, confirm: bool) -> bytes | None:
+    if args.passphrase_file:
+        with open(args.passphrase_file, 'rb') as f:
+            return f.readline().rstrip(b'\r\n')
+    if getattr(args, 'recipient', None) or getattr(args, 'identity', None):
+        return None
+    first = getpass.getpass(f'Backup passphrase ({backup.MIN_PASSPHRASE} characters or more): ')
+    if confirm and getpass.getpass('The same again: ') != first:
+        raise backup.BackupError('the two passphrases are not the same')
+    return first.encode()
+
+
+def _backup(args, ctl: Controller) -> int:
+    done = backup.backup(ctl, args.out, _actor(), _passphrase(args, True), args.recipient or (), args.allow_classical_recipient)
+    print(f'{args.out}: {done["size"]} bytes, {done["encryption"]}, controller {done["manifest"]["controller"][:16]}…')
+    if done['encryption'] == 'age-classical':
+        print('recorded as a classical exception: make the next one for an age1pq1… recipient (age-keygen -pq)', file=sys.stderr)
+    return 0
+
+
+def _restore(args) -> int:
+    done = backup.restore(args.data, args.file, _actor(), _passphrase(args, False), args.identity, args.force)
+    m = done['manifest']
+    print(f'restored controller {m["controller"][:16]}…, backed up {time.strftime("%Y-%m-%d %H:%M", time.localtime(m["created_at"]))}')
+    if done['replaced']:
+        print(f'what was there is kept in {done["replaced"]}')
+    if not done['audit_ok']:
+        print(f'the restored audit log does NOT verify (entry {done["audit_bad"]})', file=sys.stderr)
+        return 1
+    return 0
+
+
+# ── serving ─────────────────────────────────────────────────────────
+def _serve(args, ctl: Controller) -> int:
+    from .app import create_app
+    host, port = _split(args.listen)
+    server = tls.make_server(host, port, ctl.tls_dir, create_app(ctl), internal=args.internal)
+    print(f'storageforge-edge on https://{args.listen}{" (behind the proxy)" if args.internal else ""}, key {ctl.fingerprint[:16]}…, '
+          f'certificate SHA-256 {tls.colons(ctl.tls_fingerprint)}', file=sys.stderr)
+    check_at = args.check_address or os.environ.get('STORAGEFORGE_EDGE_CHECK_ADDRESS') or _url(args.listen).split('//')[1].rstrip('/')
+
+    def self_check():
+        # behind the proxy, the proxy starts after this does: asked again every 15 s, for 5 minutes, until it answers
+        time.sleep(args.check_after)
+        for _ in range(20):
+            try:
+                result = tls.check(check_at)
+                if result['hybrid'] is not None:
+                    with ctl.connect() as conn, store.tx(conn):
+                        tls.keep_check(conn, result)
+                    print(f'TLS at {check_at}: {result["group"]} ({result["note"]})', file=sys.stderr)
+                    return
+            except Exception as exc:        # a check that cannot run says so and serving goes on
+                print(f'TLS: not checked ({exc})', file=sys.stderr)
+                return
+            time.sleep(15)
+        print(f'TLS at {check_at}: not checked ({result["note"]}); storageforge-edge tls check asks again', file=sys.stderr)
+    threading.Thread(target=self_check, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _healthcheck(args, ctl: Controller) -> int:
+    want = tls.fingerprint_of(tls.load_cert(ctl.tls_dir / (tls.INTERNAL_CERT if args.internal else tls.CERT)))
+    host, port = _split(args.listen)
+    host = '127.0.0.1' if host in ('0.0.0.0', '::') else host
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(host, port, timeout=4, context=ctx)
+    try:
+        conn.connect()
+        if hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest() != want:
+            print('unhealthy: the server answers with another certificate than the data folder\'s', file=sys.stderr)
+            return 1
+        conn.request('GET', '/api/v1/health')
+        resp = conn.getresponse()
+        ok = resp.status == 200 and json.loads(resp.read(65536)).get('fingerprint') == ctl.fingerprint
+    except (OSError, ValueError, socket.timeout) as exc:
+        print(f'unhealthy: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print('healthy' if ok else 'unhealthy: another controller answers')
+    return 0 if ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='storageforge-edge', description='SF Edge (alias SFProxy): the edge controller.')
     p.add_argument('--data', help=f'the data folder (default $STORAGEFORGE_EDGE_DATA or {controller.DEFAULT_DATA})')
     sub = p.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('init', help='make the data folder, its keys and database')
+    ini = sub.add_parser('init', help='make the data folder, its keys, certificates and database, and the sign-in service\'s configuration')
+    ini.add_argument('--domain', default=os.environ.get('STORAGEFORGE_EDGE_DOMAIN') or None,
+                     help='the name browsers and nodes reach this controller by (default $STORAGEFORGE_EDGE_DOMAIN); the sign-in needs one')
+    ini.add_argument('--port', type=int, default=int(os.environ.get('STORAGEFORGE_EDGE_PORT') or 0) or None,
+                     help='the port they reach it on (default $STORAGEFORGE_EDGE_PORT, else 443)')
+    ini.add_argument('--role-groups', help='group=role,...: which groups of the sign-in service give which role '
+                     '(default edge-admins=admin,edge-operators=operator,edge-viewers=viewer)')
+    ini.add_argument('--display-name', help='the name the page and the sign-in portal show (default: none, and no name is shown)')
+    ini.add_argument('--logo', help='a PNG the page and the portal show (default: none)')
+    ini.add_argument('--favicon', help='a PNG or ICO for the browser tab (default: a transparent one)')
+    ini.add_argument('--admin', help='make the first user of the sign-in service with this username, in the admin group (asks for the password)')
+    ini.add_argument('--admin-email', help='their email address (the sign-in service wants one; default NAME@localhost.invalid)')
+    ini.add_argument('--password-stdin', action='store_true', help='read the admin\'s password from one line of standard input')
+    ini.add_argument('--tls-name', action='append', default=[], help='a name or address for the self-signed certificate (repeat it)')
+
+    au = sub.add_parser('authelia', help='the sign-in service (Authelia): its users file and configuration').add_subparsers(dest='sub', required=True)
+    usr = au.add_parser('user', help='its users (break-glass: works with it down)').add_subparsers(dest='usub', required=True)
+    ua = usr.add_parser('add', help='add a user (asks for the password)')
+    ua.add_argument('name')
+    ua.add_argument('--role', choices=access.ROLES, help='put them in the group mapped to this role')
+    ua.add_argument('--group', action='append', help='put them in this group (repeat it)')
+    ua.add_argument('--email')
+    ua.add_argument('--password-stdin', action='store_true')
+    usr.add_parser('list', help='list them').add_argument('--json', action='store_true')
+    usr.add_parser('remove', help='remove a user').add_argument('name')
+    up = usr.add_parser('passwd', help='set a user\'s password')
+    up.add_argument('name')
+    up.add_argument('--password-stdin', action='store_true')
+    au.add_parser('codes', help='the one-time codes it wrote, which registering a second factor asks for')
+    au.add_parser('config', help='make its configuration again from the settings')
+
+    br = sub.add_parser('brand', help='the display name and images').add_subparsers(dest='sub', required=True)
+    bs = br.add_parser('set', help='set them (white-label: nothing is shown that is not set here)')
+    bs.add_argument('--display-name')
+    bs.add_argument('--logo')
+    bs.add_argument('--no-logo', action='store_true')
+    bs.add_argument('--favicon')
+    bs.add_argument('--no-favicon', action='store_true')
+
     tok = sub.add_parser('token', help='enrolment tokens').add_subparsers(dest='sub', required=True)
     new = tok.add_parser('new', help='a one-time token for a node, shown once')
     new.add_argument('--kind', required=True, choices=tokens.KINDS)
@@ -113,8 +417,40 @@ def build_parser() -> argparse.ArgumentParser:
     bnew.add_argument('--reload', help='the command run once they are in')
     aud = sub.add_parser('audit', help='the audit log').add_subparsers(dest='sub', required=True)
     aud.add_parser('verify', help='check its hash chain')
-    srv = sub.add_parser('serve', help='run the API')
+
+    tl = sub.add_parser('tls', help='the certificate of the page and the API').add_subparsers(dest='sub', required=True)
+    tl.add_parser('show', help='its fingerprint, key, names and end date').add_argument('--json', action='store_true')
+    tu = tl.add_parser('use', help='use your own certificate and key (PEM)')
+    tu.add_argument('--cert', required=True)
+    tu.add_argument('--key', required=True)
+    tl.add_parser('renew', help='a new self-signed certificate').add_argument('--tls-name', action='append', default=[])
+    tc = tl.add_parser('check', help='what the running server negotiates (asks openssl), kept for the crypto inventory')
+    tc.add_argument('--address', help='host:port (default $STORAGEFORGE_EDGE_CHECK_ADDRESS, the proxy behind one, else --listen)')
+    tc.add_argument('--listen', default=DEFAULT_LISTEN)
+    sub.add_parser('crypto', help='the crypto inventory').add_argument('--json', action='store_true')
+
+    bk = sub.add_parser('backup', help='an age-encrypted backup of the database, the keys and the certificate')
+    bk.add_argument('--out', required=True, help='the file to write (never overwritten)')
+    bk.add_argument('--passphrase-file', help='read the passphrase from the first line of this file (else it is asked for)')
+    bk.add_argument('--recipient', action='append', help='an age recipient: age1pq1… (age-keygen -pq), through the age program')
+    bk.add_argument('--allow-classical-recipient', action='store_true',
+                    help='take a classical recipient (age1… X25519, ssh) too, recorded as an exception')
+    rs = sub.add_parser('restore', help='restore a backup into the data folder (stop the controller first)')
+    rs.add_argument('file')
+    rs.add_argument('--passphrase-file')
+    rs.add_argument('--identity', help='an age identity file, for a backup made for recipients')
+    rs.add_argument('--force', help='replace a controller with another (a backup of another fingerprint)', action='store_true')
+
+    srv = sub.add_parser('serve', help='run the page and the API, over TLS')
     srv.add_argument('--listen', default=DEFAULT_LISTEN, help=f'address:port (default {DEFAULT_LISTEN}: loopback only)')
+    srv.add_argument('--internal', action='store_true', default=os.environ.get('STORAGEFORGE_EDGE_INTERNAL') == '1',
+                     help='serve the internal certificate, which only the reverse proxy trusts (default $STORAGEFORGE_EDGE_INTERNAL=1)')
+    srv.add_argument('--check-address', help='host:port whose TLS is checked for the inventory (default $STORAGEFORGE_EDGE_CHECK_ADDRESS, '
+                     'else --listen): the proxy\'s, behind one')
+    srv.add_argument('--check-after', type=float, default=2.0, help=argparse.SUPPRESS)
+    hc = sub.add_parser('healthcheck', help='whether serve answers here, with this data folder\'s certificate and key')
+    hc.add_argument('--listen', default=DEFAULT_LISTEN)
+    hc.add_argument('--internal', action='store_true', default=os.environ.get('STORAGEFORGE_EDGE_INTERNAL') == '1')
     return p
 
 
@@ -123,9 +459,13 @@ def main(argv=None) -> int:
     try:
         if args.cmd == 'init':
             return _init(args)
+        if args.cmd == 'restore':
+            return _restore(args)
         ctl = Controller(args.data)
-        return {'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit, 'serve': _serve}[args.cmd](args, ctl)
-    except (FileNotFoundError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, ValueError) as exc:
+        return {'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
+                'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
+    except (FileNotFoundError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
+            backup.BackupError, ValueError) as exc:
         print(f'storageforge-edge: {exc}', file=sys.stderr)
         return 1
 

@@ -38,6 +38,7 @@ HEAVY = {
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
+    'test_edge_authelia.AutheliaChecksIt',  # the pinned Authelia image, pulled when missing, validating the configuration init wrote
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker
@@ -300,6 +301,9 @@ MEDIUM = {
     'test_wave_hostrun.Routes',             # the web app per test
     'test_wave_hostrun.MoveUnits',          # the move script's unit functions in bash, and shellcheck on them and the whole script
     'test_wave_hostrun.Races',              # an install from a second connection, given half a second to come in between a read and its write
+    'test_edge_tls.RealTls',                # the edge controller served over real TLS on loopback, nodes joining it, and openssl's handshake
+    'test_edge_install.Options',            # install.sh run with its options, and shellcheck on it
+    'test_edge_install.InstallEdge',        # install.sh's --edge part in sh, against a stand-in docker
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

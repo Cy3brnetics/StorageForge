@@ -31,3 +31,4 @@ include = ["storageforge_index*", "storageforge_edge*"]
 
 [tool.setuptools.package-data]
 storageforge_index = ["migrations/*/*.sql", "static/*", "static/locales/*", "catalog/*"]
+storageforge_edge = ["static/*"]

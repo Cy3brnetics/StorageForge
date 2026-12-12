@@ -249,7 +249,7 @@ class ComposeOverlay(unittest.TestCase):
 
     def test_every_variable_an_overlay_sets_is_read_by_storageforge(self):
         import yaml
-        code = ' '.join(f.read_text() for f in [*PKG.rglob('*.py'), *(ROOT / 'docker').glob('*.sh')])
+        code = ' '.join(f.read_text() for f in [*PKG.rglob('*.py'), *(ROOT / 'storageforge_edge').rglob('*.py'), *(ROOT / 'docker').glob('*.sh')])
         for f in ROOT.glob('docker-compose.*.yml'):
             for name, svc in (yaml.safe_load(f.read_text()).get('services') or {}).items():
                 env = svc.get('environment') or {}

@@ -1,0 +1,329 @@
+"""Every change the web page makes is a plan first: made, reviewed as a diff, then applied only once the person confirms it is them
+again with a fresh second factor through Authelia (the spec's "plan, review, re-confirm, audit"; authelia.Elevation). Each step is in
+the audit chain, keyed by the Authelia username: plan-new, plan-discard, plan-apply (ok with the re-confirm method, denied when the
+second factor was not taken, refused when the plan is stale or out of date) and the change itself.
+
+    kind              what it changes                                   who may plan and apply it
+    token-new         a one-time enrolment token for a node              operator, admin
+    node-remove       a node, its bundles and its unused tokens           operator, admin
+    resource-add      a resource: domain, protocol; WAF block, no rule    operator, admin
+    resource-change   a resource's WAF mode (detect for up to 14 days) and login
+    resource-remove   a resource and its targets
+    brand-change      the display name, logo and favicon (white-label)      admin
+
+People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
+
+A plan holds what was asked (params) and the diff (changes: [{object, before, after}]), never a token: a token is made when the plan
+is applied and shown once in that answer. A plan is applied against the state it was made from: if any
+object's "before" is no longer what it was, the plan is stale and refused, and a new one has to be made. A plan is good for
+24 hours.
+
+**Deny by default** (owner's answer 5): a new resource has no allow rule, so it serves nobody until one is added, and the diff says so
+in those words. Its WAF starts in block (the owner's default for open question 1); detect is something a person turns on for at
+most 14 days. TCP and UDP resources have no WAF: they are marked so. Resources are kept here now; the exit config made from them
+comes with phase 4, so applying one changes no node yet.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+
+import base64
+
+from . import brand, store, tokens
+
+KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change')
+PERMISSION = {k: ('settings' if k == 'brand-change' else 'change') for k in KINDS}
+GOOD_FOR = 24 * 3600
+PROTOCOLS = ('http', 'https', 'tcp', 'udp')
+WAF_MODES = ('block', 'detect')
+LOGINS = ('none', 'authelia')
+MAX_DETECT_DAYS = 14
+RESOURCE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]')
+NOBODY = 'deny by default: no rule allows anyone yet, so it serves nobody'
+
+
+class PlanError(ValueError):
+    """A plan that cannot be made or applied, with a status for the API."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+# ── the state an object is in, as a plan shows it ──────────────────
+def current(conn: sqlite3.Connection, obj: str) -> dict | None:
+    what, _, name = obj.partition(':')
+    if what == 'node':
+        row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
+        return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
+    if what == 'resource':
+        row = conn.execute('SELECT domain, protocol, waf_mode, detect_until, login, state FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        if not row:
+            return None
+        out = {'domain': row[0], 'protocol': row[1], 'waf': row[2] if row[1] in ('http', 'https') else 'none (not HTTP)',
+               'login': row[4], 'state': row[5], 'access': NOBODY}
+        if row[2] == 'detect' and row[3]:
+            out['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(row[3]))
+        return out
+    if what == 'settings' and name == 'brand':
+        b = brand.get(conn)
+        return {'display name': b['display_name'] or '(none: no name is shown)', 'logo': brand.fingerprint_of(b['logo']),
+                'favicon': brand.fingerprint_of(b['favicon'])}
+    raise PlanError(f'no such kind of object: {what}')
+
+
+def _change(conn, obj: str, after) -> dict:
+    return {'object': obj, 'before': current(conn, obj), 'after': after}
+
+
+def _need(value, what: str, rx: re.Pattern) -> str:
+    if not isinstance(value, str) or not rx.fullmatch(value):
+        raise PlanError(f'{what} is not valid')
+    return value
+
+
+# ── making a plan ───────────────────────────────────────────────────
+def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
+    """(params kept, changes, summary) for a kind, after checking what was asked against what is there."""
+    if kind == 'token-new':
+        name, nkind = p.get('name'), p.get('kind')
+        try:
+            tokens.check_name(name, nkind)
+        except tokens.TokenError as exc:
+            raise PlanError(str(exc)) from None
+        replace = bool(p.get('replace'))
+        before = current(conn, f'node:{name}')
+        if before and not replace:
+            raise PlanError(f'{name} is enrolled already: a token for it re-enrols it only with replace')
+        if before and before['kind'] != nkind:
+            raise PlanError(f'{name} is enrolled as {before["kind"]}, not {nkind}')
+        after = {'kind': nkind, 'enrolment token': f'one new, shown once when this plan is applied, good for {tokens.HOURS} hours'}
+        if before:
+            after['enrolled'] = before['enrolled'] + ' (its keys are pinned anew when it joins with the token)'
+        return ({'name': name, 'kind': nkind, 'replace': replace}, [_change(conn, f'node:{name}', after)],
+                f'{"re-enrol" if before else "enrol"} {nkind} {name}: a one-time token')
+    if kind == 'node-remove':
+        name = _need(p.get('name'), 'the node name', tokens.NAME)
+        if not current(conn, f'node:{name}'):
+            raise PlanError(f'no node {name} is enrolled', 404)
+        return {'name': name}, [_change(conn, f'node:{name}', None)], f'remove node {name}: its pinned keys and its bundles'
+    if kind == 'resource-add':
+        name = _need(p.get('name'), 'the resource name (lower-case letters, digits and -)', RESOURCE_NAME)
+        domain = _need(str(p.get('domain') or '').lower().rstrip('.'), 'the domain', DOMAIN)
+        protocol = p.get('protocol') or 'https'
+        if protocol not in PROTOCOLS:
+            raise PlanError(f'the protocol is one of {", ".join(PROTOCOLS)}')
+        if current(conn, f'resource:{name}'):
+            raise PlanError(f'there is a resource {name} already')
+        if conn.execute('SELECT name FROM edge_resources WHERE domain = ?', (domain,)).fetchone():
+            raise PlanError(f'{domain} is another resource\'s domain')
+        after = {'domain': domain, 'protocol': protocol, 'waf': 'block' if protocol in ('http', 'https') else 'none (not HTTP)',
+                 'login': 'none', 'state': 'new', 'access': NOBODY}
+        return ({'name': name, 'domain': domain, 'protocol': protocol}, [_change(conn, f'resource:{name}', after)],
+                f'add resource {name} ({protocol}://{domain})')
+    if kind == 'resource-change':
+        name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
+        before = current(conn, f'resource:{name}')
+        if not before:
+            raise PlanError(f'no resource {name}', 404)
+        after, kept = dict(before), {'name': name}
+        http = before['protocol'] in ('http', 'https')
+        if p.get('waf_mode') is not None:
+            if not http:
+                raise PlanError(f'{name} is {before["protocol"]}: a TCP or UDP resource has no WAF')
+            if p['waf_mode'] not in WAF_MODES:
+                raise PlanError('the WAF mode is block or detect')
+            kept['waf_mode'] = after['waf'] = p['waf_mode']
+            after.pop('detect until', None)
+            if p['waf_mode'] == 'detect':
+                days = p.get('detect_days')
+                if type(days) is not int or not 1 <= days <= MAX_DETECT_DAYS:
+                    raise PlanError(f'detect is for 1 to {MAX_DETECT_DAYS} days, then block comes back')
+                kept['detect_days'] = days
+                after['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(now + days * 86400))
+        if p.get('login') is not None:
+            if p['login'] not in LOGINS:
+                raise PlanError('the login is none or authelia')
+            if p['login'] != 'none' and not http:
+                raise PlanError('only an HTTP resource can have a login in front of it')
+            kept['login'] = after['login'] = p['login']
+        if after == before:
+            raise PlanError('that changes nothing')
+        return kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
+    if kind == 'resource-remove':
+        name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
+        if not current(conn, f'resource:{name}'):
+            raise PlanError(f'no resource {name}', 404)
+        return {'name': name}, [_change(conn, f'resource:{name}', None)], f'remove resource {name} and its targets'
+    if kind == 'brand-change':
+        before, after, kept = current(conn, 'settings:brand'), {}, {}
+        try:
+            if p.get('display_name') is not None:
+                kept['display_name'] = brand.check_name(p['display_name'])
+            for what in ('logo', 'favicon'):
+                if p.get(what) is not None:
+                    data = brand.decode(p[what], what, ico=what == 'favicon')
+                    kept[what] = base64.b64encode(data).decode()
+        except brand.BrandError as exc:
+            raise PlanError(str(exc)) from None
+        after = dict(before)
+        if 'display_name' in kept:
+            after['display name'] = kept['display_name'] or '(none: no name is shown)'
+        for what in ('logo', 'favicon'):
+            if what in kept:
+                after[what] = brand.fingerprint_of(base64.b64decode(kept[what]))
+        if after == before:
+            raise PlanError('that changes nothing')
+        return kept, [_change(conn, 'settings:brand', after)], 'change the display name and images'
+    raise PlanError(f'no such kind of plan: {kind}')
+
+
+def _row(r) -> dict:
+    return {'id': r[0], 'kind': r[1], 'params': json.loads(r[2]), 'changes': json.loads(r[3]), 'summary': r[4], 'state': r[5],
+            'created_at': r[6], 'created_by': r[7], 'decided_at': r[8], 'decided_by': r[9],
+            'result': json.loads(r[10]) if r[10] else None}
+
+
+_SELECT = ('SELECT plan_id, kind, params_json, changes_json, summary, state, created_at, created_by, decided_at, decided_by, result_json '
+           'FROM edge_plans')
+
+
+def get(conn: sqlite3.Connection, plan_id: int) -> dict | None:
+    row = conn.execute(_SELECT + ' WHERE plan_id = ?', (plan_id,)).fetchone()
+    return _row(row) if row else None
+
+
+def listing(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    return [_row(r) for r in conn.execute(_SELECT + ' ORDER BY plan_id DESC LIMIT ?', (limit,)).fetchall()]
+
+
+def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, now: int | None = None) -> dict:
+    """A new plan, stored and audited. Nothing else changes."""
+    now = int(now or time.time())
+    if kind not in KINDS:
+        raise PlanError(f'no such kind of plan: {str(kind)[:40]}')
+    if PERMISSION[kind] not in permissions:
+        raise PlanError(f'your account may not plan {kind}', 403)
+    if not isinstance(params, dict):
+        raise PlanError('params is an object')
+    with store.tx(conn):
+        kept, changes, summary = _plan(conn, kind, params, now)
+        cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
+                           (kind, json.dumps(kept, sort_keys=True), json.dumps(changes, sort_keys=True), summary, now, actor))
+        ctl.audit(conn, actor, 'plan-new', 'ok', f'plan:{cur.lastrowid}', {'kind': kind, 'objects': [c['object'] for c in changes]})
+    return get(conn, cur.lastrowid)
+
+
+def discard(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, now: int | None = None) -> dict:
+    now = int(now or time.time())
+    with store.tx(conn):
+        plan = get(conn, plan_id)
+        if not plan:
+            raise PlanError('no such plan', 404)
+        if PERMISSION[plan['kind']] not in permissions:
+            raise PlanError(f'your account may not decide on {plan["kind"]}', 403)
+        if plan['state'] != 'planned':
+            raise PlanError(f'that plan is {plan["state"]} already', 409)
+        conn.execute("UPDATE edge_plans SET state = 'discarded', decided_at = ?, decided_by = ? WHERE plan_id = ?", (now, actor, plan_id))
+        ctl.audit(conn, actor, 'plan-discard', 'ok', f'plan:{plan_id}', {'kind': plan['kind']})
+    return get(conn, plan_id)
+
+
+def deny(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, method: str) -> None:
+    """A second factor the sign-in service did not take at apply: written down, the plan left as it is."""
+    with store.tx(conn):
+        plan = get(conn, plan_id)
+        ctl.audit(conn, actor, 'plan-apply', 'denied', f'plan:{plan_id}',
+                  {'kind': plan['kind'] if plan else None, 'why': 'the re-confirm was not taken', 'reconfirm': method})
+
+
+def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, now: int | None = None, reconfirm: str = 'cli') -> dict:
+    """Applies a plan the caller has had re-confirmed (reconfirm names how: authelia-totp, authelia-webauthn, or cli for the
+    host's break-glass). Returns {plan, shown_once}: shown_once holds what is made now and never kept (a token), for the answer to
+    this request only."""
+    now = int(now or time.time())
+    shown: dict = {}
+    with store.tx(conn):
+        plan = get(conn, plan_id)
+        if not plan:
+            raise PlanError('no such plan', 404)
+        if PERMISSION[plan['kind']] not in permissions:
+            raise PlanError(f'your account may not apply {plan["kind"]}', 403)
+        if plan['state'] != 'planned':
+            raise PlanError(f'that plan is {plan["state"]}: make a new one', 409)
+        why = None
+        if now - plan['created_at'] > GOOD_FOR:
+            why = 'it was made more than 24 hours ago'
+        else:
+            for c in plan['changes']:
+                if current(conn, c['object']) != c['before']:
+                    why = f'{c["object"]} has changed since the plan was made'
+                    break
+        if why:
+            conn.execute("UPDATE edge_plans SET state = 'stale', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
+                         (now, actor, json.dumps({'why': why}), plan_id))
+            ctl.audit(conn, actor, 'plan-apply', 'refused', f'plan:{plan_id}', {'kind': plan['kind'], 'why': why})
+    if why:      # the refusal is kept: outside the block, so its transaction commits before the error goes back
+        raise PlanError(f'the plan is stale: {why}. Make it again to see the diff as things are now.', 409)
+    try:
+        with store.tx(conn):
+            result = _do(ctl, conn, plan, actor, now, shown)
+            conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
+                         (now, actor, json.dumps(result, sort_keys=True), plan_id))
+            ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
+    except (brand.BrandError, tokens.TokenError, sqlite3.IntegrityError) as exc:
+        with store.tx(conn):
+            conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
+                         (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
+            ctl.audit(conn, actor, 'plan-apply', 'failed', f'plan:{plan_id}', {'kind': plan['kind'], 'why': str(exc)[:300]})
+        raise PlanError(f'the plan could not be applied: {exc}', 409) from None
+    return {'plan': get(conn, plan_id), 'shown_once': shown}
+
+
+def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
+    """The change itself, inside apply's transaction, each with its own audit entry. Returns what the plan's result keeps."""
+    kind, p = plan['kind'], plan['params']
+    if kind == 'token-new':
+        shown['token'] = tokens.make(conn, p['name'], p['kind'], ctl.fingerprint, actor, now, replace=p['replace'])
+        ctl.audit(conn, actor, 'token-new', 'ok', p['name'], {'kind': p['kind'], 'replace': p['replace'], 'plan': plan['id'],
+                                                               'expires_at': now + tokens.HOURS * 3600})
+        return {'expires_at': now + tokens.HOURS * 3600}
+    if kind == 'node-remove':
+        bundles = conn.execute('DELETE FROM edge_bundles WHERE node = ?', (p['name'],)).rowcount
+        conn.execute('DELETE FROM edge_tokens WHERE name = ? AND used_at IS NULL', (p['name'],))
+        conn.execute('DELETE FROM edge_nonces WHERE node = ?', (p['name'],))
+        conn.execute('DELETE FROM edge_nodes WHERE name = ?', (p['name'],))
+        ctl.audit(conn, actor, 'node-remove', 'ok', p['name'], {'bundles': bundles, 'plan': plan['id']})
+        return {'bundles_removed': bundles}
+    if kind == 'resource-add':
+        waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
+        conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by) "
+                     "VALUES (?, ?, ?, ?, 'none', 'new', ?, ?)", (p['name'], p['domain'], p['protocol'], waf, now, actor))
+        ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id']})
+        return {}
+    if kind == 'resource-change':
+        sets, args = ['updated_at = ?', 'updated_by = ?'], [now, actor]
+        if 'waf_mode' in p:
+            sets += ['waf_mode = ?', 'detect_until = ?']
+            args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
+        if 'login' in p:
+            sets.append('login = ?')
+            args.append(p['login'])
+        conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
+        ctl.audit(conn, actor, 'resource-change', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
+        return {}
+    if kind == 'resource-remove':
+        conn.execute('DELETE FROM edge_targets WHERE resource = ?', (p['name'],))
+        conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
+        ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
+        return {}
+    if kind == 'brand-change':
+        brand.set_(conn, p.get('display_name'), *(base64.b64decode(p[w]) if w in p else None for w in ('logo', 'favicon')))
+        ctl.after_brand(conn)
+        ctl.audit(conn, actor, 'brand-change', 'ok', 'settings:brand', {'changed': sorted(p), 'plan': plan['id']})
+        return {}
+    raise PlanError(f'no such kind of plan: {kind}')        # pragma: no cover - make() checks the kind
