@@ -228,7 +228,7 @@ Um es auszuprobieren, ohne einen echten Host anzufassen, führt `examples/demo/d
 ## Aktueller Stand
 
 - **`main` ist weitgehend stabil** (der Eigentümer, 2026-12-12). Es ist die Basis: Speicher und das Grundlegende. Fehlerbehebungen landen dort zuerst, und es ist das, was Sie betreiben, wenn Sie einem Branch statt einem Release folgen. „Weitgehend“ heißt: Was das [Changelog](CHANGELOG.md) als *built, not lab-tested* markiert, ist im Labor noch keiner echten Maschine begegnet (siehe [Wie es getestet wird](#wie-es-getestet-wird)).
-- Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Releases werden als `vX.Y.Z` getaggt.
+- Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Releases werden als `vX.Y.Z` getaggt, nur auf `main`: `mcp`, `proxy` und `mcp-proxy` werden ausgeliefert, sobald sie entwickelt sind.
 - Vier Branches werden gepflegt, auf GitHub und auf dem Forgejo des Projekts:
 
   Die vier Branches sind [oben auf dieser Seite](#storageforge) beschrieben.
