@@ -189,6 +189,7 @@ It clones the repository, checks out the latest release, builds and starts the s
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
 git checkout v0.6.11
+echo STORAGEFORGE_AUTH_DOMAIN=storageforge.lan >> .env   # the name browsers open it by (main and later)
 docker compose up -d --build
 ```
 
@@ -203,10 +204,10 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 **3. Make the first admin, then sign in.**
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin
+docker compose exec storageforge storageforge-index authelia user add admin --role admin
 ```
 
-Open `https://<this machine>:8443`. The certificate is self-signed: before you accept it, compare its fingerprint with `docker compose logs init-secrets`.
+Open `https://storageforge.lan:8443` (the name in `STORAGEFORGE_AUTH_DOMAIN`). The certificate is self-signed: before you accept it, compare its fingerprint with `docker compose logs init-secrets`. Sign in at the portal and register a second factor.
 
 **4. Scan a host.** On the host, make an account `scan` with no password. Then generate a key in the vault and put its public half in `~scan/.ssh/authorized_keys` there, or use **Keys → Install on a host**. Then:
 

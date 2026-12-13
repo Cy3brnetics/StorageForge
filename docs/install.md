@@ -69,10 +69,11 @@ git checkout v0.6.11                                           # a release; main
 
 ### Choose settings before the first start
 
-Put settings in a file `.env` beside `docker-compose.yml`. All are optional. Those worth deciding now:
+Put settings in a file `.env` beside `docker-compose.yml`. One is required, the others are optional. Those worth deciding now:
 
 ```bash
 # .env
+STORAGEFORGE_AUTH_DOMAIN=storageforge.lan              # required: the name browsers open the web UI by, with a dot in it
 STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the self-signed certificate
 STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is published on
 # STORAGEFORGE_HTTPS_BIND=127.0.0.1                    # only this machine, for a reverse proxy in front
@@ -81,6 +82,7 @@ STORAGEFORGE_SCAN_INTERVAL=6h                          # rescan bound hosts this
 ```
 
 - **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts, and P-384 or P-256 from FIPS-mode hosts that have no X25519, each recorded as classical. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
+- **`STORAGEFORGE_AUTH_DOMAIN` is required.** People sign in at the stack's sign-in service, and its cookie is for this name, so the web UI is opened by it, not by an address: put it in your DNS (or each browser machine's hosts file) and in `STORAGEFORGE_TLS_NAMES`. It needs a dot (`forge.home.arpa`, `storageforge.lan`). The stack does not start without it.
 - **The certificate is made on the first start.** It names the machine's hostname and main address, plus `STORAGEFORGE_TLS_NAMES`, so set that first. To use your own certificate instead, see [Certificates](operations.md#certificates).
 - **Every other setting** is in [Operations → Configuration](operations.md#configuration).
 
@@ -96,6 +98,8 @@ The first start runs the one-shot `init-secrets` service, then exits. It makes t
 - the vault secret, which unlocks the encrypted key vault;
 - the session secret;
 - the self-signed certificate.
+
+The `storageforge` service then writes the sign-in service's configuration, secrets and internal certificate (`authelia init`, at each start), and the `authelia` service starts once it is healthy.
 
 Nothing is needed on the host for this, so a stack manager such as Portainer or Dockge can deploy the folder as it is.
 
@@ -113,7 +117,7 @@ Nothing is needed on the host for this, so a stack manager such as Portainer or 
 - **Scheduled sync and webhooks** redeploy on each push to the branch, so leave them off on `main` unless you want every commit; a migration runs on each new version.
 - **The `docker compose exec …` commands below** run from the Docker host as `docker exec storageforge-storageforge-1 …` (`-it` where it prompts), or from the tool's terminal for the `storageforge` container. The stack names its project `storageforge`; if the tool names it after the stack instead, use that name.
 
-**It worked if** `docker compose ps` shows `storageforge` and `proxy` running and healthy, and `init-secrets` exited 0. To ask the app itself:
+**It worked if** `docker compose ps` shows `storageforge` and `proxy` running and healthy, `authelia` running, and `init-secrets` exited 0. To ask the app itself:
 
 ```bash
 docker compose exec storageforge storageforge-index healthcheck
@@ -129,30 +133,30 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 
 ### Make the first admin
 
-Either:
+Accounts are the sign-in service's. Make the first one, in the group that gives `admin`:
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin     # prompts for a password, 12 characters or more
+docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
+# prompts for a password, 12 characters or more; --password-stdin reads it from a pipe instead
 ```
 
-or name the site and take a one-time link instead, so no password is typed on the server:
-
-```bash
-docker compose exec storageforge storageforge-index site init --name home
-# First admin, once and within 3 days: https://<this machine>/enroll#...
-```
-
-`site init` also sets the vault to take only keys generated in it. See [Starting a new site](operations.md#starting-a-new-site).
+The sign-in service reads its users file again by itself. To name the site and set the vault to take only keys generated in it, also run `docker compose exec storageforge storageforge-index site init --name home`; see [Starting a new site](operations.md#starting-a-new-site).
 
 ### Sign in
 
-Open `https://<this machine>:8443`. The browser warns about the certificate the first time. Before you accept it, compare its fingerprint with the one the stack printed:
+Open `https://<STORAGEFORGE_AUTH_DOMAIN>:8443`. The browser warns about the certificate the first time. Before you accept it, compare its fingerprint with the one the stack printed:
 
 ```bash
 docker compose logs init-secrets | grep -i fingerprint
 ```
 
-Sign in as `admin`. Add other people from the **Audit** panel (accounts, invite links and roles), each with the role they need. See [Administration](features/administration.md#accounts-and-sign-in).
+You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server, so the one-time code that confirms it is you is written to a file instead:
+
+```bash
+docker compose exec storageforge storageforge-index authelia codes
+```
+
+Add other people with `authelia user add NAME --role viewer` (or `--group GROUP`), each with the role they need. Which group gives which role is in **Audit → Roles**. See [The sign-in service](operations.md#the-sign-in-service) and [Administration](features/administration.md#accounts-and-sign-in).
 
 ## 3. Your first host
 
@@ -342,9 +346,10 @@ pip install .                                                   # or: pip instal
 export STORAGEFORGE_VAULT_SECRET="$(openssl rand -base64 48)"   # keep it: it unlocks the vault
 export STORAGEFORGE_SESSION_SECRET="$(openssl rand -base64 48)"
 storageforge-index vault init
-storageforge-index user add admin
 storageforge-index serve --listen 127.0.0.1 --port 8080
 ```
+
+- **Signing in** takes a proxy in front that asks a sign-in service and sets `Remote-User` and `Remote-Groups` itself, as the stack's nginx and Authelia do (`docker/nginx-http.conf`; `storageforge-index authelia init` writes an Authelia configuration you can use). Without `STORAGEFORGE_PROXY_HOST`, the app believes those headers only from loopback (`STORAGEFORGE_AUTH_TRUSTED` changes that), so the proxy must run on the same machine. With nothing in front, nobody is signed in; `storageforge-index breakglass` with `STORAGEFORGE_BREAKGLASS_SOCKET` set gives an admin session over a Unix socket.
 
 - **The database** is `~/.local/share/storageforge/index.db`.
 - **The session secret:** without `STORAGEFORGE_SESSION_SECRET`, everyone is signed out at each restart.
@@ -359,7 +364,7 @@ git fetch --tags && git checkout v0.6.11          # the release you want
 docker compose up -d --build
 ```
 
-- **Before an upgrade,** read its *Upgrade notes* in the [changelog](../CHANGELOG.md). Some ask you to run a host's access script again.
+- **Before an upgrade,** read its *Upgrade notes* in the [changelog](../CHANGELOG.md). Some ask you to run a host's access script again. The upgrade to the sign-in service needs `STORAGEFORGE_AUTH_DOMAIN` set first, and `authelia migrate` afterwards: see [Moving to the sign-in service](operations.md#moving-to-the-sign-in-service).
 - **Migrations** run on start, and the web UI is unavailable while they run.
 - **To be told about releases, or have them installed,** see [Updates](operations.md#updates).
 - **Images** are tagged by version, so `--build` makes the new ones.

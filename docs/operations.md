@@ -38,6 +38,12 @@ Everything is set with environment variables. In Docker, put them in `.env` next
 | `STORAGEFORGE_NETCONSOLE_LISTEN` | off | Where the [netconsole](deployments.md#kernel-messages-over-netconsole) receiver listens for kernel messages over UDP, such as `0.0.0.0:6666`. With compose, publish the UDP port as well |
 | `STORAGEFORGE_PROXY_HOST` | none (`proxy` in compose) | Believe those headers only on requests from this host (name or address), not from anything else that can reach the app |
 | `STORAGEFORGE_PROXY_TLS_HEADERS` | `0` (`1` in compose, which takes `0` from `.env`) | The proxy named by `STORAGEFORGE_PROXY_HOST` overwrites `X-SF-TLS-Group` and `X-SF-TLS-Protocol`, so believe them: each session's and host report's TLS key exchange is shown and recorded. Takes `STORAGEFORGE_PROXY_HOST` and `STORAGEFORGE_PROXY_HOPS=1`. Only for a proxy that does overwrite them: the stack's nginx, or your own with the lines in [Post-quantum TLS](#post-quantum-tls) |
+| `STORAGEFORGE_AUTH_DOMAIN` | required in compose | The name browsers open the web UI by, with a dot in it. The [sign-in service's](#the-sign-in-service) cookie is for it, and `authelia init` writes its configuration from it at each start |
+| `STORAGEFORGE_AUTH_TRUSTED` | `STORAGEFORGE_PROXY_HOST`'s addresses, else loopback | Addresses and networks (`10.0.0.0/8 ::1`) the identity headers `Remote-User` and `Remote-Groups` are believed from. Anything else that sends them is refused |
+| `STORAGEFORGE_AUTHELIA_DIR` | `<data>/authelia` (`/app/authelia` in compose) | The sign-in service's configuration, secrets, users file and database (the `sf-authelia` volume) |
+| `STORAGEFORGE_AUTHELIA_TLS_DIR` | `<authelia dir>/tls` (`/app/authelia-tls` in compose) | Its internal certificate and key (the `sf-authelia-tls` volume, which the proxy reads the certificate from) |
+| `STORAGEFORGE_AUTHELIA_URL` | `https://authelia:9091/authelia` | Where the app reaches the sign-in service for [re-confirmation](security.md#re-confirmation) |
+| `STORAGEFORGE_BREAKGLASS_SOCKET` | none (`/run/sf-breakglass/breakglass.sock` in compose) | The Unix socket of the [break-glass](security.md#break-glass) web UI. Unset: none |
 | `STORAGEFORGE_SCAN_INTERVAL` | off (`6h` in compose) | Rescan bound hosts this often (`90m`, `6h`, `1d`) |
 | `STORAGEFORGE_SCAN_WORKERS` | `4` | Hosts scanned at once; further scan jobs wait for a free worker |
 | `STORAGEFORGE_INCLUDE_FSTYPES` | | Comma list of normally skipped filesystem types the server's scans walk (e.g. `overlay`) |
@@ -236,6 +242,35 @@ This marks each key `vault`, `allowed` or `UNKNOWN`, and exits 1 if any is unkno
 
 `restore` only accepts a backup from the same site, or onto a database with no name, hosts or keys. Backups made before sites existed name no site: they restore with a warning, and are refused on a generate-only site.
 
+## The sign-in service
+
+People sign in at [Authelia](https://www.authelia.com/), which the stack runs as the `authelia` service; see [Accounts and sessions](security.md#accounts-and-sessions) for how the proxy, Authelia and the app fit together. The `storageforge` container writes its files into the `sf-authelia` volume, and everything is done with `storageforge-index authelia` (in Docker, `docker compose exec storageforge storageforge-index authelia …`):
+
+| Command | Does |
+| :--- | :--- |
+| `authelia init --domain NAME [--port 8443]` | Writes `configuration.yml` (default deny, two factors for every mapped group, argon2id passwords, password reset off, the portal under `/authelia`, a session cookie for `NAME`), and makes what is missing: the JWT, session and storage-encryption secrets (64 hex characters each, 0600), an empty users file, and the internal TLS certificate. Run again, it keeps the secrets, users and certificate. The container's entrypoint runs it at each start from `STORAGEFORGE_AUTH_DOMAIN` and `STORAGEFORGE_HTTPS_PORT`. With PostgreSQL it uses a database `authelia` on the same server, made with the server's own credentials (`--no-create-database` if someone else makes it) |
+| `authelia user add NAME --role ROLE \| --group GROUP [--email] [--display-name] [--password-stdin \| --password-env VAR]` | Makes an account (a password of 12 characters or more, argon2id) in the group that gives the role |
+| `authelia user list [--json]`, `passwd NAME`, `groups NAME --role/--group`, `disable NAME`, `enable NAME`, `remove NAME` | The rest of an account's life. Authelia reads its users file again by itself |
+| `authelia groups [--set GROUP=ROLE,… \| --reset] [--json]` | Which group gives which role. Also **Audit → Roles** |
+| `authelia migrate [--dry-run] [--json]` | Moves the accounts the web UI had: see below |
+| `authelia codes` | The one-time codes Authelia wrote to confirm a person registering a second factor (there is no mail server) |
+| `authelia assets` | Writes the portal's logo and icon again from the name and logo settings (saving them in **Preferences** does it too) |
+
+**White label.** The portal shows the operator's logo and favicon from **Preferences → Name and logo** (served from Authelia's `asset_path`), and the name there as the TOTP issuer and the security-key display name; with no name set, it is the address. An SVG logo cannot be the portal's (Authelia serves a PNG), so the portal then shows none. No product name is in anything it serves.
+
+**Its database.** Authelia keeps second-factor registrations and its own sessions in SQLite in the volume (`db.sqlite3`), or in a PostgreSQL database `authelia` beside the app's, with its storage key encrypting the secrets. They are not in the app's backups: back up the `sf-authelia` volume to keep them, or have people register their second factor again after a restore.
+
+**Restarting.** Changes to users take effect by themselves. A changed group mapping or name is written into `configuration.yml` straight away, and takes effect when Authelia starts again: `docker compose restart authelia`.
+
+### Moving to the sign-in service
+
+`authelia migrate` makes an account for each person the web UI had, with their name, the group of their role, and their disabled state:
+
+- **Passwords carry over where the hash can.** argon2id and SHA-512 crypt (`$6$`) hashes are copied as they are, and the person signs in with the password they had. The web UI's own accounts were hashed with scrypt, which Authelia cannot read: those get a hash nothing matches, and the command lists them. Give each a new password with `authelia user passwd NAME` and hand it over; there is no reset by mail.
+- **Second factors cannot move.** Security keys registered with the old sign-in were bound to it, and the web UI had no TOTP: everyone registers theirs at the portal at their first sign-in. The command lists whose keys these were.
+- **A custom role with no group** is listed; map a group to it (`authelia groups --set …`) and run the command again. Accounts already there are skipped, so running it again is safe.
+- **Sign-in history, invite and reset links and session-length choices** do not move; open invite and reset links stop working.
+
 ## Certificates
 
 The self-signed certificate lasts 825 days. An alert opens 30 days before the end and goes critical at 7. To replace it, delete it from its volume and deploy again:
@@ -318,7 +353,7 @@ git pull
 docker compose up -d --build
 ```
 
-Migrations run on start (`storageforge-index migrate`). Most are quick. Schema 12 rewrites `file_records` once: on an 11.9-million-entry index it took about 8 minutes and needed about as much free space as that table; run `prune --vacuum` afterwards to give the space back. The server is unavailable while a migration runs.
+Read the release's *Upgrade notes* first: the one that brings the [sign-in service](#the-sign-in-service) needs `STORAGEFORGE_AUTH_DOMAIN` in `.env` before `up`, and `authelia migrate` after it. Migrations run on start (`storageforge-index migrate`). Most are quick. Schema 12 rewrites `file_records` once: on an 11.9-million-entry index it took about 8 minutes and needed about as much free space as that table; run `prune --vacuum` afterwards to give the space back. The server is unavailable while a migration runs.
 
 ## Updates
 

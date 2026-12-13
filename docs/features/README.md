@@ -65,8 +65,9 @@ Every feature StorageForge has, what it does, how it works and where to find it.
 | [Host identity](administration.md#host-identity) | Prompts, **Deploy** | `hosts` | Used |
 | [Keys added by hand](administration.md#keys-added-by-hand) | | `hosts keys` | Not run |
 | [Accounts and sign-in](administration.md#accounts-and-sign-in) | **Audit** tab, header | `user` | Used |
+| [Sign-in service](administration.md#sign-in-service) | The portal at `/authelia/`, **Audit** tab | `authelia` | Not run: added after the last lab pass |
+| [Break-glass sign-in](administration.md#break-glass-sign-in) | A page over `ssh -L` only | `breakglass` | Not run |
 | [Roles](administration.md#roles) | **Audit** tab | `role` | Used |
-| [Invite and reset links](administration.md#invite-and-reset-links) | **Audit** tab, `/enroll` | `site init` | Used (link made and opened) |
 | [Audit log](administration.md#audit-log) | **Audit** | `audit` | Used |
 | [Activity log](administration.md#activity-log) | none | `log` | Not run |
 | [Backups and restore](administration.md#backups-and-restore) | **Audit** tab | `backup`, `restore` | Used (automatic nightly run only) |
