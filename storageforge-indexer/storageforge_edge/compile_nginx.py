@@ -571,6 +571,70 @@ def clients_conf(client: dict) -> str:
         'server {', f'    listen {addr}:443 ssl default_server;', '    ssl_reject_handshake on;', '}']) + '\n'
 
 
+# ── encrypted DNS for remote devices (devicedns.py, exitdoh.py) ─────
+DNS_DOH_LOCAL = 9472                # the exit's DNS over HTTPS behind nginx: 127.0.0.1 only
+DNS_DOT_LOCAL = 9473                # its DNS over TLS behind nginx's stream (PROXY protocol, then TLS): 127.0.0.1 only
+DNS_DOT_PORT = 853
+DNS_TOKEN = '[a-z2-7]{32}'          # a device's token: 160 random bits in lower-case base32, one DNS label (devicedns.make_token)
+DNS_RATE = '50r/s'
+
+
+def _dns_check(dns: dict) -> dict:
+    name = _domain(dns['name'])
+    folder = _domain(dns['cert'])
+    if dns.get('public') and dns.get('auth') != 'token':
+        raise CompileError('encrypted DNS on the public address without a device token would be an open resolver: refused')
+    if dns.get('auth') not in ('token', 'tunnel'):
+        raise CompileError('the devices\' DNS is reached with a token or through the tunnel only')
+    return {'name': name, 'cert': folder, 'public': bool(dns.get('public')), 'auth': dns['auth']}
+
+
+def dns_http_conf(dns: dict, client: dict) -> str:
+    """http/_dns.conf: DNS over HTTPS (RFC 8484) for remote devices, https://<name>/dns-query/<token> (GET ?dns= and POST
+    application/dns-message), on the exit's client address, and with public also on every address of the exit. nginx terminates TLS
+    (the exit's groups, hybrid first) and passes the question to the exit's own DNS on 127.0.0.1 (exitdoh.py), which checks the token
+    and the address and answers as the client DNS does. nginx keeps no access log here, because the path holds the token, and its
+    error log only at crit, because nginx's error lines quote the request line; the exit's DNS counts what it answers itself."""
+    d, client = _dns_check(dns), _client(client)
+    rx = f'^/dns-query(/{DNS_TOKEN})?$'
+    out = ['# encrypted DNS for remote devices (DNS over HTTPS): written by the edge controller. No access log: the path holds a token.',
+           f'limit_req_zone $binary_remote_addr zone=sfe__dns:1m rate={DNS_RATE};',
+           'geo $remote_addr $sfe__dns_client {', '    default 0;', f'    {client["range"]} 1;', '}']
+    places = [(f'{client["address"]}:443', 'client')] + ([('443', 'public')] if d['public'] else [])
+    for listen, via in places:
+        out += ['server {', f'    listen {listen} ssl;', '    http2 on;', f'    server_name {d["name"]};',
+                f'    ssl_certificate @CERTS@/{d["cert"]}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{d["cert"]}/key.pem;',
+                '    access_log off;', '    error_log @LOGS@/error.log crit;', '    client_max_body_size 4k;',
+                '    set $sfe_resource "";', '    set $sfe_verdict "";', '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";',
+                *(['    if ($sfe__dns_client = 0) { return 444; }   # the client address answers the client network only'] if via == 'client' else []),
+                f'    location ~ {rx} {{', '        limit_req zone=sfe__dns burst=200 nodelay;', '        limit_except GET POST { deny all; }',
+                f'        proxy_pass http://127.0.0.1:{DNS_DOH_LOCAL};', '        proxy_http_version 1.1;', '        proxy_set_header Host dns;',
+                '        proxy_set_header Connection "";', '        proxy_set_header X-Real-IP $remote_addr;', f'        proxy_set_header X-Sfe-Via {via};',
+                '        proxy_set_header Cookie "";', '        proxy_set_header Authorization "";',
+                '        proxy_connect_timeout 2s;', '        proxy_read_timeout 10s;', '    }', '    location / { return 404; }', '}']
+    return '\n'.join(out) + '\n'
+
+
+def dns_stream_conf(dns: dict, client: dict) -> str:
+    """stream/_dns.conf: DNS over TLS (RFC 7858) for remote devices, on port 853. nginx reads the TLS hello's server name only
+    (ssl_preread): a connection whose name is not <name> or <token>.<name> is closed at once, and so is one from outside the client
+    network unless the DNS is published; the rest is passed, still encrypted, with the PROXY protocol, to the exit's own DNS on
+    127.0.0.1 (exitdoh.py), which terminates TLS (its groups, hybrid first), takes the token from the server name and answers. It
+    listens on the port's wildcard, as a private TCP resource does: the firewall opens 853 on the client interface, and to every
+    address only when published. No access log: the server name holds the token."""
+    d, client = _dns_check(dns), _client(client)
+    name_rx = re.escape(d['name'])
+    out = ['# encrypted DNS for remote devices (DNS over TLS): written by the edge controller. No access log: the server name holds a token.',
+           'geo $remote_addr $sfe__dot_client {', '    default 0;', f'    {client["range"]} 1;', '}',
+           'map $ssl_preread_server_name $sfe__dot_name {', '    default 0;', f'    "~^({DNS_TOKEN}\\.)?{name_rx}$" 1;', '}',
+           f'map "${{sfe__dot_name}}{"1" if d["public"] else "${sfe__dot_client}"}" $sfe__dot_pass {{', '    default sfe_closed;', '    11 sfe__dot;', '}',
+           'upstream sfe__dot {', f'    server 127.0.0.1:{DNS_DOT_LOCAL} max_fails=0;', '}',
+           'server {', f'    listen {DNS_DOT_PORT};', '    ssl_preread on;', '    preread_timeout 10s;', '    access_log off;',
+           '    set $sfe_resource "";', '    set $sfe_verdict "";', '    set $sfe_rkey "";',
+           '    proxy_protocol on;', '    proxy_pass $sfe__dot_pass;', '    proxy_connect_timeout 2s;', '    proxy_timeout 60s;', '}']
+    return '\n'.join(out) + '\n'
+
+
 def _peer_addrs(addrs) -> list[str]:
     return sorted({str(ipaddress.ip_address(a)) for a in addrs or []}, key=lambda a: (':' in a, ipaddress.ip_address(a)))
 
@@ -969,6 +1033,8 @@ def nft_ruleset(cfg: dict) -> str:
           clients: {iface, address, range, port, tcp: [port], udp: [port]} or None,
           dns: {port, primary: (address, port)} or None: the exit is a nameserver (exitdns.py): its port from anyone (53 outside), NOTIFY
           in from the hidden primary on the edge interface, and zone transfers out to it there,
+          dns_public: the remote devices' encrypted DNS is published (devicedns.py): 853 from anyone (443 is open to anyone then too:
+          the controller gives no gate),
           workers: {exit, worker} or None: the workers network's two addresses (compile_workers.py), when the exit runs workers}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
@@ -1032,6 +1098,8 @@ def nft_ruleset(cfg: dict) -> str:
     if dns:
         for proto in ('udp', 'tcp'):
             L.append(f'\t\t{proto} dport {d_port} counter accept comment "the nameserver (53 outside)"')
+    if cfg.get('dns_public'):
+        L.append(f'\t\ttcp dport {DNS_DOT_PORT} counter accept comment "the remote devices\' DNS over TLS, published: each needs its device\'s token"')
     wg = cfg.get('wg_port')
     if wg:
         L.append(f'\t\tudp dport {int(wg)} counter accept comment "the edge network\'s WireGuard"')

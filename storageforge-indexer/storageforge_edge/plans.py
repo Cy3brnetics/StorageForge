@@ -38,6 +38,10 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     deploy-kit        the wizard without a main controller (standalone.py): exits and sites, each given its compose file with a
                       one-time token, and a Proxmox VE host's nftables lines, shown once when applied
 
+    dns-client-set    an exit's encrypted DNS for remote devices (DNS over HTTPS and over TLS, devicedns.py): on, published on its
+                      public address (a device token always needed there), its name, who reaches it, logging, upstream   admin
+    dns-client-token  a device's DNS token, made anew and shown once with its setup; only its SHA-256 is kept
+
     worker-set, worker-remove, worker-attach, worker-detach
                       a worker (code that runs on the exits, in front of a resource's targets), its versions, and which HTTP
                       resource runs it, failing open or closed (edgeworkers.py); the review of worker-set shows the code's diff   admin
@@ -78,18 +82,18 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import (brand, compile_nginx, compile_workers, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
+from . import (brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
                edgeworkers, exithealth, monitor, resourceexits, store, tokens)
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
-         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS)
+         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS, *devicedns.KINDS)
 PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set',
-             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES)
+             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES, *devicedns.PUBLISHES)
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set', 'failover-set') else 'change')
-              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION
+              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION | devicedns.PERMISSION
 GOOD_FOR = 24 * 3600
 # plans after which each resource's records' exits are worked out again (exithealth.follow), as part of the plan
 FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set')
@@ -119,6 +123,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return edgedns.current(conn, obj)
     if what in ('worker', 'worker-on'):
         return edgeworkers.current(conn, obj)
+    if what in ('device-dns', 'dns-token'):
+        return devicedns.current(conn, obj)
     if what == 'node':
         row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
@@ -339,6 +345,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         name = _need(p.get('name'), 'the resource name (lower-case letters, digits and -)', RESOURCE_NAME)
         if name == edgedevices.ADMIN:
             raise PlanError(f'{name} is the controller\'s own page (admin-page-set): give the resource another name')
+        if name == devicedns.LABEL and devicedns.holds_label(conn):
+            raise PlanError(f'{name} is the remote devices\' DNS name ({name}.{edgedevices.SUFFIX}, dns-client-set): give the resource another name')
         audience = p.get('audience') or 'public'
         if audience not in AUDIENCES:
             raise PlanError(f'the audience is one of {", ".join(AUDIENCES)}')
@@ -380,6 +388,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
                 raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
             if port == edgedevices.ADMIN_PORT and audience != 'public' and protocol == 'tcp':
                 raise PlanError(f'tcp {port} on the exit\'s client address is the controller\'s own page ({edgedevices.private_name(edgedevices.ADMIN)})')
+            if port == compile_nginx.DNS_DOT_PORT and protocol == 'tcp':
+                raise PlanError(f'tcp {port} is the remote devices\' DNS over TLS on the exits (dns-client-set): pick another port')
             if port in compile_nginx.RESERVED_PORTS or compile_nginx.RELAY_PORTS[0] <= port <= compile_nginx.RELAY_PORTS[1]:
                 raise PlanError(f'{port} is the exits\' own, between each other (certificate tokens {compile_nginx.PEER_ACME_PORT}, and '
                                 f'{compile_nginx.RELAY_PORTS[0]} to {compile_nginx.RELAY_PORTS[1]} for what they pass on): pick another port')
@@ -527,7 +537,11 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         except edgedevices.DeviceError as exc:
             raise PlanError(str(exc)) from None
         how = 'a key made here, shown once' if kept['make'] else 'the public key it made'
-        return (kept, [_change(conn, f'device:{kept["name"]}', edgedevices.plan_after(kept))],
+        after = edgedevices.plan_after(kept)
+        if devicedns.on(conn, kept['exit']):
+            after['encrypted DNS'] = ('its token made when applied, shown once with its setup; kept as SHA-256 only'
+                                      if devicedns.of(conn, kept['exit'])['auth'] == 'token' else 'its setup shown with its configuration')
+        return (kept, [_change(conn, f'device:{kept["name"]}', after)],
                 f'add device {kept["name"]} for {kept["owner"]} on exit {kept["exit"]} ({how})')
     if kind == 'device-revoke':
         name = _need(p.get('name'), 'the device name', edgedevices.NAME)
@@ -844,6 +858,11 @@ def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, n
                 kept, changes, summary = edgeworkers.plan(ctl, conn, kind, params, now)
             except edgeworkers.WorkerPlanError as exc:
                 raise PlanError(str(exc), exc.status) from None
+        elif kind in devicedns.KINDS:
+            try:
+                kept, changes, summary = devicedns.plan(ctl, conn, kind, params, now)
+            except devicedns.DnsClientError as exc:
+                raise PlanError(str(exc), exc.status) from None
         else:
             kept, changes, summary = _plan(conn, kind, params, now)
         cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
@@ -919,7 +938,7 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
     except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
-            edgedns.DnsError, edgeworkers.WorkerPlanError, compile_workers.WorkerError, sqlite3.IntegrityError) as exc:
+            edgedns.DnsError, edgeworkers.WorkerPlanError, compile_workers.WorkerError, devicedns.DnsClientError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
@@ -937,6 +956,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return edgedns.do(ctl, conn, plan, actor, now, shown)
     if kind in edgeworkers.KINDS:
         return edgeworkers.do(ctl, conn, plan, actor, now)
+    if kind in devicedns.KINDS:
+        return devicedns.do(ctl, conn, plan, actor, now, shown)
     if kind == 'deploy-kit':
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)
@@ -989,11 +1010,15 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     if kind == 'device-add':
         network = edgenet.load(conn)
         row, once = edgedevices.add(conn, p, actor, now, avoid=[network['range']] if network else ())
+        dns = devicedns.on_device_added(conn, row, now)
+        if dns:
+            once['dns'] = dns            # its encrypted DNS's setup, with its token: shown once with the configuration
         shown['device'] = once
         # never the private key or the preshared key: the public key, and where the private one was made
         ctl.audit(conn, actor, 'device-add', 'ok', p['name'], {'owner': row['owner'], 'exit': row['exit'], 'address': row['address'],
                                                                'public_key': row['wg_public'], 'key_made_here': row['key_made_here'],
                                                                'groups': row['groups'], 'preshared_key': 'sealed to the exit',
+                                                               **({'encrypted_dns': 'given once, kept as its sha-256'} if dns and dns['token_included'] else {}),
                                                                'plan': plan['id']})
         return {'address': row['address'], 'public_key': row['wg_public'], 'key_made_here': row['key_made_here']}
     if kind == 'admin-page-set':
