@@ -437,7 +437,7 @@ function hostHead(doc) {
       : doc.source === 'scan' ? (doc.savedAt ? 'latest scan + saved design' : 'latest scan · no saved design yet') : 'saved design'),
     doc.bp ? el('span', { class: 'row' },
       button('+ Link', () => addLink(doc), 'btn ghost sm'), button('+ Export', () => addExport(doc), 'btn ghost sm'),
-      el('a', { class: 'btn ghost sm', href: `/planner#topology@${encodeURIComponent(host)}` }, 'Planner')) : null);
+      el('a', { class: 'btn ghost sm', href: `/planner#topology@${encodeURIComponent(host)}`, 'data-feature': 'planner' }, 'Planner')) : null);
   head._menu = () => hostMenu(doc);
   return head;
 }
@@ -1105,7 +1105,7 @@ function hostMenu(doc) {
     doc.bp && (doc.bp.exports || []).length ? { label: 'Manage shares…', run: () => openSharesManager(h) } : null,
     doc.bp && designedShares(doc).length ? { label: 'Deploy shares…', run: () => deployShares(doc) } : null,
     doc.bp && typeof tasksOn === 'function' && tasksOn(h).length ? { label: `Review ${tasksOn(h).length} staged change${tasksOn(h).length === 1 ? '' : 's'}`, run: () => showTab('changes') } : null,
-    { label: 'Open in planner', run: () => { location.href = `/planner#topology@${encodeURIComponent(h)}`; } },
+    sfFeatureOn('planner') ? { label: 'Open in planner', run: () => { location.href = `/planner#topology@${encodeURIComponent(h)}`; } } : null,
     ...(typeof openTask === 'function' && can('plans.edit') ? ['-', { heading: 'Plan a change' }, { label: 'Create a VM here…', run: () => openTask('vm-create', h, {}) },
       { label: 'Install the packages of another host…', run: () => openTask('packages', h, { apps: true }) },
       { label: 'Copy this host to…', run: () => cloneForm(h) }] : []),

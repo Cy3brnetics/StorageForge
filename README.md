@@ -180,7 +180,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, `--auto-update` to install each new signed release of that branch from then on, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. In a terminal it first asks where to install, which branch, the database, the network, a display name and logo, the first admin, automatic updates and which features to turn on, then shows the command that installs the same way with no questions. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, `--auto-update` to install each new signed release of that branch from then on, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Or by hand, step by step:**
 

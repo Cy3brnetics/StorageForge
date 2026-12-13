@@ -18,6 +18,7 @@ HEAVY = {
     'test_browser_drafts.BrowserDrafts',
     'test_browser_enclave.BrowserEnclave',
     'test_browser_logs.BrowserLogs',
+    'test_browser_features.BrowserFeatures',
     'test_browser_logs_monitor.BrowserLogsMonitor',
     'test_browser_i18n.BrowserI18n',
     'test_browser_datacenter.BrowserDatacenter',

@@ -21,6 +21,7 @@
       <button type="button" data-sec="users">Users &amp; Roles</button>
       <button type="button" data-sec="audit">Audit Log &amp; Backups</button>
       <button type="button" data-sec="maintenance">Controller maintenance</button>
+      <button type="button" data-sec="features" data-i18n="features.title">Features</button>
       <button type="button" data-sec="account">My Password</button>
     </nav>
     </div>
@@ -116,7 +117,7 @@
 
       <section id="ad-sec-enclave" class="stack" hidden>
         <section id="enclavebox" class="card" aria-live="polite" hidden></section>
-        <section id="agentbox" class="card" aria-live="polite" hidden></section>
+        <section id="agentbox" class="card" aria-live="polite" data-feature="agent" hidden></section>
         <div class="card stack">
           <h3>SSH certificates</h3>
           <p class="muted small">A certificate authority kept in the vault. A host that trusts it lets the controller in with a certificate that lasts minutes and names one user on that host, and a certificate can be revoked. Keys in authorized_keys go on working: trusting the CA takes nothing away.</p>
@@ -193,6 +194,9 @@
       </section>
 
       <section id="ad-sec-maintenance" class="stack" hidden></section>
+      <section id="ad-sec-features" class="stack" hidden>
+        <div id="ad-features" class="card stack" aria-live="polite"></div>
+      </section>
       <section id="ad-sec-account" class="stack" hidden>
         <div class="card stack">
           <h3>Your password</h3>
@@ -222,6 +226,7 @@
 <script src="/pqsshview.js"></script>
 <script src="/cryptoinventoryview.js"></script>
 <script src="/adminview.js"></script>
+<script src="/featuresview.js"></script>
 <script src="/adminpage.js"></script>
 </body>
 </html>
