@@ -57,9 +57,12 @@ SKEW = 5                          # seconds a probe's time may be after its own 
 MAX_PEERS = 600
 STATE_FILE = '/var/lib/storageforge/sfnet-path.json'
 CONF_FILE = '/etc/storageforge/path.conf'
+STEER_FILE = '/var/lib/storageforge/sfnet-steer.conf'   # the path and via lines a node took from a signed paths file it verified
+FORCE_FILE = '/run/storageforge/path.force'             # a drill's: one pair held on one path for a while (it expires by itself)
 PROGRAM = '/usr/local/sbin/storageforge-path'
 UNIT = 'storageforge-path.service'
-VERSION = 2
+VERSION = 3
+MAX_STEER = 256 * 1024
 
 
 class RingError(ValueError):
@@ -429,11 +432,11 @@ def checked(ring: dict, allocs: list[dict], relayed=None) -> tuple[list[dict], l
 
 
 # ── the storage network as a ring ────────────────────────────────────
-def sfnet_ring(network: dict, link: str, agents=None, how=None) -> dict:
+def sfnet_ring(network: dict, link: str, agents=None, how=None, link_agent: bool = False) -> dict:
     """The storage network as a ring: every active member with a key, its peers (sfnet.pairs) as the edges, and as the pairs that
-    matter the controller with each of its peers. link: the name of the controller's own member (sfcontroller.NAME), which runs no
-    probe yet; agents: the members that do (None: every other member); how: {member: how its peers probe it, 'tcp:PORT' where its
-    rules drop echo}, icmp for the rest."""
+    matter the controller with each of its peers. link: the name of the controller's own member (sfcontroller.NAME), which runs a
+    probe only with link_agent (a link of version 3 or later); agents: the members that do (None: every other member); how: {member:
+    how its peers probe it, 'tcp:PORT' where its rules drop echo}, icmp for the rest."""
     nodes = {}
     for m in network.get('members') or []:
         if m.get('state') != 'active' or not m.get('public_key'):
@@ -443,7 +446,8 @@ def sfnet_ring(network: dict, link: str, agents=None, how=None) -> dict:
                             'endpoint': sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port']),
                             'nat': bool(m.get('nat')), 'forwarded': bool(m.get('forwarded')), 'relay': bool(m.get('relay')) or kind == 'link',
                             'domain': m.get('domain') or None, 'address': m['address'], 'public_key': m['public_key'],
-                            'agent': kind != 'link' and (agents is None or m['host'] in agents), 'probe': (how or {}).get(m['host'], 'icmp')}
+                            'agent': link_agent if kind == 'link' else (agents is None or m['host'] in agents),
+                            'probe': (how or {}).get(m['host'], 'icmp')}
     edges = sorted({tuple(p.split('\n')) for p in sfnet.pairs(network)} & {tuple(sorted((a, b))) for a in nodes for b in nodes if a < b})
     ctl = network.get('controller')
     pairs = [e for e in edges if ctl in e]
@@ -482,7 +486,8 @@ def endpoint_ok(text) -> bool:
     return True
 
 
-def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, policy: dict | None = None, steer: dict | None = None) -> str:
+def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, policy: dict | None = None, steer: dict | None = None,
+               steer_file: str | None = None) -> str:
     """storageforge-path's configuration for this node: who it is, its interface, its mode, how often and after how many misses,
     where its state goes, and one line per peer it probes (key, address, how, name). How is the peer's 'probe': icmp, or tcp:PORT
     for a peer whose rules drop echo. The last line is the SHA-256 of the lines before it; the probe writes it into its state, so a
@@ -491,10 +496,16 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
 
     steer: {peer: {'direct': 'address:port', 'underlay': 'icmp' | None, 'via': [(relay, 'address:port'), ...]}}, from a signed
     paths file, for the pairs this node is the caller of: with it the mode is steer, and per peer a path line (its direct endpoint,
-    whether its underlay address answers a ping) and one via line per relay, primary first. Without it, observe: nothing switches."""
+    whether its underlay address answers a ping) and one via line per relay, primary first. Without it, observe: nothing switches.
+
+    steer_file: where the node itself keeps those lines (steer_text()), written by whatever took the signed paths on the node and
+    verified them (the storage network's pull script), read again each round. With it the mode is steer too, and the probe steers
+    for the pairs that file names; while it is missing or names none, nothing switches."""
     pol = policy_of(policy)
     if not IFACE.fullmatch(iface) or not NAME.fullmatch(name) or not state.startswith('/'):
         raise RingError('the probe needs a node name, an interface name and an absolute state path')
+    if steer_file is not None and not (steer_file.startswith('/') and '..' not in steer_file and re.fullmatch(r'[A-Za-z0-9_./-]{2,200}', steer_file)):
+        raise RingError('the steer file is an absolute path')
     nodes, keyed = ring['nodes'], []
     probed = probes_of(ring, name)
     for peer in sorted(steer or {}):
@@ -516,17 +527,42 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
             continue
         paths.append(f'path {key} {want["direct"]} {"icmp" if want.get("underlay") == "icmp" else "none"}')
         paths += [f'via {key} {ep} {r}' for r, ep in vias]
-    mode = 'steer' if paths else 'observe'
+    mode = 'steer' if paths or steer_file else 'observe'
     head = ('# storageforge-path: written from the signed paths. It probes, and steers the peers it is the caller of through '
             'their relays when the direct path is down' if paths else
+            '# storageforge-path: written by the controller. It probes, and steers the peers it is the caller of through their relays '
+            'when the direct path is down, as the signed paths it took last say' if steer_file else
             '# storageforge-path: written by the controller. Observe only: it probes and writes what it saw, and switches nothing')
     lines = [head, f'self {name}', f'iface {iface}', f'mode {mode}', f'every {pol["probe_every"]}', f'misses {pol["misses"]}',
              f'state {state}']
-    if paths:
+    if mode == 'steer':
         lines += [f'backoff {" ".join(str(x) for x in pol["trial_backoff"])}', f'upafter {pol["up_after"]}']
+    if steer_file:
+        lines.append(f'paths {steer_file}')
     lines += [line for _, _, line in keyed] + paths
     text = '\n'.join(lines) + '\n'
     return text + f'conf {conf_sha(text)}\n'
+
+
+def steer_lines(ring: dict, steer: dict | None) -> list[str]:
+    """The path and via lines of a steer (as agent_conf takes it), by the callee's key from the ring: what a steer file holds."""
+    out = []
+    for peer in sorted(steer or {}):
+        p, want = ring['nodes'].get(peer) or {}, steer[peer]
+        key = p.get('public_key') or ''
+        if not (sfnet.WGKEY.fullmatch(key) and isinstance(want, dict) and endpoint_ok(want.get('direct'))):
+            continue
+        vias = [(r, ep) for r, ep in want.get('via') or [] if r != peer and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
+        if vias:
+            out.append(f'path {key} {want["direct"]} {"icmp" if want.get("underlay") == "icmp" else "none"}')
+            out += [f'via {key} {ep} {r}' for r, ep in vias]
+    return out
+
+
+def steer_text(lines: list[str], seq: int, expires: int, made_by: str = 'the controller') -> str:
+    """A steer file: the signed paths' seq and expiry, then the path and via lines the probe reads (agent_conf steer_file)."""
+    return (f'# storageforge-path steer file, written by {made_by} from signed paths it verified. Read by the path probe each round\n'
+            f'seq {int(seq)}\nexpires {int(expires)}\n' + ''.join(f'{line}\n' for line in lines))
 
 
 def unprobed(ring: dict) -> list[str]:
@@ -578,8 +614,13 @@ def parse_state(raw) -> dict | None:
             return None
         peers[name] = {'state': st, 'since': since, 'misses': misses, 'rtt_ms': rtt, 'tested_at': tested, 'handshake': hs, 'rx': rx,
                        'mode': p['mode'], 'via': via, 'switches': [s for s in p.get('switches', [])[:20] if isinstance(s, dict)]}
-    return {'format': 1, 'agent': _int(raw.get('agent'), 1, 999) or 1, 'self': me, 'iface': iface, 'mode': mode, 'conf': conf,
-            'written': written, 'every': every, 'peers': peers}
+    out = {'format': 1, 'agent': _int(raw.get('agent'), 1, 999) or 1, 'self': me, 'iface': iface, 'mode': mode, 'conf': conf,
+           'written': written, 'every': every, 'peers': peers}
+    sp = raw.get('paths')
+    if isinstance(sp, dict):
+        # the signed paths the probe steers by: their seq and expiry (0 for none taken yet)
+        out['paths'] = {'seq': _int(sp.get('seq')) or 0, 'expires': _int(sp.get('expires')) or 0}
+    return out
 
 
 def judge(state: str, misses: int, since: int, rx_before: int, ok: bool, rx: int, now: int, most: int) -> tuple[str, int, int]:
@@ -699,10 +740,11 @@ TRIAL_VECTORS = (
 
 AGENT = r"""#!/usr/bin/env bash
 # storageforge-path: written by StorageForge. Probes each peer of its network over the tunnel every few seconds and writes what it saw.
-# In observe mode it changes nothing: no endpoint, no route, no rule. In steer mode (its configuration made from a signed paths file)
-# it also steers the peers it is the caller of: when the direct path is down it points the peer's endpoint at a relay (wg set ...
-# endpoint), walks the relays primary first, skipping one whose own leg it knows is dead, and tries the direct path again on a
-# backoff. It never changes a peer's allowed addresses, a route or a rule.
+# In observe mode it changes nothing: no endpoint, no route, no rule. In steer mode (its configuration made from a signed paths file,
+# or naming a steer file that whatever verified the signed paths on this node wrote) it also steers the peers it is the caller of:
+# when the direct path is down it points the peer's endpoint at a relay (wg set ... endpoint), walks the relays primary first,
+# skipping one whose own leg it knows is dead, and tries the direct path again on a backoff. A drill (the force file, root's, which
+# expires by itself) holds one pair on one path for a while. It never changes a peer's allowed addresses, a route or a rule.
 #   storageforge-path [run]       probe for ever (STORAGEFORGE_PATH_ONCE=1: one round)
 #   storageforge-path judge [N]   read "answered rx now" lines and print "state misses since" after each (the test vectors)
 #   storageforge-path decide "BACKOFF" UPAFTER
@@ -714,6 +756,8 @@ set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH_VERSION=@VERSION@
 CONF=${STORAGEFORGE_PATH_CONF:-@CONF@}
+FORCE=${STORAGEFORGE_PATH_FORCE:-@FORCE@}
+MAXSTEER=@MAXSTEER@
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$'
 KEY_RE='^[A-Za-z0-9+/]{43}=$'
 ADDR_RE='^[0-9a-fA-F.:]{2,45}$'
@@ -802,11 +846,48 @@ decide_lines() { # the steering vectors
   done
 }
 
+# a path or via line, from the configuration or the steer file
+steer_line() { # kind a b c d
+  local k=$1 a=$2 b=$3 c=$4 d=$5
+  if [[ $k == path ]]; then
+    if [[ $a =~ $KEY_RE && $b =~ $EP_RE && ( $c == icmp || $c == none ) && -z ${d:-} ]]; then
+      SDIR[$a]=$b SUND[$a]=$c
+    else
+      say "a path line is not right and is left out: $a $b"
+    fi
+    return 0
+  fi
+  local rname="$c${d:+ $d}"
+  if [[ $a =~ $KEY_RE && $b =~ $EP_RE && $rname =~ $NAME_RE ]]; then
+    VEP+=("$b"); VNAME+=("$rname"); SVIA[$a]="${SVIA[$a]:-}${SVIA[$a]:+ }$(( ${#VEP[@]} - 1 ))"
+  else
+    say "a via line is not right and is left out: $a $b"
+  fi
+}
+
+# the steer file: the signed paths' seq and expiry, then path and via lines. Anything else in it is left out and said.
+load_steer() {
+  local k a b c d size
+  [[ -n $PATHSF ]] || return 0
+  [[ -f $PATHSF && ! -L $PATHSF && -r $PATHSF ]] || return 0
+  size=$(stat -c %s -- "$PATHSF" 2>/dev/null || echo 0)
+  (( size <= MAXSTEER )) || { say "the steer file is larger than it ever should be: it is not read"; return 0; }
+  while read -r k a b c d; do
+    case $k in
+      ''|'#'*) ;;
+      seq) [[ $a =~ ^[0-9]{1,15}$ ]] && PSEQ=$a ;;
+      expires) [[ $a =~ ^[0-9]{1,15}$ ]] && PEXP=$a ;;
+      path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
+      *) say "the steer file has a line this version does not know: $k" ;;
+    esac
+  done < "$PATHSF"
+}
+
 # the configuration, read again each round, so a new one is taken without a restart. A line that is not right is left out and said.
 declare -A SDIR SUND SVIA
 load_conf() {
   local k a b c d i ok
-  SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180
+  SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180 PATHSF= PSEQ=0 PEXP=0
   PKEY=() PADDR=() PHOW=() PNAME=() BACKOFF=(60 120 300 900) VEP=() VNAME=()
   SDIR=() SUND=() SVIA=()
   [[ -r $CONF ]] || { say "no configuration at $CONF"; return 1; }
@@ -832,23 +913,14 @@ load_conf() {
         else
           say "a peer line is not right and is left out: $a $b $c"
         fi ;;
-      path)
-        if [[ $a =~ $KEY_RE && $b =~ $EP_RE && ( $c == icmp || $c == none ) && -z ${d:-} ]]; then
-          SDIR[$a]=$b SUND[$a]=$c
-        else
-          say "a path line is not right and is left out: $a $b"
-        fi ;;
-      via)
-        local rname="$c${d:+ $d}"
-        if [[ $a =~ $KEY_RE && $b =~ $EP_RE && $rname =~ $NAME_RE ]]; then
-          VEP+=("$b"); VNAME+=("$rname"); SVIA[$a]="${SVIA[$a]:-}${SVIA[$a]:+ }$(( ${#VEP[@]} - 1 ))"
-        else
-          say "a via line is not right and is left out: $a $b"
-        fi ;;
+      path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
+      paths) [[ $a == /* && $a != *..* && -z $b ]] && PATHSF=$a ;;
       *) say "unknown line: $k" ;;
     esac
   done < "$CONF"
+  [[ -n ${STORAGEFORGE_PATH_STATE:-} ]] && STATE=$STORAGEFORGE_PATH_STATE
   [[ -n $SELF && -n $IFACE && -n $STATE ]] || { say "the configuration needs self, iface and state"; return 1; }
+  [[ $MODE == steer ]] && load_steer
   if [[ $MODE == steer ]]; then
     # a path for a peer it does not probe, or one with no relay, is no path
     for k in "${!SDIR[@]}"; do
@@ -889,9 +961,51 @@ probe() { # address how
 
 declare -A ST MS SN RXB RT TA HS EPN
 # steering, per peer: mode, relay in use and its endpoint, the direct endpoint, next trial, backoff step, held until, the first relay
-# of the paths last seen, the last switches
-declare -A MD VI VE D0 NT BK HU FIRST SWL UOK
+# of the paths last seen, the last switches; a drill under way (DRL), and what the force file asks this round (FRC)
+declare -A MD VI VE D0 NT BK HU FIRST SWL UOK DRL FRC
 WORK=
+
+# the force file, root's: "force PEERKEY INDEX UNTIL" holds that peer on relay INDEX (-1: the direct path) until UNTIL. A drill
+# writes it and takes it away; a line past its time is nothing, so a drill that died ends by itself.
+load_force() { # now
+  local k a b c d
+  FRC=()
+  [[ -f $FORCE && ! -L $FORCE && -r $FORCE ]] || return 0
+  (( $(stat -c %s -- "$FORCE" 2>/dev/null || echo 0) <= 4096 )) || return 0
+  while read -r k a b c d; do
+    [[ $k == force && $a =~ $KEY_RE && $b =~ ^-?[0-9]{1,2}$ && $c =~ ^[0-9]{1,15}$ && -z ${d:-} ]] || continue
+    (( c > $1 )) && FRC[$a]=$b
+  done < "$FORCE"
+}
+
+# a drill holds the peer where the force file says, and when it ends the peer goes back to its direct path, judged from nothing
+drill_peer() { # index now key name direct relay-indexes...: 0 when it handled the peer this round
+  local i=$1 now=$2 key=$3 f=$4 dir=$5 want j ep name from
+  shift 5
+  if [[ -n ${FRC[$key]:-} ]]; then
+    want=${FRC[$key]}
+    if (( want < 0 )); then ep=$dir name=; elif (( want < $# )); then j=${@:want+1:1}; ep=${VEP[j]} name=${VNAME[j]}; else return 1; fi
+    if [[ ${DRL[$f]:-} != "$want" || ${EPN[$key]:-} != "$ep" ]]; then
+      from=direct; [[ ${MD[$f]:-direct} == relay ]] && from="relay:${VI[$f]}"
+      set_ep "$key" "$ep" || return 0
+      if [[ -n $name ]]; then MD[$f]=relay VI[$f]=$name VE[$f]=$ep; switched "$f" "$from" "relay:$name" drill "$now"
+      else MD[$f]=direct VI[$f]= VE[$f]=; switched "$f" "$from" direct drill "$now"; fi
+      DRL[$f]=$want
+      restart_judge "$f" "$now"
+    fi
+    return 0
+  fi
+  if [[ -n ${DRL[$f]:-} ]]; then
+    unset "DRL[$f]"
+    from=direct; [[ ${MD[$f]:-direct} == relay ]] && from="relay:${VI[$f]}"
+    set_ep "$key" "$dir"
+    MD[$f]=direct VI[$f]= VE[$f]= NT[$f]=0 HU[$f]=0
+    switched "$f" "$from" direct drill-over "$now"
+    restart_judge "$f" "$now"
+    return 0
+  fi
+  return 1
+}
 
 set_ep() { # key endpoint: the only change it makes to WireGuard
   wg set "$IFACE" peer "$1" endpoint "$2" 2>/dev/null || { say "could not point the peer at $2"; return 1; }
@@ -929,6 +1043,7 @@ steer_peer() { # index now
   D0[$f]=$dir
   read -ra list <<<"${SVIA[$key]}"
   n=${#list[@]}
+  drill_peer "$i" "$now" "$key" "$f" "$dir" "${list[@]}" && return 0
   vx=-1
   st=${ST[$f]:-unknown}
   if [[ ${MD[$f]:-direct} == relay ]]; then
@@ -1019,6 +1134,7 @@ round() {
     done < <(wg show "$IFACE" dump 2>/dev/null | tail -n +2)
   fi
   now=${PATH_NOW:-$EPOCHSECONDS}
+  load_force "$now"
   declare -A KEEP
   for ((i = 0; i < NPEERS; i++)); do
     f=${PNAME[i]} key=${PKEY[i]}
@@ -1034,7 +1150,7 @@ round() {
   done
   for f in "${!ST[@]}"; do
     [[ -n ${KEEP[$f]:-} ]] || unset "ST[$f]" "MS[$f]" "SN[$f]" "RXB[$f]" "RT[$f]" "TA[$f]" "HS[$f]" "MD[$f]" "VI[$f]" "VE[$f]" "D0[$f]" \
-      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]"
+      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]" "DRL[$f]"
   done
   write_state "$now"
 }
@@ -1054,7 +1170,9 @@ write_state() { # now: the state, as one JSON object, put in place whole
       printf '"%s":{"state":"%s","since":%s,"misses":%s,"rtt_ms":%s,"tested_at":%s,"handshake":%s,"rx":%s,"mode":"%s","via":%s,"switches":[%s]}' \
         "$f" "${ST[$f]}" "${SN[$f]}" "${MS[$f]}" "${RT[$f]}" "${TA[$f]}" "${HS[$f]}" "$rx" "${MD[$f]:-direct}" "$via" "${SWL[$f]:-}"
     done
-    printf '}}\n'
+    printf '}'
+    [[ -n $PATHSF ]] && printf ',"paths":{"seq":%s,"expires":%s}' "$PSEQ" "$PEXP"
+    printf '}\n'
   } >"$STATE.part" && mv -f -- "$STATE.part" "$STATE" || say "could not write $STATE"
 }
 
@@ -1088,4 +1206,5 @@ case ${1:-run} in
   version) echo "PATH-VERSION $PATH_VERSION" ;;
   *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|state|version]"; exit 2 ;;
 esac
-""".replace('@VERSION@', str(VERSION)).replace('@CONF@', CONF_FILE).replace('@STATE@', STATE_FILE)
+""".replace('@VERSION@', str(VERSION)).replace('@CONF@', CONF_FILE).replace('@STATE@', STATE_FILE) \
+    .replace('@FORCE@', FORCE_FILE).replace('@MAXSTEER@', str(MAX_STEER))

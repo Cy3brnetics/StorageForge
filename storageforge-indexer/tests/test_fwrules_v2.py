@@ -132,7 +132,7 @@ class Text(unittest.TestCase):
     """The program as text: what a host runs and what a reading reads back."""
 
     def test_the_version_is_one_number_in_both_places(self):
-        self.assertEqual(steps_infra.FWRULES_VERSION, 3)
+        self.assertEqual(steps_infra.FWRULES_VERSION, 4)
         self.assertIn(f'\nFWRULES_VERSION={steps_infra.FWRULES_VERSION}\n', steps_infra.FWRULES)
         self.assertIn('  version) echo "$FWRULES_VERSION" ;;', steps_infra.FWRULES)
 
@@ -425,13 +425,13 @@ class Units(_Host):
 
     def test_confirm_check_says_what_the_controller_needs(self):
         out = self.fw('confirm-check', 'sf-lock-rollback').stdout
-        self.assertIn('FWRULES-VERSION 3\nUNIT sf-lock-rollback idle\nTABLE storageforge_lockdown absent', out)
+        self.assertIn(f'FWRULES-VERSION {steps_infra.FWRULES_VERSION}\nUNIT sf-lock-rollback idle\nTABLE storageforge_lockdown absent', out)
         self.set_lock()
         out = self.fw('confirm-check', 'sf-lock-rollback').stdout
         self.assertRegex(out, r'UNIT sf-lock-rollback pending \d{10}\nTABLE storageforge_lockdown loaded\n')
         self.assertIn('counter packets 0 bytes 0 drop comment "mgmt-lockdown"', out)
         self.assertIn('TABLE storageforge_sfnet absent', self.fw('confirm-check').stdout)
-        self.assertEqual(self.fw('version').stdout, '3\n')
+        self.assertEqual(self.fw('version').stdout, f'{steps_infra.FWRULES_VERSION}\n')
 
     def test_the_reading_reads_the_version_of_a_v2_a_v1_and_no_program(self):
         section = re.search(r'^sec fwrules\n.*?^fi\n', inframeasure.BODY, re.M | re.S)[0]
@@ -443,7 +443,7 @@ class Units(_Host):
 
         self.fw('arm', '10', 'sf-lock-rollback')
         got = read(self.prog)
-        self.assertEqual(got['version'], 3)
+        self.assertEqual(got['version'], steps_infra.FWRULES_VERSION)
         self.assertEqual(list(got['pending']), ['sf-lock-rollback'])
         v1 = self.d / 'v1'
         v1.write_text('#!/usr/bin/env bash\ncase ${1:-} in confirm) echo FW-ROLLBACK confirmed ;; *) echo "usage: storageforge-fwrules backend|has" >&2; exit 2 ;; esac\n')

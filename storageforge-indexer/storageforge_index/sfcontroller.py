@@ -29,6 +29,10 @@ want or state file, in a log or on a command line.
     want(...)           the text of the want file
     write(text)         put it in place
     write_psk(values)   the peers' preshared keys beside it, by name; a key no longer named is removed
+    write_path(conf)    the path probe's configuration beside it (link version 3): the link runs the probe (ringpath.AGENT, which it
+                        carries itself) on sf0 with it, so the controller's own pairs are measured, and steered where the controller's
+                        end is their caller, as the members' are
+    path_state()        what the link's probe last wrote, checked
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ import re
 import time
 from pathlib import Path
 
-from . import inframeasure, sfnet
+from . import inframeasure, ringpath, sfnet
 
 NAME = 'StorageForge controller'          # the member's name: no scanned host can have a space in its own
 STALE = 60                                # seconds without a report: the link is not running
@@ -48,7 +52,10 @@ ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-F
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 STAMP, VERSION = inframeasure.STAMP, inframeasure.PORT   # ASCII digits, bounded, as a host's reading is read
-LINK_VERSION = 2                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_VERSION = 3                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_PROBE = 3                            # the first link version that runs the path probe
+PATH_STATE = '/run/storageforge-sfnet/state/sf0.path.json'   # where the link's probe writes (the link names it to the probe itself)
+MAX_PATH_CONF = 256 * 1024
 OLD_REFUSAL = 'the want file is of a version this link does not know'   # what that one says of a want file naming a preshared key
 OLD_LINK = ('the link is from an earlier release: install the new one, which `storageforge-index sfnet link` prints, in its place as root, '
             'then restart storageforge-sfnet-link (in Docker, recreating the sfnet service with the stack brings it)')
@@ -157,6 +164,50 @@ def write(text: str):
         raise sfnet.NetworkError(f'could not write what the controller wants: {exc.strerror}') from None
 
 
+def wanted_path() -> str | None:
+    path = _file(WANT_ENV, 'path')
+    try:
+        return path.read_text() if path else None
+    except OSError:
+        return None
+
+
+def write_path(conf: str | None):
+    """The path probe's configuration for the link (ringpath.agent_conf), or None to have the link stop its probe."""
+    path = _file(WANT_ENV, 'path')
+    if path is None:
+        if conf:
+            raise sfnet.NetworkError('this controller was not started with a link for the storage network: see docs/infrastructure-map.md')
+        return
+    try:
+        if conf is None:
+            path.unlink(missing_ok=True)
+            return
+        if len(conf.encode()) > MAX_PATH_CONF:
+            raise sfnet.NetworkError('the path probe\'s configuration is larger than the link takes')
+        tmp = path.with_suffix('.path-tmp')
+        tmp.write_text(conf)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise sfnet.NetworkError(f'could not write the path probe\'s configuration: {exc.strerror}') from None
+
+
+def path_state() -> tuple[dict, int] | None:
+    """(what the link's path probe last wrote, checked by ringpath.parse_state; when it wrote it), or None."""
+    path = _file(STATE_ENV, 'path.json')
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        if st.st_size > MAX_STATE:
+            return None
+        got = ringpath.parse_state(path.read_text(errors='replace'))
+    except OSError:
+        return None
+    return (got, int(st.st_mtime)) if got is not None else None
+
+
 def psk_dir() -> Path | None:
     folder = _dir(WANT_ENV)
     return folder / f'{sfnet.INTERFACE}.psk.d' if folder else None
@@ -205,9 +256,13 @@ LINK = r'''#!/usr/bin/env bash
 # Written by StorageForge: the end of the StorageForge network that the controller has (sfcontroller.py).
 # Run as root, with CAP_NET_ADMIN and nothing else. The private key is made here and stays in $SF_WG_DIR.
 # The preshared keys of the peers come from the controller, one file each in $IFACE.psk.d beside the want file (want version 2).
+# Version 3 runs the path probe of the network on $IFACE (storageforge-path, carried below) with the configuration the controller
+# writes beside the want file ($IFACE.path): it pings the peers over the tunnel, writes what it saw to $IFACE.path.json in the state
+# folder, and points a peer's endpoint at a relay for a pair whose caller this end is. A configuration that names another
+# interface, or a file to read, is refused.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
-VERSION=2
+VERSION=3
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
@@ -377,17 +432,40 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
   state
 }
 
+# The path probe: started with a configuration from the controller, given a new one by a copy (it reads it again each round), stopped
+# when the controller takes it away. Its program is the one this link carries, never one the controller sends.
+PWANT=$WANT_DIR/$IFACE.path; PSTATE=$STATE_DIR/$IFACE.path.json; PDIR=""; PPID_=""
+probe_stop() { [[ -n $PPID_ ]] && kill "$PPID_" 2>/dev/null; PPID_=""; rm -f "$PSTATE"; }
+probe_sync() { local n
+  if [[ ! -f $PWANT || -L $PWANT ]] || (( $(stat -c %s "$PWANT") > @MAXPATH@ )); then probe_stop; return 0; fi
+  # only this interface, the state where the link says, and no file of the host's to read
+  n=$(grep -c "^iface " "$PWANT" || true)
+  if [[ $n != 1 ]] || ! grep -qxF "iface $IFACE" "$PWANT" || grep -q "^paths " "$PWANT"; then probe_stop; return 0; fi
+  if [[ -z $PDIR ]]; then
+    PDIR=$(mktemp -d) || return 0
+    cat >"$PDIR/storageforge-path" <<"SF_PATH_AGENT"
+@AGENT@SF_PATH_AGENT
+  fi
+  cmp -s "$PWANT" "$PDIR/path.conf" || { cp -f "$PWANT" "$PDIR/path.conf.tmp" && mv -f "$PDIR/path.conf.tmp" "$PDIR/path.conf"; }
+  if [[ -z $PPID_ ]] || ! kill -0 "$PPID_" 2>/dev/null; then
+    STORAGEFORGE_PATH_CONF=$PDIR/path.conf STORAGEFORGE_PATH_STATE=$PSTATE STORAGEFORGE_PATH_FORCE=$PDIR/no-force \
+      bash "$PDIR/storageforge-path" run >/dev/null 2>&1 &
+    PPID_=$!
+  fi
+}
+
 # In Docker this shares the network of the server container. When that container restarts alone, its network is made again and
 # this is left in the old one, where only lo and the interface made here remain: stop, so that Docker starts this again in the new one.
 alone() { local n; n=$(ip -o link show 2>/dev/null | grep -cvE "^[0-9]+: (lo|$IFACE)[:@]" || true); ((n == 0)); }
 
 case ${1:-run} in
   once) once ;;
-  run) trap "exit 0" TERM INT
+  run) trap "probe_stop; [[ -n \$PDIR ]] && rm -rf \"\$PDIR\"; exit 0" TERM INT
        while :; do
-         if alone; then echo "storageforge-sfnet-link: the network this was started in is gone: stopping, to be started again in the one the server has now" >&2; exit 1; fi
-         once; sleep "$EVERY" & wait $!
+         if alone; then probe_stop; echo "storageforge-sfnet-link: the network this was started in is gone: stopping, to be started again in the one the server has now" >&2; exit 1; fi
+         if once && up; then probe_sync; else probe_stop; fi
+         sleep "$EVERY" & wait $!
        done ;;
   *) echo "usage: storageforge-sfnet-link run|once" >&2; exit 2 ;;
 esac
-'''
+'''.replace('@AGENT@', ringpath.AGENT).replace('@MAXPATH@', str(MAX_PATH_CONF))

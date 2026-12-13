@@ -57,7 +57,7 @@ services:
       retries: 3
     deploy:
       resources:
-        limits: { cpus: "0.25", memory: 32m, pids: 32 }
+        limits: { cpus: "0.25", memory: 32m, pids: 64 }   # the path probe pings its peers at once, one process each
     logging:
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
