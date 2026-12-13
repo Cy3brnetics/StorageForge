@@ -36,7 +36,9 @@ class HelperWrite(unittest.TestCase):
         (self.tmp / 'roots').write_text(f'{self.root}\n')
         self.helper = self.tmp / 'helper'
         self.helper.write_text(transport.helper_text().replace('ROOTS=/etc/storageforge-files/roots', f'ROOTS={self.tmp}/roots')
-                               .replace('LIMITS=/etc/storageforge-files/max-read', f'LIMITS={self.tmp}/max-read'))
+                               .replace('LIMITS=/etc/storageforge-files/max-read', f'LIMITS={self.tmp}/max-read')
+                               .replace('/etc/storageforge-files/free-reserve', f'{self.tmp}/free-reserve')
+                               .replace('/etc/storageforge-files/trash-days', f'{self.tmp}/trash-days'))
 
     def write(self, path, data: bytes, loaded, size=None):
         req = transport.write_request(os.fsencode(path), len(data) if size is None else size, loaded)
@@ -69,6 +71,22 @@ class HelperWrite(unittest.TestCase):
         if shutil.which('getfacl'):
             acl = subprocess.run(['getfacl', '-n', '-c', str(self.file)], capture_output=True, text=True).stdout
             self.assertIn('user:65534:r--', acl)
+
+    def test_old_days_of_the_trash_are_pruned_and_a_full_disk_refuses_the_save(self):
+        self.write(self.file, b'second\n', sha(b'first\n'))
+        trash = self.root / '.storageforge-trash'
+        old = trash / '2001-01-01'
+        old.mkdir(mode=0o700)
+        (old / 'x').write_text('very old')
+        (self.tmp / 'trash-days').write_text('30\n')
+        self.write(self.file, b'third\n', sha(b'second\n'))
+        self.assertFalse(old.exists())
+        self.assertTrue((trash / time.strftime('%Y-%m-%d')).exists())
+        (self.tmp / 'free-reserve').write_text('1000000000000000\n')       # more than any disk here has free
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.file, b'fourth\n', sha(b'third\n'))
+        self.assertEqual(caught.exception.kind, 'nospace')
+        self.assertEqual(self.file.read_bytes(), b'third\n')
 
     def test_a_file_that_changed_since_it_was_loaded_is_not_overwritten(self):
         self.file.write_bytes(b'someone else\n')

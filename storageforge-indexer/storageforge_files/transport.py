@@ -117,7 +117,7 @@ def split_answer(data: bytes) -> tuple[str, list[str], bytes]:
 
 def error_of(words: list[str], rest: bytes) -> TransportError:
     kind = words[0] if words and words[0] in ('denied', 'notfound', 'notdir', 'notfile', 'symlink', 'bad', 'io', 'conflict', 'short',
-                                              'toolarge') else 'bad'
+                                              'toolarge', 'nospace', 'busy') else 'bad'
     why = rest.split(b'\n', 1)[0].decode('utf-8', 'replace')[:200]
     return TransportError(kind, why or kind)
 

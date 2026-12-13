@@ -28,9 +28,25 @@ if [ -f "$LIMITS" ]; then
   own=$(head -c 32 "$LIMITS" | tr -d ' \n')
   if [[ $own =~ ^[0-9]{1,15}$ ]]; then MAX_READ=$own; fi
 fi
+FREE_RESERVE=67108864   # bytes a save leaves free on a disk, beside what it writes; /etc/storageforge-files/free-reserve sets it
+TRASH_DAYS=30           # days the trash keeps a day's old files; /etc/storageforge-files/trash-days sets it
+for setting in /etc/storageforge-files/free-reserve:FREE_RESERVE /etc/storageforge-files/trash-days:TRASH_DAYS; do
+  f=${setting%%:*}
+  if [ -f "$f" ]; then
+    own=$(head -c 32 "$f" | tr -d ' \n')
+    if [[ $own =~ ^[0-9]{1,16}$ ]]; then printf -v "${setting##*:}" '%s' "$own"; fi
+  fi
+done
 OPEN_WAIT=10      # seconds an open may block (a FIFO swapped in after the regular-file check) before the helper ends itself
 
 die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
+
+room_for() {   # room_for FOLDER BYTES: the disk of FOLDER has BYTES free beside the reserve, or the save is refused
+  local avail
+  avail=$(df -B1 --output=avail -- "$1" 2>/dev/null | tail -n 1 | tr -d ' ')
+  [[ $avail =~ ^[0-9]+$ ]] || die io 'how much room the disk has could not be told'
+  (( avail >= $2 + FREE_RESERVE )) || die nospace 'the disk is too full for this save'
+}
 
 trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<date>/<its path>; prints that path. Run in a subshell.
   # Every folder of the trash is walked one at a time, and each must be a real folder of root's own, 0700, or is made as one: a
@@ -50,6 +66,13 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
     cd -P -- "$comp" 2>/dev/null || die io 'the trash cannot be opened'
     here="$here/$comp"
     [ "$(pwd -P)" = "$here" ] || die symlink 'the trash moved while it was opened'
+    if [ "$comp" = .storageforge-trash ]; then     # the trash's own folder: days older than TRASH_DAYS go (rm never follows a link)
+      oldest=$(date -d "-$TRASH_DAYS days" +%F)
+      for day in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]; do
+        if [ -d "$day" ] && [ ! -L "$day" ] && [[ $day < $oldest ]]; then rm -rf -- "$day"; fi
+      done
+      room_for . "$(stat -L -c %s /proc/self/fd/3)"
+    fi
   done
   base=${rel##*/}
   [ ! -e "$base" ] && [ ! -L "$base" ] || base="$base.$(date +%H%M%S).$$"
@@ -232,6 +255,7 @@ case "$op" in
     trap 'rm -f -- "$tmp"' EXIT
     [ -f /proc/self/fd/4 ] && [ "$(readlink /proc/self/fd/4)" = "${dir%/}/$tmp" ] \
       && [ "$(stat -L -c '%u %h %s' /proc/self/fd/4)" = "$(id -u) 1 0" ] || die io 'the temporary file is not the one made'
+    room_for . "$size"
     head -c "$size" >&4 || die io 'the content could not be written'
     [ "$(stat -L -c %s /proc/self/fd/4)" = "$size" ] || die short 'the content ended before its size'
     new=$(sha256sum < /proc/self/fd/4 | cut -d' ' -f1)

@@ -166,7 +166,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
     @app.errorhandler(TransportError)
     def transport_error(exc: TransportError):
         status = {'denied': 403, 'symlink': 403, 'notfound': 404, 'notdir': 409, 'notfile': 409, 'bad': 502, 'unreachable': 502,
-                  'cancelled': 409}.get(exc.kind, 502)
+                  'cancelled': 409, 'nospace': 507, 'busy': 409, 'toolarge': 413, 'short': 400}.get(exc.kind, 502)
         return jsonify(error=str(exc), kind=exc.kind), status
 
     @app.errorhandler(HTTPException)

@@ -766,6 +766,10 @@ Recorded decision of the review of 2026-12-12 (the default it proposed): **a PDF
 viewer runs a PDF's own script and cannot be given a CSP sandbox without being stopped, so serving one inline from a host was a
 page outside the sandbox every other inline view is in. Our own PDF viewer comes with the editors.
 
+The trash (the security review of phase 2, M7): a day's old files are kept **30 days** (`/etc/storageforge-files/trash-days` on a
+host sets its own), pruned at each save; and a save is refused, not made, unless the disk keeps **64 MiB** free beside what it writes
+and copies (`/etc/storageforge-files/free-reserve`).
+
 Size limits (defaults from the same review, configurable): a download is at most **16 GiB** (`STORAGEFORGE_FILES_DOWNLOAD_MOST`); the
 helper reads at most **16 GiB** a request (a host's own `/etc/storageforge-files/max-read`, a number of bytes, sets it lower or
 higher); the text view takes **8 MiB**; a listing **10 000** entries, 8 MiB and 15 s; a blocked open **10 s** (`OPEN_WAIT`), and a read
