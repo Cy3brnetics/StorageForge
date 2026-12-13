@@ -204,7 +204,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
-               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_copies, routes_datacenter, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
+               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_ring, routes_copies, routes_datacenter, routes_sfnetdevices, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
@@ -431,6 +431,8 @@ class App:
         """One pass of the controller's 60-second loop: each part's background work, unless its feature is turned off."""
         done = security.tick(self.db)
         done['infra'] = inframeasure.tick(self.db)
+        from . import sfnetwork
+        sfnetwork.tick_paths(self.db)       # the relay paths' hysteresis moves with time, not with who opens the page (no wake)
         # a feature turned off in Admin → Features runs nothing here until it is on again (features.py)
         if features.on_db(self.db, 'network'):
             done['devices'] = netdevice.tick(self.db)
@@ -1196,7 +1198,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
+    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "sfnetdevicesview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -1961,6 +1963,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_datacenter.register(web, ctx)   # the Datacenter page: overview, locations and notes
     routes_hostpaths.register(web, ctx)    # a host's paths: the addresses it is reached at, in order
     routes_access.register(web, ctx)       # access rules and lists, and the StorageForge network's default deny and Traffic tab
+    routes_ring.register(web, ctx)         # relay paths of the storage network, measured only (ringpath.py)
+    routes_sfnetdevices.register(web, ctx)  # operator devices on the StorageForge network: enrol, revoke, profiles, their plan
     routes_workloads.register(web, ctx)    # placement, captures and drift, exports (0.5.11)
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
