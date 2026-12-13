@@ -32,6 +32,36 @@ OPEN_WAIT=10      # seconds an open may block (a FIFO swapped in after the regul
 
 die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
 
+trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<date>/<its path>; prints that path. Run in a subshell.
+  # Every folder of the trash is walked one at a time, and each must be a real folder of root's own, 0700, or is made as one: a
+  # symlink or a folder of someone else's planted on the way is refused, never followed. The copy is a new file (O_EXCL) made in the
+  # last of them, from the fd already open, not from a name.
+  local rel here comp base
+  cd -P -- "$ROOT" 2>/dev/null && [ "$(pwd -P)" = "$ROOT" ] || die io 'the root cannot be opened'
+  rel=".storageforge-trash/$(date +%F)$P"
+  here=${ROOT%/}
+  IFS=/ read -r -a parts <<< "${rel%/*}"
+  for comp in "${parts[@]}"; do
+    [ -n "$comp" ] || continue
+    if [ -L "$comp" ]; then die denied 'a symlink in the trash'; fi
+    if [ ! -e "$comp" ]; then mkdir -m 0700 -- "$comp" 2>/dev/null || die io 'no trash folder'; fi
+    [ -d "$comp" ] && [ ! -L "$comp" ] && [ -O "$comp" ] && [ "$(stat -c %a -- "$comp")" = 700 ] \
+      || die denied 'a trash folder that is not root'"'"'s own, 0700'
+    cd -P -- "$comp" 2>/dev/null || die io 'the trash cannot be opened'
+    here="$here/$comp"
+    [ "$(pwd -P)" = "$here" ] || die symlink 'the trash moved while it was opened'
+  done
+  base=${rel##*/}
+  [ ! -e "$base" ] && [ ! -L "$base" ] || base="$base.$(date +%H%M%S).$$"
+  set -o noclobber
+  { exec 6> "$base"; } 2>/dev/null || die io 'the old file could not be kept'
+  set +o noclobber
+  [ -f /proc/self/fd/6 ] && [ "$(stat -L -c '%h %s' /proc/self/fd/6)" = "1 0" ] || die io 'the trash copy is not the one made'
+  cat /proc/self/fd/3 >&6 || die io 'the old file could not be kept'
+  touch -r /proc/self/fd/3 /proc/self/fd/6 2>/dev/null || true
+  printf '%s' "$here/$base"
+}
+
 open3() {   # the regular file P opened as fd 3, and checked once it is open: not moved, not a FIFO, not a hard link of another owner
   # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
   # A watchdog ends this helper with SIGALRM if the open has not returned in OPEN_WAIT seconds. It is a subshell of its own, its
@@ -206,11 +236,7 @@ case "$op" in
     if [ -n "${have:-}" ]; then
       chown --reference=/proc/self/fd/3 /proc/self/fd/4 && chmod --reference=/proc/self/fd/3 /proc/self/fd/4 \
         || die io 'owner and mode could not be kept'
-      day=$(date +%F)
-      backup="$ROOT/.storageforge-trash/$day$P"
-      [ ! -e "$backup" ] || backup="$backup.$(date +%H%M%S).$$"
-      install -d -m 0700 -- "${backup%/*}" || die io 'no trash folder'
-      cp --preserve=all -- /proc/self/fd/3 "$backup" || die io 'the old file could not be kept'
+      backup=$(trash_copy) || { printf '%s\n' "$backup"; exit 3; }
     else
       chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
     fi
