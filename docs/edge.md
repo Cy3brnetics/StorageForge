@@ -20,6 +20,7 @@ phone ──WireGuard──┘          ▲
 | Exits | A container per exit: nginx with the WAF, certificates over ACME, CrowdSec, the sign-in, the client network for devices. On a host with a public address, or a guest behind a Proxmox VE host's one address | [SF Edge: the exit](edge-exit.md) |
 | Sites | A container per local network: outbound only, it lets each exit reach only the targets on the site's allow list | [SF Edge on its own, Sites](edge-standalone.md#sites) |
 | Monitoring | Logs and status shipped from each node, counts for 14 days, the Visitors tab and map, alerts by webhook and email | [SF Edge: monitoring](edge-monitoring.md) |
+| Domains | External and internal domains with every record kept and editable: the exits as nameservers (a hidden primary), a DNS provider, or by hand; DNS-01 and wildcard certificates; a PowerDNS-compatible API for Proxmox VE and ACME clients | [SF Edge: domains and DNS](edge-dns.md) |
 | Remote devices | Phones and laptops on an always-on WireGuard tunnel to an exit, reaching private resources and nothing else | [SF Edge: remote devices](edge-devices.md) |
 
 ## Setting it up from StorageForge

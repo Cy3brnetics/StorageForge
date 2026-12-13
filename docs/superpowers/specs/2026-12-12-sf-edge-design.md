@@ -642,6 +642,72 @@ the controller's own address there, and never to an address of the controller's 
   plan's check, the step's validation and the host's script, and no node's compose file publishes them. A stored `edge-dnat` plan that
   still asks for `api_port` is refused.
 
+### As built: domains, DNS records and DNS-01 (edge-dns)
+
+The owner's requests of 2026-12-12: internal and external domains with their DNS records managed here; "Pangolin lets you set name
+servers like ns1.pangolin.net and it will handle all of the dns records for my domains but I also lose access to the plain records -
+this is meant to keep that access"; Let's Encrypt, compatible with Proxmox's PowerDNS plugins. With the owner's rules: white-label
+(nameservers are `ns1`/`ns2` of the user's own domain), post-quantum with classical only as visible exceptions (DNSSEC, TSIG, the
+providers' TLS), every change a plan (but for scoped API keys, which apply at once and are audited), secrets sealed, and management
+never on the internet. The user's guide is [docs/edge-dns.md](../../edge-dns.md). Built, not lab-tested.
+
+- **Data** (`store.py`, migration 10): `edge_domains` (kind external or internal; hosting exits, provider, manual or internal; the
+  provider's options and its sealed secret; the nameserver exits in order and an external secondary; DNSSEC and its DS; the wildcard;
+  a LAN push and its sealed secret; what was last pushed, drift, the last error), `edge_records` (one row per rrset, with the label
+  of what made it, `managed`, and `pinned`), `edge_dns_keys` (a scoped key's SHA-256 and scopes), `edge_dns_tsig` (each nameserver
+  exit's TSIG key, sealed to the controller and to the exit), and `edge_resources.zone` (a private resource's internal domain).
+- **Records** (`dnsrecords.py`): rrsets checked one by one and as a zone (CNAME and ALIAS rules, targets that are addresses or
+  CNAMEs, CAA against the names that get Let's Encrypt certificates); zone files read and written with dnspython; AXFR with an
+  optional TSIG key.
+- **Hosts** (`dnsproviders.py`): one interface (list, apply, zone, create, delete, metadata, TSIG keys, DNSSEC keys, notify,
+  capabilities: minimum TTL, apex NS, ALIAS) over PowerDNS's API, RFC 2136, deSEC, Hetzner DNS, Cloudflare, OVH and Gandi LiveDNS.
+  Paged lists are read whole. PowerDNS and RFC 2136 are tested against a real PowerDNS; the others against stand-ins of their
+  documented APIs (`tests/dnsfakes.py`).
+- **The hidden primary** (`dnsprimary.py`, the `dns` service): the pinned `powerdns/pdns-auth-50` image in the link's network
+  namespace, its sqlite database on the `dns` volume (made once from the image's schema), its configuration written by the
+  controller's `init` (API key 0600 once; transfers only with a zone's TSIG key or from its ALLOW-AXFR-FROM; NOTIFY only to private
+  ranges; no version, no security poll). Its API listens on 127.0.0.1:8081; the link puts TLS 1.3 with the hybrid groups in front
+  (8082, a certificate of its own in the link volume, pinned by the controller). The link's nftables table lets 5300 in from the
+  nameserver exits on the edge interface and NOTIFY out to them, and 5300 and 8082 on the compose network; port 53 is published on
+  `STORAGEFORGE_EDGE_DNS_BIND` (127.0.0.1 by default, a private address at most) for the LAN.
+- **Writing** (`edgedns.py`): after every applied plan of these kinds and every 15 minutes (`monitor.tick`), `settle` writes the
+  managed records again (`resource:<name>`, `ns`, `glue:<exit>`; a person's record and a pinned one win), makes a TSIG key for each
+  nameserver exit (again when the exit has a new seal key; the exits' bundles are made again then), drops the primary's zones that
+  are no longer domains here, and pushes every domain: the difference between what is kept here and what the host has, with what
+  was last pushed as the base. A host's rrset that differs from that base, or that was never ours, is **drift**: kept, shown and
+  alerted (`dns-drift`), never overwritten unless a `dns-sync` plan says overwrite or adopt. A failed write is kept on the domain
+  (`dns-sync` alert). The primary's zones get TSIG-ALLOW-AXFR, ALSO-NOTIFY (the exits' edge addresses, port 5300, and an external
+  secondary), ALLOW-AXFR-FROM (the external secondary) and SOA-EDIT-API; with DNSSEC, one ECDSA P-256 key and its DS.
+- **The exits as nameservers** (`exitdns.py`): `exit/dns.json` (the primary's edge address and port, the TSIG key sealed to the
+  exit, the zones and their external secondaries) makes the exit start NSD (Wolfi's `nsd`, in the exit's image) as uid 10006,
+  on 5300 (published as 53), as a secondary of those zones only: `request-xfr` with the key, `allow-notify` from the primary's
+  address with the same key (PowerDNS signs its NOTIFY with the zone's TSIG-ALLOW-AXFR key), zones on the run tmpfs (the state
+  folder is root's alone; a secondary transfers again when it starts), `provide-xfr` and `notify` to an external secondary only, no recursion, no version, no identity, `refuse-any`. The
+  exit's firewall opens 5300 to everyone and, on the edge interface, NOTIFY in from the primary and the transfers out to it.
+  `edge-exit` (and the kit) publish 53 only when the exit is a nameserver; `edge-dnat` forwards 53 udp and tcp then, and still never
+  22, 8006, 8470 or 8471.
+- **Certificates**: a wildcard (`wc--all.<domain>`, names the domain and `*.domain`) and private resources' names in an internal
+  domain (proved in the external domain above it) are issued by DNS-01: the exit's acme.sh runs its own hook (`dns_sfedge`), which
+  calls `storageforge-edge-exit acme-dns add|rm`, a signed request over the edge network (`POST /api/v1/acme-dns`, purpose
+  `acme-dns`); the controller takes only `_acme-challenge.<name>` for that exit's own DNS-01 names (`acme:<exit>`, TTL 60) and
+  writes it where the domain lives. The exit reports a failed issue or renewal with its reason; the controller raises `cert-failed`.
+- **Internal domains**: answered by each exit's client DNS to remote devices (`exit/internal.json`; dnspython, authoritative, CNAMEs
+  followed inside the zone), by the hidden primary on the LAN, or pushed to the LAN's own server (`lanpush.py`: Technitium,
+  Pi-hole 6, AdGuard Home, OPNsense's Unbound; the secret sealed).
+- **The PowerDNS-compatible API** (`pdnsapi.py`): the routes Proxmox VE's SDN PowerDNS plugin and acme.sh's `dns_pdns` call, on the
+  page's listener and the nodes' listener (so on the private bind, the edge network through the link, and the client network for
+  staff devices), refused from any address that is not private, 120 requests a minute and 10 bad keys a minute per address. Keys
+  are scoped (zones, name patterns, types); a request with one rrset outside the scope is refused whole; the controller's managed
+  records and a domain's nameservers are refused; what is taken applies at once, audited (`dns-key-change`), labelled `key:<name>`.
+- **The page**: a Domains tab (domains, where their DNS lives, nameservers with glue and DS, certificates, resources, state; the zone
+  editor with a draft planned whole, pins and overrides, drift with overwrite and adopt, import and export; keys added, shown once,
+  revoked). Every text is white-label.
+- **The wizards**: a Domains step in the main controller's wizard (a domain on the exits, kept by hand, or internal; never a
+  provider's, whose token would pass through its plan), carried by `edge-configure` as `domain-add` plans through the admin API,
+  which takes `domain-add` without secrets only. The standalone kit marks an exit as a nameserver.
+- **Crypto inventory**: `dns-dnssec`, `dns-tsig` and `dns-provider-tls` (exceptions when in use), `dns-primary-api` (hybrid),
+  `dns-keys` (post-quantum); `dns.seal` and the primary's database are in the backup.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -999,6 +1065,15 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    the owner's hardware (a Proxmox VE exit with one public address, a site, a phone, Let's Encrypt staging), not run. CRS's regression
    payloads are not in it yet.
 
+9. Domains, DNS records and DNS-01 (edge-dns): domains and records with plans (`edgedns.py`, `dnsrecords.py`); DNS hosts behind
+   one interface (`dnsproviders.py`); the hidden primary (`dnsprimary.py`, the `dns` service) and the exits as NSD secondaries
+   (`exitdns.py`), with TSIG and NOTIFY over the edge network; DNS-01 through the controller; internal domains on the exits and the
+   LAN (`lanpush.py`); the PowerDNS-compatible API with scoped keys (`pdnsapi.py`); the Domains page; the wizards' domains; the
+   inventory rows. Tests: a scoped key outside its scope is refused; import and export round-trip; drift is never overwritten
+   unasked; no secret in a plan, the audit log or the page; the real PowerDNS and the exit's NSD transferring and following a NOTIFY;
+   acme.sh's `dns_pdns` against the API with Pebble. **Built, not lab-tested** (2026-12-12). See "As built: domains, DNS records and
+   DNS-01 (edge-dns)".
+
 ## Deviations and open items
 
 Every place the code departs from this spec, from the "As built" sections and answers 18 and 19, and everything left open, in one list.
@@ -1064,6 +1139,22 @@ Every place the code departs from this spec, from the "As built" sections and an
     beside the main controller, the LAN address is the way. It is three plans instead of one, as a plan's script is written once.
     Built, not lab-tested.
 
+27. edge-dns: the hidden primary is PowerDNS in its own container (the pinned upstream image, Debian-based, a recorded
+    supply-chain exception as CrowdSec's is), not in the controller's image: Wolfi packages no PowerDNS Authoritative. The exits' secondary
+    is NSD from Wolfi, not PowerDNS.
+28. edge-dns: an exit's NSD keeps its zones on the run tmpfs, not in the exit's state volume (root's alone, 0700, and NSD runs
+    as uid 10006): a restarted exit answers for its zones only once it has transferred them again, normally within a second.
+29. edge-dns: a domain at a DNS provider, and a LAN push, are added on the edge controller's page only, never through the main
+    controller's wizard, so their secrets never pass through a plan there. The wizard's domains are on the exits, by hand or internal.
+30. edge-dns: the standalone kit cannot add a domain on the exits (its exits have not joined when the kit is made): it marks an
+    exit as a nameserver, and the domain is added on the Domains page afterwards.
+31. edge-dns: the PowerDNS-compatible API is served on the page's listener and the nodes' listener, not on a port of its own; it
+    refuses every address that is not private, whatever forwards it. Its keys are the edge's own (SHA-256 kept), not Authelia's.
+32. edge-dns: the hidden primary answers the LAN for internal domains on 53 of a private address of the controller's host; it does
+    not filter by the asker's address itself (the address it is published on is what keeps it off the internet).
+33. edge-dns: a domain's resource records are the exit's public address only; the standby exit's address is not added (DNS failover
+    stays post-1.0).
+
 **Open items**
 
 1. Open question 1 (does "block by default" cover the WAF, so a new resource's WAF blocks from the start) is still the owner's.
@@ -1094,6 +1185,13 @@ Every place the code departs from this spec, from the "As built" sections and an
     refused and reached from a second namespace) and against an edge controller in the test process (the page for staff devices,
     the main controller's requests through a byte relay standing in for the exit and the edge network); not in Docker end to end,
     and not on hardware. Lab tier 30 has checks for it that have not run.
+15. edge-dns is not live-tested: the hidden primary and an exit's NSD ran in Docker on one machine, acme.sh's `dns_pdns` against
+    the API with Pebble too; the exit's own DNS-01 hook through the controller has not run end to end, and nor have Proxmox VE's
+    SDN plugin itself, a registrar, a real provider (deSEC, Hetzner, Cloudflare, OVH, Gandi: stand-ins only) or a real LAN server
+    (Technitium, Pi-hole, AdGuard Home, OPNsense: stand-ins only). Lab tier 30 has `edge-dns-*` checks that have not run.
+16. edge-dns: DNSSEC key rollover is not automated (one key per zone, made once); turning DNSSEC off removes the key, and the DS
+    at the registrar has to go first.
+17. edge-dns: IPv6 glue and an exit with only an IPv6 address are written as `AAAA`, but untested beyond unit tests.
 
 ## Open questions for the owner
 
@@ -1104,5 +1202,5 @@ Every place the code departs from this spec, from the "As built" sections and an
 
 ## Post-1.0
 
-IKEv2 devices through strongSwan (no app at all); full-tunnel internet egress for devices; a private zone other than `edge.internal`; single sign-on between the main controller and the edge controller; DNS failover through a DNS provider connection (the standby itself is in v1); DNS-01 and wildcard certificates; several active exits; Authentik,
+IKEv2 devices through strongSwan (no app at all); full-tunnel internet egress for devices; a private zone other than `edge.internal`; single sign-on between the main controller and the edge controller; DNS failover through a DNS provider connection (the standby itself is in v1; DNS-01 and wildcard certificates are built, edge-dns); several active exits; Authentik,
 Keycloak or Pomerium as the login; the WAF's rule updates as a scheduled plan.
