@@ -113,14 +113,23 @@ SF_NFT
   fi
 fi
 
+# The key goes to `up` as file:PATH, never on its command line, which any local user can read in ps while `up` waits for the
+# control server: a 0600 file on this container's /tmp (a tmpfs), removed once `up` returns.
 set -- --hostname="$NAME" --accept-dns=false --accept-routes=false --netfilter-mode=off
-[ -z "$key" ] || set -- "$@" --authkey="$key"
+keytmp=''
+if [ -n "$key" ]; then
+  keytmp=${TMPDIR:-/tmp}/sf-ts-authkey.$$
+  (umask 077 && rm -f "$keytmp" && printf '%s\n' "$key" > "$keytmp") || { say "could not write the key to $keytmp"; kill "$daemon" 2>/dev/null || :; exit 1; }
+  key=''
+  set -- "$@" --auth-key="file:$keytmp"
+fi
 if ! tailscale --socket="$SOCK" up "$@"; then
+  [ -z "$keytmp" ] || rm -f "$keytmp"
   say "could not join the tailnet: check the key (it may have expired or been used already)"
   kill "$daemon" 2>/dev/null || :
   exit 1
 fi
-key=''
+[ -z "$keytmp" ] || rm -f "$keytmp"
 say "joined as $NAME ($(tailscale --socket="$SOCK" ip -4 2>/dev/null || echo 'no IPv4 yet'))"
 
 if tailscale --socket="$SOCK" serve --bg --https=443 "$UPSTREAM"; then
