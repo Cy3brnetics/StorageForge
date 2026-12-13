@@ -53,6 +53,7 @@ HEAVY = {
     'test_edge_doh_image.EncryptedDns',   # the devices' DoH and DoT in the exit's image: a token answers, none or a wrong one and outside the client network do not (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
     'test_edge_site_dns_image.SiteDns',   # the site's LAN DNS in the connector's image: plain, DoT and DoH from the LAN, an outside source dropped, a token, stale (skips without STORAGEFORGE_TEST_EDGESITE_IMAGE)
     'test_edge_path_image.ProbeInImages',  # the path probe in the site's and the exit's images: bash, wg, nft, a ping with no capability, one round (skips without the images)
+    'test_edge_relay_docker.RelayInDocker',  # a site and three exits in the exit's image: kernel WireGuard, the relay's nft, the probe switching, walking and coming back (skips without STORAGEFORGE_TEST_RING_DOCKER=1)
     'test_edge_exit_image.AutheliaTakes',  # the pinned Authelia image validating the access_control an exit is given
     'test_edge_login.AutheliaValidates',  # a real authelia binary validating the configuration an exit renders (skips without STORAGEFORGE_TEST_AUTHELIA_BIN)
     'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01

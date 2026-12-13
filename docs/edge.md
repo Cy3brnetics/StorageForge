@@ -217,8 +217,12 @@ One hop only, ciphertext only, and no pair's AllowedIPs change.
 
 Tested with unit tests: the switching state machine run in Python and in bash against the same vectors, the probe against stand-in
 `ping` and `wg` (switch, the walk past a dead leg, trial-return passing and failing, a withdrawn path, a rerank), the files' signing
-and every refusal, the relay and egress rules checked with `nft -c`, the plan, the publish and the page. Not run between real hosts,
-in Docker across several exits or in the KVM lab.
+and every refusal, the relay and egress rules checked with `nft -c`, the plan, the publish and the page. In Docker
+(`test_edge_relay_docker`, with `STORAGEFORGE_TEST_RING_DOCKER=1`), a site and three exits in the exit's image with the kernel's
+WireGuard: the site's probe switches to the first relay when the direct path is dropped, walks past a relay whose leg is down to the
+next, and goes back direct after the trial wait, the tunnel working at each step and no AllowedIPs changed; its configuration is
+written there as a node would write it, not through the controller, a bundle or a signed file. Not run between real hosts, with
+the controller's link, or in the KVM lab.
 
 ## A site's LAN DNS
 
