@@ -24,6 +24,11 @@ services:
     entrypoint: ["/usr/local/bin/storageforge-init-volumes"]
     environment:
       STORAGEFORGE_TLS_NAMES: ${STORAGEFORGE_TLS_NAMES:-}
+      # the names people sign in by: the proxy's server_name is written from them here, and the certificate names the LAN ones
+      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:-}
+      STORAGEFORGE_AUTH_DOMAINS: ${STORAGEFORGE_AUTH_DOMAINS:-}
+      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}
+      STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
     healthcheck:
       disable: true
     volumes:
@@ -72,6 +77,14 @@ services:
       # start (docker/entrypoint.sh) for this name. Who signs in comes from the proxy's Remote-User and Remote-Groups, believed only
       # from the proxy.
       STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set STORAGEFORGE_AUTH_DOMAIN to the name browsers use for this machine, such as sf.home.lan, in .env, or run install.sh again (docs/install.md, "Upgrading to the sign-in service")}
+      # More names people sign in by, on the same port, separated by commas: each gets a session cookie and a portal of its own at
+      # the sign-in service, the same accounts. Names with a dot, no wildcard, no address, none inside another.
+      STORAGEFORGE_AUTH_DOMAINS: ${STORAGEFORGE_AUTH_DOMAINS:-}
+      # The stack's own name on your tailnet, <machine>.<tailnet>.ts.net, as the tailscale service below reports it once it has
+      # joined (its log says the line to put in .env; install.sh does it). People then sign in there too, on 443. Never a guess. The
+      # proxy answers it only on the tailscale service's own listener (8444, not published), never on the LAN port, and that service
+      # serves nothing while this is not its node's name: a name the tailnet has since given another machine signs nobody in.
+      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}
       STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
@@ -156,14 +169,15 @@ services:
       disable: true
 
   # The sign-in: Authelia, with the configuration, secrets and users file the storageforge container writes into sf-authelia
-  # (storageforge-index authelia init, at each start). Its portal is https://<STORAGEFORGE_AUTH_DOMAIN>:8443/authelia/ through the
+  # (storageforge-index authelia init, at each start). Its portal is https://<STORAGEFORGE_AUTH_DOMAIN>:8443/authelia/ (and the
+  # same on each name of STORAGEFORGE_AUTH_DOMAINS, and on the tailnet's STORAGEFORGE_TS_DOMAIN) through the
   # proxy, which asks it about every other request too. No published port; its own listener is TLS with an internal certificate.
   # Its users: storageforge-index authelia user ... (docs/operations.md, "The sign-in service").
   authelia:
     image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
     restart: unless-stopped
     depends_on:
-      storageforge: { condition: service_healthy }   # which wrote its configuration
+      storageforge: { condition: service_healthy, restart: true }   # which wrote its configuration: read again when that one is made again
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
@@ -201,7 +215,7 @@ services:
     command: ["-c", "/etc/nginx/${STORAGEFORGE_PROXY_CONF:-nginx.conf}"]
     restart: unless-stopped
     depends_on:
-      storageforge: { condition: service_healthy }
+      storageforge: { condition: service_healthy, restart: true }   # with new sign-in names, init-secrets wrote a new server_name
       authelia: { condition: service_started }
     user: "101:101"
     read_only: true
@@ -226,7 +240,8 @@ services:
 
   # The stack on a tailnet, when there is a key (docker/tailscale/entrypoint.sh). Without STORAGEFORGE_TS_AUTHKEY or
   # STORAGEFORGE_TS_AUTHKEY_FILE it joins nothing and waits. With one, the web UI is also at https://storageforge.<tailnet>.ts.net
-  # (turn on MagicDNS and HTTPS certificates in the Tailscale admin console), and the server reaches tailnet addresses over the
+  # (turn on MagicDNS and HTTPS certificates in the Tailscale admin console; people sign in there once that full name is in
+  # STORAGEFORGE_TS_DOMAIN), and the server reaches tailnet addresses over the
   # tailnet while the LAN stays the LAN. It shares the server's network, as the remote-node tunnel does: only this container
   # holds NET_ADMIN, and from the tailnet only the web UI comes in. Add tailnet hosts by their 100.x address: tailnet names
   # are not resolved here, so compose's own names keep working.
@@ -248,6 +263,7 @@ services:
     environment:
       STORAGEFORGE_TS_AUTHKEY: ${STORAGEFORGE_TS_AUTHKEY:-}          # or, better, a file: STORAGEFORGE_TS_AUTHKEY_FILE
       STORAGEFORGE_TS_HOSTNAME: ${STORAGEFORGE_TS_HOSTNAME:-storageforge}
+      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}            # compared with the name the tailnet gave: the web UI is not served on the tailnet while they differ
       # where the tailnet's requests go: the proxy's listener for this sidecar (8444), which tells the app their TLS group is not
       # known, since the proxy sees only this sidecar's own connection. Never the published 8443, which would credit every tailnet
       # session with the sidecar's group: where "proxy" does not resolve, see .env.example

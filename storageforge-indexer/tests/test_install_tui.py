@@ -51,6 +51,9 @@ FAKE_HOSTNAME = '#!/bin/sh\ncase "$1" in -f) echo "${FQDN-sf.home.lan}" ;; -I) e
 AUTH_COMPOSE = 'services:\n  storageforge:\n    environment:\n      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set it}\n'
 MIGRATED = {'moved': ['alice', 'bob', 'carol'], 'kept_hash': ['alice'], 'needs_password': ['bob', 'carol'], 'skipped': [],
             'no_group': [{'username': 'dave', 'role': 'auditor'}], 'security_keys': {'bob': 1}}
+# one that signs people in at more names than one, the tailnet's among them, and has the tailscale container
+MANY_COMPOSE = (AUTH_COMPOSE + '      STORAGEFORGE_AUTH_DOMAINS: ${STORAGEFORGE_AUTH_DOMAINS:-}\n      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}\n'
+                '  tailscale: {}\n')
 # a release's compose file with the tailscale container (docker-compose.yml, service tailscale)
 TS_COMPOSE = 'services:\n  storageforge: {}\n  tailscale: {}\n'
 TS_KEY = 'tskey-auth-kAbCdEf1CNTRL-0123456789abcdefXYZ'
@@ -259,7 +262,12 @@ class Options(Base):
                           (('--port', 'web'), 'takes a number'),
                           (('--branch', 'edge'), 'unknown branch'),
                           (('--auth-domain', '10.0.0.1'), 'not a name with a dot'),
-                          (('--auth-domain', 'forge'), 'not a name with a dot')):
+                          (('--auth-domain', 'forge'), 'not a name with a dot'),
+                          (('--auth-domains', 'nas.example.org,10.0.0.1'), 'not a name with a dot'),
+                          (('--auth-domains', '*.example.org'), 'not a name with a dot'),
+                          (('--auth-domains', 'nas.example.org,forge'), 'not a name with a dot'),
+                          (('--auth-domains', 'tail1234.ts.net'), 'a whole tailnet'),
+                          (('--auth-domains', ','), 'no name was given')):
             got = self.install('--dir', str(self.dir), *args)
             self.assertEqual(got.returncode, 1, args)
             self.assertIn(why, got.stderr, args)
@@ -301,7 +309,7 @@ class Options(Base):
 
     def test_help_names_every_option(self):
         text = self.install('--help').stdout
-        for opt in ('--dir', '--branch', '--ref', '--postgres', '--localhost', '--port', '--auth-domain', '--no-start', '--auto-update', '--features',
+        for opt in ('--dir', '--branch', '--ref', '--postgres', '--localhost', '--port', '--auth-domain', '--auth-domains', '--no-start', '--auto-update', '--features',
                     '--display-name', '--logo', '--site-name', '--admin-user', '--admin-email', '--interactive', '--non-interactive', '--plain',
                     '--edge', '--domain', '--bind', '--edge-public'):
             self.assertIn(opt, text)
@@ -508,7 +516,7 @@ class PlainQuestions(Base):
             (r'== Tailscale ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
             (r'== Display name ==[\s\S]*Answer \(Enter for none\): ', 'Acme Lab'),
             (r'== Logo ==[\s\S]*Answer \(Enter for none\): ', str(self.logo)),
-            (r'== Sign-in name ==[\s\S]*https://NAME:9443[\s\S]*Answer \(Enter for sf\.home\.lan\): ', 'Lab.Example.ORG'),
+            (r'== Sign-in name ==[\s\S]*https://NAME:9443[\s\S]*Answer \(Enter for sf\.home\.lan\): ', 'Lab.Example.ORG'), (r'== More sign-in names ==[\s\S]*Answer', ''),
             (r'== First admin ==[\s\S]*Answer \(Enter for none\): ', 'alice'),
             (r'== Email ==[\s\S]*Answer \(Enter for none\): ', 'alice@example.org'),
             (r'== Password ==[\s\S]*not shown as you type\): ', 'short'),
@@ -563,7 +571,7 @@ class PlainQuestions(Base):
         steps = [(r'Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''), (r'Choose 1 to 7', ''), (r'Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
-                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm'), steps)
         self.assertEqual(code, 1, shown)
@@ -685,7 +693,7 @@ class PlainQuestions(Base):
                  (r'== Port ==[\s\S]*Answer \(Enter for 9000\): ', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
                  (r'== Tailscale ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
-                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for sf\.home\.lan\): ', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for sf\.home\.lan\): ', ''), (r'== More sign-in names ==[\s\S]*Answer', ''),
                  (r'== Automatic updates ==[\s\S]*Choose', ''),
                  (r'== Features ==[\s\S]*press Enter to keep these: ', ''),
                  (r'== Summary ==[\s\S]*Choose 1 to 3', ''),
@@ -706,7 +714,7 @@ class PlainQuestions(Base):
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer: ', ''),
                  (r'A name is needed[\s\S]*== Sign-in name ==[\s\S]*Answer: ', '192.168.1.5'),
-                 (r'not a name with a dot[\s\S]*== Sign-in name ==[\s\S]*Answer: ', 'nas.home.arpa'),
+                 (r'not a name with a dot[\s\S]*== Sign-in name ==[\s\S]*Answer: ', 'nas.home.arpa'), (r'== More sign-in names ==[\s\S]*Answer', ''),
                  (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm', FQDN='nas'), steps)
@@ -732,12 +740,12 @@ class Dialogs(Base):
     def test_whiptail_asks_each_question_and_installs_what_it_was_told(self):
         self.fake('whiptail', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|main', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no', 'Display name|',
-                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|',
+                     'Logo|', 'Sign-in name|sf.home.lan', 'More sign-in names|', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|',
                      'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
         calls = self.tui_calls()
-        self.assertEqual([c[0] for c in calls], ['whiptail'] * 14)
+        self.assertEqual([c[0] for c in calls], ['whiptail'] * 15)
         self.assertEqual(by_title(calls, 'Sign-in name')[-1], 'sf.home.lan', "the machine's name is the default")
         by = {c[c.index('--title') + 1]: c for c in calls}
         menu = by['Branch']
@@ -757,7 +765,7 @@ class Dialogs(Base):
     def test_a_feature_without_what_it_needs_is_asked_again(self):
         self.fake('whiptail', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no', 'Display name|',
-                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|toolbox', 'Features|',   # the message, then the list again
+                     'Logo|', 'Sign-in name|sf.home.lan', 'More sign-in names|', 'First admin|', 'Automatic updates|off', 'Features|toolbox', 'Features|',   # the message, then the list again
                      'Features|', 'Summary|', 'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-start'], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
@@ -780,7 +788,7 @@ class Dialogs(Base):
             shutil.rmtree(self.dir, True)
             self.fake('whiptail', self.bin)
             self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no',
-                         'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
+                         'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'More sign-in names|', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
                          'Answers file|' + key)
             code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
             self.assertEqual(code, 0, shown)
@@ -797,7 +805,7 @@ class Dialogs(Base):
                 (tools / name).symlink_to(shutil.which(name))
         self.fake('dialog', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|localhost', 'Tailscale|no',
-                     'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
+                     'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'More sign-in names|', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
                      'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm', PATH=f'{self.bin}:{tools}'), [])
         self.assertEqual(code, 0, shown)
@@ -965,7 +973,7 @@ class Tailscale(Base):
         self.assertIn('https://lab.tail1234.ts.net', got.stdout, 'the last steps still give the address')
         steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
                  (r'== Branch ==[\s\S]*Choose 1 to 7', ''), (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
-                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
                  (r'== Features ==[\s\S]*press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-tailscale', '--dir', str(self.dir)], self.env(), steps)
         self.assertEqual(code, 1, shown)
@@ -1024,7 +1032,7 @@ class Tailscale(Base):
         self.assertIn('https://lab.tail1234.ts.net', got.stdout, 'the address there is still said')
         steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
                  (r'== Branch ==[\s\S]*Choose 1 to 7', ''), (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
-                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
                  (r'== Features ==[\s\S]*press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
         self.assertEqual(code, 1, shown)
@@ -1040,7 +1048,7 @@ class Tailscale(Base):
                  (r'not a Tailscale auth key[\s\S]*Key \(not shown as you type\): ', TS_KEY),
                  (r'== Tailnet name ==[\s\S]*Answer \(Enter for storageforge\): ', 'my lab'),
                  (r'letters, digits and hyphens[\s\S]*Answer \(Enter for storageforge\): ', 'lab'),
-                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''), (r'== Sign-in name ==[\s\S]*Answer', ''),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''), (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''),
                  (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', ''),
                  (r'== Answers file ==[\s\S]*Answer', str(self.tmp / 'answers.txt'))]
@@ -1112,6 +1120,8 @@ tailscale=no
                           ('branch=edge\n', 'line 1: branch is release'),
                           ('features=toolbox\n', 'line 1: toolbox needs workloads'),
                           ('auth_domain=10.0.0.1\n', 'line 1: 10.0.0.1 is not a name with a dot'),
+                          ('auth_domains=nas.example.org, 10.0.0.1\n', 'line 1: 10.0.0.1 is not a name with a dot'),
+                          ('auth_domains=lab.ts.net\n', 'line 1: lab.ts.net is a whole tailnet'),
                           ('admin_user=bad name\n', 'line 1: an account name'),
                           ('dir=relative/path\n', 'line 1: dir is a full path'),
                           ('port=1\nport=2\n', 'line 2: port is given twice'),
@@ -1147,7 +1157,7 @@ tailscale=no
                  (r'Choose 1 to 7', ''), (r'Choose 1 to 2', ''), (r'== Port ==[\s\S]*Answer \(Enter for 9443\): ', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 2\): ', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
-                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for lab\.example\.org\): ', ''), (r'== First admin ==[\s\S]*Answer', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for lab\.example\.org\): ', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''),
                  (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''), (r'4\) \[on \] Planner[\s\S]*press Enter to keep these: ', ''),
                  (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--answers', str(f)], self.env(), steps)
@@ -1175,6 +1185,247 @@ tailscale=no
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(again.stdout, first.stdout)
         self.assertIn('--tailscale-authkey-file', first.stdout)
+
+
+@unittest.skipUnless(shutil.which('git') and shutil.which('sh') and os.uname().sysname == 'Linux', 'needs git, sh and Linux')
+class SignInNames(Base):
+    """More names than one to sign in by: --auth-domains and the answers key auth_domains into STORAGEFORGE_AUTH_DOMAINS, checked as
+    the sign-in name is; the tailnet's name read from the stack's own tailscale container once it has joined, kept in
+    STORAGEFORGE_TS_DOMAIN and taken with one more start; and last steps that give every address, with no "LAN only" left."""
+
+    def many_release(self, version='0.9.0'):
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.yml').write_text(MANY_COMPOSE)
+        (self.upstream / 'storageforge-indexer' / 'storageforge_index' / '__init__.py').write_text(f"__version__ = '{version}'\n")
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', version)
+        git(self.upstream, 'tag', '-a', '-m', version, f'v{version}')
+
+    def joined(self, name='lab.tail1234.ts.net'):
+        (self.tmp / 'ts-status').write_text(TS_STATUS.replace('lab.tail1234.ts.net', name))
+        (self.tmp / 'ts-serve').write_text(TS_SERVE)
+
+    def test_the_option_is_written_checked_and_printed_in_the_last_steps(self):
+        self.many_release()
+        got = self.install('--dir', str(self.dir), '--port', '9443', '--auth-domains', 'NAS.Example.org., forge.office.example,nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.dotenv()
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=sf.home.lan', env)
+        self.assertIn('STORAGEFORGE_AUTH_DOMAINS=nas.example.org,forge.office.example', env, 'lower case, no last dot, each once')
+        self.assertFalse([line for line in env if line.startswith('STORAGEFORGE_TS_DOMAIN=')], 'no tailnet: no name is made up for one')
+        self.assertIn('3. Open https://sf.home.lan:9443\n           or https://nas.example.org:9443\n           or https://forge.office.example:9443\n',
+                      got.stdout)
+        self.assertIn('Each address has its own sign-in session, with the same accounts', got.stdout)
+        self.assertIn('must point sf.home.lan, nas.example.org, forge.office.example at this machine', got.stdout)
+        self.assertNotIn('ts.net', got.stdout)
+        # again, with nothing said: the names stay; "none" takes them away
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_AUTH_DOMAINS=nas.example.org,forge.office.example', self.dotenv())
+        self.assertIn('or https://nas.example.org:9443', got.stdout)
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'none')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual([line for line in self.dotenv() if line.startswith('STORAGEFORGE_AUTH_DOMAINS=')], ['STORAGEFORGE_AUTH_DOMAINS='])
+        self.assertNotIn('nas.example.org', got.stdout)
+
+    def test_names_that_would_share_a_cookie_stop_before_anything_starts(self):
+        self.many_release()
+        for names, why in (('a.sf.home.lan', 'a.sf.home.lan is inside sf.home.lan'), ('home.lan', 'sf.home.lan is inside home.lan'),
+                           ('nas.example.org,x.nas.example.org', 'x.nas.example.org is inside nas.example.org'),
+                           ('sf.home.lan', 'sf.home.lan is the sign-in name already')):
+            got = self.install('--dir', str(self.dir), '--auth-domains', names)
+            self.assertEqual(got.returncode, 1, names)
+            self.assertIn(why, got.stderr, names)
+            self.assertIn('Nothing was started', got.stderr)
+        self.assertNotIn('compose up -d --build', self.calls())
+        self.assertFalse([line for line in self.dotenv() if line.startswith('STORAGEFORGE_AUTH_DOMAINS=')])
+
+    def test_a_version_that_signs_in_at_one_name_refuses_the_option(self):
+        self.authelia_release('0.8.0')
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('signs people in at one name only', got.stderr)
+        self.assertNotIn('compose up -d --build', self.calls())
+
+    def test_once_joined_the_tailnet_name_is_kept_and_people_sign_in_there_too(self):
+        self.many_release()
+        self.sudo_logs()
+        self.joined('lab-1.tail1234.ts.net')           # the tailnet gave another name than the one asked for
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab', '--auth-domains', 'nas.example.org', STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.dotenv()
+        self.assertIn('STORAGEFORGE_TS_DOMAIN=lab-1.tail1234.ts.net', env, 'the name the node reports, not one worked out from the name asked for')
+        self.assertIn('STORAGEFORGE_AUTH_DOMAINS=nas.example.org', env)
+        self.assertNotIn('ts.net', next(line for line in env if line.startswith('STORAGEFORGE_TLS_NAMES=')), "tailscale's certificate, not the stack's")
+        calls = self.calls()
+        status = calls.index('compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock status --json --peers=false')
+        self.assertLess(calls.index('compose up -d --build'), status)
+        self.assertIn('compose up -d', calls[status:], 'started again once, to take the name')
+        self.assertIn('compose exec -T storageforge storageforge-index healthcheck', calls[status + calls[status:].index('compose up -d'):], 'and waited for')
+        self.assertIn('3. Open https://sf.home.lan:8443\n           or https://nas.example.org:8443\n'
+                      '           or https://lab-1.tail1234.ts.net   (on your tailnet, with a certificate browsers trust)\n', got.stdout)
+        self.assertIn('On your tailnet people sign in at https://lab-1.tail1234.ts.net', got.stdout)
+        for gone in ('nobody can sign in', 'Sign in from your LAN', 'LAN only'):
+            self.assertNotIn(gone, got.stdout)
+        # an upgrade: the name is there already, so nothing is started a second time
+        (self.tmp / 'calls').write_text('')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual([c for c in self.calls() if c.startswith('compose up')], ['compose up -d --build'])
+        self.assertIn('or https://lab-1.tail1234.ts.net', got.stdout)
+        # the node was given another name since: .env follows what it reports
+        self.joined('lab.tail1234.ts.net')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual([line for line in self.dotenv() if line.startswith('STORAGEFORGE_TS_DOMAIN=')], ['STORAGEFORGE_TS_DOMAIN=lab.tail1234.ts.net'])
+
+    def test_a_tailnet_not_joined_in_time_gets_no_name(self):
+        self.many_release()
+        self.sudo_logs()
+        (self.tmp / 'ts-status').write_text('{"BackendState": "NeedsLogin"}\n')
+        (self.tmp / 'ts-serve').write_text('{}\n')
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertFalse([line for line in self.dotenv() if line.startswith('STORAGEFORGE_TS_DOMAIN=')], 'never a guess')
+        self.assertIn('It is not on your tailnet yet', got.stdout)
+        self.assertIn('3. Open https://sf.home.lan:8443\n   Your DNS', got.stdout)
+
+    def test_the_answers_key_and_the_questions(self):
+        self.many_release()
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\nauth_domain=lab.example.org\nauth_domains="Nas.Example.org, forge.office.example"\ntailscale=no\n')
+        got = self.install('--answers', str(f), '--non-interactive', '--no-start')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_AUTH_DOMAINS=nas.example.org,forge.office.example', self.dotenv())
+        # at a terminal: the names an installation has are the answer already chosen; typed ones are checked, and shown in the summary
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 2', ''), (r'Choose 1 to 6', ''),
+                 (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for lab\.example\.org\): ', ''),
+                 (r'== More sign-in names ==[\s\S]*Answer \(Enter for nas\.example\.org,forge\.office\.example, a dash for none\): ', 'x.lab.example.org'),
+                 (r'x\.lab\.example\.org is inside lab\.example\.org[\s\S]*== More sign-in names ==[\s\S]*Answer', '10.0.0.1'),
+                 (r'not a name with a dot[\s\S]*== More sign-in names ==[\s\S]*Answer', 'other.example.org'),
+                 (r'== Automatic updates ==[\s\S]*Choose', ''), (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain', '--no-tailscale', '--dir', str(self.dir)], self.env(), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertIn('Sign-in name:   lab.example.org, and other.example.org', shown)
+        self.assertIn('--auth-domain lab.example.org --auth-domains other.example.org', shown, 'the command to do it again')
+
+    def env_names(self) -> dict:
+        """The sign-in names .env holds, as init-secrets reads them (authelia.sites_from_env raises where the deploy would stop)."""
+        keys = ('STORAGEFORGE_AUTH_DOMAIN', 'STORAGEFORGE_AUTH_DOMAINS', 'STORAGEFORGE_TS_DOMAIN', 'STORAGEFORGE_HTTPS_PORT')
+        return {k: v for k, _, v in (line.partition('=') for line in self.dotenv()) if k in keys}
+
+    def test_the_stack_s_tailnet_name_given_among_the_extra_ones_becomes_the_tailnet_s(self):
+        from storageforge_index import authelia
+        self.many_release()
+        self.sudo_logs()
+        self.joined('lab.tail1234.ts.net')
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab', '--auth-domains', 'nas.example.org,Lab.tail1234.ts.net',
+                           STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.env_names()
+        self.assertEqual((env['STORAGEFORGE_AUTH_DOMAINS'], env['STORAGEFORGE_TS_DOMAIN']), ('nas.example.org', 'lab.tail1234.ts.net'))
+        self.assertEqual(authelia.sites_from_env(env), [('sf.home.lan', 8443), ('nas.example.org', 8443), ('lab.tail1234.ts.net', 443)],
+                         'the deploy after it starts')
+        self.assertNotIn('or https://lab.tail1234.ts.net:8443', got.stdout)
+        self.assertIn('or https://lab.tail1234.ts.net   (on your tailnet', got.stdout)
+        # the same command again: the name stays the tailnet's alone
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org,lab.tail1234.ts.net')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAINS'], 'nas.example.org')
+        # typed into .env by hand: taken out there as well
+        envf = self.dir / 'storageforge-indexer' / '.env'
+        envf.write_text(envf.read_text().replace('STORAGEFORGE_AUTH_DOMAINS=nas.example.org', 'STORAGEFORGE_AUTH_DOMAINS=nas.example.org,lab.tail1234.ts.net'))
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAINS'], 'nas.example.org')
+
+    def test_a_tailnet_that_holds_back_a_name_it_no_longer_has_is_given_its_own(self):
+        # the tailscale container serves nothing while .env names another node: the installer reads the name it has, and starts again
+        self.many_release()
+        self.sudo_logs()
+        self.joined('lab.tail1234.ts.net')
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab', STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_TS_DOMAIN'], 'lab.tail1234.ts.net')
+        (self.tmp / 'ts-status').write_text(TS_STATUS.replace('lab.tail1234.ts.net', 'Lab-1.tail1234.ts.net'))
+        (self.tmp / 'ts-serve').write_text('{}\n')
+        (self.tmp / 'calls').write_text('')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_TS_DOMAIN'], 'lab-1.tail1234.ts.net')
+        self.assertEqual([c for c in self.calls() if c.startswith('compose up')], ['compose up -d --build', 'compose up -d'])
+        self.assertNotIn('did not join', got.stdout + got.stderr)
+
+    def test_the_names_in_env_are_checked_with_a_new_main_name_before_anything_is_written(self):
+        self.many_release()
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.home.lan')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        (self.tmp / 'calls').write_text('')
+        for main, why in (('home.lan', 'nas.home.lan is inside home.lan'), ('a.nas.home.lan', 'a.nas.home.lan is inside nas.home.lan')):
+            got = self.install('--dir', str(self.dir), '--auth-domain', main)
+            self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+            self.assertIn(why, got.stderr)
+            self.assertIn('STORAGEFORGE_AUTH_DOMAINS in', got.stderr)
+            self.assertIn('Nothing was started', got.stderr)
+            self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAIN'], 'sf.home.lan', 'the main name is not written either')
+        self.assertNotIn('compose up -d --build', self.calls())
+        # a name typed into .env that is not one stops it the same way
+        envf = self.dir / 'storageforge-indexer' / '.env'
+        envf.write_text(envf.read_text().replace('STORAGEFORGE_AUTH_DOMAINS=nas.home.lan', 'STORAGEFORGE_AUTH_DOMAINS=10.0.0.1'))
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('not a name with a dot', got.stderr)
+
+    def test_a_release_that_signs_in_at_one_name_lists_no_extra_names(self):
+        self.many_release('0.9.0')
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.authelia_release('0.9.1')                   # the newest release, say, without them
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('nas.example.org', got.stdout)
+        self.assertNotIn('Each address has its own sign-in session', got.stdout)
+
+    def test_the_certificate_note_names_only_what_it_was_not_made_for(self):
+        self.many_release()
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        (self.tmp / 'authelia-users').write_text('[{"username": "admin"}]\n')        # accounts there: not a move into the sign-in service
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('does not name', got.stdout, 'the same names again: the certificate has them')
+        self.assertNotIn('rm -f /secrets/proxy/tls_cert', got.stdout)
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'NAS.example.org,new.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('does not name new.example.org, so browsers warn', got.stdout)
+        self.assertNotIn('does not name nas.example.org', got.stdout)
+
+    def test_a_pattern_is_refused_whatever_files_the_folder_holds(self):
+        here = self.tmp / 'cwd'
+        here.mkdir()
+        (here / 'backup.example.org').write_text('')
+        (here / 'notes.txt').write_text('')
+        for names in ('*.example.org', '*.*', 'nas.example.org,*.txt'):
+            got = subprocess.run([shutil.which('sh'), str(INSTALL), '--dir', str(self.dir), '--auth-domains', names], capture_output=True,
+                                 text=True, timeout=60, env=self.env(), cwd=str(here))
+            self.assertEqual(got.returncode, 1, names)
+            self.assertIn('not a name with a dot', got.stderr, names)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_answers_file_it_writes_and_the_command_carry_the_names(self):
+        values = {'dir': '/srv/lab', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'auth_domain': 'forge.home.arpa',
+                  'auth_domains': 'nas.example.org,forge.office.example', 'display_name': '', 'logo': '', 'site_name': '', 'admin_user': '',
+                  'admin_email': '', 'auto': '0', 'features': '', 'start': '1', 'ts': '', 'ts_host': '', 'ts_keyfile': '', 'ts_yes': '0'}
+        out = self.tmp / 'written.txt'
+        script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in values.items()) + f'\nwrite_answers {shlex.quote(str(out))}\nreproduce\n'
+        first = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn('auth_domains=nas.example.org,forge.office.example\n', out.read_text())
+        self.assertIn('--auth-domain forge.home.arpa --auth-domains nas.example.org,forge.office.example', first.stdout)
+        blank = {k: '' for k in values} | {'postgres': '0', 'localhost': '0', 'auto': '0', 'start': '1', 'ts_yes': '0'}
+        script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in blank.items()) + f'\nread_answers {shlex.quote(str(out))}\nreproduce\n'
+        again = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(again.stdout, first.stdout, again.stderr)
 
 
 @unittest.skipUnless(shutil.which('sh') and shutil.which('git'), 'needs sh')

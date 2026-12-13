@@ -13,12 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'docker' / 'tailscale' / 'entrypoint.sh'
 
 STUBS = {
-    # makes the control socket, then lives a moment so `wait` has something to wait for
+    # makes the control socket, then lives a moment so `wait` has something to wait for. Three seconds, not one: the entrypoint
+    # polls for the socket once a second, so a daemon that lived one second could be gone before the watch loop's first round
     'tailscaled': '''#!/bin/sh
 echo "tailscaled $*" >> "$LOG"
 for a in "$@"; do case $a in --socket=*) sock=${a#--socket=} ;; esac; done
 python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$sock"
-sleep 1
+sleep 3
 ''',
     'tailscale': '''#!/bin/sh
 echo "tailscale $*" >> "$LOG"
