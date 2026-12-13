@@ -57,13 +57,58 @@ are not forwarded by it.
 ## Publishing a resource
 
 On the edge controller (Resources): add the resource (its name, domain and protocol; a TCP or UDP one has a port of its own), give it
-an exit and optionally a standby exit (`Exit…`), give it targets on its sites (Sites → Targets, with a weight, or as a backup that is
+one exit or several, each with a role (`Exits…`, below), give it targets on its sites (Sites → Targets, with a weight, or as a backup that is
 only used when the others are down), and write its access rules (`Rules…`). Each is a plan, reviewed as a diff and applied only after
 a fresh second factor; each one that changes what an exit serves publishes a new signed bundle to it, which the exit checks with
 `nft -c` and `nginx -t` before it takes it, keeping the old set when the check fails.
 
 `https` as a resource's protocol means the target speaks HTTPS; visitors always reach the exit over HTTPS. The exit does not check a
 target's certificate: the WireGuard tunnel, with its preshared key, is what carries trust there.
+
+## Several exits
+
+A resource can be on any number of exits (up to 16), each with a role:
+
+| Role | Configured | In its DNS records |
+| :--- | :--- | :--- |
+| **active** | yes: its nginx, certificate, WAF and access rules | while the exit is healthy |
+| **standby** | yes, the same | only when no active exit of it is healthy |
+| **drain** | yes, the same | never: kept ready, out of DNS |
+
+Every exit a resource lists gets the same resource, with the same rules, so a visitor gets the same answer from each. Load is spread
+across exits by DNS: the resource's `A` and `AAAA` records hold every healthy active exit's address, and resolvers and browsers
+pick among them. Within an exit, the targets are balanced as before (round robin, least connections or by client address, with
+weights and backups). Balancing by client address keeps a visitor on one target within an exit only; there is no stickiness across
+exits, and each exit has its own sign-in portal and sessions. How the records follow the exits' health, their TTL and pinning are on
+[SF Edge: domains](edge-dns.md#records-that-follow-the-exits).
+
+**Health.** The controller judges each exit, per resource, from what it already hears and from the other exits:
+
+- **Heard**: the exit's last pull or status. Not heard from for 150 seconds is down.
+- **Probes**: every other exit probes each public HTTP or TCP resource of this exit every 30 seconds, through its public address, as
+  a visitor comes (TLS with the resource's name, then `GET /`), and over the edge network. Any answer but 502, 503 or 504 is up,
+  and so is a connection the resource's rules close: the exit's proxy, certificate and firewall answered. A refused or timed-out
+  connection, a failed handshake, or a 502, 503 or 504 (its targets do not answer from that exit) is down. A prober's public probe
+  counts once it has worked at least once in the last day; until then its probe over the edge network stands in. When fresh probes
+  exist, the exit is down when more than half of the probers say so. With no probe (one exit, a UDP resource), heard decides.
+- **Hysteresis**: an exit has to look down for 60 seconds before it is down, and up for 180 seconds before it is up again; a blip
+  shorter than that moves nothing. The controller looks every 15 seconds. All of these are on the Exits tab (admins).
+
+**The Exits tab** lists each exit with its health, its role and health per resource and whether it is in DNS now, its requests,
+refusals and bytes over the last 24 hours, and whether it is a nameserver. **Drain** takes an exit out of DNS for every resource it
+serves and keeps it configured (each resource remembers the role it had); **Undrain** gives the roles back. Both are plans. A
+resource whose only exits are drained keeps the records it had.
+
+**Between the exits.** The exits peer with each other on the edge network, each pair with its own preshared key, sealed to both
+ends. Over it, an exit asked for a certificate token it does not hold (the authority asked another exit's address) fetches it from
+the others, on port 8480, which answers the other exits only; the probes run over it too, and so do the private resources an exit
+passes on to another for its remote devices ([remote devices](edge-devices.md#private-resources)).
+
+From the controller's host:
+
+    storageforge-edge site exit files exit1 exit2 --standby exit3     # files on exit1 and exit2, exit3 standby (the whole list)
+    storageforge-edge exits                                           # health, roles, in DNS or not
+    storageforge-edge exits drain exit2                               # and undrain
 
 ## Access rules
 
@@ -150,7 +195,9 @@ The exit gets each of its domains' certificates from an ACME authority over HTTP
 made on the exit, and renews them 30 days before the end; until then it serves a self-signed one. Before asking, it checks that the
 domain resolves to its public address, and does not ask when it does not. Let's Encrypt is the default; the account email and
 another directory are set under Settings (admins). The `edge-cert` step asks for one at once; `edge-route` asks the exit whether it
-serves a resource. A standby exit gets the same domains and retries a failed certificate every six hours instead of every hour.
+serves a resource. Every exit of a resource asks for its certificate. The domain may point at another exit of the resource (its
+records hold every healthy active exit): the authority then asks that exit for the token, which fetches it from the exit that asked.
+A standby exit retries a failed certificate every six hours instead of every hour.
 
 ## Post-quantum
 
@@ -175,4 +222,6 @@ Every part is built: remote devices are on [their page](edge-devices.md), and th
 or `qm`), the main controller's Edge view and the exposure ratings are on [SF Edge](edge.md). The exit has been built and run in containers on one machine with a controller, a site connector, a target and
 clients on a throwaway Docker network (including a sign-in through its portal), and with Pebble (Let's Encrypt's test authority) for
 certificates; nothing has run across the internet. Its enrolment over the edge network, called by a controller behind a router container
-that lets nothing start from the exit's side, has run in Docker the same way.
+that lets nothing start from the exit's side, has run in Docker the same way. Several exits (two exits and a site, a resource on
+both, the hidden primary following their health, a device on one exit reaching a resource the other serves) have run in Docker on
+one machine (`test_edge_exit_smoke.SeveralExits`); never two exits on the internet.

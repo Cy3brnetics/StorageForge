@@ -16,7 +16,11 @@ the lab's controller (sf-ctl) as the main controller. Without that file every ch
      "acme_email": "someone@example.net",
      "main_host": "<sf-ctl as a scanned host, optional: without it, the wizard asks which host it runs on when it needs to>",
      "phone":    true,
-     "dns":      {"zone": "lab.example.net"}}
+     "dns":      {"zone": "lab.example.net"},
+     "exit2":    {"ssh": "admin@exit2.example.net", "public": "<a second host's public IPv4, with Docker>"}}
+
+exit2 (optional, several exits): a second host on the internet with its own public IPv4 and Docker, reached over SSH with sudo like
+the others. The tier gives it the standalone kit's files for a second exit. Without it the edge-multi checks are skips that say so.
 
 dns.zone (optional, edge-dns): a zone the exit may serve as its nameserver for the edge-dns checks. Its delegation at the registrar is
 not needed: the checks ask the exit's public address directly. Without it the edge-dns checks are skips that say so.
@@ -79,6 +83,14 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
                         controller over the edge network (exit-side DNS-01, not yet run anywhere)
     edge-dns-key-scope  a key for the PowerDNS-compatible API made with names _acme-challenge.* and type TXT: a TXT change applied
                         at once and audited with the key's name; an A record refused (403)
+    edge-multi-join     a second exit from the standalone kit (exit2 in edge-hardware.json): enrolled over the edge network, peered
+                        with the first exit (a handshake on both), and the resource put on both exits, active (site exit)
+    edge-multi-serve    the resource's records hold both exits' public addresses (asked of the exit as nameserver when dns.zone is
+                        its domain, else of the edge controller's records), and the marker is served through each exit's address
+    edge-multi-failover exit2's container stopped: its address leaves the records within two minutes, without a plan (dns-failover
+                        in the audit, by system), the marker still served through the first exit; started again, it is back
+    edge-multi-device   the operator's phone (edge-phone's device, on the first exit) opens a private resource only exit2 serves
+                        (the tier waits and prints what to do); the first exit's log names it, decided there
     edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
                         connection forgotten and the last backup still on the main controller
 
@@ -94,7 +106,8 @@ Then the edge controller at home, behind NAT, with the same exit (skipped withou
     edge-home-serve     the marker served through the resource's domain from the internet, as edge-serve
     edge-home-remove    the wizard's remove, as edge-remove
 
-What this tier does not cover: a standby exit, adoption of a standalone install (test_edge_admin.py and test_edge_connection.py
+What this tier does not cover: a standby exit's own failover (edge-multi-failover has two active exits), a DNS provider's real API
+following health, adoption of a standalone install (test_edge_admin.py and test_edge_connection.py
 cover it with an edge controller on loopback) and a VM made by pve-vm. The controller at home is covered by the edge-home checks,
 which have not run either.
 """
@@ -117,7 +130,7 @@ CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'ed
           'edge-mgmt-private', 'edge-mgmt-way', 'edge-admin-page', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
           'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-dns-zone', 'edge-dns-notify', 'edge-dns-closed', 'edge-dns-acme',
-          'edge-dns-key-scope', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
+          'edge-dns-key-scope', 'edge-multi-join', 'edge-multi-serve', 'edge-multi-failover', 'edge-multi-device', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
           'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
 HOME = CHECKS[CHECKS.index('edge-home-plan'):]
 EDGE_DB = ('python3 -c "import json, os, sqlite3; c = sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\', \'/data\') + \'/edge.db\'); '
@@ -440,7 +453,7 @@ def tier30(r):
     r.check('edge-ctl-down', state['guest'], ctl_down)
 
     zone = (hwf.get('dns') or {}).get('zone')
-    dns_checks = CHECKS[CHECKS.index('edge-dns-zone'):CHECKS.index('edge-remove')]
+    dns_checks = CHECKS[CHECKS.index('edge-dns-zone'):CHECKS.index('edge-multi-join')]
     if not zone:
         for check in dns_checks:
             r.add(check, '-', None, 'no dns.zone in edge-hardware.json')
@@ -518,6 +531,8 @@ def tier30(r):
             want('labacme' in audit, 'the key\'s change is not audited with its name')
             return 'in scope applied and audited, out of scope refused'
         r.check('edge-dns-key-scope', state['guest'], dns_key_scope)
+
+    multi_checks(r, hwf, state, dom, pve, target_ip, port)
 
     def remove():
         made = api.post('/api/edge/plan', {'remove': True})
@@ -606,3 +621,107 @@ def tier30(r):
         hw(site_ssh, f'pkill -f "http.server {port}"; rm -rf /tmp/edgelab', check=False)
         return 'nothing of the edge left'
     r.check('edge-home-remove', state['site'], home_remove)
+
+
+def multi_checks(r, hwf, state, dom, pve, target_ip, port):
+    """edge-multi-*: a second exit on a host of its own (exit2 in edge-hardware.json), the resource on both, failover, a device across."""
+    names = CHECKS[CHECKS.index('edge-multi-join'):CHECKS.index('edge-multi-device') + 1]
+    ex2 = hwf.get('exit2') or {}
+    if not ex2.get('ssh') or not ex2.get('public'):
+        for check in names:
+            r.add(check, '-', None, 'no exit2 in edge-hardware.json: several exits need a second host on the internet')
+        return
+    guest = f'sfadmin@{state["guest_ip"]}'
+    first = re.sub(r'[^a-z0-9-]+', '-', state['guest'].split('.')[0].lower()).strip('-')
+    zone = (hwf.get('dns') or {}).get('zone')
+
+    def edge(cmd, check=True, stdin=None):
+        return hw(guest, f'{EDGE_CLI} {cmd}', check=check, stdin=stdin)
+
+    def records():
+        q = ('import json, os, sqlite3; c = sqlite3.connect(os.environ.get("STORAGEFORGE_EDGE_DATA", "/data") + "/edge.db"); '
+             'print(json.dumps(c.execute("select values_json from edge_records where managed = ? and type = ?", ("resource:labfiles", "A")).fetchall()))')
+        out = hw(guest, f'docker compose -p sf-edge exec -T edge python3 -c {shlex.quote(q)}', check=False)
+        try:
+            return sorted(v for (row,) in json.loads(out.strip().splitlines()[-1]) for v in json.loads(row))
+        except (IndexError, ValueError):
+            return []
+
+    def join():
+        answers = json.dumps({'exits': [{'name': 'exit2', 'address': ex2['public']}]})
+        hw(guest, 'docker compose -p sf-edge exec -T edge sh -c "cat > /tmp/kit2.json"', stdin=answers)
+        out = edge('kit --answers /tmp/kit2.json --apply')
+        files, name = {}, None
+        for line in out.splitlines(keepends=True):
+            m = re.match(r'# (setup\.sh|compose\.yml)$', line.strip())
+            if m:
+                name = m[1]
+                files[name] = ''
+            elif name and not line.startswith('# ──'):
+                files[name] += line
+        want(set(files) == {'setup.sh', 'compose.yml'}, f'the kit did not give exit2 its files: {sorted(files)}')
+        for fname, text in files.items():
+            hw(ex2['ssh'], f'mkdir -p /opt/sf-edge-exit2 && cat > /opt/sf-edge-exit2/{fname} && chmod 600 /opt/sf-edge-exit2/{fname}', stdin=text)
+        hw(ex2['ssh'], 'cd /opt/sf-edge-exit2 && sh setup.sh', timeout=1200)
+        demo.wait('exit2 enrolled', lambda: 'exit2' in edge('nodes list --json'), timeout=600)
+        edge(f'net endpoint exit2 {ex2["public"]}')
+        edge(f'site exit labfiles {first} exit2')
+        demo.wait('the exits peered', lambda: re.search(r'\s[1-9]\d*\s*$', hw(ex2['ssh'], 'cd /opt/sf-edge-exit2 && docker compose exec -T exit '
+                                                                                     'wg show all latest-handshakes', check=False), re.M), timeout=300)
+        state['exit2'] = True
+        return f'exit2 at {ex2["public"]} enrolled, peered with {first}, labfiles on both'
+    r.check('edge-multi-join', ex2['public'], join)
+    if not state.get('exit2'):
+        for check in names[1:]:
+            r.add(check, '-', None, 'edge-multi-join did not pass')
+        return
+
+    def addresses():
+        if zone and dom['resource'].endswith('.' + zone):
+            out = subprocess.run(['dig', '+short', f'@{pve["public"]}', dom['resource'], 'A'], capture_output=True, text=True, timeout=30).stdout
+            return sorted(x for x in out.split() if re.fullmatch(r'[\d.]+', x))
+        return records()
+
+    def serve():
+        both = sorted([pve['public'], ex2['public']])
+        demo.wait('both addresses in the records', lambda: addresses() == both, timeout=300)
+        for ip in both:
+            out = subprocess.run(['curl', '-sk', '--max-time', '20', '--resolve', f'{dom["resource"]}:443:{ip}', f'https://{dom["resource"]}/'],
+                                 capture_output=True, text=True, timeout=60).stdout
+            want(MARKER in out, f'the marker was not served through {ip}')
+        return f'{dom["resource"]} at {", ".join(both)}, served through each'
+    r.check('edge-multi-serve', ex2['public'], serve)
+
+    def failover():
+        hw(ex2['ssh'], 'cd /opt/sf-edge-exit2 && docker compose stop exit')
+        try:
+            start = time.time()
+            demo.wait('exit2 out of the records', lambda: addresses() == [pve['public']], timeout=120)
+            took = time.time() - start
+            status, body = fetch(f'https://{dom["resource"]}/')
+            want(status == 200 and MARKER in body, 'the resource stopped serving with exit2 down')
+            audit = edge('exits --json')
+            want('"down"' in audit, f'exit2 is not down on the Exits view: {audit[-300:]}')
+        finally:
+            hw(ex2['ssh'], 'cd /opt/sf-edge-exit2 && docker compose start exit')
+        demo.wait('exit2 back in the records', lambda: addresses() == sorted([pve['public'], ex2['public']]), timeout=600)
+        return f'exit2 out of the records {took:.0f} s after it stopped, and back'
+    r.check('edge-multi-failover', ex2['public'], failover)
+
+    def device():
+        if not hwf.get('phone'):
+            raise AssertionError('no phone in edge-hardware.json')
+        edge("plan new resource-add --set name=labonly --set audience=private --set protocol=http --apply")
+        edge('site exit labonly exit2')
+        site_name = re.sub(r'[^a-z0-9-]+', '-', state['site'].split('.')[0].lower()).strip('-')
+        edge(f'site target add labonly {site_name} {target_ip} {port}')
+        edge("plan new rules-set --set resource=labonly --set 'rules=[{\"action\": \"allow\", \"match\": {\"device\": [\"lab-phone\"]}}]' --apply")
+        demo.say('  edge-multi-device: on the phone (lab-phone, on the first exit), with the tunnel on, open http://labonly.edge.internal/ once. '
+                 'Waiting 15 minutes.')
+
+        def seen():
+            log = hw(guest, f'{EXIT_EXEC} cat /var/log/storageforge-edge-exit/access.json', check=False)
+            return any('"labonly"' in line and '"status": 200' in line.replace('"status":200', '"status": 200') for line in log.splitlines())
+        demo.wait('the phone reaching labonly through the first exit', seen, timeout=900)
+        return 'the phone on the first exit reached a resource only exit2 serves, decided at the first exit'
+    r.check('edge-multi-device', 'phone', device)

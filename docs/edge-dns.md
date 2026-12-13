@@ -122,6 +122,34 @@ plan shows each). For a domain the exits serve, the imported apex `NS` are not t
 
 **Export**: the zone file, with an SOA, every record, and the managed ones commented with their label.
 
+## Records that follow the exits
+
+A resource on several exits ([SF Edge: the exit](edge-exit.md#several-exits)) has its `A` and `AAAA` records (`resource:<name>`) made
+from its exits' health, wherever the domain's DNS lives: on the exits as nameservers (the hidden primary) or at a provider.
+
+- **What they hold**: the public address of every healthy **active** exit, by its family (`A` for IPv4, `AAAA` for IPv6). With no
+  active exit healthy, every healthy **standby**. A drained exit never.
+- **Never empty**: when no exit of the resource is healthy (or every one is drained), the records keep the last set they had, and a
+  critical alert says so (*Every exit of … is down*). A resource with no address at all is worse than one with a dead one.
+- **At once, without a plan**: a change of health moves the records as soon as the hysteresis has held (down after 60 seconds, up
+  again after 180), and the domain is written within seconds. This is the one change to records that does not go through plan review,
+  as a scoped API key's does not: it is a reaction to health, not a decision. Each one is in the audit log (`dns-failover`, by
+  `system`, with the exits before and after, the ones down and why, and the words *without a plan*) and raises an alert, sent as
+  every alert is (*The records of … follow its healthy exits*, and *Exit … is unhealthy*). A plan that changes a resource's exits
+  changes its records within that plan (`dns-exits` in the audit log, with the plan's number).
+- **TTL**: 60 seconds by default (*How the records follow the exits*, on the Exits tab: 60 to 3600), so resolvers move on within a
+  minute of the change. A host's own least is respected: the Domains tab shows what each domain takes.
+
+  | Where the DNS lives | Least TTL it takes |
+  | :--- | :--- |
+  | the exits (the hidden primary), PowerDNS, RFC 2136, Hetzner, Cloudflare, OVH | 60 s |
+  | Gandi LiveDNS | 300 s |
+  | deSEC | 3600 s (its own floor: failover through deSEC takes up to an hour to reach resolvers) |
+
+- **Pinning**: *pin its DNS records* in a resource's Exits editor leaves its records exactly as they are, whatever the exits'
+  health or a plan does, until it is unpinned. An alert says so when a pinned record holds a down exit. A single record can still be
+  pinned or overridden in the zone editor, as before, and yours always win.
+
 ## Certificates
 
 **HTTP-01** stays what it was: each resource's certificate, on its exit.
@@ -232,4 +260,6 @@ database.
 | PowerDNS as the hidden primary and an exit's NSD transferring with its TSIG key, following a NOTIFY, refusing a transfer without a key | the pinned PowerDNS image and the exit's image in Docker (`test_edge_dns_live.HiddenPrimary`) |
 | acme.sh's own `dns_pdns` against the PowerDNS-compatible API, with Pebble validating the TXT at the hidden primary; a change outside a key's scope refused | the exit's image, the pinned PowerDNS and Pebble images in Docker (`test_edge_dns_live.AcmeDnsPdns`) |
 | The Domains page and its zone editor | Chromium (`test_edge_domains_browser.py`) |
+| Records that follow the exits: the set, the hysteresis, never empty, the TTL and each provider's least, pinning, the audit and the alerts | unit tests against stand-ins (`test_edge_multiexit.py`) |
+| An exit stopped leaving the hidden primary's answer, and coming back | two exits, a site and the pinned PowerDNS image in Docker (`test_edge_exit_smoke.SeveralExits`) |
 | The exit's DNS-01 hook through the controller, Proxmox VE's SDN plugin itself, a registrar, a real provider, Let's Encrypt | **not run**: lab tier 30 has checks for the exit's DNS-01 hook, the exit as a nameserver from the internet and a scoped key (`edge-dns-*`), and has not run |
