@@ -191,8 +191,13 @@ RELAY_RATE = '25000/second'            # datagrams a relay passes on from one so
 RELAY_BURST = 5000
 RELAY_TOTAL = '50000/second'           # and from every source together, per port: what holds when the per-source set is full
 RELAY_TOTAL_BURST = 10000
-RELAY_IDLE = 300                        # seconds without a datagram before socat lets a source go
+# seconds without a datagram before socat lets a source go: the caller's probe pings through its relay every few seconds, so its own
+# source never idles while the pair is relayed, and sources that are spoofed are gone within the minute
+RELAY_IDLE = 60
 RELAY_TASKS = 16
+# socat forks a child per source; at the unit's TasksMax a fork fails and socat exits, which a flood of spoofed sources would do on
+# purpose. max-children (socat 1.7.4 and later) makes it wait for a free child instead, below the limit
+RELAY_CHILDREN = RELAY_TASKS - 4
 RELAY_MEMORY = '32M'
 RELAY_TABLE = 'storageforge_relay'
 _LABEL = re.compile(r'[^A-Za-z0-9 ._:-]')
@@ -214,7 +219,7 @@ def relay_unit(port: int, target: str, what: str = '') -> str:
     """storageforge-relay@PORT.service: socat from the port to the callee's endpoint (target, address:port or [v6]:port)."""
     addr, tport = _ep(target)
     v6 = ':' in addr
-    listen = f'UDP{6 if v6 else 4}-LISTEN:{int(port)},fork,reuseaddr'
+    listen = f'UDP{6 if v6 else 4}-LISTEN:{int(port)},fork,reuseaddr,max-children={RELAY_CHILDREN}'
     to = f'UDP6:[{addr}]:{tport}' if v6 else f'UDP4:{addr}:{tport}'
     return f"""[Unit]
 Description=Relay of the private network: UDP {int(port)} to one peer{f" ({_label(what)})" if what else ""}
@@ -325,6 +330,9 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
         pkg_add "$m" socat >/dev/null 2>&1
         command -v socat >/dev/null || { rm -rf -- "$w"; conflict "socat did not install: a relay needs it"; return 0; }
       fi
+    fi
+    if command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
+      rm -rf -- "$w"; conflict "socat here is older than 1.7.4 and has no max-children, without which a flood stops the relay: nothing changed"; return 0
     fi
   fi
   for u in "$udir"/storageforge-relay@*.service; do
@@ -485,8 +493,8 @@ DRILL_HOLD = 30
 
 DRILL_BASH = r"""
 t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/var/lib/storageforge/sfnet-steer.conf} force=${SF_PATH_FORCE:-/run/storageforge/path.force}
-  local k a b c d key addr name idx t ok good total=0 two=0 line dom
-  local -A ADDR=() NAMEOF=() DOM=()
+  local k a b c d key addr name idx t ok good total=0 two=0 line dom want iface
+  local -A ADDR=() NAMEOF=() DOM=() DIRECT=()
   [[ $hold =~ ^[1-9][0-9]?$ ]] || hold=30
   if [[ -z $peers ]]; then conflict "this plan brings no pair for this host to drill: it steers none, or is no member"; return 0; fi
   while read -r k a b c d; do
@@ -501,20 +509,30 @@ t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/
   [[ -r $steer ]] || { conflict "there is no steer file here: the probe has taken no signed paths yet (the pull timer brings them)"; return 0; }
   act "hold each pair this host steers on each of its paths for up to $hold s, ping the peer over it, and give the pair back to the probe" || return 0
   mkdir -p -- "$(dirname -- "$force")"
-  local -a keys=() vias=()
-  while read -r k a b c d; do [[ $k == path && -n ${ADDR[$a]:-} ]] && keys+=("$a"); done <"$steer"
+  iface=$(awk "\$1 == \"iface\" { print \$2; exit }" "${SF_PATH_CONF:-/etc/storageforge/path.conf}" 2>/dev/null)
+  [[ $iface =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || iface=sf0
+  local -a keys=() vias=() veps=()
+  while read -r k a b c d; do [[ $k == path && -n ${ADDR[$a]:-} ]] && keys+=("$a") DIRECT[$a]=$b; done <"$steer"
   ((${#keys[@]})) || { conflict "the signed paths name no pair this host steers to drill"; return 0; }
   for key in "${keys[@]}"; do
-    vias=()
-    while read -r k a b c d; do [[ $k == via && $a == "$key" ]] && vias+=("$c${d:+ $d}"); done <"$steer"
+    vias=() veps=()
+    while read -r k a b c d; do [[ $k == via && $a == "$key" ]] && vias+=("$c${d:+ $d}") veps+=("$b"); done <"$steer"
     name=${NAMEOF[$key]} addr=${ADDR[$key]} good=0
     local -A seen_dom=()
     for ((idx = -1; idx < ${#vias[@]}; idx++)); do
       printf "force %s %s %s\n" "$key" "$idx" "$(( $(date +%s) + hold ))" >"$force.part" && mv -f -- "$force.part" "$force"
       ok=0
+      # only once the probe has pointed the peer at this path (it reads the force file each round): a ping before would go the old way
+      if ((idx < 0)); then want=${DIRECT[$key]}; else want=${veps[idx]}; fi
       for ((t = 0; t < hold; t++)); do
-        if ping -n -c 1 -W 1 "$addr" >/dev/null 2>&1; then ok=1; break; fi
+        [[ $(wg show "$iface" endpoints 2>/dev/null | awk -v k="$key" "\$1 == k { print \$2 }") == "$want" ]] && break
+        sleep 1
       done
+      if ((t < hold)); then
+        for ((; t < hold; t++)); do
+          if ping -n -c 1 -W 1 "$addr" >/dev/null 2>&1; then ok=1; break; fi
+        done
+      fi
       if ((idx < 0)); then line="direct"; dom="direct"; else line="relay ${vias[idx]}"; dom=${DOM[${vias[idx]}]:-relay:${vias[idx]}}; fi
       if ((ok)); then
         info "$name: $line works"

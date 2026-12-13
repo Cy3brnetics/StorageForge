@@ -887,6 +887,7 @@ load_steer() {
 declare -A SDIR SUND SVIA
 load_conf() {
   local k a b c d i ok
+  local -a bo
   SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180 PATHSF= PSEQ=0 PEXP=0
   PKEY=() PADDR=() PHOW=() PNAME=() BACKOFF=(60 120 300 900) VEP=() VNAME=()
   SDIR=() SUND=() SVIA=()
@@ -903,9 +904,12 @@ load_conf() {
       conf) [[ $a =~ ^[0-9a-f]{64}$ ]] && CONFSHA=$a ;;
       upafter) [[ $a =~ ^[0-9]{1,5}$ ]] && UPAFTER=$a ;;
       backoff)
+        # 1 to 8 steps, as policy_of() takes them: the last field holds every step after the third
+        read -ra bo <<<"$a $b $c $d"
         ok=1
-        for i in $a $b $c $d; do [[ $i =~ ^[1-9][0-9]{0,4}$ ]] || ok=0; done
-        (( ok )) && BACKOFF=($a $b $c $d) ;;
+        (( ${#bo[@]} >= 1 && ${#bo[@]} <= 8 )) || ok=0
+        for i in "${bo[@]}"; do [[ $i =~ ^[1-9][0-9]{0,4}$ ]] || ok=0; done
+        (( ok )) && BACKOFF=("${bo[@]}") ;;
       peer)
         local name="$d"
         if [[ $a =~ $KEY_RE && $b =~ $ADDR_RE && ( $c == icmp || $c =~ ^tcp:[1-9][0-9]{0,4}$ ) && $name =~ $NAME_RE ]]; then
@@ -1007,6 +1011,11 @@ drill_peer() { # index now key name direct relay-indexes...: 0 when it handled t
   return 1
 }
 
+ep_now() { # key: the endpoint WireGuard has for the peer now
+  local k e
+  while IFS=$'\t' read -r k e; do [[ $k == "$1" ]] && { printf '%s\n' "$e"; return 0; }; done < <(wg show "$IFACE" endpoints 2>/dev/null)
+}
+
 set_ep() { # key endpoint: the only change it makes to WireGuard
   wg set "$IFACE" peer "$1" endpoint "$2" 2>/dev/null || { say "could not point the peer at $2"; return 1; }
   EPN[$1]=$2
@@ -1097,7 +1106,12 @@ steer_peer() { # index now
         if set_ep "$key" "$dir"; then
           for j in 1 2 3; do
             read -r a _ < <(probe "${PADDR[i]}" "${PHOW[i]}")
-            [[ $a == 1 ]] && { ok=1; break; }
+            if [[ $a == 1 ]]; then
+              # an answer counts only if the peer is still at its direct endpoint: a packet of the callee that came through the relay
+              # meanwhile moves WireGuard back to the relay by itself, and the ping then went that way
+              [[ $(ep_now "$key") == "$dir" ]] && { ok=1; break; }
+              set_ep "$key" "$dir" || break
+            fi
           done
         fi
       fi
@@ -1111,9 +1125,13 @@ steer_peer() { # index now
         [[ ${EPN[$key]:-} == "${VE[$f]}" ]] || set_ep "$key" "${VE[$f]}"
       fi ;;
   esac
-  # a relayed peer stays pointed at its relay: a new set's configuration puts the direct endpoint back, this puts the relay back
+  # a relayed peer stays pointed at its relay: a new set's configuration puts the direct endpoint back, this puts the relay back.
+  # A direct one stays at its direct endpoint: back from a relay, a packet the callee still sent through the relay moves WireGuard
+  # there by itself, and the callee, never hearing from the direct address, would keep the pair on the relay for good
   if [[ ${MD[$f]:-direct} == relay && -n ${VE[$f]:-} && ${EPN[$key]:-} != "${VE[$f]}" ]]; then
     set_ep "$key" "${VE[$f]}" && say "$f: pointed at relay ${VI[$f]} again"
+  elif [[ ${MD[$f]:-direct} == direct && ${EPN[$key]:-} != "$dir" ]]; then
+    set_ep "$key" "$dir" && say "$f: pointed at its direct endpoint again"
   fi
   return 0
 }

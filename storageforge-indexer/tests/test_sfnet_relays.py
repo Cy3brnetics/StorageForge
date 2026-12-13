@@ -182,13 +182,14 @@ class RelayUnit(unittest.TestCase):
     def test_the_unit_has_its_limits_and_the_socat_argv_and_no_ip_forward(self):
         unit = steps_sfnetpath.relay_unit(44000, '198.51.100.8:51903', 'a and b')
         for line in ('DynamicUser=yes', 'CapabilityBoundingSet=', 'ProtectSystem=strict', 'TasksMax=16', 'MemoryMax=32M', 'NoNewPrivileges=yes',
-                     'ExecStart=socat -T 300 UDP4-LISTEN:44000,fork,reuseaddr UDP4:198.51.100.8:51903'):
+                     'ExecStart=socat -T 60 UDP4-LISTEN:44000,fork,reuseaddr,max-children=12 UDP4:198.51.100.8:51903'):
             self.assertIn(line, unit.splitlines())
         self.assertNotIn('ip_forward', unit)
+        self.assertIn('socat -hh', steps_sfnetpath.RELAY_BASH, 'a socat without max-children is refused: a flood would stop it')
         self.assertNotIn('ip_forward', steps_sfnetpath.RELAY_BASH)
         self.assertNotIn('forwarding', steps_sfnetpath.RELAY_BASH)
         v6 = steps_sfnetpath.relay_unit(44001, '[2001:db8::8]:51903')
-        self.assertIn('ExecStart=socat -T 300 UDP6-LISTEN:44001,fork,reuseaddr UDP6:[2001:db8::8]:51903', v6.splitlines())
+        self.assertIn('ExecStart=socat -T 60 UDP6-LISTEN:44001,fork,reuseaddr,max-children=12 UDP6:[2001:db8::8]:51903', v6.splitlines())
         with self.assertRaises(ValueError):
             steps_sfnetpath.relay_unit(44000, 'nas.example:51903')
 
@@ -380,7 +381,10 @@ class Steer(unittest.TestCase):
         for name, text in STANDINS.items():
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
-        (self.bin / 'wg').write_text('#!/bin/bash\nif [[ $1 == set ]]; then echo "$*" >>"$FAKE/set"; exit 0; fi\nprintf "priv\\tpub\\t51903\\toff\\n"\ncat "$FAKE/dump" 2>/dev/null\n')
+        # wg: a set is kept (and the endpoint it gave); show endpoints says that one, or where the peer roamed to ($FAKE/roam)
+        (self.bin / 'wg').write_text('#!/bin/bash\nif [[ $1 == set ]]; then echo "$*" >>"$FAKE/set"; printf "%s\\t%s\\n" "$4" "$6" >"$FAKE/ep"; exit 0; fi\n'
+                                     'if [[ $3 == endpoints ]]; then if [[ -s $FAKE/roam ]]; then cat "$FAKE/roam"; else cat "$FAKE/ep" 2>/dev/null; fi; exit 0; fi\n'
+                                     'printf "priv\\tpub\\t51903\\toff\\n"\ncat "$FAKE/dump" 2>/dev/null\n')
         self.agent = self.d / 'storageforge-path'
         self.agent.write_text(rp.AGENT.replace('export LC_ALL=C PATH=', f'export LC_ALL=C PATH={self.bin}:', 1))
         self.ring = rp.sfnet_ring(NET, sfcontroller.NAME)
@@ -414,6 +418,46 @@ class Steer(unittest.TestCase):
         p = self.script('load_conf || exit 1\necho "${#SDIR[@]} $MODE"')
         self.assertEqual(p.stdout.split(), ['0', 'steer'])
 
+    def test_a_trial_of_the_direct_path_counts_only_while_the_peer_is_still_there(self):
+        """While relayed, the callee's packets come through the relay, and WireGuard moves the peer back to the relay by itself the
+        moment one arrives: a ping that answers then went through the relay, and says nothing of the direct path."""
+        steer = {'nas': {'direct': '192.0.2.10:51903', 'underlay': None, 'via': [('relay1', '192.0.2.10:44000')]}}
+        self.steer_file.write_text(rp.steer_text(rp.steer_lines(self.ring, steer), 1, NOW + 60))
+        (self.fake / 'answers').write_text('10.203.0.2\n')
+        body = ('load_conf || exit 1\nfor ((i = 0; i < NPEERS; i++)); do [[ ${PNAME[i]} == nas ]] && break; done\n'
+                'MD[nas]=relay VI[nas]=relay1 VE[nas]=192.0.2.10:44000 NT[nas]=1 BK[nas]=0 HU[nas]=0 ST[nas]=up\n'
+                'steer_peer "$i" 100\necho "MODE ${MD[nas]} ${NT[nas]}"')
+        (self.fake / 'roam').write_text(f'{key(2)}\t192.0.2.10:44000\n')
+        p = self.script(body)
+        self.assertIn('MODE relay 220', p.stdout, 'the trial failed, and the next is one step further on the backoff (120 s)')
+        self.assertTrue((self.fake / 'set').read_text().splitlines()[-1].endswith('endpoint 192.0.2.10:44000'), 'and the peer is at its relay')
+        (self.fake / 'roam').unlink()
+        (self.fake / 'set').unlink()
+        p = self.script(body)
+        self.assertIn('MODE direct', p.stdout, 'with the peer still at its direct endpoint, the answer counts')
+
+    def test_a_direct_pair_is_pointed_back_at_its_direct_endpoint(self):
+        """Back from a relay, a packet the callee still sent through it moves WireGuard there by itself: the probe points it back."""
+        steer = {'nas': {'direct': '192.0.2.10:51903', 'underlay': None, 'via': [('relay1', '192.0.2.10:44000')]}}
+        self.steer_file.write_text(rp.steer_text(rp.steer_lines(self.ring, steer), 1, NOW + 60))
+        (self.fake / 'answers').write_text('10.203.0.2\n')
+        body = ('load_conf || exit 1\nfor ((i = 0; i < NPEERS; i++)); do [[ ${PNAME[i]} == nas ]] && break; done\n'
+                f'MD[nas]=direct ST[nas]=up EPN[{key(2)}]=@EP@\nsteer_peer "$i" 100\necho "MODE ${{MD[nas]}}"')
+        p = self.script(body.replace('@EP@', '192.0.2.10:44000'))
+        self.assertIn('MODE direct', p.stdout)
+        self.assertEqual((self.fake / 'set').read_text().splitlines(), [f'set sf0 peer {key(2)} endpoint 192.0.2.10:51903'])
+        (self.fake / 'set').unlink()
+        self.script(body.replace('@EP@', '192.0.2.10:51903'))
+        self.assertFalse((self.fake / 'set').exists(), 'where it is already, nothing is set')
+
+    def test_the_backoff_of_the_policy_is_taken_with_any_number_of_steps(self):
+        """policy_of() takes 1 to 8 steps; the probe once took exactly 4 and kept 60 120 300 900 for anything else."""
+        for steps in ([10], [10, 20], [60, 120, 300, 900], [10, 20, 30, 40, 50, 60, 70, 80]):
+            conf = rp.agent_conf(self.ring, 'pi', 'sf0', str(self.d / 'state.json'), {'trial_backoff': steps}, steer_file=str(self.steer_file))
+            (self.d / 'path.conf').write_text(conf)
+            p = self.script('load_conf || exit 1\necho "${BACKOFF[*]}"')
+            self.assertEqual(p.stdout.split(), [str(x) for x in steps])
+
     def test_a_drill_holds_the_pair_on_a_relay_and_gives_it_back_when_it_ends(self):
         steer = {'nas': {'direct': '192.0.2.10:51903', 'underlay': None, 'via': [('relay1', '192.0.2.10:44000')]}}
         self.steer_file.write_text(rp.steer_text(rp.steer_lines(self.ring, steer), 1, NOW + 60))
@@ -424,8 +468,9 @@ class Steer(unittest.TestCase):
         self.assertEqual(sets, [f'set sf0 peer {key(2)} endpoint 192.0.2.10:44000', f'set sf0 peer {key(2)} endpoint 192.0.2.10:51903'])
         sw = rp.parse_state((self.d / 'state.json').read_text())['peers']['nas']['switches']
         self.assertEqual([s['cause'] for s in sw], ['drill-over', 'drill'])
-        # a force line past its time is nothing
+        # a force line past its time is nothing: the peer stays where it is, at its direct endpoint
         (self.fake / 'set').unlink()
+        (self.fake / 'dump').write_text(f'{key(2)}\t(none)\t192.0.2.10:51903\t10.203.0.2/32\t0\t0\t0\toff\n')
         (self.d / 'force').write_text(f'force {key(2)} 0 {int(time.time()) - 1}\n')
         self.script('load_conf || exit 1\nround')
         self.assertFalse((self.fake / 'set').exists())
