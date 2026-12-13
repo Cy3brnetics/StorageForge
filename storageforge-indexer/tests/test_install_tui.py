@@ -115,14 +115,18 @@ def drive(argv, env, steps, timeout=60):
                 continue
             if not read(0.2):
                 break
+        status = None
         while time.time() < end and read(0.5):
-            if os.waitpid(pid, os.WNOHANG)[0]:
+            done, st = os.waitpid(pid, os.WNOHANG)
+            if done:                                   # reaped here: keep its status, a second wait would find no child
+                status = st
                 while read(0.1):
                     pass
                 break
         else:
             os.kill(pid, signal.SIGKILL)
-        _, status = os.waitpid(pid, 0)
+        if status is None:
+            _, status = os.waitpid(pid, 0)
     finally:
         os.close(fd)
     if steps:
