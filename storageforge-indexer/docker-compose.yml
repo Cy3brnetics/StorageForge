@@ -1,7 +1,8 @@
 # StorageForge production stack.
+#   echo STORAGEFORGE_AUTH_DOMAIN=sf.home.lan >> .env   # the name browsers use for this machine (with a dot: the sign-in cookie's domain)
 #   docker compose up -d --build        # the first deploy creates the secrets and a self-signed TLS cert (init-secrets below)
-#   docker compose exec storageforge storageforge-index user add admin
-#   open https://<this machine>:8443    # sign in with that account (accept the self-signed certificate once)
+#   docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
+#   open https://sf.home.lan:8443       # sign in with that account and register an authenticator app (accept the certificate once)
 # Meant for a LAN. Do not publish it on the internet.
 name: storageforge
 
@@ -29,6 +30,9 @@ services:
       - sf-secrets:/secrets/app
       - sf-tls:/secrets/proxy
       - sf-data:/app/data:ro   # a database with no secret is an error, not a new secret
+      - sf-authelia:/secrets/authelia
+      - sf-authelia-tls:/secrets/authelia-tls
+      - sf-breakglass:/secrets/breakglass
       # Secrets from docker/init-secrets.sh, for a stack that had them before these volumes. Empty otherwise.
       - ${STORAGEFORGE_SECRETS_DIR:-./secrets}:/seed:ro
 
@@ -61,12 +65,24 @@ services:
       STORAGEFORGE_ACCESS_LOG: ${STORAGEFORGE_ACCESS_LOG:-changes}        # all | changes | off
       STORAGEFORGE_REPORT_CA_FILE: /run/sf-secrets/tls_cert              # deployed jobs trust this certificate for reports
       STORAGEFORGE_NETCONSOLE_LISTEN: ${STORAGEFORGE_NETCONSOLE_LISTEN:-}  # kernel messages over UDP, such as 0.0.0.0:6666; publish the port too (docs/deployments.md)
+      # The sign-in (docs/security.md, "Accounts and sessions"): the authelia service below, whose files this container writes at each
+      # start (docker/entrypoint.sh) for this name. Who signs in comes from the proxy's Remote-User and Remote-Groups, believed only
+      # from the proxy.
+      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set STORAGEFORGE_AUTH_DOMAIN to the name browsers use for this machine, such as sf.home.lan}
+      STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
+      STORAGEFORGE_AUTHELIA_DIR: /app/authelia
+      STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
+      # the break-glass copy of the web UI, on a Unix socket and nowhere on a network (docs/operations.md, "Break-glass sign-in")
+      STORAGEFORGE_BREAKGLASS_SOCKET: /run/sf-breakglass/breakglass.sock
     group_add: ["${STORAGEFORGE_SECRETS_GID:-1000}"]   # lists ./keys through the host group (docker/init-secrets.sh)
     volumes:
       - sf-secrets:/run/sf-secrets:ro   # no TLS key here: that stays with the proxy
       - sf-data:/app/data
       # Backups in their own volume. Copy them off this machine (e.g. a Moves mirror step to another host).
       - sf-backups:/app/backups
+      - sf-authelia:/app/authelia             # the sign-in service's configuration, secrets and users file
+      - sf-authelia-tls:/app/authelia-tls     # its internal certificate
+      - sf-breakglass:/run/sf-breakglass      # the break-glass socket: no other container mounts it
       - /etc/localtime:/etc/localtime:ro   # nightly jobs run at the host's local time
       # Optional one-shot key import (file name = key name). Read-only.
       - ${STORAGEFORGE_KEY_IMPORT_DIR:-./keys}:/run/secrets/ssh-import:ro
@@ -116,11 +132,15 @@ services:
     environment:
       STORAGEFORGE_VAULT_SECRET_FILE: /run/sf-secrets/vault_secret
       STORAGEFORGE_ARCHIVE_DIR: /app/archive
+      STORAGEFORGE_AUTHELIA_DIR: /app/authelia
+      STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
     group_add: ["${STORAGEFORGE_SECRETS_GID:-1000}"]   # to check ./keys is empty
     volumes:
       - sf-secrets:/run/sf-secrets
       - sf-data:/app/data
       - sf-backups:/app/backups
+      - sf-authelia:/app/authelia
+      - sf-authelia-tls:/app/authelia-tls
       - ${STORAGEFORGE_ARCHIVE_DIR:-./archive}:/app/archive
       - /etc/localtime:/etc/localtime:ro
       - ${STORAGEFORGE_KEY_IMPORT_DIR:-./keys}:/run/secrets/ssh-import:ro
@@ -131,7 +151,42 @@ services:
     healthcheck:
       disable: true
 
-  # TLS for the LAN: nginx (config built in) with the self-signed certificate from init-secrets
+  # The sign-in: Authelia, with the configuration, secrets and users file the storageforge container writes into sf-authelia
+  # (storageforge-index authelia init, at each start). Its portal is https://<STORAGEFORGE_AUTH_DOMAIN>:8443/authelia/ through the
+  # proxy, which asks it about every other request too. No published port; its own listener is TLS with an internal certificate.
+  # Its users: storageforge-index authelia user ... (docs/operations.md, "The sign-in service").
+  authelia:
+    image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    restart: unless-stopped
+    depends_on:
+      storageforge: { condition: service_healthy }   # which wrote its configuration
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      X_AUTHELIA_CONFIG: /config/configuration.yml
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /config/secrets/jwt
+      AUTHELIA_SESSION_SECRET_FILE: /config/secrets/session
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /config/secrets/storage_key
+    volumes:
+      - sf-authelia:/config
+      - sf-authelia-tls:/tls:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001
+    networks: [sf]
+    healthcheck:
+      disable: true            # the image's check reads a file Authelia writes beside the program at start, which this read-only root refuses: authelia.py turns that off (server.disable_healthcheck)
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m, pids: 64 }
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  # TLS for the LAN: nginx (config built in) with the self-signed certificate from init-secrets, asking the authelia service about
+  # every request (docker/nginx-http.conf)
   proxy:
     build:
       context: .
@@ -143,6 +198,7 @@ services:
     restart: unless-stopped
     depends_on:
       storageforge: { condition: service_healthy }
+      authelia: { condition: service_started }
     user: "101:101"
     read_only: true
     cap_drop: [ALL]
@@ -150,6 +206,7 @@ services:
       - no-new-privileges:true
     volumes:
       - sf-tls:/run/secrets:ro
+      - sf-authelia-tls:/run/authelia-tls:ro   # the certificate the authelia service must show (its key there is not this uid's)
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=101,gid=101
     networks: [sf]
@@ -215,6 +272,9 @@ volumes:
   sf-data:
   sf-backups:
   sf-tailscale:
+  sf-authelia:
+  sf-authelia-tls:
+  sf-breakglass:
 
 networks:
   sf:

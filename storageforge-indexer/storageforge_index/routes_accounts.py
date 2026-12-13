@@ -1,35 +1,26 @@
-"""Web routes: accounts, invite links and roles. See permissions.py for who may reach them."""
+"""Web routes: the people who have used the web UI, roles, and which sign-in groups give which role. See permissions.py for who may
+reach them. Accounts themselves (names, passwords, second factors) are the sign-in service's (authelia.py; `storageforge-index authelia
+user ...` on the machine): there is no account to make, no password to set and no invite link here any more. What stays is what the web UI
+decides: a person can be turned off here whatever the sign-in service says, and roles and the groups that give them."""
 from __future__ import annotations
 
-import time
-
-from flask import Response, abort, jsonify, request
+from flask import abort, jsonify, request
 from flask_login import current_user, login_required
 
-from . import permissions, users
+from . import authelia, identity, permissions, users
 
 
 def register(web, ctx):
-    core, db, limiter, conn, actor, need, json_body, arg_num = ctx.core, ctx.db, ctx.limiter, ctx.conn, ctx.actor, ctx.need, ctx.json_body, ctx.arg_num
-    password_stale, password_confirmed, need_for_commands, may_hand_out = ctx.password_stale, ctx.password_confirmed, ctx.need_for_commands, ctx.may_hand_out
+    core, conn, actor, json_body = ctx.core, ctx.conn, ctx.actor, ctx.json_body
+    password_stale, password_confirmed, may_hand_out = ctx.password_stale, ctx.password_confirmed, ctx.may_hand_out
 
     def account_rows():
-        return jsonify(users=users.listing(conn()))
+        return jsonify(users=[u for u in users.listing(conn()) if not u['username'].startswith('~')], managed_by='sign-in service')
 
-    # Reading the account and invite lists needs no fresh password: opening Audit asked for one, and Cancel still showed
-    # the panel, so the prompt guarded nothing. Every change to an account or invite still asks.
-    @web.route('/api/users', methods=['GET', 'POST'])
+    # Reading the list needs no fresh confirmation: opening Audit read it, and Cancel still showed the panel, so the prompt guarded nothing.
+    @web.get('/api/users')
     @login_required
     def api_users():
-        if request.method == 'POST':
-            stale = password_stale()
-            if stale:
-                return stale
-            body = json_body()
-            name, role = str(body.get('username') or ''), str(body.get('role') or 'viewer')
-            may_hand_out(role)
-            users.create(conn(), name, str(body.get('password') or ''), role)
-            core.audit(conn(), actor(), 'user.add', 'ok', None, {'username': name, 'role': role})
         return account_rows()
 
     @web.route('/api/users/<name>', methods=['PUT', 'DELETE'])
@@ -44,52 +35,14 @@ def register(web, ctx):
             return jsonify(removed=name)
         body = json_body()
         if 'role' in body:
-            may_hand_out(str(body['role']))
-        if ('role' in body and body['role'] != 'admin') or body.get('disabled'):
+            abort(400, description='a role comes from the person\'s groups in the sign-in service: change their groups there, '
+                                   'or which group gives which role (Roles)')
+        if body.get('disabled'):
             users.keep_an_admin(conn(), name)
-        if 'role' in body:
-            users.set_role(conn(), name, str(body['role']))
         if 'disabled' in body:
             users.set_disabled(conn(), name, bool(body['disabled']))
-        core.audit(conn(), actor(), 'user.update', 'ok', None, {'username': name, **{k: body[k] for k in ('role', 'disabled') if k in body}})
+        core.audit(conn(), actor(), 'user.update', 'ok', None, {'username': name, **{k: body[k] for k in ('disabled',) if k in body}})
         return account_rows()
-
-    @web.post('/api/users/<name>/reset-link')
-    @login_required
-    @password_confirmed
-    def api_user_reset(name):
-        may_hand_out(users.role_of(conn(), name) or '')
-        invite_id, token = users.create_reset(conn(), name, current_user.username)
-        core.audit(conn(), actor(), 'user.reset-link', 'ok', None, {'username': name, 'invite': invite_id})
-        return jsonify(id=invite_id, token=token)
-
-    @web.route('/api/invites', methods=['GET', 'POST'])
-    @login_required
-    def api_invites():
-        if request.method == 'GET':
-            return jsonify(invites=users.list_invites(conn()), now=int(time.time()))
-        stale = password_stale()
-        if stale:
-            return stale
-        body = json_body()
-        role = str(body.get('role') or '')
-        may_hand_out(role)
-        try:
-            hours = int(body.get('hours') or users.INVITE_HOURS)
-        except (TypeError, ValueError):
-            raise ValueError('hours must be a number') from None
-        invite_id, token = users.create_invite(conn(), role, current_user.username, hours, str(body.get('note') or ''))
-        core.audit(conn(), actor(), 'invite.create', 'ok', None, {'invite': invite_id, 'role': role, 'hours': hours})
-        return jsonify(id=invite_id, token=token)
-
-    @web.delete('/api/invites/<int:invite_id>')
-    @login_required
-    @password_confirmed
-    def api_invite_revoke(invite_id):
-        may_hand_out(users.invite_role(conn(), invite_id) or '')
-        users.revoke_invite(conn(), invite_id)
-        core.audit(conn(), actor(), 'invite.revoke', 'ok', None, {'invite': invite_id})
-        return jsonify(revoked=invite_id)
 
     @web.route('/api/roles', methods=['GET', 'POST'])
     @login_required
@@ -100,7 +53,7 @@ def register(web, ctx):
                 return stale
             save_role(str(json_body().get('name') or ''), new=True)
         catalog = [dict(group=g, permissions=[dict(name=n, text=t, high_risk=r) for n, t, r in ps]) for g, ps in permissions.CATALOG]
-        return jsonify(roles=users.list_roles(conn()), catalog=catalog)
+        return jsonify(roles=users.list_roles(conn()), catalog=catalog, groups=identity.describe(conn())['groups'])
 
     def save_role(name: str, new: bool):
         body = json_body()
@@ -112,6 +65,36 @@ def register(web, ctx):
         users.save_role(conn(), name, str(body.get('description') or ''), wanted, current_user.username, new)
         core.audit(conn(), actor(), 'role.add' if new else 'role.update', 'ok', None, {'role': name, 'permissions': wanted})
 
+    @web.put('/api/roles/groups')
+    @login_required
+    @password_confirmed
+    def api_role_groups():
+        """Which sign-in groups give which role. Nobody maps a group to a role that can do more than they can, and the sign-in service's
+        own access control is written again to let exactly these groups through."""
+        groups = json_body().get('groups')
+        if not isinstance(groups, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in groups.items()):
+            raise ValueError('groups is {"group": "role"}')
+        before = identity.mapping(conn())
+        for g in set(before) | set(groups):          # what changes: the role a group gave, and the one it gives now
+            if before.get(g) != groups.get(g):
+                for role in {before.get(g), groups.get(g)} - {None}:
+                    if users.role_exists(conn(), role):
+                        may_hand_out(role)
+        try:
+            got = identity.set_mapping(conn(), groups, actor())
+        except identity.IdentityError as exc:
+            raise ValueError(str(exc)) from None
+        written = rewrite_sign_in(got)
+        core.audit(conn(), actor(), 'role.groups', 'ok', None, {'groups': got, 'sign_in_config': written})
+        return jsonify(groups=identity.describe(conn())['groups'], sign_in_config=written)
+
+    def rewrite_sign_in(groups_to_roles: dict) -> bool:
+        from . import branding
+        try:
+            return authelia.rewrite(authelia.folder(), groups_to_roles, branding.name(conn()) or '')
+        except (OSError, authelia.AutheliaError):
+            return False
+
     @web.route('/api/roles/<name>', methods=['PUT', 'DELETE'])
     @login_required
     @password_confirmed
@@ -120,30 +103,8 @@ def register(web, ctx):
             save_role(name, new=False)
             return jsonify(saved=name)
         may_hand_out(name)
+        if name not in identity.BUILTIN and name in identity.mapping(conn()).values():
+            abort(409, description=f'a sign-in group gives the role {name}: map that group to another role first')
         users.remove_role(conn(), name)
         core.audit(conn(), actor(), 'role.remove', 'ok', None, {'role': name})
         return jsonify(removed=name)
-
-    # links for people without an account: bad tokens count like failed sign-ins
-    def bad_link(resp: Response) -> bool:
-        return resp.status_code == 403
-
-    @web.post('/api/enroll/check')
-    @limiter.limit(ctx.login_limit, deduct_when=bad_link, error_message='too many tries; try again later')
-    def api_enroll_check():
-        invite = users.open_invite(conn(), str(json_body().get('token') or ''))
-        if not invite:
-            return jsonify(error='this link is not valid: it may have expired or been used'), 403
-        return jsonify(invite)
-
-    @web.post('/api/enroll')
-    @limiter.limit(ctx.login_limit, deduct_when=bad_link, error_message='too many tries; try again later')
-    def api_enroll():
-        body = json_body()
-        try:
-            done = users.enroll(conn(), str(body.get('token') or ''), str(body.get('username') or '').strip(), str(body.get('password') or ''))
-        except users.InviteError as exc:
-            core.audit(conn(), f'web:{request.remote_addr}', 'user.enroll', 'denied', None, {})
-            return jsonify(error=str(exc)), 403
-        core.audit(conn(), f'web:{request.remote_addr}', 'user.reset' if done['reset'] else 'user.enroll', 'ok', None, done)
-        return jsonify(done)

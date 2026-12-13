@@ -231,14 +231,6 @@ async function removeVaultItem(path, question) {
   catch (err) { keyMsg(err.message, false); }
 }
 
-const untilText = (t) => fmtTime(t);
-function showLink(what, token) {
-  $('#linkwhat').textContent = what;
-  $('#linkurl').value = `${location.origin}/enroll#${token}`;
-  $('#linkbox').hidden = false;
-  $('#linkurl').select();
-}
-
 let CATALOG = [];
 async function loadUsers() {
   const usersCard = $('#userscard'), rolesCard = $('#rolescard');
@@ -247,18 +239,16 @@ async function loadUsers() {
   rolesCard.hidden = !can('roles.manage');
   if (usersCard.hidden && rolesCard.hidden) return;
   try {
-    const { roles, catalog } = await getJSON('/api/roles');
+    const { roles, catalog, groups } = await getJSON('/api/roles');
     CATALOG = catalog;
     AD_STATE.roles = roles.length;
     const mine = roles.filter((r) => r.permissions.every((p) => ME.permissions.includes(p)));
-    if (can('roles.manage')) renderRoles(roles, mine);
-    if (!can('users.manage')) { renderAdminKpis(); return; }
-    for (const sel of [$('#newuserrole'), $('#inviterole')]) {
-      const was = sel.value;
-      sel.replaceChildren(...mine.map((r) => new Option(r.name, r.name)));
-      sel.value = was && mine.some((r) => r.name === was) ? was : 'viewer';
+    if (can('roles.manage')) {
+      renderRoles(roles, mine);
+      $('#groupmap').value = (groups || []).map((g) => `${g.group}=${g.role}`).join('\n');
     }
-    const [{ users }, { invites, now }] = await Promise.all([getJSON('/api/users'), getJSON('/api/invites')]);
+    if (!can('users.manage')) { renderAdminKpis(); return; }
+    const { users } = await getJSON('/api/users');
     AD_STATE.users = users.length;
     renderAdminKpis();
     const change = async (u, body) => {
@@ -266,36 +256,17 @@ async function loadUsers() {
       catch (err) { $('#usermsg').textContent = err.message; }
       loadUsers();
     };
-    $('#userlist').replaceChildren(...users.map((u) => {
-      const role = el('select', { 'aria-label': `Role of ${u.username}`, onchange: () => change(u.username, { role: role.value }) },
-        ...roles.map((r) => new Option(r.name, r.name)));
-      role.value = u.role;
-      return el('li', {}, text('span', `${u.username}${u.disabled_at ? ' · disabled' : ''}`),
-        el('div', { class: 'row wrap' },
-          role,
-          button(u.disabled_at ? 'Enable' : 'Disable', () => change(u.username, { disabled: !u.disabled_at }), 'btn ghost sm'),
-          button('Password reset link', async () => {
-            try { showLink(`New password for ${u.username}, good for one day:`, (await (await postJSON(`/api/users/${encodeURIComponent(u.username)}/reset-link`, {})).json()).token); }
-            catch (err) { $('#usermsg').textContent = err.message; }
-          }, 'btn ghost sm'),
-          button('Remove', async () => {
-            if (!(await confirmDialog({ title: `Remove account ${u.username}?`, confirm: 'Remove account', danger: true }))) return;
-            try { await api(`/api/users/${encodeURIComponent(u.username)}`, { method: 'DELETE' }); }
-            catch (err) { $('#usermsg').textContent = err.message; }
-            loadUsers();
-          }, 'btn ghost sm danger')));
-    }));
-    $('#invitelist').replaceChildren(...invites.map((i) => {
-      const open = !i.used_at && !i.revoked_at && i.expires_at > now;
-      const state = i.used_at ? `used by ${i.used_by}` : i.revoked_at ? 'revoked' : open ? `open until ${untilText(i.expires_at)}` : 'expired';
-      const what = i.reset_user ? `Password reset for ${i.reset_user}` : `${i.role}${i.note ? ` · ${i.note}` : ''}`;
-      return el('li', {}, text('span', what), text('span', `${state} · made by ${i.created_by}`, 'm'),
-        ...(open ? [button('Revoke', async () => {
-          try { await api(`/api/invites/${i.invite_id}`, { method: 'DELETE' }); }
-          catch (err) { $('#invitemsg').textContent = err.message; }
+    $('#userlist').replaceChildren(...users.map((u) => el('li', {},
+      text('span', `${u.username} · ${u.role}${u.disabled_at ? ' · turned off here' : ''}`),
+      text('span', u.last_login_at ? `last here ${fmtTime(u.last_login_at)}` : 'not here yet', 'm'),
+      el('div', { class: 'row wrap' },
+        button(u.disabled_at ? 'Turn on here' : 'Turn off here', () => change(u.username, { disabled: !u.disabled_at }), 'btn ghost sm'),
+        button('Forget', async () => {
+          if (!(await confirmDialog({ title: `Forget ${u.username} here?`, body: 'Their row and security keys go. If the sign-in service still lets them in, the row comes back at their next visit.', confirm: 'Forget', danger: true }))) return;
+          try { await api(`/api/users/${encodeURIComponent(u.username)}`, { method: 'DELETE' }); }
+          catch (err) { $('#usermsg').textContent = err.message; }
           loadUsers();
-        }, 'btn ghost sm danger')] : []));
-    }));
+        }, 'btn ghost sm danger')))));
   } catch (err) {
     $('#usermsg').textContent = err.message;
   }
@@ -446,10 +417,6 @@ function bindAdminForms() {
     } catch (err) { keyMsg(err.message, false); }
     finally { btn.disabled = false; }
   });
-  $('#linkcopy')?.addEventListener('click', async () => {
-    $('#linkurl').select();
-    try { await navigator.clipboard.writeText($('#linkurl').value); toast('Link copied'); } catch { toast('Copy it from the box'); }
-  });
   $('#rolenew')?.addEventListener('click', () => openRoleForm(null));
   $('#rolecancel')?.addEventListener('click', () => { $('#roleform').hidden = true; });
   $('#roleform')?.addEventListener('submit', async (ev) => {
@@ -465,31 +432,19 @@ function bindAdminForms() {
       loadUsers();
     } catch (err) { $('#rolemsg').textContent = err.message; }
   });
-  $('#inviteform')?.addEventListener('submit', async (ev) => {
+  $('#groupform')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const groups = {};
+    for (const line of $('#groupmap').value.split('\n')) {
+      const [g, r] = line.split('=').map((x) => (x || '').trim());
+      if (g && r) groups[g] = r;
+    }
     try {
-      const role = $('#inviterole').value;
-      const r = await (await postJSON('/api/invites', { role, hours: Number($('#invitehours').value), note: $('#invitenote').value.trim() })).json();
-      showLink(`Invite with the role ${role}:`, r.token);
-      $('#invitenote').value = ''; $('#invitemsg').textContent = '';
-    } catch (err) { $('#invitemsg').textContent = err.message; }
-    loadUsers();
+      const got = await (await api('/api/roles/groups', jsonOpts('PUT', { groups }))).json();
+      $('#groupmsg').textContent = got.sign_in_config ? 'Saved. Restart the sign-in service for its own access rules to follow.' : 'Saved.';
+    } catch (err) { $('#groupmsg').textContent = err.message; }
   });
-  $('#pwform')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      await postJSON('/api/me/password', { password: $('#pwold').value, new_password: $('#pwnew').value });
-      sfSignedOut('');
-    } catch (err) { $('#pwmsg').textContent = err.message; }
-  });
-  $('#userform')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      await postJSON('/api/users', { username: $('#newuser').value.trim(), password: $('#newuserpw').value, role: $('#newuserrole').value });
-      ev.target.reset(); $('#usermsg').textContent = '';
-    } catch (err) { $('#usermsg').textContent = err.message; }
-    loadUsers();
-  });
+  $('#signoutbtn')?.addEventListener('click', () => sfSignOut());
   $('#verify')?.addEventListener('click', async () => {
     $('#verified').textContent = 'Checking…';
     try {
@@ -722,7 +677,7 @@ async function loadAccountKeys() {
   const rows = d.keys.map((k) => el('li', { class: 'row wrap' }, text('span', k.name), text('span', fmtDate(k.created_at), 'muted small'),
     button('Remove', act(() => adTouched(() => api(`/api/security/webauthn/${k.id}`, { method: 'DELETE' })), 'Removed.'), 'btn sm ghost')));
   card.replaceChildren(text('h3', 'Your hardware keys'),
-    text('p', 'A key enrolled here signs you in at the sign-in page, and then releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost.', 'muted small'),
+    text('p', 'A key enrolled here is for the vault: releasing a hold, the offline key and the airgap ask for a touch on it. Signing in uses the keys you register at the sign-in service. A browser only offers this over HTTPS or on localhost.', 'muted small'),
     rows.length ? el('ul', { class: 'stack plain' }, ...rows) : text('p', 'None enrolled.', 'muted'),
     el('div', { class: 'row wrap' }, name, button('Enroll a key', act(() => adEnrollKey(name.value.trim() || 'security key'), 'Enrolled.'), 'btn sm pri'),
       d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', act(adTouchKey, 'Good for 5 minutes.'), 'btn sm') : ''),

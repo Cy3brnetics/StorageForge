@@ -17,7 +17,7 @@ IMPORT_DIR=${STORAGEFORGE_IMPORT_DIR:-/run/secrets/ssh-import}
 # every storageforge-index subcommand (tests/test_consistency.py fails when one is missing)
 case "${1:-serve}" in
   remote|scan|search|changes|dupes|clamav|folders|access|crypto|moves|copies|archive|tasks|git|shares|agent|plan|deploy|jobs|schedule|docker|backup|restore|reset|site|prune|rotate|hosts|config|vm|cloudinit|clone|\
-  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|toolbox|-*) ;;
+  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|toolbox|authelia|breakglass|-*) ;;
   *) exec "$@" ;;
 esac
 # the subcommand, past the global options (--db takes a value); none for --version or --help
@@ -107,6 +107,13 @@ elif [ -d "$IMPORT_DIR" ] && [ -n "$(ls -A "$IMPORT_DIR" 2>/dev/null)" ]; then
     rm -f "$IMPORT_DIR/.rw-probe"; log "warning: $IMPORT_DIR is writable; mount it read-only (:ro)"
   fi
   storageforge-index ${db:+--db "$db"} vault import-dir "$IMPORT_DIR" >&2 || log "warning: some keys in $IMPORT_DIR were not imported"
+fi
+
+# 7. the sign-in service's configuration (authelia.py): written again at each start from STORAGEFORGE_AUTH_DOMAIN, so a changed name or
+# group mapping takes; its secrets, certificate and users stay. The authelia container starts once this one is healthy.
+if [ "$cmd" = serve ] && [ -n "${STORAGEFORGE_AUTH_DOMAIN:-}" ]; then
+  storageforge-index ${db:+--db "$db"} authelia init --domain "$STORAGEFORGE_AUTH_DOMAIN" --port "${STORAGEFORGE_HTTPS_PORT:-8443}" >&2 \
+    || die "the sign-in service could not be configured for STORAGEFORGE_AUTH_DOMAIN=$STORAGEFORGE_AUTH_DOMAIN"
 fi
 
 log "ready: data=$DATA runtime=$RUNTIME ($fstype)"

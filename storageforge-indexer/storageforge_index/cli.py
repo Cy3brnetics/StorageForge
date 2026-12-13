@@ -1172,8 +1172,7 @@ def cmd_site(args) -> int:
                     raise SystemExit(f'error: {exc} (the site is made: set it later in Preferences → Name and logo)') from None
                 print(f'The web UI shows {shown["name"]!r}' if shown['name'] else 'The web UI shows no name', '(with a logo)' if shown['logo'] else '')
             if not users.count(conn):
-                token = users.create_invite(conn, 'admin', 'site init', hours=72, note='first admin')[1]
-                print(f'First admin, once and within 3 days: https://<this machine>/enroll#{token}')
+                print('Sign-in accounts are the sign-in service\'s: storageforge-index authelia user add <name> --role admin')
         elif args.site_cmd == 'rename':
             print(site.rename(conn, args.name, actor_name()))
         elif args.site_cmd == 'status':
@@ -1214,7 +1213,11 @@ def cmd_reset(args) -> int:
     print('Back up the new vault secret: backups never contain it.')
     if r['secret_installed']:
         print('If ./secrets/vault_secret exists on the Docker host, delete it: it is the old secret, and the stack will not start until it is gone.')
-    print(f'First admin, once and within 3 days: https://<this machine>/enroll#{r["token"]}')
+    if r.get('sign_in'):
+        print('The old site\'s people left with it (the archive\'s sign-in folder): nobody can sign in until the first admin is added:')
+    else:
+        print('Add the first admin of the new site to the sign-in service:')
+    print('    storageforge-index authelia user add NAME --role admin --email ADDRESS')
     return 0
 
 
@@ -2432,43 +2435,208 @@ def _new_password(args) -> str:
     return pw
 
 
-def cmd_user(args) -> int:
-    from . import users
+def _audit_any(db, conn, action, **detail):
+    """An audit row, HMAC-chained when the vault secret is available, plain SHA-256 otherwise."""
     from .vault import Vault, VaultError
+    try:
+        with Vault(db, conn).unlock() as v:
+            _audit(db, conn, v, action, **detail)
+    except VaultError:
+        _audit(db, conn, None, action, **detail)
+
+
+def _sign_in_password(args) -> str:
+    from . import authelia
+    if getattr(args, 'password_stdin', False):
+        pw = sys.stdin.readline().rstrip('\r\n')
+    else:
+        pw = _new_password(args)
+    return authelia.check_password(pw)
+
+
+def cmd_user(args) -> int:
+    """The people the web UI has seen (users), as rows. Their accounts are the sign-in service's: add and passwd go to its users file
+    (`authelia user ...`), as an installer that ran `user add` before the move still does."""
+    from . import authelia, identity, users
     db, conn = open_db(args)
     a = args.user_cmd
     try:
         if a == 'list':
             for u in users.listing(conn):
-                print(f'{u["username"]:<24} {u["role"]:<9} created {when(u["created_at"])}  last login {when(u["last_login_at"])}'
-                      f'{"  DISABLED" if u["disabled_at"] else ""}')
+                print(f'{u["username"]:<24} {u["role"]:<9} first seen {when(u["created_at"])}  last sign-in {when(u["last_login_at"])}'
+                      f'{"  TURNED OFF HERE" if u["disabled_at"] else ""}')
             return 0
+        where = authelia.folder()
         if a == 'add':
-            users.create(conn, args.name, _new_password(args), args.role)
-        elif a == 'role':
-            users.set_role(conn, args.name, args.new_role)
+            group = identity.groups_of_role(conn).get(args.role)
+            if not group:
+                raise users.UserError(f'no group gives the role {args.role}: storageforge-index authelia groups --set GROUP={args.role}')
+            authelia.add_user(where, args.name, _sign_in_password(args), [group])
+            print(f'added {args.name} to the sign-in service, in the group {group} ({args.role}). They register a second factor at their first sign-in')
         elif a == 'passwd':
-            users.set_password(conn, args.name, _new_password(args))
+            authelia.set_password(where, args.name, _sign_in_password(args))
+            print(f'the sign-in service has a new password for {args.name}')
+        elif a == 'role':
+            raise users.UserError('a role comes from the person\'s groups: storageforge-index authelia user groups NAME --role ROLE')
         elif a in ('disable', 'enable'):
             users.set_disabled(conn, args.name, a == 'disable')
         elif a == 'remove':
             users.remove(conn, args.name)
-        elif a == 'signout':
-            users.end_all_sessions(conn, args.name)
         elif a == 'clear-keys':
             from . import webauthn
             if not webauthn.clear_keys(conn, args.name):
                 raise users.UserError(f'{args.name} has no security keys')
-    except users.UserError as exc:
+    except (users.UserError, authelia.AutheliaError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
-    try:   # HMAC-chain the entry when the vault secret is available, plain SHA-256 otherwise
-        with Vault(db, conn).unlock() as v:
-            _audit(db, conn, v, f'user.{a}', username=args.name)
-    except VaultError:
-        _audit(db, conn, None, f'user.{a}', username=args.name)
-    print({'add': 'created', 'role': f'role {getattr(args, "new_role", "")} for', 'passwd': 'password changed for', 'disable': 'disabled', 'enable': 'enabled',
-           'remove': 'removed', 'signout': 'signed out every session of', 'clear-keys': 'cleared the security keys of'}[a] + f' user {args.name}' + (' (existing sessions signed out)' if a in ('passwd', 'disable') else ''))
+    _audit_any(db, conn, f'user.{a}', username=args.name)
+    if a in ('disable', 'enable', 'remove', 'clear-keys'):
+        print({'disable': 'turned off here', 'enable': 'turned on here', 'remove': 'forgot the row of', 'clear-keys': 'cleared the security keys of'}[a]
+              + f' {args.name}' + (' (their sign-in account stays: storageforge-index authelia user remove)' if a == 'remove' else ''))
+    return 0
+
+
+def _pg_of(url: str) -> dict:
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    return {'host': u.hostname or 'postgres', 'port': u.port or 5432, 'username': u.username or os.environ.get('PGUSER', 'storageforge'),
+            'database': 'authelia'}
+
+
+def _authelia_database(url: str) -> bool:
+    """The database Authelia keeps its second factors in, on the same PostgreSQL server as this one, made when it is not there.
+    True when made now."""
+    import psycopg
+    with psycopg.connect(url, autocommit=True) as c:
+        if c.execute("SELECT 1 FROM pg_database WHERE datname = 'authelia'").fetchone():
+            return False
+        c.execute('CREATE DATABASE authelia')
+        return True
+
+
+def cmd_authelia(args) -> int:
+    """The sign-in service's files (authelia.py): its configuration and secrets, its users, the accounts the web UI had, and the
+    groups that give each role. Run on the machine (docker compose exec storageforge storageforge-index authelia ...)."""
+    from . import authelia, branding, identity, users
+    db, conn = open_db(args)
+    where = authelia.folder()
+    a = args.authelia_cmd
+    try:
+        if a == 'init':
+            storage = 'postgres' if db.dialect == 'postgres' else 'sqlite'
+            pg = _pg_of(db.url) if storage == 'postgres' else None
+            if storage == 'postgres' and not args.no_create_database and _authelia_database(db.url):
+                print('made the PostgreSQL database authelia, for the sign-in service\'s second factors')
+            got = authelia.write(where, args.domain, args.port, identity.mapping(conn), branding.name(conn) or '', storage, pg,
+                                 pg_password=os.environ.get('PGPASSWORD') if storage == 'postgres' else None)
+            assets = authelia.write_assets(where, conn)
+            for m in got['made']:
+                print(f'made {where / m}')
+            print(f'the sign-in service is configured for {got["url"]} ({storage}); portal logo: {assets["logo"]}, icon: {assets["favicon"]}')
+            if not authelia.list_users(where):
+                print('nobody can sign in yet: storageforge-index authelia user add <name> --role admin   (or authelia migrate, for the accounts the web UI had)')
+            _audit_any(db, conn, 'authelia.init', domain=authelia.check_domain(args.domain), port=args.port, storage=storage, made=got['made'])
+        elif a == 'user':
+            u = args.user_cmd
+            if u == 'list':
+                rows = authelia.list_users(where)
+                if args.json:
+                    print(json.dumps(rows, indent=2))
+                for r in [] if args.json else rows:
+                    print(f'{r["username"]:<24} {",".join(r["groups"]):<32} {"disabled" if r["disabled"] else ""}')
+                return 0
+            m = identity.mapping(conn)
+            if u in ('add', 'groups'):
+                groups = list(args.group or [])
+                if args.role:
+                    g = identity.groups_of_role(conn).get(args.role)
+                    if not g:
+                        raise authelia.AutheliaError(f'no group gives the role {args.role}: storageforge-index authelia groups --set GROUP={args.role}')
+                    groups.append(g)
+                if not any(g in m for g in groups):
+                    print(f'warning: none of {", ".join(groups) or "no groups"} gives a role here ({", ".join(sorted(m))} do): '
+                          'this person could not get past the sign-in service', file=sys.stderr)
+            if u == 'add':
+                authelia.add_user(where, args.name, _sign_in_password(args), groups, args.email or '', args.display_name or '')
+                print(f'added {args.name} ({", ".join(groups)}). They register a second factor (an authenticator app or a security key) at '
+                      'their first sign-in; the one-time code that confirms it is them is in: storageforge-index authelia codes')
+            elif u == 'passwd':
+                authelia.set_password(where, args.name, _sign_in_password(args))
+                print(f'new password for {args.name}')
+            elif u == 'groups':
+                authelia.set_groups(where, args.name, groups)
+                print(f'{args.name} is in {", ".join(groups)}')
+            elif u in ('disable', 'enable'):
+                authelia.set_disabled(where, args.name, u == 'disable')
+                print(f'{args.name} is {u}d in the sign-in service')
+            elif u == 'remove':
+                authelia.remove_user(where, args.name)
+                print(f'removed {args.name} from the sign-in service')
+            _audit_any(db, conn, f'authelia.user.{u}', username=args.name, **({'groups': groups} if u in ('add', 'groups') else {}))
+        elif a == 'groups':
+            if args.reset:
+                m = identity.set_mapping(conn, dict(identity.DEFAULT_GROUPS), 'cli')
+            elif args.set:
+                m = identity.set_mapping(conn, identity.parse_mapping(','.join(args.set)), 'cli')
+            else:
+                m = identity.mapping(conn)
+            if args.reset or args.set:
+                written = authelia.rewrite(where, m, branding.name(conn) or '')
+                _audit_any(db, conn, 'role.groups', groups=m, sign_in_config=written)
+                print('the sign-in service\'s configuration is written again: restart it (docker compose restart authelia)' if written
+                      else 'the sign-in service is not configured yet: authelia init writes it with these groups')
+            if args.json:
+                print(json.dumps(m, indent=2, sort_keys=True))
+            else:
+                for g, r in sorted(m.items()):
+                    print(f'{g:<32} {r}{"" if users.role_exists(conn, r) else "   (no such role)"}')
+        elif a == 'migrate':
+            got = authelia.migrate(where, conn, identity.groups_of_role(conn), dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(got, indent=2))
+            else:
+                print(('would move' if args.dry_run else 'moved') + f' {len(got["moved"])} account(s) into the sign-in service: {", ".join(got["moved"]) or "none"}')
+                if got['kept_hash']:
+                    print(f'  their password carries over (a hash the sign-in service reads): {", ".join(got["kept_hash"])}')
+                if got['needs_password']:
+                    print(f'  their password could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read): '
+                          f'{", ".join(got["needs_password"])}. Give each a new one: storageforge-index authelia user passwd NAME')
+                if got['security_keys']:
+                    print('  security keys cannot move; each person registers theirs again at the portal: '
+                          + ', '.join(f'{n} ({k})' for n, k in sorted(got['security_keys'].items())))
+                if got['skipped']:
+                    print(f'  already in the sign-in service, left as they are: {", ".join(got["skipped"])}')
+                if got['no_group']:
+                    print('  not moved, no group gives their role: ' + ', '.join(f'{x["username"]} ({x["role"]})' for x in got['no_group'])
+                          + '. Map one (authelia groups --set GROUP=ROLE) and run migrate again')
+            if not args.dry_run:
+                _audit_any(db, conn, 'authelia.migrate', moved=got['moved'], needs_password=got['needs_password'], no_group=[x['username'] for x in got['no_group']])
+        elif a == 'codes':
+            print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
+        elif a == 'assets':
+            got = authelia.write_assets(where, conn)
+            print(f'portal logo: {got["logo"]}, icon: {got["favicon"]}')
+    except (authelia.AutheliaError, identity.IdentityError, ValueError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_breakglass(args) -> int:
+    """A one-time code for the break-glass socket (breakglass.py): the web UI as an admin while the sign-in service is down."""
+    from . import breakglass
+    db, conn = open_db(args)
+    try:
+        code, until = breakglass.make(conn, args.minutes)
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    _audit_any(db, conn, 'breakglass.code', minutes=args.minutes)
+    sock = os.environ.get('STORAGEFORGE_BREAKGLASS_SOCKET') or '/run/sf-breakglass/breakglass.sock'
+    print(f'one-time code, good once until {when(until)}:\n\n    {code}\n')
+    print('From your own computer (root on this machine reaches the socket through its Docker volume):')
+    print('    ssh -L 8442:$(docker volume inspect -f \'{{.Mountpoint}}\' storageforge_sf-breakglass)/breakglass.sock root@<this machine>')
+    print(f'then open http://localhost:8442/login and type the code. (In the container the socket is {sock}.)')
     return 0
 
 
@@ -3582,23 +3750,61 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument('--remove', action='append', metavar='A', help='turn this action off (repeatable)')
     pf.set_defaults(fn=cmd_platforms)
 
-    u = sub.add_parser('user', help='web UI accounts')
+    u = sub.add_parser('user', help='the people the web UI has seen; accounts themselves are the sign-in service\'s (authelia)')
     us = u.add_subparsers(dest='user_cmd', required=True)
-    us.add_parser('list', help='list accounts')
-    for name, text in (('add', 'create an account (prompts for a password, or reads one line from stdin)'),
-                       ('passwd', 'change a password and sign out its sessions')):
+    us.add_parser('list', help='who has used the web UI, and their roles')
+    for name, text in (('add', 'add a person to the sign-in service (as authelia user add --role)'),
+                       ('passwd', 'set a person\'s password in the sign-in service (as authelia user passwd)')):
         x = us.add_parser(name, help=text)
         x.add_argument('name')
         x.add_argument('--password-env', metavar='VAR', help='read the password from this environment variable')
+        x.add_argument('--password-stdin', action='store_true', help='read one line from stdin')
         if name == 'add':
-            x.add_argument('--role', default='admin', help='a built-in or custom role')
-    ro = us.add_parser('role', help='set what an account may do')
-    ro.add_argument('name'); ro.add_argument('new_role', help='a built-in or custom role')
-    for name, text in (('disable', 'block sign-in and sign out its sessions'), ('enable', 'allow sign-in again'),
-                       ('remove', 'delete an account'), ('signout', 'end every web session of an account'),
-                       ('clear-keys', 'remove every security key of an account, for a lost token')):
+            x.add_argument('--role', default='admin', help='a built-in or custom role: the person goes in the group that gives it')
+    ro = us.add_parser('role', help='(roles come from groups: authelia user groups)')
+    ro.add_argument('name'); ro.add_argument('new_role')
+    for name, text in (('disable', 'turn a person off here, whatever the sign-in service says'), ('enable', 'turn them on again'),
+                       ('remove', 'forget the row of a person (made again at their next sign-in)'),
+                       ('clear-keys', 'remove every security key of a person, for a lost token')):
         us.add_parser(name, help=text).add_argument('name')
     u.set_defaults(fn=cmd_user)
+
+    au = sub.add_parser('authelia', help='the sign-in service: its configuration, users, the groups that give each role, and moving the old accounts in')
+    aus = au.add_subparsers(dest='authelia_cmd', required=True)
+    x = aus.add_parser('init', help='write its configuration and make its secrets and certificate (again: the secrets stay)')
+    x.add_argument('--domain', required=True, help='the name browsers open the web UI by, with a dot in it (forge.home.arpa): the sign-in cookie is for it')
+    x.add_argument('--port', type=int, default=int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or 8443), help='the published HTTPS port (default 8443)')
+    x.add_argument('--no-create-database', action='store_true', help='with PostgreSQL: the database authelia is made by someone else')
+    auu = aus.add_parser('user', help='the people who can sign in').add_subparsers(dest='user_cmd', required=True)
+    auu.add_parser('list', help='every person, their groups').add_argument('--json', action='store_true')
+    for name, text in (('add', 'add a person'), ('passwd', 'set a person\'s password'), ('groups', 'set a person\'s groups')):
+        x = auu.add_parser(name, help=text)
+        x.add_argument('name')
+        if name in ('add', 'groups'):
+            x.add_argument('--role', help='put them in the group that gives this role')
+            x.add_argument('--group', action='append', help='a group (repeatable)')
+        if name == 'add':
+            x.add_argument('--email')
+            x.add_argument('--display-name')
+        if name in ('add', 'passwd'):
+            x.add_argument('--password-stdin', action='store_true', help='read the password as one line from stdin')
+            x.add_argument('--password-env', metavar='VAR', help='read the password from this environment variable')
+    for name, text in (('disable', 'turn a person off in the sign-in service'), ('enable', 'turn them on again'), ('remove', 'remove a person')):
+        auu.add_parser(name, help=text).add_argument('name')
+    x = aus.add_parser('groups', help='which group gives which role (shown; or --set, --reset)')
+    x.add_argument('--set', action='append', metavar='GROUP=ROLE[,...]', help='exactly these mappings (repeatable)')
+    x.add_argument('--reset', action='store_true', help='back to admins, operators, viewers and searchers')
+    x.add_argument('--json', action='store_true')
+    x = aus.add_parser('migrate', help='move the accounts the web UI had into the sign-in service')
+    x.add_argument('--dry-run', action='store_true')
+    x.add_argument('--json', action='store_true')
+    aus.add_parser('codes', help='the one-time codes the sign-in service wrote (to confirm a person registering a second factor)')
+    aus.add_parser('assets', help='write the portal\'s logo and icon again from the name and logo settings')
+    au.set_defaults(fn=cmd_authelia)
+
+    bg = sub.add_parser('breakglass', help='a one-time code for the break-glass socket: the web UI as an admin when the sign-in service is down')
+    bg.add_argument('--minutes', type=int, default=15, help='how long the code and its session last (1-60, default 15)')
+    bg.set_defaults(fn=cmd_breakglass)
 
     sc = sub.add_parser('schedule', help='unified task scheduler across all storageforge operations')
     scs = sc.add_subparsers(dest='schedule_cmd', required=True)
