@@ -754,6 +754,10 @@
   "ring.probe.none": "Not seen in a reading",
   "ring.probe.current": "Running, as planned",
   "ring.probe.old": "Running an older configuration",
+  "ring.probe.refused": "None: the probe takes names of letters, digits, space, dot, dash and underscore, up to 63",
+  "ring.probe.no_systemd": "None: no systemd on this host. Its peers probe it",
+  "ring.probe.unreadable": "Its results could not be read",
+  "ring.how.tcp": "(probed over TCP to port {port}: its rules drop pings)",
   "ring.probes.h": "Members and their probes",
   "ring.probes.lede": "A member probes the peers it would steer for: the end that is harder to reach, or the one first by name. A relay is opt-in per member; the controller can always relay. Two relays of one pair are picked from different failure domains where they can be.",
   "ring.member.edit": "Relay…",
@@ -781,7 +785,7 @@
   "ring.col.relays": "Relays, best first",
   "ring.col.why": "Why",
   "ring.matrix.h": "What the probes saw",
-  "ring.matrix.lede": "One line per pair of peers, from the newer of its two ends' readings.",
+  "ring.matrix.lede": "One line per pair of peers, from the reading of the end that probes it. Times are counted from when the controller took the reading, so a member's clock does not move them. A line older than two minutes is marked old, and no pair is switched or taken back on it.",
   "ring.matrix.none": "No reading has carried a probe's results yet. Plan the network, deploy the plan, then read the members again.",
   "ring.matrix.off": "The path probe is off, so nothing is measured.",
   "ring.pairs.h": "Each pair with the controller",
@@ -798,5 +802,6 @@
   "ring.why.no-candidate": "The direct path is down and no relay reaches both ends",
   "ring.why.no-relay": "Only the direct path is possible",
   "ring.why.back": "The direct path came back and held",
-  "ring.why.returning": "The direct path is back, and has not held long enough yet"
+  "ring.why.returning": "The direct path is back, and has not held long enough yet",
+  "ring.why.stale": "The last test is too old to act on: nothing changes until a newer reading"
 }

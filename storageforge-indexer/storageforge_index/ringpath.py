@@ -7,10 +7,11 @@ network (storageforge_edge/edgepath.py).
 
     caller_of(a, b)                    the end of a pair that steers: the less reachable one, ties by name
     eligible(ring, relay, a, b)        None when the node may relay the pair, else why not
-    matrix(states, now)                what the probes saw, one row per pair: up, down or unknown, since when, the round trip
+    matrix(states, now, policy, ring, at)   what the probes saw, one row per pair: up, down or unknown, since when, the round trip
     choose(ring, matrix, prev, policy, now)   per pair that matters: direct or relay, the caller, the primary relay, the backups
     allocations(ring, choice)          a port on each relay for each relayed pair it would carry
     validate(ring, allocations)        refuses chains, cross-network relays and ports from the other network's range
+    checked(ring, allocations)         the allocations validate() takes, pair by pair, and why the others are refused
     agent_conf(ring, node, iface, …)   the path probe's configuration for one node
     parse_state(text)                  a probe's state file, checked
     AGENT                              the probe itself, storageforge-path, in bash
@@ -27,6 +28,10 @@ choose() says what it would do; nothing is shipped to a node and no endpoint mov
 **Hysteresis.** The probe calls a path down after `misses` probes in a row unanswered with nothing coming in from the peer either
 (about 6 s). choose() relays a pair only once its direct path has been down for down_after (60 s), and takes it back to direct only
 after up_after (180 s) up; another relay replaces a working primary only when it is more than better_by per cent faster for up_after.
+A row older than stale_after says nothing: choose() neither switches on it nor takes a pair back on it.
+
+**Clocks.** A probe stamps its times with its own clock. matrix() takes each state's times as ages from its `written` and counts them
+back from when the controller got the state (`at`), so a node's clock that is off moves nothing, and a time after `written` is refused.
 """
 from __future__ import annotations
 
@@ -47,6 +52,8 @@ NETWORKS = tuple(RELAY_PORTS)
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}')
 IFACE = re.compile(r'[A-Za-z0-9_.-]{1,15}')
 STATES = ('up', 'down', 'unknown')
+HOW = re.compile(r'icmp|tcp:[1-9][0-9]{0,4}')
+SKEW = 5                          # seconds a probe's time may be after its own `written`: the round it was taken in
 MAX_PEERS = 600
 STATE_FILE = '/var/lib/storageforge/sfnet-path.json'
 CONF_FILE = '/etc/storageforge/path.conf'
@@ -124,22 +131,35 @@ def eligible(ring: dict, name: str, a: str, b: str) -> str | None:
 
 
 # ── what the probes saw ──────────────────────────────────────────────
-def matrix(states: dict, now: int | None = None, policy: dict | None = None) -> dict:
+def matrix(states: dict, now: int | None = None, policy: dict | None = None, ring: dict | None = None, at: dict | None = None) -> dict:
     """{pair_key: row} from the probes' states ({the node that measured: parse_state()}). A row: {'a', 'b', 'by', 'state', 'since',
-    'misses', 'rtt_ms', 'tested_at', 'handshake', 'stale'}. A pair both ends measured takes the newer test."""
+    'misses', 'rtt_ms', 'tested_at', 'handshake', 'stale'}. With the ring, a node's rows are only those of the peers it probes
+    (probes_of), so no node speaks for a pair it is not the prober of. at: {node: when the controller got its state} (default now);
+    since, tested_at and handshake are counted back from it by their age at the state's `written`, and a row stamped after `written`
+    is refused. A pair both ends measured takes the newer test."""
     stale_after = policy_of(policy)['stale_after']
     out: dict = {}
     for by, st in sorted((states or {}).items()):
         if not isinstance(st, dict):
             continue
+        mine = set(probes_of(ring, by)) if ring is not None else None
+        written = st.get('written') if type(st.get('written')) is int else None
+        got = (at or {}).get(by)
+        got = got if type(got) is int else now
         for peer, p in sorted((st.get('peers') or {}).items()):
-            if peer == by:
+            if peer == by or (mine is not None and peer not in mine):
                 continue
+            since, tested, hs = p['since'], p['tested_at'], p['handshake']
+            if written is not None:
+                if since > written + SKEW or tested > written + SKEW or hs > written + SKEW:
+                    continue
+                if got is not None:
+                    since, tested = got - max(0, written - since), got - max(0, written - tested)
+                    hs = got - max(0, written - hs) if hs else 0
             key = pair_key(by, peer)
             a, b = key.split('\n')
-            row = {'a': a, 'b': b, 'by': by, 'state': p['state'], 'since': p['since'], 'misses': p['misses'], 'rtt_ms': p['rtt_ms'],
-                   'tested_at': p['tested_at'], 'handshake': p['handshake'],
-                   'stale': bool(now is not None and now - p['tested_at'] > stale_after)}
+            row = {'a': a, 'b': b, 'by': by, 'state': p['state'], 'since': since, 'misses': p['misses'], 'rtt_ms': p['rtt_ms'],
+                   'tested_at': tested, 'handshake': hs, 'stale': bool(now is not None and now - tested > stale_after)}
             if key not in out or row['tested_at'] > out[key]['tested_at']:
                 out[key] = row
     return out
@@ -147,6 +167,12 @@ def matrix(states: dict, now: int | None = None, policy: dict | None = None) -> 
 
 def leg(m: dict, x: str, y: str) -> dict:
     return m.get(pair_key(x, y)) or {'state': 'unknown', 'since': None, 'rtt_ms': None}
+
+
+def fresh(m: dict, x: str, y: str) -> dict:
+    """leg(), with a stale row read as unknown: what it said is too old to act on."""
+    r = leg(m, x, y)
+    return {**r, 'state': 'unknown', 'since': None, 'rtt_ms': None} if r.get('stale') else r
 
 
 def rows(m: dict) -> list[dict]:
@@ -163,14 +189,15 @@ def _domain(node: dict) -> str:
     return str(node.get('domain') or f'node:{node["name"]}')
 
 
-def candidates(ring: dict, m: dict, a: str, b: str) -> list[dict]:
+def candidates(ring: dict, m: dict, a: str, b: str, relayed=()) -> list[dict]:
     """Every node that may relay (a, b) and has no leg known down: [{'relay', 'tier', 'rtt', 'domain'}]. Tier 0 both legs up,
-    1 a leg not measured yet."""
+    1 a leg not measured yet or stale. relayed: pairs that are or may be relayed in this run; a node whose leg is one of them would
+    make a chain, so it is none."""
     out = []
     for name in sorted(ring['nodes']):
-        if eligible(ring, name, a, b):
+        if eligible(ring, name, a, b) or pair_key(a, name) in relayed or pair_key(name, b) in relayed:
             continue
-        la, lb = leg(m, a, name), leg(m, name, b)
+        la, lb = fresh(m, a, name), fresh(m, name, b)
         if 'down' in (la['state'], lb['state']):
             continue
         tier = 0 if la['state'] == lb['state'] == 'up' else 1
@@ -205,18 +232,29 @@ def choose(ring: dict, m: dict, prev: dict | None = None, policy: dict | None = 
     same on every run."""
     pol, prev, load, out = policy_of(policy), prev or {}, {}, {}
     nodes = ring['nodes']
-    for a, b in sorted({tuple(sorted(p)) for p in ring.get('pairs') or [] if p[0] in nodes and p[1] in nodes and p[0] != p[1]}):
+    pairs = sorted({tuple(sorted(p)) for p in ring.get('pairs') or [] if p[0] in nodes and p[1] in nodes and p[0] != p[1]})
+
+    def may_relay(a, b):
+        d = fresh(m, a, b)
+        return (prev.get(pair_key(a, b)) or {}).get('mode') == 'relay' or (
+            d['state'] == 'down' and d.get('since') is not None and now - d['since'] >= pol['down_after'])
+    # a pair that is relayed, or may be in this run, is no leg to a relay: that would be a chain, which validate() refuses
+    relayed = {pair_key(a, b) for a, b in pairs if may_relay(a, b)}
+    for a, b in pairs:
         key = pair_key(a, b)
         caller = caller_of(nodes[a], nodes[b])
         callee = b if caller == a else a
-        direct = leg(m, a, b)
+        stale = bool(leg(m, a, b).get('stale'))
+        direct = fresh(m, a, b)
         before = prev.get(key) or {}
         was = before.get('mode') == 'relay'
-        cands = candidates(ring, m, a, b)
+        cands = candidates(ring, m, a, b, relayed - {key})
         possible = callable_(nodes[callee])
         age = now - direct['since'] if direct.get('since') is not None else 0
         if not possible:
             mode, why = 'direct', 'no-relay'
+        elif stale:
+            mode, why = ('relay', 'stale') if was and cands else ('direct', 'stale' if not was else 'no-candidate')
         elif not was:
             if direct['state'] == 'down' and age >= pol['down_after']:
                 mode, why = ('relay', 'down') if cands else ('direct', 'no-candidate')
@@ -303,11 +341,8 @@ def _endpoint(text) -> tuple[str, int | None] | None:
         return host, port
 
 
-def validate(ring: dict, allocs: list[dict]) -> list[dict]:
-    """The allocations, or RingError with every reason they are refused: a relay that is not of this network (an edge exit never
-    relays the storage network, nor a storage network member the edge network), a relay that is an end of its pair, a pair whose
-    leg to its relay is itself relayed (a chain), a target that is a relay port or a relay's own allocation, a port from the other
-    network's range or outside its own, two allocations on one port."""
+def _refusals(ring: dict, allocs: list[dict]) -> list[tuple[str, str]]:
+    """[(pair, why)] for every reason validate() refuses an allocation."""
     net = ring['network']
     lo, hi = RELAY_PORTS[net]
     nodes, errs, seen = ring['nodes'], [], set()
@@ -317,41 +352,62 @@ def validate(ring: dict, allocs: list[dict]) -> list[dict]:
         r, pair, port = x['relay'], x['pair'], x['port']
         n = nodes.get(r)
         where = f'{r} for {" and ".join(pair.split(chr(10)))}'
+
+        def err(text, pair=pair):
+            errs.append((pair, text))
         if n is None:
-            errs.append(f'{where}: not a node of this network')
+            err(f'{where}: not a node of this network')
             continue
         if n.get('network', net) != net or n.get('kind') not in RELAY_KINDS[net]:
-            errs.append(f'{where}: a node of the other network never relays this one')
+            err(f'{where}: a node of the other network never relays this one')
         if r in (x['caller'], x['callee']):
-            errs.append(f'{where}: a relay is never an end of the pair it relays')
+            err(f'{where}: a relay is never an end of the pair it relays')
         if sorted((x['caller'], x['callee'])) != pair.split('\n'):
-            errs.append(f'{where}: the caller and callee are not the pair')
+            err(f'{where}: the caller and callee are not the pair')
         if pair_key(x['caller'], r) in relayed or pair_key(r, x['callee']) in relayed:
-            errs.append(f'{where}: a leg to the relay is itself relayed, which would make a chain')
+            err(f'{where}: a leg to the relay is itself relayed, which would make a chain')
         callee = nodes.get(x['callee']) or {}
         target = _endpoint(callee.get('endpoint'))
         if target:
             tport = target[1] if target[1] is not None else callee.get('port')
             if tport is not None and any(a <= int(tport) <= b for a, b in RELAY_PORTS.values()):
-                errs.append(f'{where}: the target is a relay port, which would make a chain')
+                err(f'{where}: the target is a relay port, which would make a chain')
             if (target[0], tport) in listens:
-                errs.append(f'{where}: the target is another allocation, which would make a chain')
+                err(f'{where}: the target is another allocation, which would make a chain')
         if type(port) is not int or not lo <= port <= hi:
             other = [k for k, (a, b) in RELAY_PORTS.items() if k != net and type(port) is int and a <= port <= b]
-            errs.append(f'{where}: port {port} is in the {other[0]} relay range' if other else f'{where}: port {port} is outside {lo}-{hi}')
+            err(f'{where}: port {port} is in the {other[0]} relay range' if other else f'{where}: port {port} is outside {lo}-{hi}')
         if (r, port) in seen:
-            errs.append(f'{where}: port {port} is given twice on {r}')
+            err(f'{where}: port {port} is given twice on {r}')
         seen.add((r, port))
+    return errs
+
+
+def validate(ring: dict, allocs: list[dict]) -> list[dict]:
+    """The allocations, or RingError with every reason they are refused: a relay that is not of this network (an edge exit never
+    relays the storage network, nor a storage network member the edge network), a relay that is an end of its pair, a pair whose
+    leg to its relay is itself relayed (a chain), a target that is a relay port or a relay's own allocation, a port from the other
+    network's range or outside its own, two allocations on one port."""
+    errs = _refusals(ring, allocs)
     if errs:
-        raise RingError('; '.join(errs))
+        raise RingError('; '.join(e for _, e in errs))
     return allocs
 
 
+def checked(ring: dict, allocs: list[dict]) -> tuple[list[dict], list[str]]:
+    """(the allocations of every pair validate() finds nothing against, why the others are refused): one refused pair costs only
+    its own allocations."""
+    errs = _refusals(ring, allocs)
+    bad = {p for p, _ in errs}
+    return [x for x in allocs if x['pair'] not in bad], [e for _, e in errs]
+
+
 # ── the storage network as a ring ────────────────────────────────────
-def sfnet_ring(network: dict, link: str, agents=None) -> dict:
+def sfnet_ring(network: dict, link: str, agents=None, how=None) -> dict:
     """The storage network as a ring: every active member with a key, its peers (sfnet.pairs) as the edges, and as the pairs that
     matter the controller with each of its peers. link: the name of the controller's own member (sfcontroller.NAME), which runs no
-    probe yet; agents: the members that do (None: every other member)."""
+    probe yet; agents: the members that do (None: every other member); how: {member: how its peers probe it, 'tcp:PORT' where its
+    rules drop echo}, icmp for the rest."""
     nodes = {}
     for m in network.get('members') or []:
         if m.get('state') != 'active' or not m.get('public_key'):
@@ -361,7 +417,7 @@ def sfnet_ring(network: dict, link: str, agents=None) -> dict:
                             'endpoint': sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port']),
                             'nat': bool(m.get('nat')), 'forwarded': bool(m.get('forwarded')), 'relay': bool(m.get('relay')) or kind == 'link',
                             'domain': m.get('domain') or None, 'address': m['address'], 'public_key': m['public_key'],
-                            'agent': kind != 'link' and (agents is None or m['host'] in agents)}
+                            'agent': kind != 'link' and (agents is None or m['host'] in agents), 'probe': (how or {}).get(m['host'], 'icmp')}
     edges = sorted({tuple(p.split('\n')) for p in sfnet.pairs(network)} & {tuple(sorted((a, b))) for a in nodes for b in nodes if a < b})
     ctl = network.get('controller')
     pairs = [e for e in edges if ctl in e]
@@ -387,8 +443,10 @@ def probes_of(ring: dict, name: str) -> list[str]:
 
 def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, policy: dict | None = None) -> str:
     """storageforge-path's configuration for this node: who it is, its interface, observe mode, how often and after how many misses,
-    where its state goes, and one line per peer it probes (key, address, how, name). The last line is the SHA-256 of the lines
-    before it; the probe writes it into its state, so a reading tells whether the configuration in use is the one wanted."""
+    where its state goes, and one line per peer it probes (key, address, how, name). How is the peer's 'probe': icmp, or tcp:PORT
+    for a peer whose rules drop echo. The last line is the SHA-256 of the lines before it; the probe writes it into its state, so a
+    reading tells whether the configuration in use is the one wanted. A peer whose name the probe cannot carry is left out
+    (unprobed(): the controller says so)."""
     pol = policy_of(policy)
     if not IFACE.fullmatch(iface) or not NAME.fullmatch(name) or not state.startswith('/'):
         raise RingError('the probe needs a node name, an interface name and an absolute state path')
@@ -398,9 +456,15 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
         p = ring['nodes'][peer]
         if not (NAME.fullmatch(peer) and p.get('address') and sfnet.WGKEY.fullmatch(p.get('public_key') or '')):
             continue
-        lines.append(f'peer {p["public_key"]} {ipaddress.ip_address(p["address"])} icmp {peer}')
+        how = p.get('probe') if isinstance(p.get('probe'), str) and HOW.fullmatch(p['probe']) else 'icmp'
+        lines.append(f'peer {p["public_key"]} {ipaddress.ip_address(p["address"])} {how} {peer}')
     text = '\n'.join(lines) + '\n'
     return text + f'conf {conf_sha(text)}\n'
+
+
+def unprobed(ring: dict) -> list[str]:
+    """The nodes whose name the probe cannot carry (NAME): they run no probe and no peer probes them, so their pairs stay unknown."""
+    return sorted(n for n in ring['nodes'] if not NAME.fullmatch(n))
 
 
 def conf_sha(text: str) -> str:
@@ -588,16 +652,17 @@ WORK=
 round() {
   local i now key ok rtt rx hs line f
   declare -A DRX DHS
+  for ((i = 0; i < NPEERS; i++)); do
+    probe "${PADDR[i]}" "${PHOW[i]}" >"$WORK/$i" &
+  done
+  wait
+  # after the pings: the reply to this round is in the bytes now, so it is not taken for traffic in the next round
   if command -v wg >/dev/null; then
     while IFS=$'\t' read -r key _ _ _ hs rx _ _; do
       [[ $key =~ $KEY_RE && $hs =~ ^[0-9]+$ && $rx =~ ^[0-9]+$ ]] || continue
       DHS[$key]=$hs DRX[$key]=$rx
     done < <(wg show "$IFACE" dump 2>/dev/null | tail -n +2)
   fi
-  for ((i = 0; i < NPEERS; i++)); do
-    probe "${PADDR[i]}" "${PHOW[i]}" >"$WORK/$i" &
-  done
-  wait
   now=$EPOCHSECONDS
   declare -A KEEP
   for ((i = 0; i < NPEERS; i++)); do

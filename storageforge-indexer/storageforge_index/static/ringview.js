@@ -19,8 +19,17 @@ function ringWhen(ts) { return ts ? timeEl(ts) : sfNode('span', { class: 'muted'
 
 function ringProbe(n) {
   if (!n.probe) return sfNode('span', { class: 'muted' }, t('ring.probe.link'));
+  if (n.probe.refused) return sfNode('span', { class: 'st-warn' }, t('ring.probe.refused'));
+  if (n.probe.no_systemd) return sfNode('span', { class: 'muted' }, t('ring.probe.no_systemd'));
+  if (n.probe.unreadable) return sfNode('span', { class: 'st-warn' }, t('ring.probe.unreadable'));
   if (!n.probe.seen) return sfNode('span', { class: 'st-warn' }, t('ring.probe.none'));
   return sfNode('span', { class: n.probe.current ? 'st-ok' : 'st-warn' }, t(n.probe.current ? 'ring.probe.current' : 'ring.probe.old'));
+}
+
+// how its peers probe a member: pings, or a TCP connection to its SSH port where its rules drop pings
+function ringHow(n) {
+  const m = /^tcp:(\d+)$/.exec(n.how || '');
+  return m ? sfNode('span', { class: 'muted small' }, ' ', t('ring.how.tcp', { port: m[1] })) : '';
 }
 
 async function ringMember(n) {
@@ -52,7 +61,7 @@ async function ringPaths(content) {
   const toggle = may ? sfnAct(d.measure ? t('ring.measure.off') : t('ring.measure.on'), t('ring.measure.title'),
     () => postJSON('/api/ring/measure', { on: !d.measure }), 'btn sm') : null;
   const probes = infTable([t('ring.col.member'), t('ring.col.probe'), t('ring.col.written'), t('ring.col.probes'), t('ring.col.relay'), t('ring.col.domain'), ''],
-    d.nodes.map((n) => [ringName(d, n.name), ringProbe(n), n.probe ? ringWhen(n.probe.written) : '', n.probes.map((x) => ringName(d, x)).join(', '),
+    d.nodes.map((n) => [sfNode('span', {}, ringName(d, n.name), ringHow(n)), ringProbe(n), n.probe ? ringWhen(n.probe.written) : '', n.probes.map((x) => ringName(d, x)).join(', '),
       n.relay ? t('ring.yes') : t('ring.no'), n.domain || '',
       may && !n.link ? sfnAct(t('ring.member.edit'), t('ring.member.title', { name: n.name }), () => ringMember(n)) : '']));
   const matrix = d.matrix.length

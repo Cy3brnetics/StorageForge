@@ -7,12 +7,15 @@ section `path`). This version observes only: it sets no endpoint, no route and n
 The program and its configuration come from the controller when the script is written (args_of), each as base64 with its SHA-256,
 and the host checks both and has bash read the program (`bash -n`) before anything is put in place. sfnetwork.tasks() plans the
 step for every active member while the network measures (sfnetwork.set_measure), and again when the configuration a reading shows
-is not the one wanted; absent takes it off.
+is not the one wanted; absent takes it off. Each run prints `PATH-PROBE <conf hash>` (empty once removed) for what is in place, which
+the controller keeps (sfnetwork.record_path), so the next plans do not plan the step again before a reading shows it. A host
+without systemd gets no probe and the step says so, as no fault: its peers probe it.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
+import re
 
 from . import changes
 from .changes import F
@@ -24,18 +27,24 @@ t_sfnet_path() { local state=${1:-present} prog=${2:-} psum=${3:-} conf=${4:-} c
   local bin=${SF_PATH_BIN:-/usr/local/sbin/storageforge-path} cfg=${SF_PATH_CONF:-/etc/storageforge/path.conf} udir=${SF_UNIT_DIR:-/etc/systemd/system}
   local state_file=${SF_PATH_STATE:-/var/lib/storageforge/sfnet-path.json} unit=storageforge-path.service w
   if [[ $state == absent ]]; then
-    if [[ ! -e $bin && ! -e $udir/$unit && ! -e $cfg ]]; then ok "there is no path probe here"; return 0; fi
+    if [[ ! -e $bin && ! -e $udir/$unit && ! -e $cfg ]]; then ok "there is no path probe here"; echo "PATH-PROBE "; return 0; fi
     act "stop the path probe and remove it" || return 0
     command -v systemctl >/dev/null && systemctl disable --now "$unit" >/dev/null 2>&1
     rm -f -- "$bin" "$udir/$unit" "$cfg" "$state_file"
     command -v systemctl >/dev/null && systemctl daemon-reload >/dev/null 2>&1
     ok "the path probe is removed"
+    echo "PATH-PROBE "
     return 0
   fi
   if [[ -z $prog || -z $conf || ! $psum =~ ^[0-9a-f]{64}$ || ! $csum =~ ^[0-9a-f]{64}$ ]]; then
     conflict "this plan brings no path probe for this host: it is not an active member of the storage network"; return 0
   fi
-  command -v systemctl >/dev/null || { conflict "systemctl is not here: the path probe runs as a systemd service"; return 0; }
+  local id
+  id=$(printf "%s" "$conf" | base64 -d 2>/dev/null | sed -n "s/^conf \([0-9a-f]\{64\}\)\$/\1/p" | tail -n 1)
+  if ! command -v systemctl >/dev/null || [[ ! -d ${SF_SYSTEMD_RUN:-/run/systemd/system} ]]; then
+    ok "no systemd here, and the path probe runs as a systemd service: none is installed, and its peers probe this host"
+    echo "PATH-PROBE $id"; return 0
+  fi
   w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
   if ! printf "%s" "$prog" | base64 -d >"$w/prog" 2>/dev/null || [[ $(sha256sum "$w/prog" | cut -c1-64) != "$psum" ]] \
      || ! printf "%s" "$conf" | base64 -d >"$w/conf" 2>/dev/null || [[ $(sha256sum "$w/conf" | cut -c1-64) != "$csum" ]]; then
@@ -67,7 +76,7 @@ TasksMax=64
 WantedBy=multi-user.target
 SF_PATH_UNIT
   if cmp -s "$w/prog" "$bin" && cmp -s "$w/conf" "$cfg" && cmp -s "$w/unit" "$udir/$unit" && systemctl is-active -q "$unit" 2>/dev/null; then
-    rm -rf -- "$w"; ok "the path probe is running, observing $n peers"; return 0
+    rm -rf -- "$w"; ok "the path probe is running, observing $n peers"; echo "PATH-PROBE $id"; return 0
   fi
   if ! act "install the path probe and start it: it pings $n peers over the storage network and writes what it saw, and switches nothing"; then
     rm -rf -- "$w"; return 0
@@ -81,6 +90,7 @@ SF_PATH_UNIT
   systemctl daemon-reload >/dev/null 2>&1
   if systemctl enable -q "$unit" >/dev/null 2>&1 && systemctl restart "$unit" >/dev/null 2>&1; then
     ok "the path probe runs, observing $n peers"
+    echo "PATH-PROBE $id"
   else
     conflict "the path probe is in place, and systemd would not start it"
   fi
@@ -95,7 +105,7 @@ def _args(conn, t) -> list[str]:
     if conn is None or (t.get('params') or {}).get('state') == 'absent':
         return ['', '', '', '', '0']
     network = sfnetwork.load(conn)
-    conf = sfnetwork.path_conf(network, str(t.get('host') or '')) if network else None
+    conf = sfnetwork.path_conf(network, str(t.get('host') or ''), conn) if network else None
     if not conf:
         return ['', '', '', '', '0']
     prog = ringpath.AGENT.encode()
@@ -113,7 +123,7 @@ def _check(conn, c, h, p, say):
     if not network:
         say('crit', 'there is no storage network yet')
         return
-    conf = sfnetwork.path_conf(network, h['name'])
+    conf = sfnetwork.path_conf(network, h['name'], conn)
     if not conf:
         say('crit', f'{h["name"]} is not an active member of the storage network with a key')
         return
@@ -135,3 +145,22 @@ changes.register('sfnet-path', {'group': 'Network', 'label': 'Storage network pa
             'saw for the next reading. Observe only: it switches nothing.'},
     ('state',), lambda p: _when(p['state'], 'Storage network path probe'), _check, _ansible, args_of=_args)
 changes.EXTRA_BASH.append(BASH)
+
+PUT = re.compile(r'^PATH-PROBE ?([0-9a-f]{64})?$', re.M)
+
+
+def _heard(db, host, tasks, output):
+    """After an apply on host: what the step said is in place, kept on the member (sfnetwork.record_path). Nothing when it did not
+    get that far."""
+    from . import sfnetwork
+    said = PUT.findall(output or '')
+    if not said:
+        return
+    conn = db.connect()
+    try:
+        sfnetwork.record_path(conn, host, said[-1])
+    finally:
+        conn.close()
+
+
+changes.EXTRA['sfnet-path']['on_output'] = _heard

@@ -22,7 +22,8 @@ is which pair's; the key itself is in no plan, directory, reading, log or page. 
     psk_pairs(conn) / pairs_without_psk(conn)   each pair and whether both ends hold its preshared key, for the page and the inventory
     via(conn, host, port)          the host's address on the network, for a connection from here that can go over it
     paths(conn)                    relay paths (ringpath.py), measured only: what each member's path probe saw, and which relay
-                                   each pair with the controller would take; set_measure() and set_relay() say who probes and relays
+                                   each pair with the controller would take; set_measure() and set_relay() say who probes and relays.
+                                   It only reads: keep_paths(), each minute and after a reading, keeps choose()'s hysteresis
 
 Nothing here reaches a host. A plan is a change plan like any other: a person reads it, confirms their password and runs it.
 A member's key is taken from a reading once, when it joins. A different key on an active member afterwards is never accepted
@@ -358,7 +359,8 @@ def tasks(conn: Conn) -> list[dict]:
     prefix = network['range'].split('/')[1]
     psk, restage = _psk_of(conn), _psk_restage(conn)
     ifname = sfnet.iface_of(network)
-    probes = _path_states(network, conn)
+    infra = _infra(network, conn)
+    ring = ring_of(network, conn, infra)
     first, out = [], []
     for m in network['members']:
         host = m['host']
@@ -388,7 +390,7 @@ def tasks(conn: Conn) -> list[dict]:
         # a member with no key yet has no peers and is nobody's peer: its peers are written by the plan after the reading that takes its key
         out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
                 for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
-        out += _path_tasks(network, m, probes.get(host))
+        out += _path_tasks(network, m, infra.get(host), ring)
         # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan
         if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
             out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': ifname, 'range': network['range'], 'state': 'present'}})
@@ -406,43 +408,102 @@ def relay_of(network: dict) -> dict:
     return {'measure': bool(r.get('measure')), 'ports': list(ringpath.RELAY_PORTS['sfnet']), 'policy': ringpath.policy_of(r.get('policy'))}
 
 
-def _path_states(network: dict, conn: Conn) -> dict:
-    """{member: what its path probe saw}, from each active member's last infra reading."""
+def _infra(network: dict, conn: Conn) -> dict:
+    """{member: (its last infra reading, when the controller took it)} for each active member but the controller's own."""
+    from . import readings as taken
     out = {}
     for m in network['members']:
         if m['state'] != 'active' or m['host'] == sfcontroller.NAME:
             continue
-        st = (security.measurement(conn, m['host'], 'infra') or {}).get('path')
-        if st:
-            out[m['host']] = st
+        reading = security.measurement(conn, m['host'], 'infra')
+        if reading:
+            out[m['host']] = (reading, taken.last_at(conn, m['host'], 'infra'))
     return out
 
 
-def ring_of(network: dict) -> dict:
-    return ringpath.sfnet_ring(network, sfcontroller.NAME)
+def _path_states(infra: dict) -> tuple[dict, dict]:
+    """({member: what its path probe saw}, {member: when the reading that carried it was taken}), from the readings _infra() gives.
+    A state the reading could not parse (path: {'unreadable': True}) is in neither."""
+    states, at = {}, {}
+    for host, (reading, when) in infra.items():
+        st = reading.get('path')
+        if st and not st.get('unreadable'):
+            states[host], at[host] = st, when
+    return states, at
 
 
-def path_conf(network: dict, host: str) -> str | None:
-    """The path probe's configuration for this member, or None when it is not an active member with a key."""
-    ring = ring_of(network)
-    if host not in ring['nodes'] or host == sfcontroller.NAME:
+def probe_how(reading: dict | None, ssh_port) -> str:
+    """How the peers of a member probe it: icmp where its reading shows the network's echo rule (sfnet-self-echo) or nothing that
+    drops echo, else a TCP SYN to its SSH port (an answer or a refusal both count), where the storage network table without the
+    echo rule, a storageforge-fwrules older than v2 or an input chain that drops by default would drop the pings."""
+    from . import accessrules, inframeasure
+    if not reading:
+        return 'icmp'
+    if 'sfnet-self-echo' in accessrules.counters_of(reading):
+        return 'icmp'
+    v = inframeasure.fwrules_version(reading)
+    policy = (((reading.get('firewall') or {}).get('policies')) or {}).get('input')
+    if accessrules.loaded(reading) or (v is not None and v < 2) or policy == 'drop':
+        return f'tcp:{int(ssh_port or 22)}'
+    return 'icmp'
+
+
+def ring_of(network: dict, conn: Conn | None = None, infra: dict | None = None) -> dict:
+    """The network as a ring (ringpath.sfnet_ring). With conn, each member is probed the way its last reading allows (probe_how)."""
+    how = {}
+    if conn is not None:
+        infra = _infra(network, conn) if infra is None else infra
+        ports = {r[0]: r[1] for r in conn.all('SELECT hostname, ssh_port FROM hosts')}
+        how = {h: probe_how(reading, ports.get(h)) for h, (reading, _) in infra.items()}
+    return ringpath.sfnet_ring(network, sfcontroller.NAME, how=how)
+
+
+def path_conf(network: dict, host: str, conn: Conn | None = None, ring: dict | None = None) -> str | None:
+    """The path probe's configuration for this member, or None when it is not an active member with a key, or its name is not one
+    the probe can carry (ringpath.unprobed)."""
+    ring = ring if ring is not None else ring_of(network, conn)
+    if host not in ring['nodes'] or host == sfcontroller.NAME or host in ringpath.unprobed(ring):
         return None
     return ringpath.agent_conf(ring, host, sfnet.iface_of(network), ringpath.STATE_FILE, relay_of(network)['policy'])
 
 
-def _path_tasks(network: dict, m: dict, have: dict | None) -> list[dict]:
-    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted (the conf
-    hash its state carries), and absent where it runs while the network does not measure. Only from a reading that has the
-    section: one from before it says nothing either way."""
+def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list[dict]:
+    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, and absent
+    where it runs while the network does not measure. What runs is what the last reading's state says (its conf hash), or what
+    the last apply put in place (m['path_probe'], record_path) while no reading has been taken since. Nothing for a member whose reading
+    says it has no systemd: its peers probe it."""
     if m['state'] != 'active' or not m.get('public_key'):
         return []
+    reading, when = infra or (None, None)
+    have = (reading or {}).get('path')
+    put = m.get('path_probe') if isinstance(m.get('path_probe'), dict) else {}
+    since_put = when is None or type(put.get('at')) is not int or when > put['at']
     if relay_of(network)['measure']:
-        want = path_conf(network, m['host'])
-        if want and (have is None or have.get('conf') != ringpath.conf_id(want)):
-            return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'present'}}]
-    elif have is not None:
+        if (reading or {}).get('init') == 'other':
+            return []
+        want = path_conf(network, m['host'], ring=ring)
+        if not want:
+            return []
+        wid = ringpath.conf_id(want)
+        if (have and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
+            return []
+        return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'present'}}]
+    if (have is not None and not (put.get('conf') == '' and not since_put)) or put.get('conf'):
         return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'absent'}}]
     return []
+
+
+def record_path(conn: Conn, host: str, conf: str | None, actor: str = 'system', now: int | None = None) -> bool:
+    """After an apply: the configuration the member's sfnet-path step put in place (its conf hash; '' once removed), so the plans
+    that follow do not plan it again before a reading shows it."""
+    with conn.tx():
+        network = load(conn)
+        m = sfnet.member(network, host) if network else None
+        if m is None:
+            return False
+        m['path_probe'] = {'conf': conf or '', 'at': int(now if now is not None else time.time())}
+        _save(conn, network, actor)
+    return True
 
 
 def set_measure(conn: Conn, on: bool, actor: str) -> dict:
@@ -479,35 +540,75 @@ def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: s
     return {'host': m['host'], 'relay': bool(m.get('relay')), 'domain': m.get('domain')}
 
 
+def _choose(conn: Conn, network: dict, now: int) -> tuple:
+    """(ring, infra, states, matrix, kept, choice): what choose() says now from the members' last readings and what it said last."""
+    relay = relay_of(network)
+    infra = _infra(network, conn)
+    ring = ring_of(network, conn, infra)
+    states, at = _path_states(infra)
+    m = ringpath.matrix(states, now, relay['policy'], ring, at)
+    kept = alerts.get_setting(conn, RING_KEY) or {}
+    choice = ringpath.choose(ring, m, kept.get('choice') if isinstance(kept, dict) else None, relay['policy'], now)
+    return ring, infra, states, m, kept, choice
+
+
+def keep_paths(conn: Conn, now: int | None = None) -> bool:
+    """Keep what choose() says now for its hysteresis, when it changed: from the controller's minute loop (server.security_pass),
+    so the hysteresis moves with time and not with who looks. True when it was written."""
+    now = int(now if now is not None else time.time())
+    network = load(conn)
+    if network is None:
+        return False
+    _, _, _, _, kept, choice = _choose(conn, network, now)
+    if ringpath.kept(choice) == (kept or {}).get('choice'):
+        return False
+    alerts.set_setting(conn, RING_KEY, {'choice': ringpath.kept(choice), 'at': now}, 'paths')
+    return True
+
+
+def tick_paths(db) -> bool:
+    """keep_paths() for the controller's minute loop. A failure is traced and the next minute tries again."""
+    from . import errlog
+    conn = db.connect()
+    try:
+        return keep_paths(conn)
+    except Exception:                              # noqa: BLE001  measurement never holds up the loop
+        errlog.trace()
+        return False
+    finally:
+        conn.close()
+
+
 def paths(conn: Conn, now: int | None = None) -> dict:
     """The relay paths of the storage network, measured only: each member's probe as its last reading carried it, the matrix of
     pairs, and per pair with the controller whether it would be relayed and through which relays (ringpath.choose). Nothing is
-    switched. What choose() said is kept for its hysteresis, when it changed."""
+    switched and nothing is written: keep_paths() keeps the hysteresis. The readings come every 6 hours unless a host is read
+    sooner, so a row is often stale: then it is shown, and choose() does not act on it."""
     now = int(now if now is not None else time.time())
     network = load(conn)
     if network is None:
         return {'network': None, 'observe': True, 'measure': False, 'nodes': [], 'matrix': [], 'pairs': [], 'allocations': [], 'problems': []}
     relay = relay_of(network)
-    ring = ring_of(network)
-    states = _path_states(network, conn)
-    m = ringpath.matrix(states, now, relay['policy'])
-    kept = alerts.get_setting(conn, RING_KEY) or {}
-    choice = ringpath.choose(ring, m, kept.get('choice') if isinstance(kept, dict) else None, relay['policy'], now)
-    problems = []
+    ring, infra, states, m, _, choice = _choose(conn, network, now)
     try:
-        allocs = ringpath.validate(ring, ringpath.allocations(ring, choice))
+        allocs, problems = ringpath.checked(ring, ringpath.allocations(ring, choice))
     except ringpath.RingError as exc:
         allocs, problems = [], [str(exc)]
-    if ringpath.kept(choice) != (kept or {}).get('choice'):
-        alerts.set_setting(conn, RING_KEY, {'choice': ringpath.kept(choice), 'at': now}, 'paths')
+    for name in ringpath.unprobed(ring):
+        problems.append(f'{name}: the path probe takes names of letters, digits, space, dot, dash and underscore, up to 63, '
+                        'so it runs none and its peers do not probe it')
     nodes = []
     for name, n in sorted(ring['nodes'].items()):
         st = states.get(name)
-        want = path_conf(network, name)
+        reading = (infra.get(name) or (None,))[0] or {}
+        want = path_conf(network, name, ring=ring)
         nodes.append({'name': name, 'link': n['kind'] == 'link', 'endpoint': n['endpoint'], 'nat': n['nat'], 'relay': n['relay'],
-                      'domain': n['domain'], 'probes': ringpath.probes_of(ring, name),
+                      'domain': n['domain'], 'probes': ringpath.probes_of(ring, name) if name not in ringpath.unprobed(ring) else [],
+                      'how': n.get('probe') or 'icmp',
                       'probe': None if n['kind'] == 'link' else {
                           'seen': st is not None, 'written': (st or {}).get('written'),
+                          'unreadable': bool((reading.get('path') or {}).get('unreadable')),
+                          'no_systemd': reading.get('init') == 'other', 'refused': name in ringpath.unprobed(ring),
                           'current': bool(st and want and st.get('conf') == ringpath.conf_id(want))}})
     return {'network': {'range': network['range'], 'interface': sfnet.iface_of(network)}, 'observe': True, 'measure': relay['measure'],
             'policy': relay['policy'], 'ports': relay['ports'], 'nodes': nodes, 'matrix': ringpath.rows(m),
@@ -1208,7 +1309,8 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
     def run_pass(label: str, parallel: bool = False) -> tuple[int, str]:
         observe(conn, actor)
         _ensure_psk(conn, _network(conn), actor, lambda: Vault(db, conn).unlock())
-        todo = [t for t in tasks(conn) if t.get('host') in want]
+        # the path probe is measurement: it is never what a share deploy waits on, nor what stops one
+        todo = [t for t in tasks(conn) if t.get('host') in want and t['type'] != 'sfnet-path']
         if not todo:
             return 0, ''
         out.append(f'  ->        {label} ({len(todo)} step(s))\n')

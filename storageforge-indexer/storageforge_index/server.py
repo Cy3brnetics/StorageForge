@@ -429,6 +429,8 @@ class App:
         """One pass of the controller's 60-second loop: each part's background work, unless its feature is turned off."""
         done = security.tick(self.db)
         done['infra'] = inframeasure.tick(self.db)
+        from . import sfnetwork
+        sfnetwork.tick_paths(self.db)       # the relay paths' hysteresis moves with time, not with who opens the page (no wake)
         # a feature turned off in Admin → Features runs nothing here until it is on again (features.py)
         if features.on_db(self.db, 'network'):
             done['devices'] = netdevice.tick(self.db)
