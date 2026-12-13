@@ -95,7 +95,8 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   [ -f /proc/self/fd/6 ] && [ "$(stat -L -c '%h %s' /proc/self/fd/6)" = "1 0" ] || die io 'the trash copy is not the one made'
   cat /proc/self/fd/3 >&6 || die io 'the old file could not be kept'
   touch -r /proc/self/fd/3 /proc/self/fd/6 2>/dev/null || true
-  sync /proc/self/fd/6 && sync . || die io 'the backup could not be flushed'
+  sync /proc/self/fd/6 || die io 'the backup could not be flushed'
+  sync . || die io 'the backup could not be flushed'
   partial=
   printf '%s' "$here/$base"
 }
@@ -104,7 +105,8 @@ unwatch() {   # the open's watchdog stopped, and its sleep with it
   if [ -n "${watchdog:-}" ]; then kill -TERM -- "-$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; watchdog=; fi
 }
 
-stage= tmp=
+stage='' tmp=''
+# shellcheck disable=SC2329  # invoked by the EXIT trap
 cleanup() {   # the payload is always addressed through the private directory fd
   unwatch
   if [ -n "${tmp:-}" ]; then rm -f -- "$tmp"; fi
@@ -296,7 +298,7 @@ case "$op" in
     trap 'exit 130' INT
     trap 'exit 143' TERM
     (( pending == 0 )) || exit "$pending"
-    [[ $(stat -L -c '%u %a %d' /proc/self/fd/7) =~ ^$EUID[[:space:]]2?700[[:space:]]$(stat -c %d .)$ ]] \
+    [[ $(stat -L -c '%u %a %d' /proc/self/fd/7) =~ ^${EUID}[[:space:]]2?700[[:space:]]$(stat -c %d .)$ ]] \
       && [ ! -L "$stage" ] && [ "$stage" -ef /proc/self/fd/7 ] || die denied 'unsafe staging directory'
     tmp=/proc/self/fd/7/payload
     set -o noclobber
@@ -350,7 +352,8 @@ if metadata(4) != source or metadata(3) != source:
 PYMETA
       backup=$(trash_copy) || { printf '%s\n' "$backup"; exit 3; }
     else
-      chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
+      chown --reference=. /proc/self/fd/4 || die io 'owner could not be set'
+      chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
     fi
     sync /proc/self/fd/4 || die io 'the content could not be flushed'
     # No cross-device copy fallback. For creation, linkat refuses an occupied name
