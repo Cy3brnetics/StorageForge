@@ -476,6 +476,24 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
             lines.append('        return 503;   # no target yet')
         return lines
 
+    worker = res.get('worker')
+
+    def location_body(identity: str, head: list[str]) -> list[str]:
+        """The location's lines after its rules (head: the rules' and the sign-in's): with a worker, the WAF and the rate limit as
+        before, then the worker in place of the targets (compile_workers.location_lines), its error_page first."""
+        direct = proxy_lines(identity)
+        if not worker:
+            return head + direct
+        from . import compile_workers as cw
+        first, lines = cw.location_lines(worker, identity)
+        return [head[0], *first, *head[1:], *direct[:4], *lines]
+
+    def failed(identity: str) -> list[str]:
+        if not worker:
+            return []
+        from . import compile_workers as cw
+        return cw.failed_location(worker, proxy_lines(identity))
+
     if public:
         out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
                 f'    ssl_certificate @CERTS@/{res["cert"]}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{res["cert"]}/key.pem;',
@@ -487,25 +505,27 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
             # request itself (a subrequest shares its variables): its $uri here would be this location's
             out += ['    location = /.sfe-auth {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
                     '        include @CONF@/common/signin-ask.conf;', '    }']
-        out += ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
+        head = ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
         if signin:
-            out += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
-                    '        include @CONF@/common/signin-answer.conf;']
+            head += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
+                     '        include @CONF@/common/signin-answer.conf;']
         else:
             if login:
-                out.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
-            out.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
-        out += proxy_lines('on' if res.get('forward_identity') and signin else 'off')
-        out += ['    }', '}',
+                head.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
+            head.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
+        ident = 'on' if res.get('forward_identity') and signin else 'off'
+        out += location_body(ident, head)
+        out += ['    }', *failed(ident), '}',
                 'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
                 '    location / { return 301 https://$host$request_uri; }', '}']
     if audience in ('private', 'both') and client:
         pname, addr = private_name(name), client['address']
         out += [f'# remote devices reach it at {pname}, on the exit\'s client address only, through this proxy', *_guard(stem, client)]
-        loc = ['    location / {', f'        if (${stem}_client = 0) {{ return 444; }}', f'        if (${stem}_verdict = close) {{ return 444; }}']
+        head = ['    location / {', f'        if (${stem}_client = 0) {{ return 444; }}', f'        if (${stem}_verdict = close) {{ return 444; }}']
         if login:
-            loc.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in\'s cookie is not for {PRIVATE_SUFFIX}: device and user tell devices apart')
-        loc += [f'        if (${stem}_verdict != allow) {{ return 403; }}', *proxy_lines('off'), '    }']
+            head.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in\'s cookie is not for {PRIVATE_SUFFIX}: device and user tell devices apart')
+        head.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
+        loc = [*location_body('off', head), '    }', *failed('off')]
         for sname, cert in ((pname, pname), *res['private_names']):    # <name>.edge.internal, and its name in an internal domain
             for port, tls in ((443, True), (80, False)):
                 out += ['server {', f'    listen {addr}:{port}{" ssl" if tls else ""};', *(['    http2 on;'] if tls else []), f'    server_name {sname};']
@@ -948,7 +968,8 @@ def nft_ruleset(cfg: dict) -> str:
           banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit,
           clients: {iface, address, range, port, tcp: [port], udp: [port]} or None,
           dns: {port, primary: (address, port)} or None: the exit is a nameserver (exitdns.py): its port from anyone (53 outside), NOTIFY
-          in from the hidden primary on the edge interface, and zone transfers out to it there}
+          in from the hidden primary on the edge interface, and zone transfers out to it there,
+          workers: {exit, worker} or None: the workers network's two addresses (compile_workers.py), when the exit runs workers}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
     if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
@@ -987,6 +1008,7 @@ def nft_ruleset(cfg: dict) -> str:
           *([f'\t\tiifname "{iface}" {d_fam} saddr {d_addr} udp dport {d_port} counter accept comment "NOTIFY from the hidden primary"']
             if dns else []),
           *_peer_in_lines(iface, cfg.get('peers')),
+          *_worker_in_lines(cfg.get('workers')),
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
           *([f'\t\tiifname != "{c_if}" ip saddr {c_range} counter name "dropped_in" drop comment "the client network comes in on its interface only"',
              f'\t\tiifname "{c_if}" ip daddr {c_addr} tcp dport {{ {", ".join(map(str, c_tcp))} }} counter accept comment "remote devices: the proxy and its DNS"',
@@ -1066,6 +1088,19 @@ def _peer_in_lines(iface: str, peers: dict | None) -> list[str]:
                 out.append(f'\t\tiifname "{iface}" {fam} saddr {{ {", ".join(addrs)} }} {proto} dport {{ {", ".join(map(str, ports))} }} counter accept '
                            'comment "the other exits: probes, certificate tokens, resources passed on"')
     return out
+
+
+def _worker_in_lines(workers: dict | None) -> list[str]:
+    """From the worker container (its address on the workers network, which only it and this exit are on) to this exit's
+    workers address: its origins, its outbound hosts and its forwarded Durable Object calls (compile_workers' ports), nothing else."""
+    if not workers:
+        return []
+    from . import compile_workers as cw
+    if not isinstance(workers, dict):      # firewall.json as the controller wrote it (True): the exit fills in its addresses
+        workers = {'worker': cw.DEFAULT_WORKER_ADDR, 'exit': cw.DEFAULT_EXIT_ADDR}
+    w, e = str(ipaddress.IPv4Address(workers['worker'])), str(ipaddress.IPv4Address(workers['exit']))
+    return [f'\t\tip saddr {w} ip daddr {e} tcp dport {cw.ORIGIN_PORT}-{cw.EGRESS_PORT + cw.MAX_EGRESS - 1} counter accept '
+            'comment "the worker container: its origins, outbound hosts and Durable Object calls"']
 
 
 def _relay_lines(iface: str, cfg: dict) -> list[str]:

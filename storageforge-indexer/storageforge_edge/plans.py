@@ -38,6 +38,10 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     deploy-kit        the wizard without a main controller (standalone.py): exits and sites, each given its compose file with a
                       one-time token, and a Proxmox VE host's nftables lines, shown once when applied
 
+    worker-set, worker-remove, worker-attach, worker-detach
+                      a worker (code that runs on the exits, in front of a resource's targets), its versions, and which HTTP
+                      resource runs it, failing open or closed (edgeworkers.py); the review of worker-set shows the code's diff   admin
+
     domain-add, domain-change, domain-remove, records-set, zone-import, dns-sync, dnskey-add, dnskey-revoke
                       a domain, its records, its drift and the DNS API's scoped keys (edgedns.py); after each, the managed
                       records are written again and every hosted domain pushed (edgedns.settle)
@@ -74,18 +78,18 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import (brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, exithealth, monitor,
-               resourceexits, store, tokens)
+from . import (brand, compile_nginx, compile_workers, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
+               edgeworkers, exithealth, monitor, resourceexits, store, tokens)
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
-         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS)
+         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS)
 PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set',
-             'exit-drain', 'failover-set')
+             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES)
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set', 'failover-set') else 'change')
-              for k in KINDS} | edgedns.PERMISSION
+              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION
 GOOD_FOR = 24 * 3600
 # plans after which each resource's records' exits are worked out again (exithealth.follow), as part of the plan
 FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set')
@@ -113,6 +117,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
     what, _, name = obj.partition(':')
     if what in ('domain', 'record', 'dnskey', 'drift', 'checks'):
         return edgedns.current(conn, obj)
+    if what in ('worker', 'worker-on'):
+        return edgeworkers.current(conn, obj)
     if what == 'node':
         row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
@@ -833,6 +839,11 @@ def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, n
                 kept, changes, summary = edgedns.plan(ctl, conn, kind, params, now)
             except edgedns.DnsError as exc:
                 raise PlanError(str(exc), exc.status) from None
+        elif kind in edgeworkers.KINDS:
+            try:
+                kept, changes, summary = edgeworkers.plan(ctl, conn, kind, params, now)
+            except edgeworkers.WorkerPlanError as exc:
+                raise PlanError(str(exc), exc.status) from None
         else:
             kept, changes, summary = _plan(conn, kind, params, now)
         cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
@@ -892,6 +903,7 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             ctl.audit(conn, actor, 'plan-apply', 'refused', f'plan:{plan_id}', {'kind': plan['kind'], 'why': why})
     if why:      # the refusal is kept: outside the block, so its transaction commits before the error goes back
         raise PlanError(f'the plan is stale: {why}. Make it again to see the diff as things are now.', 409)
+    homes = []
     try:
         with store.tx(conn):
             result = _do(ctl, conn, plan, actor, now, shown)
@@ -899,18 +911,22 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
                 moved = exithealth.follow(ctl, conn, now, cause=f'plan:{plan_id}', actor=actor)
                 if moved:
                     result = {**result, 'records_follow': [{'resource': m['resource'], 'exits': m['after']} for m in moved]}
+            if plan['kind'] in FOLLOWS or plan['kind'] == 'worker-attach':
+                homes = edgeworkers.follow_homes(ctl, conn, now, cause=f'plan:{plan_id}', actor=actor)
+                if homes:
+                    result = {**result, 'worker_homes': [{'resource': m['resource'], 'home': m['after'], 'epoch': m['epoch']} for m in homes]}
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
     except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
-            edgedns.DnsError, sqlite3.IntegrityError) as exc:
+            edgedns.DnsError, edgeworkers.WorkerPlanError, compile_workers.WorkerError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'failed', f'plan:{plan_id}', {'kind': plan['kind'], 'why': str(exc)[:300]})
         raise PlanError(f'the plan could not be applied: {exc}', 409) from None
     dns = edgedns.settle(ctl, conn, now) if plan['kind'] in PUBLISHES or plan['kind'] in edgedns.KINDS else None
-    published = ctl.publish(conn, actor, quiet=True) if plan['kind'] in PUBLISHES or (dns or {}).get('republish') else None
+    published = ctl.publish(conn, actor, quiet=True) if plan['kind'] in PUBLISHES or homes or (dns or {}).get('republish') else None
     return {'plan': get(conn, plan_id), 'shown_once': shown, 'published': published, **({'dns': dns['zones']} if dns and dns['zones'] else {})}
 
 
@@ -919,6 +935,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     kind, p = plan['kind'], plan['params']
     if kind in edgedns.KINDS:
         return edgedns.do(ctl, conn, plan, actor, now, shown)
+    if kind in edgeworkers.KINDS:
+        return edgeworkers.do(ctl, conn, plan, actor, now)
     if kind == 'deploy-kit':
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)
@@ -1013,6 +1031,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_targets WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
         resourceexits.remove_resource(conn, p['name'])
+        edgeworkers.forget_resource(conn, p['name'])
         ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
         return {}
     if kind == 'exit-endpoint':

@@ -287,8 +287,9 @@ def zones_of(conn, resources) -> list[str]:
 
 def tick(ctl, now: int | None = None, send=None) -> dict:
     """What serve runs every FAILOVER_EVERY seconds: health observed and stepped, the records' exits followed, and, when any moved,
-    their domains pushed at once and the alerts sent."""
-    from . import edgedns, monitor
+    their domains pushed at once and the alerts sent. A worker whose Durable Objects' home went down gets a new home
+    (edgeworkers.follow_homes) and the exits their next bundle."""
+    from . import edgedns, edgeworkers, monitor
     now = int(now if now is not None else time.time())
     out = {}
     with ctl.connect() as conn:
@@ -297,6 +298,11 @@ def tick(ctl, now: int | None = None, send=None) -> dict:
         with store.tx(conn):
             out['health'] = step(conn, now)
             out['moved'] = follow(ctl, conn, now)
+            out['homes'] = edgeworkers.follow_homes(ctl, conn, now)
+        if out['homes']:
+            # a worker's Durable Objects moved to another exit: every exit of the resource learns the new home (and the new home its
+            # snapshot to restore) in its next bundle, now
+            out['published'] = ctl.publish(conn, 'system', quiet=True)
         if out['moved']:
             zones = zones_of(conn, [m['resource'] for m in out['moved']])
             if zones:

@@ -31,8 +31,8 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import (access, authelia, brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, exithealth,
-               inventory, monitor, plans, resourceexits, store, tls)
+from . import (access, authelia, brand, compile_nginx, compile_workers, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
+               edgeworkers, exithealth, inventory, monitor, plans, resourceexits, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -211,6 +211,31 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         return jsonify(resource=name, kind=edgeexits.kind_of(c, name), login=res['login'], rules=rules,
                        text=[edgeexits.rule_text(r) for r in rules], access=compile_nginx.access_summary(rules),
                        findings=edgeexits.findings(c, name), lists=sorted(edgeexits.lists_of(c)))
+
+    # ── edge functions (edgeworkers.py): their code is shown to whoever may view, as rules are; never a secret in it ──
+    @route('/api/workers', 'view')
+    def api_workers():
+        c = conn()
+        http = [r for (r,) in c.execute('SELECT name FROM edge_resources ORDER BY name').fetchall() if edgeexits.kind_of(c, r) == 'http']
+        return jsonify(workers=edgeworkers.listing(c), resources=http, runtime=edgeworkers.runtime(c),
+                       limits={'bytes': compile_workers.MAX_WORKER_BYTES, 'modules': compile_workers.MAX_MODULES,
+                               'outbound': compile_workers.MAX_OUTBOUND, 'timeout_ms': compile_workers.TIMEOUT_MS,
+                               'memory_mb': compile_workers.MEMORY_MB, 'types': compile_workers.TYPES, 'fails': compile_workers.FAILS})
+
+    @route('/api/workers/<name>', 'view')
+    def api_worker(name: str):
+        d = edgeworkers.detail(conn(), name)
+        return (jsonify(d), 200) if d else (jsonify(error='no such worker'), 404)
+
+    @route('/api/workers/<name>/versions/<int:version>', 'view')
+    def api_worker_version(name: str, version: int):
+        d = edgeworkers.version_definition(conn(), name, version)
+        return (jsonify(name=name, version=version, definition=d), 200) if d else (jsonify(error='no such version'), 404)
+
+    @route('/api/worker-logs', 'view')
+    def api_worker_logs():
+        return jsonify(logs=edgeworkers.logs(conn(), request.args.get('resource') or None, request.args.get('exit') or None,
+                                             request.args.get('limit', 200, type=int) or 200))
 
     @route('/api/lists', 'view')
     def api_lists():
