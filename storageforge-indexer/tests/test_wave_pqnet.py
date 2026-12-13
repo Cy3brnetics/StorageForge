@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
-from signin import sign_in, confirm
+from signin import PROXY, sign_in, confirm
 
 try:
     import dbfactory
@@ -44,7 +44,8 @@ def nginx_tls(name: str) -> dict:
     """The TLS directives of one proxy configuration, its include followed: the groups, the TLS 1.3 suites and the protocols."""
     text, seen = (DOCKER / name).read_text(), {name}
     while True:                     # every include, each once (nginx-http.conf includes the hops to the app and to the sign-in service)
-        more = [i.strip() for i in re.findall(r'^\s*include\s+([^;]+);', text, re.M) if i.strip() not in seen]
+        # /run/secrets/proxy_auth.conf, the line that sends the proxy's secret, is made at deploy (init-volumes.sh) and holds no TLS
+        more = [i.strip() for i in re.findall(r'^\s*include\s+([^;]+);', text, re.M) if i.strip() not in seen and not i.strip().startswith('/run/')]
         if not more:
             break
         for inc in dict.fromkeys(more):
@@ -222,7 +223,7 @@ class VisibleBase(unittest.TestCase):
     def login(self, web, peer, group='0x11ec', protocol='TLSv1.3', groups='admins'):
         """Signed in as the proxy says (Remote-User and Remote-Groups, on every request of this client), over the TLS it says."""
         client = web.test_client()
-        client.environ_base.update(HTTP_REMOTE_USER='alice', HTTP_REMOTE_GROUPS=groups)
+        client.environ_base.update(HTTP_REMOTE_USER='alice', HTTP_REMOTE_GROUPS=groups, **PROXY)      # and the proxy's secret
         r = client.get('/api/me', environ_base={'REMOTE_ADDR': peer},
                        headers={'X-SF-TLS-Group': group, 'X-SF-TLS-Protocol': protocol, 'X-Forwarded-For': '203.0.113.7'})
         tail = vault.AuditLog(self.db, self.conn, None).tail(1)

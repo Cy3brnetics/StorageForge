@@ -242,6 +242,19 @@ def write(where, domain: str, port: int, groups, display_name: str = '', storage
     return {'made': made, 'url': public_url(check_domain(domain), port)}
 
 
+def postgres_password(where, server_password: str | None) -> str:
+    """The password of the sign-in service's own PostgreSQL login, made once and kept in secrets/postgres_password. One that is this
+    server's own password (what init wrote there before the sign-in service had a login of its own) is replaced by a new one."""
+    path = Path(where) / 'secrets' / 'postgres_password'
+    try:
+        have = path.read_text().strip()
+    except OSError:
+        have = ''
+    if have and have != (server_password or ''):
+        return have
+    return secrets.token_hex(32)
+
+
 def empty_users(where) -> None:
     _private(Path(where) / 'users_database.yml', b'users: {}\n')
 

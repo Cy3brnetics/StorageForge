@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | Step | What it asks | Option |
 | :--- | :--- | :--- |
 | Install location | The folder, `~/storageforge` or `/opt/storageforge` as root. It checks you may write there and that there is room: about 1 GiB for the folder, and 5 GiB where Docker keeps its images. A folder that already holds an installation is offered as an upgrade, with its settings as the answers. A folder of something else is refused. | `--dir` |
-| Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge) or `mcp-proxy` (both) | `--branch`, `--ref` |
+| Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge), `mcp-proxy` (both) or `sf-files` (a file browser and editor) | `--branch`, `--ref` |
 | Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
 | Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
 | Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
@@ -77,7 +77,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
 
 | Option | What it does |
 | :--- | :--- |
-| `--branch NAME` | Run `main`, `mcp`, `proxy` or `mcp-proxy` instead of the latest release |
+| `--branch NAME` | Run `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files` instead of the latest release |
 | `--ref REF` | Run this tag or commit |
 | `--dir DIR` | Clone into this folder |
 | `--postgres` | Use PostgreSQL: makes a `POSTGRES_PASSWORD` and sets `COMPOSE_FILE` in `.env`, so later `docker compose` commands take both files |
@@ -157,7 +157,7 @@ Nothing is needed on the host for this, so a stack manager such as Portainer or 
 | Field | Value |
 |---|---|
 | Repository | `https://github.com/Cy3brnetics/StorageForge` |
-| Branch | a release tag of the branch you want to run (`refs/tags/v0.7.0`, `refs/tags/v0.7.0-mcp`…) where the tool takes a tag, or the branch itself (`main`, `mcp`, `proxy`, `mcp-proxy`) to run what is being developed |
+| Branch | a release tag of the branch you want to run (`refs/tags/v0.7.0`, `refs/tags/v0.7.0-mcp`…) where the tool takes a tag, or the branch itself (`main`, `mcp`, `proxy`, `mcp-proxy`, `sf-files`) to run what is being developed |
 | Compose file path | `storageforge-indexer/docker-compose.yml` |
 | Context directory | `./storageforge-indexer/` |
 | Build images on deploy | on (`--build`): the images are built from the repository, not pulled |
@@ -398,12 +398,152 @@ storageforge-index vault init
 storageforge-index serve --listen 127.0.0.1 --port 8080
 ```
 
-- **Signing in** takes a proxy in front that asks a sign-in service and sets `Remote-User` and `Remote-Groups` itself, as the stack's nginx and Authelia do (`docker/nginx-http.conf`; `storageforge-index authelia init` writes an Authelia configuration you can use). Without `STORAGEFORGE_PROXY_HOST`, the app believes those headers only from loopback (`STORAGEFORGE_AUTH_TRUSTED` changes that), so the proxy must run on the same machine. With nothing in front, nobody is signed in; `storageforge-index breakglass` with `STORAGEFORGE_BREAKGLASS_SOCKET` set gives an admin session over a Unix socket.
+- **Signing in** takes a proxy in front that asks a sign-in service and sets `Remote-User` and `Remote-Groups` itself, as the stack's nginx and Authelia do (`docker/nginx-http.conf`; `storageforge-index authelia init` writes an Authelia configuration you can use), and sends the proxy's secret: see [The proxy in front, and its secret](#the-proxy-in-front-and-its-secret) below. With nothing in front, nobody is signed in, and `serve` says so when it starts; `storageforge-index breakglass` with `STORAGEFORGE_BREAKGLASS_SOCKET` set gives an admin session over a Unix socket.
 
 - **The database** is `~/.local/share/storageforge/index.db`.
 - **The session secret:** without `STORAGEFORGE_SESSION_SECRET`, everyone is signed out at each restart.
-- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1`, `STORAGEFORGE_PROXY_HOPS=1` and `STORAGEFORGE_PROXY_HOST` to the proxy's address (`127.0.0.1` when it runs on the same machine), so nothing else can claim a client address.
+- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1`, `STORAGEFORGE_PROXY_HOPS=1` and `STORAGEFORGE_PROXY_HOST` to the proxy's address (`127.0.0.1` when it runs on the same machine, which needs the proxy's secret below), so nothing else can claim a client address.
 - **The TLS key exchange of each session** (the sidebar's post-quantum badge, the sign-in audit, the hosts listed by the group of their reports) is known only when your proxy sets `X-SF-TLS-Group` and `X-SF-TLS-Protocol` itself and you set `STORAGEFORGE_PROXY_TLS_HEADERS=1`. For nginx that is two `proxy_set_header` lines, in [Post-quantum TLS](operations.md#post-quantum-tls). Without them it shows as "not known", which is what you want from a proxy that passes a client's own headers on.
+
+### The proxy in front, and its secret
+
+The app believes who is signed in (`Remote-User`, `Remote-Groups`) only from a proxy it trusts, and **trusts none by default**. On one machine the proxy reaches the app over loopback, which every other program there can use too, so the proxy also proves itself with a secret it sends in `X-SF-Proxy-Auth`. Without the secret, `serve` refuses to trust loopback and says so when it starts ([Security](security.md#the-sign-in-proxy)).
+
+Make the secret once, as the account that runs StorageForge, and give the proxy the line that sends it:
+
+```bash
+install -d -m 0700 ~/.config/storageforge
+openssl rand -base64 48 | tr -d '\n' > ~/.config/storageforge/proxy_auth && chmod 0600 ~/.config/storageforge/proxy_auth
+# nginx: one line it includes (root reads it; nobody else may)
+printf 'proxy_set_header X-SF-Proxy-Auth "%s";\n' "$(cat ~/.config/storageforge/proxy_auth)" \
+  | sudo install -m 0600 -o root -g root /dev/stdin /etc/nginx/storageforge-proxy-auth.conf
+# Caddy, instead: a snippet it imports (the caddy user reads it)
+printf '(sf_proxy_auth) {\n\theader_up X-SF-Proxy-Auth "%s"\n}\n' "$(cat ~/.config/storageforge/proxy_auth)" \
+  | sudo install -m 0640 -o root -g caddy /dev/stdin /etc/caddy/storageforge-proxy-auth.caddy
+```
+
+Then start the app with the proxy named and the secret:
+
+```bash
+export STORAGEFORGE_PROXY_HOST=127.0.0.1 STORAGEFORGE_PROXY_HOPS=1 STORAGEFORGE_COOKIE_SECURE=1
+export STORAGEFORGE_AUTH_PROXY_SECRET_FILE=~/.config/storageforge/proxy_auth
+storageforge-index serve --listen 127.0.0.1 --port 8080
+```
+
+In both examples Authelia runs on this machine at `https://127.0.0.1:9091`, with the configuration `storageforge-index authelia init --domain sf.home.lan` writes (its portal under `/authelia`, TLS with the certificate in `authelia/tls/authelia.crt`), and the web UI is `https://sf.home.lan`. **nginx** (with `auth_request`, as in `docker/nginx-http.conf`):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name sf.home.lan;
+    ssl_certificate     /etc/ssl/sf.home.lan.crt;
+    ssl_certificate_key /etc/ssl/sf.home.lan.key;
+    ssl_protocols TLSv1.3;
+
+    location = /_authz {                 # Authelia says who the browser is
+        internal;
+        proxy_pass https://127.0.0.1:9091/authelia/api/authz/auth-request;
+        proxy_ssl_trusted_certificate /var/lib/storageforge/authelia/tls/authelia.crt;
+        proxy_ssl_verify on;
+        proxy_ssl_name authelia;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header X-Original-URL https://$http_host$request_uri;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-SF-Proxy-Auth "";
+    }
+    location /authelia {                 # the portal
+        proxy_pass https://127.0.0.1:9091;
+        proxy_ssl_trusted_certificate /var/lib/storageforge/authelia/tls/authelia.crt;
+        proxy_ssl_verify on;
+        proxy_ssl_name authelia;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Original-URL https://$http_host$request_uri;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-SF-Proxy-Auth "";
+    }
+    # what hosts post with their own token, the health check and the signed directory: no sign-in, no identity
+    location ~ ^/(api/(jobs/report|jobs/state|scheduler/report|security/report)|healthz|sfnet/directory\.json)$ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Remote-User "";
+        proxy_set_header Remote-Groups "";
+        proxy_set_header Remote-Name "";
+        proxy_set_header Remote-Email "";
+        include /etc/nginx/storageforge-proxy-auth.conf;
+    }
+    location / {                         # everything else: signed in, or sent to the portal
+        auth_request /_authz;
+        auth_request_set $sf_user $upstream_http_remote_user;
+        auth_request_set $sf_groups $upstream_http_remote_groups;
+        auth_request_set $sf_name $upstream_http_remote_name;
+        auth_request_set $sf_email $upstream_http_remote_email;
+        auth_request_set $sf_signin $upstream_http_location;
+        error_page 401 =302 $sf_signin;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Remote-User $sf_user;
+        proxy_set_header Remote-Groups $sf_groups;
+        proxy_set_header Remote-Name $sf_name;
+        proxy_set_header Remote-Email $sf_email;
+        include /etc/nginx/storageforge-proxy-auth.conf;
+        proxy_read_timeout 35m;
+        proxy_buffering off;
+    }
+}
+```
+
+**Caddy** (2.6 or later, whose `forward_auth` removes a client's own copy of each header it copies):
+
+```caddyfile
+import /etc/caddy/storageforge-proxy-auth.caddy
+
+sf.home.lan {
+    @open path /healthz /sfnet/directory.json /api/jobs/report /api/jobs/state /api/scheduler/report /api/security/report
+    handle /authelia* {
+        reverse_proxy https://127.0.0.1:9091 {
+            header_up -X-SF-Proxy-Auth
+            transport http {
+                tls_trusted_ca_certs /var/lib/storageforge/authelia/tls/authelia.crt
+                tls_server_name authelia
+            }
+        }
+    }
+    handle @open {
+        reverse_proxy 127.0.0.1:8080 {
+            header_up -Remote-User
+            header_up -Remote-Groups
+            header_up -Remote-Name
+            header_up -Remote-Email
+            import sf_proxy_auth
+        }
+    }
+    handle {
+        forward_auth https://127.0.0.1:9091 {
+            uri /authelia/api/authz/forward-auth
+            copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+            header_up -X-SF-Proxy-Auth
+            transport http {
+                tls_trusted_ca_certs /var/lib/storageforge/authelia/tls/authelia.crt
+                tls_server_name authelia
+            }
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            import sf_proxy_auth
+        }
+    }
+}
+```
+
+`header_up` and `proxy_set_header` replace whatever the client sent in `X-SF-Proxy-Auth`, so only the proxy's value reaches the app. Change the paths to yours: `/var/lib/storageforge/authelia` is the folder `STORAGEFORGE_AUTHELIA_DIR` names.
+
+**Or a Unix socket** instead of loopback, when the proxy is the only one that should reach the app at all: `serve --listen unix:/run/storageforge-web/web.sock` makes the socket 0660, and whoever can open it is believed as the proxy, with no secret needed (set one as well if you like). Make its folder the app account's, in the proxy's group, and closed to everyone else: `sudo install -d -m 2750 -o $USER -g www-data /run/storageforge-web` (the setgid bit gives the socket that group; `/run` is emptied at boot, so make it then too, for example with the systemd-tmpfiles line `d /run/storageforge-web 2750 storageforge www-data -`). Then `proxy_pass http://unix:/run/storageforge-web/web.sock;` in nginx, or `reverse_proxy unix//run/storageforge-web/web.sock` in Caddy.
 
 ## 6. Upgrade
 
