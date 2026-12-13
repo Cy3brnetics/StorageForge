@@ -44,6 +44,7 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'scan_signers', 'security_waivers', 'security_profiles', 'security_retention_policies', 'security_playbooks', 'security_yara_rules', 'security_dashboards', 'security_webauthn',
              'design_versions', 'enclave_stepup',
              'host_locations',                       # where each machine stands and its note, typed on the Datacenter page
+             'host_paths',                           # the addresses each host is reached at and their order, some typed by an operator
              'access_lists', 'access_rules',         # rule lists and each scope's rules in order (accessrules.py): typed by people
              'files_index_tokens',                   # SF Files' read tokens, as their hash (filesindex.py): made by an admin
              'ssh_certificates', 'ssh_ca_hosts',     # which SSH certificates were issued and revoked, and the hosts opted in: the revocation list is made from the first

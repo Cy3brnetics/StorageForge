@@ -135,6 +135,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_WRITE, r'/api/datacenter/locations/[^/]+', 'map.edit'),        # a machine's site, room, rack and note, as the map's annotations
     (READ, r'/api/(hosts|disks|graph|canvas|capacity|planner/.*)', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/schedule', 'hosts.view'),
+    (READ, r'/api/hosts/[^/]+/paths', 'hosts.view'),                 # a host's paths and their state (hostpaths.py): the index only
+    (_WRITE, r'/api/hosts/[^/]+/paths(/order|/\d+(/test)?)?', 'access.manage'),   # where connections go, checked by the pinned key, as a host key confirm
     (READ, r'/api/(browse|fs/browse|file-changes|dupes|filemap|files/ignore|folders/.*)', 'files.browse'),
     (_ANY, r'/api/files-index/tokens(/[^/]+)?', 'settings.manage'),     # SF Files' read tokens (filesindex.py): an admin's, password confirmed
     (READ, r'/api/files-index/v1/.*', 'files.browse'),                # SF Files' bearer routes; a session alone gets nothing from them
