@@ -698,7 +698,7 @@ done({ rules: rules.textContent, traffic: traffic.textContent, buttons, findings
         self.assertIn('3306', got['traffic'])
         self.assertIn('pi (10.203.0.3)', got['traffic'])
         self.assertIn('Echo requests (ping) from inside the network', rules)
-        for words in ('Path probe (ping)', 'Forwarded towards SF Edge (dropped)', 'Forwarded from SF Edge (dropped)'):
+        for words in ('Path probe (ping)', 'Forwarded towards the edge network (dropped)', 'Forwarded from the edge network (dropped)'):
             self.assertIn(words, got['traffic'])
         self.assertNotIn('A rule since changed or removed', got['traffic'])
         self.assertNotIn('StorageForge', rules + got['traffic'], 'the interface carries no product name')
