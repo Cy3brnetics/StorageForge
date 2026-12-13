@@ -237,8 +237,16 @@ case "$op" in
     new=$(sha256sum < /proc/self/fd/4 | cut -d' ' -f1)
     backup=-
     if [ -n "${have:-}" ]; then
-      chown --reference=/proc/self/fd/3 /proc/self/fd/4 && chmod --reference=/proc/self/fd/3 /proc/self/fd/4 \
-        && chmod u-s,g-s /proc/self/fd/4 || die io 'owner and mode could not be kept'
+      # owner, group, mode with its ACLs, extended attributes and (where SELinux is on) the label, from the old file's fd to the new
+      # one's; refused, not saved, when any of them cannot be kept (the security review of phase 2, M6)
+      keep=mode,ownership,xattr
+      [ ! -e /sys/fs/selinux/enforce ] || keep="$keep,context"
+      cp --attributes-only --preserve="$keep" /proc/self/fd/3 /proc/self/fd/4 2>/dev/null \
+        && chmod u-s,g-s /proc/self/fd/4 || die io 'its owner, mode, ACLs, labels or attributes could not be kept'
+      if command -v getfattr >/dev/null; then
+        [ "$(getfattr -d -m - -e hex /proc/self/fd/3 2>/dev/null | tail -n +2)" = "$(getfattr -d -m - -e hex /proc/self/fd/4 2>/dev/null | tail -n +2)" ] \
+          || die io 'its ACLs, labels or attributes could not be kept'
+      fi
       backup=$(trash_copy) || { printf '%s\n' "$backup"; exit 3; }
     else
       chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'

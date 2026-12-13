@@ -57,6 +57,19 @@ class HelperWrite(unittest.TestCase):
         again = self.write(self.file, b'third\n', sha(b'second\n'))                                            # a second save that day
         self.assertNotEqual(again['backup'], got['backup'])
 
+    def test_extended_attributes_and_acls_are_kept(self):
+        try:
+            os.setxattr(self.file, 'user.storageforge', b'keep me')
+        except OSError:
+            self.skipTest('no user extended attributes on this filesystem')
+        if shutil.which('setfacl'):
+            subprocess.run(['setfacl', '-m', 'u:65534:r', str(self.file)], check=True)
+        self.write(self.file, b'second\n', sha(b'first\n'))
+        self.assertEqual(os.getxattr(self.file, 'user.storageforge'), b'keep me')
+        if shutil.which('getfacl'):
+            acl = subprocess.run(['getfacl', '-n', '-c', str(self.file)], capture_output=True, text=True).stdout
+            self.assertIn('user:65534:r--', acl)
+
     def test_a_file_that_changed_since_it_was_loaded_is_not_overwritten(self):
         self.file.write_bytes(b'someone else\n')
         with self.assertRaises(transport.TransportError) as caught:
