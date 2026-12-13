@@ -63,6 +63,9 @@ services:
       - "${STORAGEFORGE_EDGE_WG_PORT:?set STORAGEFORGE_EDGE_WG_PORT to the edge network's port}:${STORAGEFORGE_EDGE_WG_PORT}/udp"
       # remote devices (phones, laptops): only when this exit has some, their UDP port (the edge controller's Devices tab)
       # - "51821:51821/udp"
+      # remote devices' DNS over TLS: only when their encrypted DNS is published on this exit's public address (Devices tab,
+      # Encrypted DNS); DNS over HTTPS is on 443 already
+      # - "853:853/tcp"
     environment:
       STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
       STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token

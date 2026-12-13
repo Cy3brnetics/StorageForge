@@ -94,6 +94,9 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
     edge-worker         a worker (edge function) added and attached to the resource with the edge controller's CLI: the marker
                         page comes back through the domain with the worker's header on it, a request the WAF blocks never reaches
                         the worker (no line of it in the worker's logs), and once detached the page comes back without the header
+    edge-device-dns     encrypted DNS turned on for the exit's devices with the CLI; the operator gives lab-phone a DNS token on the
+                        page and sets the phone's Private DNS or profile; its questions show in the counts, no name is kept (names
+                        off), and it is turned off again
     edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
                         connection forgotten and the last backup still on the main controller
 
@@ -133,7 +136,7 @@ CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'ed
           'edge-mgmt-private', 'edge-mgmt-way', 'edge-admin-page', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
           'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-dns-zone', 'edge-dns-notify', 'edge-dns-closed', 'edge-dns-acme',
-          'edge-dns-key-scope', 'edge-multi-join', 'edge-multi-serve', 'edge-multi-failover', 'edge-multi-device', 'edge-worker', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
+          'edge-dns-key-scope', 'edge-multi-join', 'edge-multi-serve', 'edge-multi-failover', 'edge-multi-device', 'edge-worker', 'edge-device-dns', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
           'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
 HOME = CHECKS[CHECKS.index('edge-home-plan'):]
 EDGE_DB = ('python3 -c "import json, os, sqlite3; c = sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\', \'/data\') + \'/edge.db\'); '
@@ -568,6 +571,25 @@ def tier30(r):
         hw(g, f'{EDGE_CLI} worker remove lab --apply')
         return 'served through the worker, the WAF in front of it, and taken off again'
     r.check('edge-worker', state['guest'], worker)
+
+    def device_dns():
+        # NOT RUN on hardware yet (built 2026-12-12): the heavy block's test_edge_doh_image does DoH and DoT in Docker on one machine
+        g = f'sfadmin@{state["guest_ip"]}'
+        exit_name = re.sub(r'[^a-z0-9-]+', '-', state['guest'].split('.')[0].lower()).strip('-')
+        hw(g, f'{EDGE_CLI} dns-client set {exit_name} --on --apply')
+        demo.say(f'  edge-device-dns: on https://{dom["controller"]}:8470, Devices, Encrypted DNS, "New DNS token..." for lab-phone. On the '
+                 'phone, with the tunnel on: Android, Settings, Private DNS, the DoT host shown; iPhone, install the profile. Then open '
+                 'http://labfiles.edge.internal/ once. Waiting 15 minutes.')
+
+        def asked():
+            got = json.loads(hw(g, f'{EDGE_CLI} dns-client show --json', check=False) or '{}')
+            return next((c for c in got.get('counts', []) if c['device'] == 'lab-phone' and c['queries']), None)
+        c = demo.wait('the phone\'s encrypted DNS questions in the counts', asked, timeout=900)
+        names = hw(g, f'{EDGE_CLI} dns-client names --device lab-phone --json', check=False)
+        want(json.loads(names or '[]') == [], 'names were kept while log_names is off')
+        hw(g, f'{EDGE_CLI} dns-client set {exit_name} --off --apply')
+        return f'{c["queries"]} questions from lab-phone over encrypted DNS, no name kept, and turned off again'
+    r.check('edge-device-dns', 'phone', device_dns) if hwf.get('phone') else r.add('edge-device-dns', '-', None, 'no phone in edge-hardware.json')
 
     def remove():
         made = api.post('/api/edge/plan', {'remove': True})

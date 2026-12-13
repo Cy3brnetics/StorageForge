@@ -6,6 +6,11 @@
                                authoritatively (dnspython builds the answer); a name it does not have gets NXDOMAIN, never the
                                internet's answer
     any other name             passed to the exit's own resolver (/etc/resolv.conf) and its answer passed back as it came
+    dns.<zone>, <token>.dns.<zone>   the name of the devices' encrypted DNS (devicedns.py, exitdoh.py) when it is on: A, the exit's
+                               client address
+
+With upstream servers set for the encrypted DNS (doh.json), other names go to them over DNS over TLS (forward_tls), their
+certificates checked, instead of to the exit's resolver in the clear.
 
 Why other names are passed on: the WireGuard apps send every DNS question to the tunnel's DNS server when one is set, so a phone
 whose tunnel names this one asks it for everything. The exit forwards only those questions: no other traffic of a device leaves
@@ -157,6 +162,15 @@ def _abs(name: str, zone: str) -> str:
     return (zone + '.') if name == '@' else f'{name}.{zone}.'
 
 
+def under(name: str, service: str | None) -> bool:
+    return bool(service) and (name == service or name.endswith('.' + service))
+
+
+def answer_service(q: Question, address: str) -> bytes:
+    """The reply for the encrypted DNS's own name (and a token's label under it): A, the exit's client address."""
+    return answer(q, {q.name: address})
+
+
 def failure(q: Question, rcode: int) -> bytes:
     flags = 0x8000 | (q.flags & 0x0100) | 0x0080 | rcode
     return struct.pack('!6H', q.ident, flags, 1, 0, 0, 0) + q.raw_question
@@ -181,6 +195,36 @@ def forward(packet: bytes, servers: list[str], timeout: float = FORWARD_TIMEOUT)
     return None
 
 
+def forward_tls(packet: bytes, servers: list[dict], timeout: float = FORWARD_TIMEOUT) -> bytes | None:
+    """The reply of the first upstream that answers over DNS over TLS (RFC 7858): servers [{'address', 'port', 'name'}], each
+    certificate checked against name with the system's authorities, hybrid groups offered first where this Python can set them."""
+    import ssl
+    from . import tls
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    setter = getattr(ctx, 'set_groups', None)
+    if callable(setter):
+        try:
+            setter(tls.SERVER_GROUPS)
+        except (ssl.SSLError, ValueError):
+            pass                          # an OpenSSL without the hybrids keeps its own list
+    ident = random.randrange(65536)
+    asked = struct.pack('!H', ident) + packet[2:]
+    for sv in servers:
+        try:
+            with socket.create_connection((sv['address'], int(sv.get('port') or 853)), timeout=timeout) as raw, \
+                    ctx.wrap_socket(raw, server_hostname=sv['name']) as s:
+                s.settimeout(timeout)
+                s.sendall(struct.pack('!H', len(asked)) + asked)
+                head = _read(s, 2)
+                data = _read(s, struct.unpack('!H', head)[0]) if head else b''
+                if len(data) >= 12 and data[:2] == asked[:2]:
+                    return packet[:2] + data[2:]
+        except (OSError, ssl.SSLError, struct.error, ValueError):
+            continue
+    return None
+
+
 class Resolver:
     """The resolver on (address, port), for the client network range: names is the map it answers. sync() moves it when the
     address changes and stops it when there is none."""
@@ -189,6 +233,8 @@ class Resolver:
         self.servers = servers
         self.names: dict[str, str] = {}
         self.zones: dict[str, list[dict]] = {}          # the internal domains' records (exitdns.parse_internal)
+        self.service: str | None = None                  # dns.<zone> of the encrypted DNS, when it is on (exitdoh.py)
+        self.tls_upstreams: list[dict] = []              # where other names go over DNS over TLS, when set
         self.address: str | None = None
         self.range = None
         self.socks: list[socket.socket] = []
@@ -249,6 +295,8 @@ class Resolver:
         q = parse(packet)
         if q is None:
             return None
+        if under(q.name, self.service) and self.address:
+            return answer_service(q, self.address)
         if ours(q.name):
             return answer(q, self.names)
         z = zone_of(q.name, self.zones)
@@ -257,7 +305,8 @@ class Resolver:
         if not self.slots.acquire(blocking=False):
             return failure(q, SERVFAIL)
         try:
-            got = forward(packet, self.servers if self.servers is not None else upstreams())
+            got = forward_tls(packet, self.tls_upstreams) if self.tls_upstreams else \
+                forward(packet, self.servers if self.servers is not None else upstreams())
         finally:
             self.slots.release()
         return got if got is not None else failure(q, SERVFAIL)
@@ -271,7 +320,7 @@ class Resolver:
             if not self.allowed(src[0]):
                 continue
             q = parse(packet)
-            if q is not None and (ours(q.name) or zone_of(q.name, self.zones)):
+            if q is not None and (ours(q.name) or under(q.name, self.service) or zone_of(q.name, self.zones)):
                 self._send(s, self.reply(packet), src)
             else:
                 threading.Thread(target=lambda p=packet, a=src: self._send(s, self.reply(p), a), daemon=True).start()

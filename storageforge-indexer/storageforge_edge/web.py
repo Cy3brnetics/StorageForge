@@ -31,7 +31,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import (access, authelia, brand, compile_nginx, compile_workers, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
+from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
                edgeworkers, exithealth, inventory, monitor, plans, resourceexits, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
@@ -249,7 +249,13 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         exits = [n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()]
         return jsonify(**edgedevices.listing(c, days=days), exits=exits, unseen_days=monitor.thresholds(c)['device_unseen_days'],
                        now=int(time.time()), admin_page=edgedevices.admin_on(c),
-                       admin_name=f'{edgedevices.private_name(edgedevices.ADMIN)}:{edgedevices.ADMIN_PORT}')
+                       admin_name=f'{edgedevices.private_name(edgedevices.ADMIN)}:{edgedevices.ADMIN_PORT}',
+                       dns=devicedns.listing(c))
+
+    @route('/api/dns-names', 'audit')
+    def api_dns_names():
+        # the names the remote devices asked, only where an exit's log_names is on: as the audit log, for those who read it
+        return jsonify(names=devicedns.names(conn(), request.args.get('device') or None, request.args.get('limit', 200, type=int) or 200))
 
     @route('/api/sites', 'view')
     def api_sites():
@@ -275,7 +281,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/monitor', 'view')
     def api_monitor():
         c = conn()
-        return jsonify(resources=monitor.resources(c), nodes=monitor.health(c), now=int(time.time()), keep_days=edgevisitors.KEEP_DAYS)
+        return jsonify(resources=monitor.resources(c), nodes=monitor.health(c), now=int(time.time()), keep_days=edgevisitors.KEEP_DAYS,
+                       device_dns=devicedns.counts(c, int(time.time()) - devicedns.KEEP_MAX * 86400))
 
     @route('/api/monitor/<name>', 'view')
     def api_monitor_resource(name: str):

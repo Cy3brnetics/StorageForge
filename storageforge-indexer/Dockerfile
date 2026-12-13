@@ -455,7 +455,7 @@ RUN apk add --no-cache modsecurity libmaxminddb-dev \
                 --error-log-path=stderr --http-log-path=/dev/null \
                 --http-client-body-temp-path=/run/storageforge-edge-exit/tmp/body --http-proxy-temp-path=/run/storageforge-edge-exit/tmp/proxy \
                 --user=nobody --group=nobody \
-                --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module --with-stream \
+                --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module --with-stream --with-stream_ssl_preread_module \
                 --without-http_gzip_module --without-http_ssi_module --without-http_userid_module --without-http_autoindex_module \
                 --without-http_auth_basic_module --without-http_mirror_module --without-http_split_clients_module \
                 --without-http_referer_module --without-http_fastcgi_module --without-http_uwsgi_module \

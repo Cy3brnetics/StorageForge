@@ -25,6 +25,8 @@ run folder: that is what nginx reads.
 Remote devices (edgedevices.py, phase 6a): with clients.json in the set, reload first brings the client interface (sfc-*) to it with
 `wg syncconf` (the devices that stay keep their sessions; a revoked one is gone), then the firewall and nginx; and the run loop
 keeps the devices' DNS (clientdns.py) on the client address. Each device's handshake and bytes go out with the status.
+With doh.json in the set (devicedns.py), the run loop also keeps the devices' encrypted DNS (exitdoh.py) behind nginx, and its
+counts go to logs/dns.json, kept for the set's keep_days rather than 14.
 
 Certificates are acme.sh's (Wolfi packages it; certbot is not): HTTP-01 on port 80 through this exit, an ECDSA P-256 key made here,
 never sent anywhere. A domain with no certificate yet gets a self-signed one of its own, so nginx starts and the check can be made;
@@ -55,7 +57,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, exitworkers, keys, logship, node as edgenode, seal, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -65,7 +67,7 @@ LETSENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
 RENEW_DAYS = 30
 RETRY_AFTER = 3600                  # seconds before a failed certificate is tried again (6 hours on a standby)
 KEEP_DAYS = 14                      # owner's answer 17
-LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json', 'worker.json')
+LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json', 'worker.json', 'dns.json')
 DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
 MMDB_MARKER = b'\xab\xcd\xefMaxMind.com'
 CROWDSEC_LAPI = 'http://127.0.0.1:8080'
@@ -229,6 +231,11 @@ def ensure_placeholders(files: dict, state: Path) -> list[str]:
     for d in _json(files, 'certs.json', {}).get('domains') or []:
         domain = cn._domain(d['domain'])
         folder = certs_dir(state) / domain
+        if d.get('dns_ca'):
+            # the devices' encrypted DNS with no public authority: the exit's own, name-constrained to that name (exitdoh.py)
+            if exitdoh.ensure_cert(certs_dir(state), domain):
+                made.append(domain)
+            continue
         if not (folder / 'fullchain.pem').exists() or not (folder / 'key.pem').exists():
             names = [n for n in d.get('names') or [] if isinstance(n, str) and cn._domain(n.removeprefix('*.'))] or [domain]
             tls.make_self_signed(folder, names, cert_name='fullchain.pem', key_name='key.pem')
@@ -544,7 +551,8 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         ensure_placeholders(files, state)
         clients = check_clients(files, state)
         workers = exitworkers.check(files)
-    except (ExitError, cn.CompileError, exitworkers.ExitWorkerError, OSError, ValueError, KeyError) as exc:
+        doh = exitdoh.parse(files.get(exitdoh.FILE))
+    except (ExitError, cn.CompileError, exitworkers.ExitWorkerError, exitdoh.DohError, OSError, ValueError, KeyError) as exc:
         return False, str(exc)
     said = [f'exit: {len([f for f in files if f.startswith("http/")])} http and {len([f for f in files if f.startswith("stream/")])} '
             f'stream resource(s)']
@@ -552,6 +560,8 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         said.append(clients)
     if workers:
         said.append(workers)
+    if doh:
+        said.append(f'encrypted DNS for devices as {doh["name"]}' + (', published' if doh['public'] else ''))
     work = run_dir() / f'.check-{os.getpid()}'
     try:
         conf = render(files, work, state)
@@ -1145,7 +1155,7 @@ def ship_status(state: Path, now: float | None = None) -> dict:
                                                for d in _json(files, 'certs.json', {}).get('domains') or []],
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
-            'workers': exitworkers.status(files, now), 'at': int(now)}
+            'workers': exitworkers.status(files, now), 'device_dns': exitdoh.status(certs_dir(state), files), 'at': int(now)}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──
@@ -1246,9 +1256,9 @@ def _with_attempt(info: dict, last: dict | None) -> dict:
 
 
 # ── logs: 14 days ───────────────────────────────────────────────────
-def rotate_logs(today: dt.date | None = None) -> list[str]:
+def rotate_logs(today: dt.date | None = None, dns_keep: int | None = None) -> list[str]:
     """Each log moved aside under yesterday's date and nginx reloaded (a reload also reopens ModSecurity's audit log); rotated files
-    older than 14 days removed."""
+    older than 14 days removed, the devices' DNS log's older than dns_keep days (its keep_days) when that is set."""
     today = today or dt.date.today()
     logs, said = logs_dir(), []
     stamp = (today - dt.timedelta(days=1)).isoformat()
@@ -1260,14 +1270,14 @@ def rotate_logs(today: dt.date | None = None) -> list[str]:
             moved = True
     if moved:
         said.append(nginx_reload()[1])
-    cutoff = today - dt.timedelta(days=KEEP_DAYS)
     for p in logs.iterdir():
         base, _, day = p.name.rpartition('.')
         if base in LOGS:
+            keep = min(dns_keep, KEEP_DAYS) if base == 'dns.json' and dns_keep else KEEP_DAYS
             try:
-                if dt.date.fromisoformat(day) < cutoff:
+                if dt.date.fromisoformat(day) < today - dt.timedelta(days=keep):
                     p.unlink()
-                    said.append(f'{p.name} removed (older than {KEEP_DAYS} days)')
+                    said.append(f'{p.name} removed (older than {keep} days)')
             except ValueError:
                 pass
     return said
@@ -1368,7 +1378,7 @@ class Upkeep:
                 said.append(crowdsec_once())
             if dt.date.today() != self.day:
                 self.day = dt.date.today()
-                said += rotate_logs(self.day)
+                said += rotate_logs(self.day, exitdoh.keep_days(current_set(self.state) or {}))
                 said.append(reload(self.state)[1])           # the day's map, and the WAF's detect end dates
             if self.due('certs', 600, now):
                 said += certs_once(self.state, now)
@@ -1417,6 +1427,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     signin = Signin(state, out)
 
     def _stop(*_):
+        doh.flush(force=True)
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
         signin.stop()
@@ -1431,6 +1442,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     shipper = logship.Shipper(state, logs_dir(), lambda: ship_status(state))
     dns = clientdns.Resolver()
     secondary = exitdns.Secondary(state, run_dir(), out)
+    doh = exitdoh.Service(dns, certs_dir(state), logs_dir(), out)
     while True:
         try:
             result = n.pull_once(transport)
@@ -1456,6 +1468,18 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         try:
             files = current_set(state, Path(n.state['root'])) or {}
             dns.zones = exitdns.parse_internal(files.get('internal.json'))
+            try:
+                dcfg = exitdoh.parse(files.get(exitdoh.FILE), n.name)
+            except exitdoh.DohError as exc:
+                dcfg = None
+                print(f'edge exit: the devices\' encrypted DNS: {exc}', file=out)
+            dns.service = dcfg['name'] if dcfg else None
+            dns.tls_upstreams = dcfg['upstream'] if dcfg else []
+            applied = clients_applied().read_text() if clients_applied().exists() else None
+            said = doh.sync(dcfg, edgedevices.parse_clients(applied) if applied and dcfg else None)
+            if said:
+                print(f'edge exit: {said}', file=out)
+            doh.flush()
             sealer = seal.load(state / 'seal.key') if (state / 'seal.key').exists() else None
             said = secondary.sync(files, sealer, n.name)
             if said:
@@ -1538,14 +1562,23 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     files['http/_clients.conf'] = cn.clients_conf(client)
     files['stream/ssh.conf'] = cn.stream_conf(ssh, lists)
     files['stream/git.conf'] = cn.stream_conf(git, lists, client)
-    files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists),
+    # the devices' encrypted DNS, published, with the exit's own authority (devicedns.py, exitdoh.py)
+    dns = {'name': 'dns.edge.internal', 'cert': 'dns.edge.internal', 'public': True, 'auth': 'token'}
+    files['http/_dns.conf'] = cn.dns_http_conf(dns, client)
+    files['stream/_dns.conf'] = cn.dns_stream_conf(dns, client)
+    files[exitdoh.FILE] = json.dumps({'version': 1, 'exit': 'selftest', 'name': dns['name'], 'cert': {'folder': dns['name'], 'kind': 'private'},
+                                      'auth': 'token', 'public': True, 'tokens': {'0' * 64: 'alex-phone'}, 'devices': {'172.29.160.2': 'alex-phone'},
+                                      'log': {'names': False, 'keep_days': 7}, 'upstream': []})
+    files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists), 'dns_public': True,
                                          'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]],
                                          'clients': {'iface': 'sfc-0123abcd', 'address': client['address'], 'range': '172.29.160.0/20',
-                                                     'port': 51821, 'tcp': [2223], 'udp': []},
+                                                     'port': 51821, 'tcp': [2223, 853], 'udp': []},
                                          'controller_net': ['10.99.0.1', 8470], 'relay': ['10.99.0.2', '10.99.0.3'], 'workers': True})
     files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test',
                                                                             'signin.example.test')]
-                                      + [{'domain': 'nas.edge.internal', 'role': 'private', 'private': True}]})
+                                      + [{'domain': 'nas.edge.internal', 'role': 'private', 'private': True},
+                                         {'domain': dns['name'], 'names': [dns['name'], f'*.{dns["name"]}'], 'role': 'private', 'private': True,
+                                          'dns_ca': True}]})
     files[edgedevices.FILE] = edgedevices.config_text({
         'version': 1, 'exit': 'selftest', 'iface': 'sfc-0123abcd', 'address': client['address'], 'prefix': 24, 'port': 51821,
         'range': client['range'], 'names': {'git.edge.internal': client['address'], 'nas.edge.internal': client['address']},

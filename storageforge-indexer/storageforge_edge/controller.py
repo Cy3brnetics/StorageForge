@@ -383,6 +383,8 @@ class Controller:
                 edgedevices.take_status(conn, node['name'], batch.get('status') or {})
                 from . import edgeworkers
                 counted = {**counted, 'worker': edgeworkers.take_logs(conn, node['name'], (batch.get('lines') or {}).get('worker'), now)}
+                from . import devicedns
+                counted = {**counted, 'dns': devicedns.take_logs(conn, node['name'], (batch.get('lines') or {}).get('dns'), now)}
                 from . import exithealth
                 exithealth.take_probes(conn, node['name'], batch.get('status') or {}, now)
             conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',

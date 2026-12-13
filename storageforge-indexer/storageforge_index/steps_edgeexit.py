@@ -174,7 +174,7 @@ def _exit_args(conn, t) -> list[str]:
     try:
         dev = p.get('devices_port')
         text = exit_compose(str(p.get('url') or ''), str(p.get('image') or ''), int(p.get('wg_port') or 0),
-                            devices_port=int(dev) if dev not in (None, '') else None, dns=p.get('dns') == 'yes')
+                            devices_port=int(dev) if dev not in (None, '') else None, dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes')
     except (ValueError, TypeError):
         return ['']
     return [base64.b64encode(text.encode()).decode()]
@@ -246,7 +246,7 @@ def dnat_of(p: dict) -> str:
         raise DnatError('the edge controller\'s port is never forwarded to an exit: its nodes reach it over the edge network, through its '
                         'link. Take the port out of this plan')
     return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''),
-                        dns=p.get('dns') == 'yes')
+                        dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes')
 
 
 def _dnat_what(p: dict) -> str:
@@ -255,7 +255,7 @@ def _dnat_what(p: dict) -> str:
     except DnatError:
         udp = []
     return f'tcp 80 and 443 and udp {", ".join(map(str, udp)) or "?"}' + (' and 53 (udp and tcp: its nameserver)' if p.get('dns') == 'yes' else '') \
-        + f' on {p.get("iface")} to {p.get("exit")}'
+        + (' and tcp 853 (the remote devices\' DNS over TLS)' if p.get('dot') == 'yes' else '') + f' on {p.get("iface")} to {p.get("exit")}'
 
 
 def _dnat_args(conn, t) -> list[str]:
@@ -321,6 +321,7 @@ changes.register('edge-exit', {'group': 'Network', 'label': 'Run an edge exit (n
     F('wg_port', 'number', 'The edge network\'s WireGuard port', required=True, placeholder='53311'),
     F('devices_port', 'number', 'Remote devices\' WireGuard port (only with devices)', placeholder='51821'),
     F('dns', 'choice', 'Nameserver of a domain (publishes 53)', options=['no', 'yes'], default='no'),
+    F('dot', 'choice', 'Remote devices\' DNS over TLS published (publishes tcp 853)', options=['no', 'yes'], default='no'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
     'help': 'Runs the exit as a compose service with CrowdSec beside it: it enrols with the one-time token the edge controller showed, pulls signed '
             'bundles and serves the resources it is given, deny by default and behind a WAF. Publishes 80, 443 and the WireGuard port only (and the remote devices\' port, when given). The token '
@@ -350,10 +351,11 @@ changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge
     F('exit', 'ipv4', 'The exit guest\'s address', required=True, placeholder='10.10.10.20'),
     F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
     F('dns', 'choice', 'The exit is a nameserver: forward 53 (udp and tcp)', options=['no', 'yes'], default='no'),
+    F('dot', 'choice', 'Remote devices\' DNS over TLS is published: forward tcp 853', options=['no', 'yes'], default='no'),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
             'else (22, 8006 and the edge controller\'s 8470 never: its nodes reach it over the edge network). With the exit a nameserver of a domain, 53 too (udp and tcp). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
-            'Needs a rollback timer.'},
+            'With the devices\' encrypted DNS published on the exit\'s public address, tcp 853 too (DNS over HTTPS is on 443). Needs a rollback timer.'},
     DNAT_ARGS, lambda p: _when(p['state'], f'Forward 80, 443 and WireGuard to the edge exit {p.get("exit") or ""}'.rstrip()),
     _check_dnat, _ansible_dnat, args_of=_dnat_args)
 changes.VALIDATE['edge-dnat'] = _validate_dnat

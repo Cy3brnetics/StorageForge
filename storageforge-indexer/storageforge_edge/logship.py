@@ -9,6 +9,8 @@ What an exit ships, read from its own log files from where it stopped last time:
     stream   stream.json: one line per TCP or UDP connection
     waf      modsec_audit.json: the WAF's matches as the exit keeps them (exit.audit_entry: rule ids and messages, never what a rule
              matched)
+    dns      dns.json: the remote devices' encrypted DNS (exitdoh.py), counts per device, and each name asked only where the exit's
+             log_names is on
 
 and, with every batch, its status: the firewall's counters, the addresses its firewall dropped (drops.py), CrowdSec's bans, its
 certificates' end dates and the WireGuard handshakes of its peers. A site connector ships its status only: it has no access log.
@@ -32,7 +34,7 @@ import re
 import time
 from pathlib import Path
 
-KINDS = (('waf', 'modsec_audit.json'), ('access', 'access.json'), ('stream', 'stream.json'), ('worker', 'worker.json'))
+KINDS = (('waf', 'modsec_audit.json'), ('access', 'access.json'), ('stream', 'stream.json'), ('worker', 'worker.json'), ('dns', 'dns.json'))
 MAX_LINES = 2000
 MAX_BYTES = 256 * 1024
 MAX_LINE = 8192
@@ -80,6 +82,16 @@ def clean(kind: str, obj) -> dict | None:
         # what a worker wrote to its console, or its uncaught exception (exitworkers.gather_logs): no client, no body
         return {'time': _s(obj.get('time'), 40), 'at': _i(obj.get('at')), 'resource': _s(obj.get('resource'), 63),
                 'level': _s(obj.get('level'), 10), 'msg': _s(obj.get('msg'), 2048)}
+    if kind == 'dns':
+        # the remote devices' encrypted DNS (exitdoh.py): counts per device; a name only where the exit's log_names is on. Never a
+        # token or an address
+        if obj.get('kind') == 'counts':
+            return {'kind': 'counts', 'time': _s(obj.get('time'), 40), 'at': _i(obj.get('at')), 'device': _s(obj.get('device'), 63),
+                    **{k: _i(obj.get(k)) for k in ('queries', 'nxdomain', 'refused', 'servfail')}}
+        if obj.get('kind') == 'name':
+            return {'kind': 'name', 'time': _s(obj.get('time'), 40), 'at': _i(obj.get('at')), 'device': _s(obj.get('device'), 63),
+                    'name': _s(obj.get('name'), 253), 'type': _s(obj.get('type'), 10), 'rcode': _s(obj.get('rcode'), 10)}
+        return None
     client = _addr(obj.get('client'))
     if client is None:
         return None

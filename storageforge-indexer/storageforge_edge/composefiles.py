@@ -63,14 +63,14 @@ def worker_image(exit_image: str) -> str:
 
 
 def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None,
-                 dns: bool = False, worker: str | None = None) -> str:
+                 dns: bool = False, worker: str | None = None, dot: bool = False) -> str:
     """The compose file edge-exit writes: docker/edge-exit/compose.yml with its settings filled in, its token and CrowdSec's key in
     files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits). devices_port: the
     remote devices' UDP port, published too when the exit has devices. url: the controller's URL, only for a token that enrols there
     (sfe1); empty when the token enrols over the edge network. dns: the exit is a nameserver of a domain (edgedns.py): 53, udp and
     tcp, is published to its nameserver's port inside. It forwards (ip_forward) for the sites it relays to the controller
     only: its firewall's forward chain drops everything else. worker: the edge functions' image (worker_image(image) when None); its
-    container idles until a worker is attached."""
+    container idles until a worker is attached. dot: the remote devices' DNS over TLS is published (devicedns.py): tcp 853 too."""
     worker = worker or worker_image(image)
     if not IMAGE.fullmatch(worker):
         raise ValueError('the exit\'s settings are not valid')
@@ -87,7 +87,7 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1", net.ipv4.ip_forward: "1", '
         'net.ipv4.conf.all.send_redirects: "0"}',
         f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}'
-        + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + ']',
+        + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + (', "853:853/tcp"' if dot else '') + ']',
         '    environment:', *([f'      STORAGEFORGE_EDGE_URL: "{url}"'] if url else []), '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
         '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key',
         f'      STORAGEFORGE_EDGE_WORKER_ADDR: {WORKER_ADDR}', f'      STORAGEFORGE_EDGE_WORKER_EXIT_ADDR: {WORKER_EXIT_ADDR}', '      TZ: "${TZ:-UTC}"',
@@ -134,9 +134,10 @@ def parse_udp_ports(text) -> list[int]:
     return sorted(set(out))
 
 
-def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns: bool = False) -> str:
+def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns: bool = False, dot: bool = False) -> str:
     """table ip storageforge_edge_dnat: what reaches iface (for public, when given) on tcp 80 and 443 and on the WireGuard ports
-    (udp), and on 53 udp and tcp when the exit is a nameserver (dns), is sent to the exit, and nothing else. A management port (NEVER: 22, 8006, 8470, 8471) is refused whatever is asked: the
+    (udp), on 53 udp and tcp when the exit is a nameserver (dns), and on tcp 853 when the remote devices' DNS over TLS is published
+    there (dot), is sent to the exit, and nothing else. A management port (NEVER: 22, 8006, 8470, 8471) is refused whatever is asked: the
     host's own ssh and web interface stay the host's, and the edge controller's API is reached over the edge network only, even when
     the controller runs in the exit's guest."""
     if not IFACE.fullmatch(iface or ''):
@@ -161,7 +162,8 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns
         if p in NEVER:
             raise DnatError(f'port {p} is never forwarded to an exit: it is {NEVER_WHY[p]}')
     match = f'iifname "{iface}"' + (f' ip daddr {pub}' if pub else '')
-    L = [f'# the edge exit\'s forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s)' + (' and DNS' if dns else '') + ', nothing else.',
+    L = [f'# the edge exit\'s forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s)' + (' and DNS' if dns else '')
+         + (' and DNS over TLS' if dot else '') + ', nothing else.',
          f'table ip {DNAT_TABLE} {{', '\tcounter forwarded { comment "sent to the exit" }',
          '\tchain prerouting {', '\t\ttype nat hook prerouting priority dstnat; policy accept;']
     for p in tcp:
@@ -171,6 +173,8 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns
     if dns:
         for proto in ('udp', 'tcp'):
             L.append(f'\t\t{match} {proto} dport 53 counter name "forwarded" dnat to {ex}:53 comment "the exit\'s nameserver"')
+    if dot:
+        L.append(f'\t\t{match} tcp dport 853 counter name "forwarded" dnat to {ex}:853 comment "the remote devices\' DNS over TLS"')
     L += ['\t}', '}']
     text = '\n'.join(L) + '\n'
     for p in NEVER:                                      # the writer's own last word

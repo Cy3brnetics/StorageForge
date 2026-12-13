@@ -1069,6 +1069,10 @@ def dns_certs(conn, exit_: str, network=None) -> list[dict]:
                     wild_done.add(rzone)
             else:
                 out.append({'domain': f'{name}.{rzone}', 'names': [f'{name}.{rzone}'], 'zone': parent})
+    from . import devicedns
+    mine = devicedns.acme_cert(conn, exit_)      # the remote devices' encrypted DNS: dns.<zone> and *.dns.<zone>
+    if mine:
+        out.append(mine)
     return out
 
 
