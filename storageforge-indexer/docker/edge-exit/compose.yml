@@ -19,6 +19,10 @@
 #   crowdsec  the CrowdSec engine, reading the exit's logs, in the exit's network namespace; the exit itself puts its bans into its
 #             firewall (no bouncer program is needed). The upstream image, pinned by digest: Wolfi does not package CrowdSec, a
 #             recorded supply-chain exception (docs/edge-exit.md)
+#   worker    the edge functions (Workers) attached to the resources this exit serves: workerd, one process per resource, as
+#             uid 10007 in a read-only container with no capability, on an internal network that reaches only the exit. nginx
+#             passes it a request after the firewall, the access rules, the WAF and the sign-in; it reaches the targets and its
+#             outbound hosts only through the exit's nginx again. It idles when no worker is attached (docs/edge-workers.md)
 # The sign-in in front of resources that ask for one is the exit's own Authelia, run inside the exit container as its own uid on
 # 127.0.0.1 only (its portal is published by the exit's nginx on the domain the edge controller sets: Settings, sign-in portal).
 #
@@ -28,6 +32,7 @@
 #   STORAGEFORGE_EDGE_CROWDSEC_KEY  the CrowdSec bouncer key, 64 hex digits (required; step 2 makes one)
 #   STORAGEFORGE_EDGE_TOKEN_FILE    the token's file on this machine (default ./edge-exit.token)
 #   STORAGEFORGE_EDGE_EXIT_IMAGE    the image (default storageforge-edgeexit:0.6.12, built from this repository's Dockerfile)
+#   STORAGEFORGE_EDGE_WORKER_IMAGE  the edge functions' image (default storageforge-edgeworker:0.6.12, the same Dockerfile)
 #   TZ                              the time zone access rules with days and hours are read in (default UTC)
 name: edge-exit
 services:
@@ -44,6 +49,7 @@ services:
     # SETUID, SETGID: nginx's workers drop to nobody, and the sign-in (Authelia) runs as its own uid 10005. CHOWN: their folders
     # are made theirs.
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]
+    group_add: ["10007"]   # the edge functions' group: it gathers their log lines and hands their snapshots on, without DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     sysctls:
@@ -61,7 +67,12 @@ services:
       STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
       STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token
       STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key
+      STORAGEFORGE_EDGE_WORKER_ADDR: 10.255.255.251
+      STORAGEFORGE_EDGE_WORKER_EXIT_ADDR: 10.255.255.250
       TZ: ${TZ:-UTC}
+    networks:
+      default: {}
+      workers: { ipv4_address: 10.255.255.250 }
     secrets:
       - edge-exit-token
       - crowdsec-bouncer-key
@@ -69,6 +80,8 @@ services:
       - edge-exit-state:/var/lib/storageforge-edge-exit     # its keys, its certificates' keys and the GeoIP databases: they never leave
       - edge-exit-root:/etc/storageforge-edge               # the bundles it applied
       - edge-exit-logs:/var/log/storageforge-edge-exit      # 14 days, rotated by the exit
+      - edge-worker-conf:/var/lib/storageforge-edge-worker/conf   # what the worker container runs, written here only
+      - edge-worker-data:/var/lib/storageforge-edge-worker/data   # its Durable Objects and log lines: snapshots are taken from here
     tmpfs:
       - /run/storageforge-edge-exit:rw,noexec,nosuid,nodev,size=64m,mode=0711
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -78,6 +91,29 @@ services:
     logging: &logging
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
+
+  worker:
+    build:
+      context: ../..
+      target: edgeworker
+    image: ${STORAGEFORGE_EDGE_WORKER_IMAGE:-storageforge-edgeworker:0.6.12}
+    restart: unless-stopped
+    read_only: true
+    user: "10007:10007"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks:              # internal: no way out but the exit; the exit's firewall lets it reach the exit's worker ports only
+      workers: { ipv4_address: 10.255.255.251 }
+    volumes:
+      - edge-worker-conf:/conf:ro
+      - edge-worker-data:/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 768m, pids: 256 }   # every worker together; each has its own V8 heap limit too
+    logging: *logging
 
   crowdsec:
     image: docker.io/crowdsecurity/crowdsec:v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42
@@ -114,6 +150,13 @@ configs:
       labels:
         type: nginx
 
+networks:
+  workers:                 # the exit and its worker container, nothing else: no route out (internal)
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.255.255.248/29
+
 secrets:
   edge-exit-token:
     file: ${STORAGEFORGE_EDGE_TOKEN_FILE:-./edge-exit.token}
@@ -126,3 +169,5 @@ volumes:
   edge-exit-logs:
   crowdsec-data:
   crowdsec-config:
+  edge-worker-conf:
+  edge-worker-data:
