@@ -169,36 +169,56 @@ the records at once, audited and alerted, without a plan ([the exit](edge-exit.m
 [domains](edge-dns.md#records-that-follow-the-exits)). The exits peer with each other on the edge network, so a remote device on any
 exit reaches every private resource it is allowed ([remote devices](edge-devices.md#private-resources)). Built, not lab-tested.
 
-## Relay paths: measured, nothing switched yet
+## Relay paths
 
-If a site could not reach one of its exits but another exit reached both, the traffic could go through that exit, which would copy
-the sealed WireGuard packets and hold no key. This release builds the measuring half of that (phase 2 of the
-[ring, relay and lockdown design](superpowers/specs/2026-12-12-ring-relay-lockdown-design.md)), the same as the storage network's
-([relay paths there](infrastructure-map.md#relay-paths-measured-nothing-switched-yet)). **Nothing is relayed and no path moves.**
+If a site cannot reach one of its exits but another exit reaches both, the traffic goes through that exit, which copies the sealed
+WireGuard packets on and holds no key. This is phase 3 of the
+[ring, relay and lockdown design](superpowers/specs/2026-12-12-ring-relay-lockdown-design.md); the storage network measures its
+paths the same way but does not switch them yet ([relay paths there](infrastructure-map.md#relay-paths-measured-nothing-switched-yet)).
+One hop only, ciphertext only, and no pair's AllowedIPs change.
 
 - **The path probe.** Every exit, site connector and the controller's link runs `storageforge-path`, the storage network's bash
-  probe, as a child of its own process, once its bundle has the edge network. Its configuration comes from the bundle's `net.json`:
-  the peers it steers for, the harder-to-reach end of each pair (a site for its exits, the link for the exits, of two exits the
-  first by name). Every 2 seconds it pings each over the edge interface and reads `wg show`. A path is down after 3 unanswered pings
-  with no bytes coming in, up again at one answer. It writes `path.json` in the node's run folder, which the node sends with its
-  status. It sets no endpoint, no route and no rule.
-- **The firewall.** An exit takes echo requests on the edge interface, at most 10 a second from each address; a site, the link and an
-  exit send them on it. Every other packet on the edge interface is dropped as before.
-- **The images.** The site connector's and the exit's images now carry `bash` and iputils' `ping`, which needs no capability in a
-  container (busybox's asks for `NET_RAW`, which they drop).
-- **The controller.** The **Network** page's **Paths** part (`GET /api/net/paths`, `view`) shows each node's probe and when it last
-  reported, the matrix (up or down, since when, the round trip, the last handshake), and per pair of the edge network whether it
-  would go through a relay and which, with the same order and timers as the storage network: 60 seconds down before a switch, 180
-  seconds up before going back, relay ports from 41000-41999. Exits may relay; a site only when it is given `relay`, which no plan
-  sets yet; the link never does. A node's lines count only for the pairs it probes, so an exit cannot report its own legs fast and
-  make itself the first relay, and its times are counted back from when the controller got its status, so a node's clock that is
-  off moves nothing. A line older than 2 minutes neither switches a pair nor takes it back, an exit whose leg is relayed is no
-  candidate, and a refused pair loses only its own allocations. The page only reads: the controller's minute loop keeps what each
-  pair would be.
+  probe, as a child of its own process, once its bundle has the edge network. Its configuration comes from the bundle's `net.json`
+  and the signed `sfedge/paths.json` (below): the peers it steers for are those whose harder-to-reach end it is (a site for its
+  exits, the link for the exits, of two exits the first by name). Every 2 seconds it pings each over the edge interface and reads
+  `wg show`. A path is down after 3 unanswered pings with no bytes coming in, up again at one answer. It writes `path.json` in the
+  node's run folder, which the node sends with its status.
+- **Switching.** Only the caller moves, and only the endpoint: `wg set <iface> peer <key> endpoint <relay>:<port>`. The other end's
+  WireGuard follows the packets on its own. When the direct path has been down 60 seconds the probe walks the candidates the
+  controller signed for that peer, first to last, and skips one whose own leg it knows to be down (for 300 seconds after it saw it
+  down). After the switch it tries the direct path again after 60, 120, 300 and then every 900 seconds: it first pings the peer's
+  direct address outside the tunnel when the peer is an exit (the paths file says so), and only then points the peer at its direct
+  endpoint for up to 3 probes. If the tunnel answers, the pair stays direct for at least 180 seconds; if not, the relay is put back
+  and the wait steps on. A pair whose first candidate changes is moved to it, a peer the file no longer lists goes back direct,
+  and the relay endpoint is set again every round, as a new bundle's `wg setconf` puts the direct one back. The last 20 switches are
+  in `path.json`, and the controller's minute loop puts each in the audit log (`path-switch`).
+- **The signed files.** The controller signs, for every node, `sfedge/paths.json` (the pairs it calls, each with its direct
+  endpoint and its candidates, and the pairs it is called on), and for each relay `exit/relay-udp.json` or `site/relay-udp.json`
+  (its ports: which callee address and port each forwards to, for which pair). Each is signed with the controller's hybrid key,
+  ML-DSA-87 and Ed25519, both checked, over the payload, which names the node, the kind, a sequence and when it was made and
+  expires (14 days; made again when less than 7 are left). A node acts only on a file that verifies for its own name and kind; a
+  file that does not keeps the last good one, and an expired one is still used and reported as stale. A relay's target is always the
+  callee's own listen endpoint from the edge network's directory, never an address learned from traffic.
+- **Relaying on an exit.** An exit with ports in its relay file DNATs UDP arriving on its public address at each port to the
+  callee's endpoint, and masquerades it, so the callee answers the exit (an exit behind Docker's publish or a 1:1 NAT has no fixed
+  address of its own to put there). The forward chain passes only a connection it DNATed itself, to the callee address and port
+  that port was given, at most 25000 datagrams a second (burst 5000) from each source address, and its answers; everything else
+  is dropped. Publish the range (`41000-41999/udp`) on the exit's public address to let it relay; a compose file does not publish
+  it for you.
+- **Who may relay.** Exits, unless the setting `ring` says `exits_eligible: false` or an exit is set `relay: false`. A site only
+  when the operator gives it an endpoint others can reach and sets `relay: true`; it then also needs IP forwarding on its host. The
+  link never relays. A site and the link let their WireGuard out to their candidates' 41000-41999 and no further.
+- **The plan.** The **Relays** page (`GET /api/net/paths`, `view`) shows each node's probe and its signed file (made, in use,
+  stale or refused, how many peers it steers and how many ports it forwards), the matrix, every pair's relay and candidates, the
+  ports staged, and the last switches. Its form makes a `ring-policy` plan (`settings` permission): `exits_eligible`, the policy
+  (timers and the most candidates per pair) and, per node, `relay`, its failure domain and a site's relay endpoint. The plan also
+  stages the relay ports ahead of need, for every pair a relay could carry, and keeps those already given, so a switch never waits
+  for a plan; the controller's minute loop publishes the files again when the staged ports change or a file is due.
 
-Tested with unit tests (the node's configuration, the controller's matrix and choice from statuses, the firewall lines) and in the
-site and exit images in Docker (bash, `wg`, `nft` and `ping` there, `ping` with every capability dropped, the probe run once). Not
-run on real hosts or in the KVM lab.
+Tested with unit tests: the switching state machine run in Python and in bash against the same vectors, the probe against stand-in
+`ping` and `wg` (switch, the walk past a dead leg, trial-return passing and failing, a withdrawn path, a rerank), the files' signing
+and every refusal, the relay and egress rules checked with `nft -c`, the plan, the publish and the page. Not run between real hosts,
+in Docker across several exits or in the KVM lab.
 
 ## A site's LAN DNS
 
