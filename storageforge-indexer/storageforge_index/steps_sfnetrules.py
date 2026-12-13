@@ -22,19 +22,27 @@ from .steps_infra import ROLLBACK, _when
 
 RIGHT_ROLLBACK = re.compile(r'[1-9]\d{0,3}')
 
-# Uses act, ok, conflict, fw_tool, fw_need_nft and fw_arm of the change script. No apostrophes: the script text is checked for them.
+# Uses act, ok, conflict, fw_tool, fw_need_nft, fw_arm and fw_note of the change script. No apostrophes: the script text is checked for them.
+# On an access hub of operator devices (cut: the operator slice), the way back also shuts that slice out (guard-set), so a table that
+# goes back to one from before the devices never leaves them let through; fwd 1 turns forwarding on with the table, 0 takes back what
+# an earlier load turned on. scope operators: the table has no default deny (accessrules.operators_ruleset).
 BASH = r"""
-t_sfnet_rules() { local state=${1:-present} roll=${2:-} rules=${3:-} sum=${4:-} n=${5:-0} w stamp
+t_sfnet_rules() { local state=${1:-present} roll=${2:-} rules=${3:-} sum=${4:-} n=${5:-0} cut=${6:-} fwd=${7:-0} iface=${8:-} scope=${9:-} w stamp same=0 guard=0 flip=0 undo=() u what load
   if [[ ! $roll =~ ^[1-9][0-9]{0,3}$ ]]; then
     conflict "a change to the storage network rules needs a rollback timer: a wrong rule on its interface can cut the controller off"; return 0
   fi
+  if [[ -n $cut && ! ( $cut =~ ^[0-9.]+/[0-9]{1,2}$ && $iface =~ ^[A-Za-z0-9_.@-]{1,15}$ ) ]]; then conflict "the operator slice or the interface is not one the controller writes"; return 0; fi
   fw_tool
   fw_need_nft || return 0
   stamp=${STAMP:-$(date +%Y%m%d-%H%M%S)}-$$
   if [[ $state == absent ]]; then
     if ! "$FW" sfnet-has; then ok "there are no storage network rules here"; return 0; fi
-    act "take the default deny off the storage network interface: everything on it is let in again" || return 0
+    act "take the default deny off the storage network interface: everything on it is let in again$([[ -n $cut ]] && echo ", but the operator devices, which this access hub then shuts out")" || return 0
     fw_arm "$roll" "$FW sfnet-back $stamp"
+    if [[ -n $cut ]]; then
+      fw_note "$roll" "$FW guard-del"
+      "$FW" guard-set "$iface" "$cut" || { conflict "could not shut the operator devices out: the rules stay"; return 0; }
+    fi
     if "$FW" sfnet-del "$stamp"; then ok "the storage network rules are off"; else conflict "could not take the storage network rules off"; fi
     return 0
   fi
@@ -43,16 +51,31 @@ t_sfnet_rules() { local state=${1:-present} roll=${2:-} rules=${3:-} sum=${4:-} 
   if ! printf "%s" "$rules" | base64 -d >"$w/sfnet.nft" 2>/dev/null || [[ $(sha256sum "$w/sfnet.nft" | cut -c1-64) != "$sum" ]]; then
     rm -rf -- "$w"; conflict "the rules did not decode to what the controller wrote: nothing changed"; return 0
   fi
-  if "$FW" sfnet-same "$w/sfnet.nft"; then rm -rf -- "$w"; ok "the storage network rules are in place: $n rules, then deny"; return 0; fi
-  if ! "$FW" sfnet-check "$w/sfnet.nft" >/dev/null 2>"$w/err"; then
+  if [[ $scope == operators ]]; then what="the operator device rules are in place, with no default deny"; load="the operator device rules, with no default deny"
+  else what="the storage network rules are in place: $n rules, then deny"; load="the storage network rules: what the network needs, $n rules, then log and deny"; fi
+  "$FW" sfnet-same "$w/sfnet.nft" && same=1
+  [[ -n $cut ]] && "$FW" guard-has && guard=1
+  ((same)) || undo+=("$FW sfnet-back $stamp")
+  [[ -n $cut ]] && undo+=("$FW guard-set $iface $cut")
+  if [[ $fwd == 1 ]]; then "$FW" opfwd-has || flip=1; elif "$FW" opfwd-has; then flip=1; fi
+  if ((flip)); then if [[ $fwd == 1 ]]; then undo+=("$FW opfwd-off"); else undo+=("$FW opfwd-on"); fi; fi
+  if ((same && !guard && !flip)); then rm -rf -- "$w"; ok "$what"; return 0; fi
+  if ((!same)) && ! "$FW" sfnet-check "$w/sfnet.nft" >/dev/null 2>"$w/err"; then
     conflict "nft refuses these rules: $(head -c 300 "$w/err" | tr "\n" " ")"; rm -rf -- "$w"; return 0
   fi
-  if ! act "load the storage network rules: what the network needs, $n rules, then log and deny, undone in $roll minutes unless confirmed"; then
+  if ! act "load $load$([[ $fwd == 1 ]] && echo ", and forward for the operator devices"), undone in $roll minutes unless confirmed"; then
     rm -rf -- "$w"; return 0
   fi
-  fw_arm "$roll" "$FW sfnet-back $stamp"
-  if "$FW" sfnet-set "$w/sfnet.nft" "$stamp"; then ok "the storage network rules are in place: $n rules, then deny"; else conflict "nft refused the rules: nothing changed"; fi
+  fw_arm "$roll" "${undo[0]}"
+  for u in "${undo[@]:1}"; do fw_note "$roll" "$u"; done
+  if ((!same)) && ! "$FW" sfnet-set "$w/sfnet.nft" "$stamp"; then rm -rf -- "$w"; conflict "nft refused the rules: nothing changed"; return 0; fi
   rm -rf -- "$w"
+  if [[ $fwd == 1 ]]; then
+    "$FW" opfwd-has || "$FW" opfwd-on || { conflict "could not turn forwarding on for the operator devices"; return 0; }
+  elif "$FW" opfwd-has; then "$FW" opfwd-off
+  fi
+  [[ -n $cut ]] && "$FW" guard-del
+  ok "$what"
 }
 """
 
@@ -63,18 +86,41 @@ def _validate(p: dict, where: str):
         raise ValueError(f'{where}: a change to the storage network rules needs a rollback timer of 1 to 9999 minutes: a wrong rule can cut the controller off')
 
 
+def operator_words(network: dict | None, host: str) -> list[str]:
+    """[cut, fwd, iface] for an access hub: the operator slice when any device, revoked ones too, was homed to this member, '1' when
+    it forwards for devices homed to it now and is no hub of the hub topology (whose wg-forward step forwards already), and the
+    interface. ['', '0', ''] for every other member."""
+    from . import sfnet
+    if not network:
+        return ['', '0', '']
+    hubs = {d.get(f'hub_{s}') for d in network.get('devices') or [] for s in ('a', 'b')}
+    cut = sfnet.operator_slice(network) if host in hubs else None
+    if not cut:
+        return ['', '0', '']
+    m = sfnet.member(network, host) or {}
+    fwd = bool(sfnet.homed(network, host)) and not (network.get('topology') == 'hub' and m.get('hub'))
+    return [cut, '1' if fwd else '0', sfnet.iface_of(network)]
+
+
 def _args(conn, t) -> list[str]:
-    """The table for this member (base64), its SHA-256, and how many stored rules it holds: from the controller when the script is
-    written. Empty when the host is no member or the rules do not build; the check says why, and the script refuses."""
-    from . import accessrules
-    if conn is None or (t.get('params') or {}).get('state') == 'absent':
-        return ['', '', '0']
+    """The table for this member (base64), its SHA-256, how many stored rules it holds, then operator_words and the scope: from the
+    controller when the script is written. No table when the host is no member or the rules do not build; the check says why, and
+    the script refuses."""
+    from . import accessrules, sfnetwork
+    params = t.get('params') or {}
+    host = str(t.get('host') or '')
+    if conn is None:
+        return ['', '', '0', '', '0', '', '']
+    ops = operator_words(sfnetwork.load(conn), host)
+    scope = 'operators' if params.get('scope') == 'operators' else ''
+    if params.get('state') == 'absent':
+        return ['', '', '0', *ops, '']
     try:
-        text, n = accessrules.member_ruleset(conn, str(t.get('host') or ''))
+        text, n = accessrules.member_ruleset(conn, host, scope)
     except (accessrules.AccessError, LookupError):
-        return ['', '', '0']
+        return ['', '', '0', '', '0', '', '']
     raw = text.encode()
-    return [base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest(), str(n)]
+    return [base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest(), str(n), *ops, scope]
 
 
 def _check(conn, c, h, p, say):
@@ -90,9 +136,15 @@ def _check(conn, c, h, p, say):
         say('warn', f'takes the default deny off {iface} on {h["name"]}: every member can reach every port of it there again')
         return
     try:
-        text, n = accessrules.member_ruleset(conn, h['name'])
+        text, n = accessrules.member_ruleset(conn, h['name'], p.get('scope') or '')
     except accessrules.AccessError as exc:
         say('crit', str(exc))
+        return
+    if p.get('scope') == 'operators':
+        say('note', f'loads table inet {accessrules.TABLE} on {h["name"]} with the operator devices\' rules only: what they reach through it, and on '
+                    f'{iface} only the administration ports from them. No default deny: everything else on {iface} is let in as before')
+        if p.get('rollback'):
+            say('note', f'undone by itself in {p["rollback"]} minutes unless the next signed run from the controller, which needs the path to work, stops the timer')
         return
     own = sum(1 for line in text.splitlines() if line.strip().startswith('# the network needs this itself'))
     say('note', f'loads table inet {accessrules.TABLE} on {h["name"]}: on {iface}, the {own} rules the network needs for itself, then {n} rule{"" if n == 1 else "s"} '
@@ -113,7 +165,8 @@ def _ansible(t, conn=None):
 
 
 changes.register('sfnet-rules', {'group': 'Firewall', 'label': 'Storage network rules', 'fields': [
-    F('state', 'choice', 'Load or take off', options=['present', 'absent'], default='present'), ROLLBACK],
+    F('state', 'choice', 'Load or take off', options=['present', 'absent'], default='present'), ROLLBACK,
+    F('scope', 'choice', 'What to load', options=['', 'operators'], added=True)],
     'help': 'Default deny on the storage network interface: what the network needs for itself, the rules from the storage '
             'network page in order, then log and drop. Needs a rollback timer.'},
     ('state', 'rollback'), lambda p: _when(p['state'], 'Storage network rules (default deny)'), _check, _ansible, args_of=_args)

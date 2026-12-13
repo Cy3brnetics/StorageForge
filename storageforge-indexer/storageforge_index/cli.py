@@ -1145,7 +1145,7 @@ def cmd_operator_device(args) -> int:
             for d in got['devices']:
                 paths = '' if d['revoked'] else '  '.join(f'{s.upper()}: {p["hub"]} {p["address"]} {"handshake " + time.strftime("%Y-%m-%d %H:%M", time.gmtime(p["handshake"])) if p["handshake"] else "no handshake"}'
                                                          for s, p in d['paths'].items())
-                print('\t'.join((str(d['id']), d['name'], d['username'], 'revoked' if d['revoked'] else 'in use', paths)))
+                print('\t'.join((str(d['id']), d['name'], d['username'], 'revoked' if d['revoked'] else f'not in use: {d["suspended"]}' if d['suspended'] else 'in use', paths)))
             return 0
         if cmd == 'add':
             d = sfnetdevices.enrol(conn, f'cli:{actor_name()}', args.name, args.user or getpass.getuser(), args.public_key, args.hub_a, args.hub_b, bool(args.make_key), opener)

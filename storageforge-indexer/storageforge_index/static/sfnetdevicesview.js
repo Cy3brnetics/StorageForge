@@ -49,7 +49,8 @@ function sfdRow(d, mayEdit) {
       await postJSON(`/api/sfnet/devices/${d.id}/revoke`, {});
     }));
   }
-  return [d.name, d.username, d.revoked ? sfNode('span', { class: 'muted' }, 'revoked') : sfdPath(d.paths.a), d.revoked ? '' : sfdPath(d.paths.b),
+  const off = d.suspended ? sfNode('span', { class: 'st-warn', title: 'It comes off its hubs at the next device plan, and is back with the account' }, `not in use: ${d.suspended}`) : null;
+  return [d.name, d.username, d.revoked ? sfNode('span', { class: 'muted' }, 'revoked') : (off || sfdPath(d.paths.a)), d.revoked || off ? '' : sfdPath(d.paths.b),
     d.key_made_here ? sfNode('span', { class: 'st-warn' }, 'made here (a recorded exception)') : 'made on the device', acts];
 }
 

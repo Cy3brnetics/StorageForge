@@ -140,8 +140,9 @@ def is_device(name: str) -> bool:
 
 def devices(network: dict) -> list[dict]:
     """The operator devices in use, as sfnetwork.load attached them: [{'id', 'name', 'public_key', 'address_a', 'address_b', 'hub_a',
-    'hub_b', ...}]. A revoked device is not among them, so the next plan takes it off its hubs."""
-    return [d for d in network.get('devices') or [] if not d.get('revoked') and d.get('public_key')]
+    'hub_b', ...}]. A revoked device is not among them, nor one whose person may not have one now (`suspended`), so the next plan
+    takes it off its hubs."""
+    return [d for d in network.get('devices') or [] if not d.get('revoked') and not d.get('suspended') and d.get('public_key')]
 
 
 def homed(network: dict, hub: str) -> list[str]:
@@ -367,9 +368,10 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         for extra in m.get('extra_allowed') or []:
             if extra not in allowed:
                 allowed.append(extra)
-        # an access hub carries the operator /32s homed to it, and only those: a hub never answers for the other path's
+        # an access hub carries the operator /32s homed to it, and only those: a hub never answers for the other path's. A spoke of the
+        # hub topology gives both hubs the whole range, and WireGuard keeps a range on one peer only: the /32s say which hub each is
         for extra in homed(network, m['host']):
-            if extra not in allowed and not (whole and ipaddress.ip_network(extra).subnet_of(ipaddress.ip_network(network['range']))):
+            if extra not in allowed:
                 allowed.append(extra)
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')

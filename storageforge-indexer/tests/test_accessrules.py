@@ -531,7 +531,7 @@ class Step(unittest.TestCase):
         script = changes.script(self.conn, plan)
         text, n = ar.member_ruleset(self.conn, 'nas')
         b64 = base64.b64encode(text.encode()).decode()
-        self.assertIn(f"sfnet-rules 'Storage network rules (default deny)' present 10 {b64} {hashlib.sha256(text.encode()).hexdigest()} 1\n", script)
+        self.assertIn(f"sfnet-rules 'Storage network rules (default deny)' present 10 {b64} {hashlib.sha256(text.encode()).hexdigest()} 1 '' 0 '' ''\n", script)
         self.assertIn('sfnet-set) sfnet_set', script)
         self.assertIn('rollback timer', changes.ansible(self.conn, plan))
 

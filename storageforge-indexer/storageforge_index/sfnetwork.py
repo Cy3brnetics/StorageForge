@@ -43,12 +43,34 @@ NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A
 
 
 DEVICE_COLUMNS = ('id', 'username', 'name', 'public_key', 'key_made_here', 'address_a', 'address_b', 'hub_a', 'hub_b', 'profile_a_at', 'profile_b_at',
-                  'created', 'created_by', 'revoked')
+                  'profile_a_key', 'profile_b_key', 'created', 'created_by', 'revoked')
+
+
+def account_lapse(conn: Conn, username: str) -> str | None:
+    """Why the person a device was enrolled for may not have one now: no such account, the account is off, or its role no longer
+    holds sfnet.devices. None when they may."""
+    from . import users
+    row = conn.dicts('SELECT role, disabled_at FROM users WHERE lower(username) = lower(:n)', {'n': str(username or '')})
+    if not row:
+        return f'there is no account {username}'
+    if row[0]['disabled_at']:
+        return f'the account {username} is turned off'
+    if 'sfnet.devices' not in users.permissions_of(conn, row[0]['role']):
+        return f'the role of {username}, {row[0]["role"]}, does not hold operator devices'
+    return None
 
 
 def device_rows(conn: Conn) -> list[dict]:
-    """Every operator device on record (sfnetdevices.py), revoked ones too, oldest first."""
-    return conn.dicts(f'SELECT {", ".join(DEVICE_COLUMNS)} FROM sfnet_operators ORDER BY id')
+    """Every operator device on record (sfnetdevices.py), revoked ones too, oldest first. `suspended` says why its person may not have
+    one now (account_lapse): such a device is not in use (sfnet.devices), so the next device plan takes it off its hubs, and it is
+    back once the account is."""
+    rows = conn.dicts(f'SELECT {", ".join(DEVICE_COLUMNS)} FROM sfnet_operators ORDER BY id')
+    lapse: dict = {}
+    for d in rows:
+        if d['username'] not in lapse:
+            lapse[d['username']] = account_lapse(conn, d['username'])
+        d['suspended'] = None if d['revoked'] else lapse[d['username']]
+    return rows
 
 
 def load(conn: Conn) -> dict | None:
@@ -136,6 +158,11 @@ def leave(conn: Conn, host, actor: str) -> dict:
     with conn.tx():
         network = _network(conn)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
+        homed = sorted({d['name'] for d in sfnet.devices(network) for s in ('a', 'b') if d.get(f'hub_{s}') == name})
+        if homed:
+            # a path through a member that is gone is a path nobody is told is gone
+            raise sfnet.NetworkError(f'{name} is the access hub of operator device{"s" if len(homed) > 1 else ""} {", ".join(homed)}: revoke '
+                                     f'{"them" if len(homed) > 1 else "it"} and enrol again through another hub first')
         member = dict(sfnet.revoke(network, name))
         _save(conn, network, actor)
     return member
@@ -358,13 +385,34 @@ def _forwarding(conn: Conn, host: str):
     return ((reading or {}).get('access') or {}).get('ip_forward')
 
 
-def tasks(conn: Conn) -> list[dict]:
+def placed(network: dict, readings: dict) -> dict:
+    """The network with each operator device's paths cut to the ones its hub already has, as the last reading of that hub shows:
+    the device's key as a peer with that path's /32. Only the operator device plan places a path (sfnetdevices.plan), because only it
+    brings the hub's forward rules with it under a rollback timer; any other plan keeps what is placed and adds nothing."""
+    ifname = sfnet.iface_of(network)
+    out = []
+    for d in network.get('devices') or []:
+        d = dict(d)
+        for side in ('a', 'b'):
+            hub = d.get(f'hub_{side}')
+            iface = sfnet._seen(readings.get(hub), ifname) if hub else None
+            if not any(isinstance(p, dict) and p.get('public_key') == d.get('public_key') and f'{d.get(f"address_{side}")}/32' in (p.get('allowed_ips') or [])
+                       for p in (iface or {}).get('peers') or []):
+                d[f'hub_{side}'] = None
+        out.append(d)
+    return {**network, 'devices': out}
+
+
+def tasks(conn: Conn, devices: bool = False) -> list[dict]:
     """The steps of the plan, host by host: the interface where a host has none yet, the half of a rotation that is due, then its
     peers. A host that is ready to switch to its next key does so first, and its peers move its address to that key in the same
-    plan. The controller's own member is not in a plan: its link is asked instead (apply_controller)."""
+    plan. The controller's own member is not in a plan: its link is asked instead (apply_controller). devices: the operator device
+    plan's own call, which places every device's paths; any other plan keeps only the paths already placed (placed())."""
     observe(conn)
     network = _network(conn)
     readings = seen(conn, network)
+    if not devices:
+        network = placed(network, readings)
     then, ready = sfnet.after_switch(network, readings)
     prefix = network['range'].split('/')[1]
     psk, restage = _psk_of(conn), _psk_restage(conn)
@@ -399,9 +447,8 @@ def tasks(conn: Conn) -> list[dict]:
         out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
                 for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
         # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan.
-        # An access hub of operator devices forwards too; what it forwards is the sfnet table's forward chain's to say (accessrules.py)
-        hubs = sfnet.access_hubs(network)
-        if m['state'] == 'active' and (network.get('topology') == 'hub' and m.get('hub') or host in hubs) and _forwarding(conn, host) != 1:
+        # An access hub of operator devices in a mesh forwards too, but its sfnet-rules step turns that on and back with its forward rules
+        if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
             out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': ifname, 'range': network['range'], 'state': 'present'}})
     return first + out
 
@@ -801,7 +848,7 @@ def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = N
         ends, unconfirmed = {}, []
         for me, other in ((a, b), (b, a)):
             if me in devices:
-                ends[me] = _device_end(devices[me], other, rec)
+                ends[me] = _device_end(devices[me], sfnet.member(network, other), rec)
                 continue
             on = (confirmed.get(me) or {}).get('psk', {}).get(other)
             if on and rec and (rec['secret'], me) not in given:
@@ -815,13 +862,15 @@ def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = N
     return out
 
 
-def _device_end(device: dict, hub: str, rec: dict | None) -> bool | None:
+def _device_end(device: dict, hub: dict | None, rec: dict | None) -> bool | None:
     """An operator device's end of a pair with its hub: it holds the key once the profile of that path, which carries it, was given
-    out after the key was made. No reading ever shows a device's own end."""
-    side = 'a' if device.get('hub_a') == hub else 'b'
+    out after the key was made, with the hub's key as it is now. No reading ever shows a device's own end."""
+    side = 'a' if device.get('hub_a') == (hub or {}).get('host') else 'b'
     at = device.get(f'profile_{side}_at')
     if not rec or not at:
         return None if not rec else False
+    if device.get(f'profile_{side}_key') != (hub or {}).get('public_key'):
+        return False                    # the hub's key changed since: the profile names a key the hub no longer answers to
     return int(at) >= int(rec.get('made_at') or 0)
 
 
