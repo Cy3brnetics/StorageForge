@@ -98,6 +98,8 @@ storageforge-files host-script --root /srv --root /mnt/media > files-access.sh  
 
 For saves, install `flock` (util-linux) and Python 3 (standard library only) on the host alongside Bash, GNU coreutils and findutils.
 The helper uses Linux directory file descriptors for atomic replacement. Without these dependencies saves fail closed.
+Replacements require readable extended attributes: the helper keeps user attributes, POSIX access ACLs and SELinux labels,
+and refuses file capabilities, setuid/setgid files and other unrecognized metadata rather than copying privileges.
 
 The script makes the `sf-files` account, its one `authorized_keys` line (this CA, for this account, only the helper), the helper at
 `/usr/local/libexec/storageforge-files-helper`, one sudoers line (checked with `visudo -cf`) and `/etc/storageforge-files/roots`.

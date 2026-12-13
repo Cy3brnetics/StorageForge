@@ -59,6 +59,20 @@ class HelperWrite(unittest.TestCase):
         again = self.write(self.file, b'third\n', sha(b'second\n'))                                            # a second save that day
         self.assertNotEqual(again['backup'], got['backup'])
 
+    def test_unsafe_or_unreadable_metadata_refuses_before_backup(self):
+        # Simulate kernel inspection results, never create a privileged file.
+        original = self.helper.read_text()
+        inode = self.file.stat().st_ino
+        for result in ("return ['security.capability']", "return ['security.ima']", "raise PermissionError()"):
+            with self.subTest(result=result):
+                fixture = f'def simulated(fd):\n    {result}\nos.listxattr = simulated\n'
+                self.helper.write_text(original.replace('def metadata(fd):', fixture + 'def metadata(fd):'))
+                with self.assertRaises(transport.TransportError) as caught:
+                    self.write(self.file, b'second\n', sha(b'first\n'))
+                self.assertEqual(caught.exception.kind, 'denied')
+                self.assertEqual((self.file.stat().st_ino, self.file.read_bytes()), (inode, b'first\n'))
+                self.assertFalse((self.root / '.storageforge-trash').exists())
+
     def test_extended_attributes_and_acls_are_kept(self):
         try:
             os.setxattr(self.file, 'user.storageforge', b'keep me')
@@ -66,7 +80,9 @@ class HelperWrite(unittest.TestCase):
             self.skipTest('no user extended attributes on this filesystem')
         if shutil.which('setfacl'):
             subprocess.run(['setfacl', '-m', 'u:65534:r', str(self.file)], check=True)
+        before = {name: os.getxattr(self.file, name) for name in os.listxattr(self.file)}
         self.write(self.file, b'second\n', sha(b'first\n'))
+        self.assertEqual({name: os.getxattr(self.file, name) for name in os.listxattr(self.file)}, before)
         self.assertEqual(os.getxattr(self.file, 'user.storageforge'), b'keep me')
         if shutil.which('getfacl'):
             acl = subprocess.run(['getfacl', '-n', '-c', str(self.file)], capture_output=True, text=True).stdout

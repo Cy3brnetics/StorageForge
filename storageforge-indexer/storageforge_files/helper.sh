@@ -302,16 +302,44 @@ case "$op" in
     new=$(sha256sum < /proc/self/fd/4 | cut -d' ' -f1)
     backup=-
     if [ -n "${have:-}" ]; then
-      # owner, group, mode with its ACLs, extended attributes and (where SELinux is on) the label, from the old file's fd to the new
-      # one's; refused, not saved, when any of them cannot be kept (the security review of phase 2, M6)
-      keep=mode,ownership,xattr
-      [ ! -e /sys/fs/selinux/enforce ] || keep="$keep,context"
-      cp --attributes-only --preserve="$keep" /proc/self/fd/3 /proc/self/fd/4 2>/dev/null \
-        && chmod u-s,g-s /proc/self/fd/4 || die io 'its owner, mode, ACLs, labels or attributes could not be kept'
-      if command -v getfattr >/dev/null; then
-        [ "$(getfattr -d -m - -e hex /proc/self/fd/3 2>/dev/null | tail -n +2)" = "$(getfattr -d -m - -e hex /proc/self/fd/4 2>/dev/null | tail -n +2)" ] \
-          || die io 'its ACLs, labels or attributes could not be kept'
-      fi
+      # Never ask cp to clone all attributes: an inspection followed by a
+      # second, unrestricted read could still transfer new privileges. Only
+      # apply the inspected values, and require a complete round trip.
+      python3 -IS - <<'PYMETA' || die denied 'unsafe or unverifiable file permissions, ACLs, labels or attributes'
+import errno, os, stat, sys
+
+acl = 'system.posix_acl_access'
+
+def metadata(fd):
+    st = os.fstat(fd)
+    if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+        sys.exit(1)
+    names = os.listxattr(fd)
+    if any(not (n.startswith('user.') or n in (acl, 'security.selinux')) for n in names):
+        sys.exit(1)
+    # Require a definite negative, not an empty list or an unsupported API.
+    try:
+        os.getxattr(fd, 'security.capability')
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            raise
+    else:
+        sys.exit(1)
+    return st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), {n: os.getxattr(fd, n) for n in names}
+
+source = metadata(3)
+uid, gid, mode, attrs = source
+inherited = metadata(4)[3]
+os.fchown(4, uid, gid)
+if acl in inherited and acl not in attrs:
+    os.removexattr(4, acl)
+os.fchmod(4, mode)
+for key, value in attrs.items():
+    if key != 'security.selinux' or inherited.get(key) != value:
+        os.setxattr(4, key, value)
+if metadata(4) != source or metadata(3) != source:
+    sys.exit(1)
+PYMETA
       backup=$(trash_copy) || { printf '%s\n' "$backup"; exit 3; }
     else
       chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
