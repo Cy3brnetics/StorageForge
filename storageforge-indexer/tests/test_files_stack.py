@@ -29,7 +29,7 @@ class Stack(unittest.TestCase):
         self.assertEqual(cfg['session']['same_site'], 'strict')
         self.assertNotEqual(cfg['session']['name'], authelia.COOKIE)
         self.assertEqual(cfg['access_control'], {'default_policy': 'deny', 'rules': [
-            {'domain': 'files.example.net', 'policy': 'two_factor',
+            {'domain': ['files.example.net'], 'policy': 'two_factor',
              'subject': ['group:files-admins', 'group:files-editors', 'group:files-viewers']}]})
         with self.assertRaises(authn.AutheliaError):
             authn.config('files.example.net', 8480, {})
