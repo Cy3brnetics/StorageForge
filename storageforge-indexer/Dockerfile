@@ -318,7 +318,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 # (the edgesite image, `link run`), which joins with a token written to /link, a volume only the two mount. The same Python and package as the runtime, age for backups
 # to post-quantum recipients, openssl for its TLS self-check, and nothing else: no ssh, no nmap, no enclave.
 FROM ${BASE_IMAGE} AS edge
-ARG VERSION=0.6.12
+ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="StorageForge SF Edge controller" \
       org.opencontainers.image.description="SF Edge (alias SFProxy): the edge controller, its page, API and signed config bundles" \
       org.opencontainers.image.version="${VERSION}"
@@ -406,7 +406,7 @@ RUN cd /src \
 # workers run as nobody), and no other capability. Its keys stay in its state volume; the bundles it applies in its root volume.
 # The firewall it makes from each bundle's targets.conf drops and logs everything but the exits, its targets, the controller and DNS.
 FROM ${BASE_IMAGE} AS edgesite
-ARG VERSION=0.6.12
+ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="Edge site connector" \
       org.opencontainers.image.description="Calls out to its exits over WireGuard and forwards only to the targets it is given" \
       org.opencontainers.image.version="${VERSION}"
@@ -488,7 +488,7 @@ FROM docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6
 # portal among them, and runs nginx -t and authelia validate-config on the result, so a configuration the compiler makes that this
 # nginx or this Authelia would refuse fails the build.
 FROM ${BASE_IMAGE} AS edgeexit
-ARG VERSION=0.6.12
+ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="Edge exit" \
       org.opencontainers.image.description="Reverse proxy and WAF: serves published resources, deny by default, and forwards only over its tunnel" \
       org.opencontainers.image.version="${VERSION}"
@@ -551,7 +551,7 @@ RUN gunzip /src/workerd.gz \
  && install -D -m 0644 /src/LICENSE /out/usr/share/licenses/workerd/LICENSE
 
 FROM ${BASE_IMAGE} AS edgeworker
-ARG VERSION=0.6.12
+ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="Edge functions" \
       org.opencontainers.image.description="Runs the edge functions an exit serves in front of its targets, isolated, behind the exit's WAF" \
       org.opencontainers.image.version="${VERSION}"
