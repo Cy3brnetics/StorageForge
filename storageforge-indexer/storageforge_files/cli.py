@@ -135,7 +135,7 @@ def build(data: store.Data, index=None, transport_=None):
             except OSError:
                 pass
     threading.Thread(target=sweep_hourly, daemon=True, name='staging-sweep').start()
-    scanner = Clamd(os.environ.get('STORAGEFORGE_FILES_CLAMD') or '/tmp/clamd/clamd.sock')
+    scanner = Clamd(os.environ.get('STORAGEFORGE_FILES_CLAMD') or '/run/clamd/clamd.sock')
     return create_app(data, Library(data.connect, index, transport_), staging=staging, scanner=scanner)
 
 

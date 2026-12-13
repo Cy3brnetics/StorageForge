@@ -46,17 +46,41 @@ services:
       - sf-files-tls:/tls
       - sf-files-authelia:/authelia
       - sf-files-staging:/var/lib/storageforge-files-staging     # uploads while they are scanned, and the quarantine
-      - sf-files-clamav:/var/lib/storageforge-files-clamav       # the scanner's signatures, kept new by freshclam
+      - sf-files-clamd:/run/clamd                                # the scanner's socket: the only way to the scanner
     tmpfs:
-      # each SSH connection's key, certificate and known_hosts live here for the minutes it lasts, and clamd's socket and config
+      # each SSH connection's key, certificate and known_hosts live here for the minutes it lasts
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     deploy:
       resources:
-        # 2 GiB: clamd holds its signatures in memory (about 1.2 GiB), beside SF Files itself
-        limits: { cpus: "1.0", memory: 2g, pids: 128 }
+        limits: { cpus: "1.0", memory: 512m, pids: 128 }
     logging: &logging
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
+
+  # the virus scanner (the security review of phase 2, H1): clamd and freshclam under a user of their own, holding nothing of SF Files':
+  # SF Files streams each upload to it over the socket in sf-files-clamd. A network of its own, for freshclam's mirror only.
+  scanner:
+    build:
+      context: .
+      target: filesscan
+    image: storageforge-filesscan:0.6.12
+    restart: unless-stopped
+    user: "10005:10004"            # its own user; the group of SF Files' user, so SF Files may use the socket (0660)
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [scanner-egress]
+    volumes:
+      - sf-files-clamav:/var/lib/clamav
+      - sf-files-clamd:/run/clamd
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    deploy:
+      resources:
+        # clamd holds its signatures in memory (about 1.2 GiB)
+        limits: { cpus: "1.0", memory: 2g, pids: 64 }
+    logging: *logging
 
   authelia:
     image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
@@ -103,9 +127,13 @@ services:
         limits: { cpus: "0.5", memory: 128m, pids: 64 }
     logging: *logging
 
+networks:
+  scanner-egress:
+
 volumes:
   sf-files-staging:
   sf-files-clamav:
+  sf-files-clamd:
   sf-files-data:
   sf-files-tls:
   sf-files-authelia:

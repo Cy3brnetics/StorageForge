@@ -1,0 +1,43 @@
+"""SF Files' compose stack as text: the virus scanner runs apart from the web app (the security review of phase 2, H1). clamd parses
+whatever an upload holds; were it taken over, it must not hold what the web app holds (the SSH CA key that logs into every host)."""
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Stack(unittest.TestCase):
+    def setUp(self):
+        self.compose = yaml.safe_load((ROOT / 'docker-compose.files.yml').read_text())
+        self.services = self.compose['services']
+
+    def test_the_scanner_is_a_container_of_its_own_with_another_user_and_none_of_the_apps_volumes(self):
+        self.assertIn('scanner', self.services)
+        scan, app = self.services['scanner'], self.services['files']
+        self.assertNotEqual(scan.get('user'), app.get('user'))
+        self.assertNotEqual(scan['build']['target'], app['build']['target'])
+        mine = {v.split(':')[0] for v in scan.get('volumes', [])}
+        self.assertFalse(mine & {'sf-files-data', 'sf-files-tls', 'sf-files-authelia', 'sf-files-staging'}, mine)
+        shared = mine & {v.split(':')[0] for v in app.get('volumes', [])}
+        self.assertEqual(shared, {'sf-files-clamd'})                 # the socket is the only way between them
+        # a network of its own, for freshclam's mirror alone: none of the app's, the proxy's or Authelia's
+        others = set().union(*(set(s.get('networks') or ['default']) for n, s in self.services.items() if n != 'scanner'))
+        self.assertTrue(scan.get('networks'))
+        self.assertFalse(set(scan['networks']) & others)
+        self.assertTrue(scan.get('read_only'))
+        self.assertEqual(scan.get('cap_drop'), ['ALL'])
+
+    def test_the_app_neither_runs_nor_carries_clamav(self):
+        entry = (ROOT / 'docker' / 'files' / 'entrypoint.sh').read_text()
+        import re
+        self.assertIsNone(re.search(r'^\s*(exec\s+)?(clamd|freshclam)\b', entry, re.M), 'the app runs no scanner itself')
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        files_stage = dockerfile.split('AS files\n', 1)[1].split('\nFROM ', 1)[0]
+        self.assertNotIn('clamav', files_stage)
+        self.assertNotIn('sf-files-clamav', str(self.services['files'].get('volumes')))
+
+
+if __name__ == '__main__':
+    unittest.main()

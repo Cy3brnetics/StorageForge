@@ -1,5 +1,5 @@
-"""The SF Files container's own virus scanner (the owner's answers 10 and 11): clamd, reached on a Unix socket in the container's
-tmpfs, never on a network. Every file entering the managed network from outside (an upload; later a download or an outside server's
+"""SF Files' own virus scanner (the owner's answers 10 and 11): clamd, in the stack's scanner container under a user of its own
+(the security review of phase 2, H1), reached on a Unix socket in a volume only the two containers share, never on a network. Every file entering the managed network from outside (an upload; later a download or an outside server's
 file) is scanned here before it may reach a host.
 
     Clamd(socket).scan(path) -> Verdict      INSTREAM, the file sent in chunks; clamd's answer read

@@ -612,9 +612,10 @@ not scanned (the bytes never left
 the managed network, and the hosts' own deployed ClamAV covers them), with an admin setting to scan them too.
 
 **Where staging happens: the SF Files container** (answer 11, decided). The `files` container receives or fetches into a
-**staging volume**, and runs its own ClamAV: `clamd` (on a Unix socket in its tmpfs, never on a network) and `freshclam` (updating
-the signatures into a volume of their own), started by its entrypoint under an unprivileged account of their own, with the
-container's memory limit raised for the signatures (about 1.5 GiB more). It streams each file to `clamd` (`INSTREAM`) and acts on
+**staging volume**; ClamAV runs beside it in the stack, in a `scanner` container of its own under its own user (the security review
+of phase 2, H1: what parses an upload must not hold the SSH CA key): `clamd` (on a Unix socket in a volume only the two share,
+never on a network; it is sent each file's bytes and sees no file) and `freshclam` (updating the signatures into a volume of their
+own, on a network of its own), the scanner's memory limit set for the signatures (2 GiB). SF Files streams each file to `clamd` (`INSTREAM`) and acts on
 the verdict. ClamAV comes from Wolfi's packages, pinned with the image, and is listed in `THIRD_PARTY_NOTICES.md` (GPL-2.0, run as
 a separate program). What carries over from `clamav.py`: the signature-age rule (`SIGNATURES_OLD`, 7 days), the signature-name
 check (`SIG_RE`), and the quarantine's model (below); its scripts are for hosts and are not run here.

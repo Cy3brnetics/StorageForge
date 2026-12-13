@@ -313,13 +313,12 @@ ARG VERSION=0.6.12
 LABEL org.opencontainers.image.title="StorageForge SF Files" \
       org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
       org.opencontainers.image.version="${VERSION}"
-# clamav: the container's own clamd and freshclam (the owner's answers 10 and 11): every upload is scanned here before it may reach
-# a host. GPL-2.0, run as separate programs (THIRD_PARTY_NOTICES.md).
-RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 clamav \
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 \
  && echo 'sffiles:x:10004:' >> /etc/group \
  && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
  && echo 'sffiles:!::0:::::' >> /etc/shadow \
- && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /var/lib/storageforge-files-clamav /tls /authelia \
+ && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /tls /authelia \
+ && install -d -o 10004 -g 10004 -m 0755 /run/clamd \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -330,13 +329,30 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
     STORAGEFORGE_FILES_DATA=/var/lib/storageforge-files
 RUN ["/opt/venv/bin/storageforge-files", "--help"]
 RUN ["/usr/bin/ssh", "-V"]
-RUN clamd --version && freshclam --version
 USER 10004:10004
 VOLUME ["/var/lib/storageforge-files"]
 EXPOSE 8480
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["/opt/venv/bin/storageforge-files", "healthcheck", "--listen", "127.0.0.1:8480"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-entrypoint"]
+
+# ── filesscan: SF Files' virus scanner, clamd and freshclam (the owner's answers 10 and 11), in a container of its own under a user
+# of its own (10005), so what parses an upload never holds what the web app holds (the security review of phase 2, H1). It sees no
+# file: SF Files streams each upload to clamd over a Unix socket in a volume only the two share. GPL-2.0, run as separate programs.
+FROM ${BASE_IMAGE} AS filesscan
+RUN apk add --no-cache tini clamav ca-certificates-bundle \
+ && echo 'sfscan:x:10005:' >> /etc/group \
+ && echo 'sfscan:x:10005:10005::/var/lib/clamav:/sbin/nologin' >> /etc/passwd \
+ && echo 'sfscan:!::0:::::' >> /etc/shadow \
+ && install -d -o 10005 -g 10005 -m 0700 /var/lib/clamav \
+ && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --chmod=0755 docker/files/scanner.sh /usr/local/bin/storageforge-files-scanner
+RUN clamd --version && freshclam --version
+USER 10005:10005
+VOLUME ["/var/lib/clamav"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-scanner"]
 
 # ── filesproxy: nginx in front of SF Files and its sign-in service (docker/files/nginx.conf), built as edgeproxy is
 FROM nginx AS filesproxy-check
