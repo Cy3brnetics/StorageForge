@@ -2,6 +2,16 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **A firewall or network change nobody confirmed no longer survives a reboot.** The rollback timer is a systemd timer started for the one run, which a reboot ends, and the boot unit loaded the rules again without looking at the unconfirmed journal, so a reboot inside the window kept the change. `storageforge-fwrules` (now version 2) writes `pending.<unit>` with the deadline when it arms a timer and takes it away on confirm; at boot it first undoes every journal still pending, then loads the rules. [Infrastructure map](docs/infrastructure-map.md#planning-from-it)
+
+### Added
+- **Rollback timers per concern.** `storageforge-fwrules` keeps `sf-fw-rollback` as it was and adds `sf-lock-rollback` with its own journal, for the management lockdown to come, so a lockdown and a change of the storage network rules in one window are undone or confirmed apart. New commands: `version`, `lock-check`, `lock-set`, `lock-back`, `lock-off` (console recovery), `confirm-check` and `pending`. Plans written for the old program keep working; the infrastructure reading reports the version (1 for a host still on the old one) and the armed units.
+- **The storage network table drops everything between `sf0` and SF Edge's `sfe-*` interfaces**, both ways, in a forward chain of its own with a counter each way, so a member that also runs a site connector never joins the two networks; and it **takes echo requests from inside the network**, at most 10 a second, for the path probe. Loaded with the next storage network rules plan. [Who may reach a member](docs/infrastructure-map.md#who-may-reach-a-member-default-deny)
+- Tested with unit tests on the nft text, the program against the real `nft` in a network namespace (a fresh one standing for a reboot), frames injected across the forward chain, and the same in a container Docker restarts. Not run on a real host's reboot or in the KVM lab.
+
 ## 0.6.13 — 2026-12-12
 
 ### Added

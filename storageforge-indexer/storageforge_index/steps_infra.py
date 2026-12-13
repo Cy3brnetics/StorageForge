@@ -49,13 +49,15 @@ PROTO = F('proto', 'choice', 'Protocol', options=['tcp', 'udp'], required=True)
 ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unless the controller can still reach the host', placeholder='10')
 
 # ── what runs on the host ───────────────────────────────────────────
+# 2: named rollback units (sf-fw-rollback, sf-lock-rollback), pending markers undone at boot, the lock-* verbs and `version`.
+# A v1 program has no `version` verb: the reading reports it as 1 (inframeasure.py).
+FWRULES_VERSION = 2
 FWRULES = r"""#!/usr/bin/env bash
 # storageforge-fwrules: written by StorageForge. Writes firewall rules a plan asked for, in whichever firewall this host runs.
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+FWRULES_VERSION=2
 DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
-JOURNAL=$DIR/journal
-UNIT=sf-fw-rollback
 SHARES=storageforge_shares
 RULES=storageforge_rules
 TAG() { printf 'sf-rule-%s' "$1"; }
@@ -282,24 +284,29 @@ drop_fences_if_empty() {
 # sfnet-set keeps the file it replaces under the stamp the plan gives, and sfnet-back puts that back (or takes the table away when
 # there was none): the rollback timer runs it, so a set always comes with an arm before it (steps_sfnetrules.py).
 SFNET=storageforge_sfnet
-sfnet_load() { # file [check]: the table in it replaces the one loaded, in one transaction; with check, nft only reads it
-  local c=(-f -); [[ ${2:-} == check ]] && c=(-c -f -)
-  { echo "table inet $SFNET {}"; echo "delete table inet $SFNET"; cat "$1"; } | nft "${c[@]}"
+LOCK=storageforge_lockdown
+tbl_load() { # table file [check]: the table in the file replaces the one loaded, in one transaction; with check, nft only reads it
+  local c=(-f -); [[ ${3:-} == check ]] && c=(-c -f -)
+  { echo "table inet $1 {}"; echo "delete table inet $1"; cat "$2"; } | nft "${c[@]}"
 }
-sfnet_set() { # file stamp
-  [[ -r $1 ]] || { echo "no such file: $1" >&2; return 1; }
+tbl_set() { # table kept file stamp: kept is the file under $DIR that boot loads again
+  local t=$1 k=$DIR/$2 f=$3 stamp=$4
+  [[ -r $f ]] || { echo "no such file: $f" >&2; return 1; }
   mkdir -p "$DIR"
-  sfnet_load "$1" check || { echo "nft refused the storage network rules: nothing changed" >&2; return 1; }
-  if [[ -r $DIR/sfnet.nft ]]; then cp -f "$DIR/sfnet.nft" "$DIR/sfnet.nft.before-$2"; else : >"$DIR/sfnet.nft.before-$2"; fi
-  cp -f "$1" "$DIR/sfnet.nft.new" && mv -f "$DIR/sfnet.nft.new" "$DIR/sfnet.nft"
-  sfnet_load "$DIR/sfnet.nft"
+  tbl_load "$t" "$f" check || { echo "nft refused the table $t: nothing changed" >&2; return 1; }
+  if [[ -r $k ]]; then cp -f "$k" "$k.before-$stamp"; else : >"$k.before-$stamp"; fi
+  cp -f "$f" "$k.new" && mv -f "$k.new" "$k"
+  tbl_load "$t" "$k"
 }
-sfnet_back() { # stamp: what was there before that set, or nothing when there was nothing
-  local f=$DIR/sfnet.nft.before-$1
-  [[ -e $f ]] || { echo "nothing kept under $1" >&2; return 1; }
-  if [[ -s $f ]]; then mv -f "$f" "$DIR/sfnet.nft"; sfnet_load "$DIR/sfnet.nft"
-  else rm -f "$f" "$DIR/sfnet.nft"; nft delete table inet "$SFNET" 2>/dev/null || true; fi
+tbl_back() { # table kept stamp: what was there before that set, or nothing when there was nothing
+  local t=$1 k=$DIR/$2 f=$DIR/$2.before-$3
+  [[ -e $f ]] || { echo "nothing kept under $3" >&2; return 1; }
+  if [[ -s $f ]]; then mv -f "$f" "$k"; tbl_load "$t" "$k"
+  else rm -f "$f" "$k"; nft delete table inet "$t" 2>/dev/null || true; fi
 }
+sfnet_load() { tbl_load "$SFNET" "$@"; }
+sfnet_set() { tbl_set "$SFNET" sfnet.nft "$@"; }    # file stamp
+sfnet_back() { tbl_back "$SFNET" sfnet.nft "$@"; }  # stamp
 sfnet_del() { # stamp: take the table away, keeping it for sfnet-back
   [[ -r $DIR/sfnet.nft ]] && mv -f "$DIR/sfnet.nft" "$DIR/sfnet.nft.before-$1"
   nft delete table inet "$SFNET" 2>/dev/null || true
@@ -307,35 +314,93 @@ sfnet_del() { # stamp: take the table away, keeping it for sfnet-back
 sfnet_same() { [[ -r $DIR/sfnet.nft ]] && cmp -s "$1" "$DIR/sfnet.nft" && nft list table inet "$SFNET" >/dev/null 2>&1; }
 sfnet_has() { [[ -r $DIR/sfnet.nft ]] || nft list table inet "$SFNET" >/dev/null 2>&1; }
 
-# ── the rollback timer ──────────────────────────────────────────────
-arm() { # minutes: undoes what is in the journal, unless `confirm` stops it first
-  # a timer a failed run left behind still counts: the marker lets the plan confirm it once this run succeeds
-  if systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$UNIT.timer"; then echo "FW-ROLLBACK armed $1"; return 0; fi
-  systemd-run --quiet --unit="$UNIT" --on-active="$1min" --timer-property=AccuracySec=5s "$0" revert >/dev/null
-  echo "FW-ROLLBACK armed $1"
+# ── management lockdown: admin ports only over the StorageForge network (spec: steps_lockdown.py) ──
+# The same three verbs as sfnet, always under the sf-lock-rollback unit, so a lockdown and an sfnet change share a window apart.
+# lock-off is for a console: it takes the table away, keeps it aside and says so in the journal and in a marker the reading reports.
+lock_off() {
+  local t; t=$(date +%s)
+  [[ -r $DIR/lockdown.nft ]] && mv -f "$DIR/lockdown.nft" "$DIR/lockdown.nft.off-$t"
+  nft delete table inet "$LOCK" 2>/dev/null || true
+  unit_stop sf-lock-rollback; rm -f "$(journal_of sf-lock-rollback)" "$DIR/pending.sf-lock-rollback"
+  printf '%s\n' "$t" >"$DIR/lockdown.local-off"
+  logger -t storageforge-fwrules "lockdown taken off at the console: the admin ports answer on every interface again" 2>/dev/null || true
+  echo 'LOCKDOWN off'
 }
-note() { mkdir -p "$DIR"; printf '%s\n' "$*" >>"$JOURNAL"; }   # a line of shell that undoes one change
-confirm() { systemctl stop "$UNIT.timer" 2>/dev/null; systemctl reset-failed "$UNIT.service" "$UNIT.timer" 2>/dev/null; rm -f "$JOURNAL"; echo 'FW-ROLLBACK confirmed'; }
-revert() {
-  [[ -r $JOURNAL ]] || exit 0
-  tac "$JOURNAL" | while IFS= read -r line; do bash -c "$line" || echo "could not undo: $line" >&2; done
-  rm -f "$JOURNAL"
+
+# ── the rollback timers ─────────────────────────────────────────────
+# One unit per concern, each with its own journal, so a lockdown and a change of the sfnet rules in one window undo apart:
+#   sf-fw-rollback    $DIR/journal       every fw-rule, sfnet and network step
+#   sf-lock-rollback  $DIR/lock.journal  the lockdown table
+# arm writes $DIR/pending.<unit> (the deadline), confirm takes it away. A transient timer dies with a reboot, so boot undoes every
+# journal still pending before it loads anything: a change nobody confirmed never outlives a reboot.
+UNITS=(sf-fw-rollback sf-lock-rollback)
+is_unit() { [[ $1 == sf-fw-rollback || $1 == sf-lock-rollback ]]; }
+journal_of() { if [[ $1 == sf-lock-rollback ]]; then echo "$DIR/lock.journal"; else echo "$DIR/journal"; fi; }
+unit_of() { # [unit]: the one named, or sf-fw-rollback when none is
+  local u=${1:-sf-fw-rollback}
+  is_unit "$u" || { echo "no such rollback unit: $u (${UNITS[*]})" >&2; return 1; }
+  echo "$u"
+}
+unit_stop() { systemctl stop "$1.timer" 2>/dev/null; systemctl reset-failed "$1.service" "$1.timer" 2>/dev/null; return 0; }
+arm() { # minutes [unit]: undoes what is in the unit's journal, unless `confirm` stops it first
+  local mins=$1 u; u=$(unit_of "${2:-}") || return 2
+  [[ $mins =~ ^[1-9][0-9]*$ ]] || { echo "a rollback timer is a number of minutes" >&2; return 2; }
+  mkdir -p "$DIR"
+  # the marker first: should the timer not start, boot still undoes it
+  [[ -e $DIR/pending.$u ]] || printf '%s\n' "$(($(date +%s) + mins * 60))" >"$DIR/pending.$u"
+  # a timer a failed run left behind still counts: the marker lets the plan confirm it once this run succeeds
+  if systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$u.timer"; then echo "FW-ROLLBACK armed $mins"; return 0; fi
+  systemd-run --quiet --unit="$u" --on-active="${mins}min" --timer-property=AccuracySec=5s "$0" revert "$u" >/dev/null
+  echo "FW-ROLLBACK armed $mins"
+}
+note() { # [unit] line: a line of shell that undoes one change
+  local u=sf-fw-rollback
+  if (($# > 1)) && is_unit "$1"; then u=$1; shift; fi
+  mkdir -p "$DIR"; printf '%s\n' "$*" >>"$(journal_of "$u")"
+}
+confirm() { # [unit]
+  local u; u=$(unit_of "${1:-}") || return 2
+  unit_stop "$u"; rm -f "$(journal_of "$u")" "$DIR/pending.$u"; echo 'FW-ROLLBACK confirmed'
+}
+revert() { # [unit]
+  local u j line; u=$(unit_of "${1:-}") || return 2
+  j=$(journal_of "$u")
+  if [[ -r $j ]]; then
+    tac "$j" | while IFS= read -r line; do bash -c "$line" || echo "could not undo: $line" >&2; done
+    rm -f "$j"
+  fi
+  rm -f "$DIR/pending.$u"
   echo 'FW-ROLLBACK reverted'
+}
+confirm_check() { # [unit]: what the controller reads before it confirms: the version, the unit, the table it guards and its counters
+  local u t; u=$(unit_of "${1:-}") || return 2
+  echo "FWRULES-VERSION $FWRULES_VERSION"
+  if [[ -r $DIR/pending.$u ]]; then echo "UNIT $u pending $(head -n 1 "$DIR/pending.$u")"; else echo "UNIT $u idle"; fi
+  if [[ $u == sf-lock-rollback ]]; then t=$LOCK; else t=$SFNET; fi
+  if nft list table inet "$t" >/dev/null 2>&1; then echo "TABLE $t loaded"; nft list table inet "$t"; else echo "TABLE $t absent"; fi
+}
+pending() { # what boot would undo: one line per unit armed and not confirmed, with its deadline
+  local u; for u in "${UNITS[@]}"; do [[ -r $DIR/pending.$u ]] && echo "$u $(head -n 1 "$DIR/pending.$u")"; done; return 0
 }
 
 cmd=${1:-}; [[ $# -gt 0 ]] && shift
 case $cmd in
+  version) echo "$FWRULES_VERSION" ;;
   backend) backend ;;
   has) has "$@" ;;
   ensure) ensure "$@" && keep "$@" ;;
   remove) remove "$@"; forget "$1" ;;
-  boot) # after a reboot: nftables and iptables forget what is not in their own files
+  boot) # after a reboot: first undo what nobody confirmed, then load again what nftables and iptables forget
+    for u in "${UNITS[@]}"; do
+      if [[ -e $DIR/pending.$u ]]; then revert "$u"; logger -t storageforge-fwrules "$u was not confirmed before the reboot: undone" 2>/dev/null || true; fi
+    done
     for f in "$DIR"/rules/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ensure "${a[@]}"; done
     load_fences
     # NAT rules, address lists and drops by address list (steps_network.py) come back from their own files too
     if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi
     # and the default deny of the StorageForge network, which the interface comes up into
-    if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi ;;
+    if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
+    if [[ -r $DIR/lockdown.nft ]]; then tbl_load "$LOCK" "$DIR/lockdown.nft"; fi ;;
   fence-has) [[ -r $DIR/fences/$1 ]] && [[ $(cat "$DIR/fences/$1") == "$1 $2 $3 $4" ]] && nft list table inet "$SHARES" >/dev/null 2>&1 ;;
   fence-set) mkdir -p "$DIR/fences"; printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >"$DIR/fences/$1"; write_fences ;;
   fence-del) rm -f "$DIR/fences/$1"; drop_fences_if_empty || write_fences ;;
@@ -345,11 +410,17 @@ case $cmd in
   sfnet-set) sfnet_set "$@" ;;
   sfnet-back) sfnet_back "$@" ;;
   sfnet-del) sfnet_del "$@" ;;
+  lock-check) tbl_load "$LOCK" "$1" check ;;
+  lock-set) tbl_set "$LOCK" lockdown.nft "$@" ;;
+  lock-back) tbl_back "$LOCK" lockdown.nft "$@" ;;
+  lock-off) lock_off ;;
   arm) arm "$@" ;;
   note) note "$@" ;;
-  confirm) confirm ;;
-  revert) revert ;;
-  *) echo "usage: storageforge-fwrules backend|has|ensure|remove|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|arm|note|confirm|revert" >&2; exit 2 ;;
+  confirm) confirm "$@" ;;
+  revert) revert "$@" ;;
+  confirm-check) confirm_check "$@" ;;
+  pending) pending ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending" >&2; exit 2 ;;
 esac
 """
 
@@ -418,8 +489,9 @@ fw_need_nft() { # a host with no firewall tool at all gets nftables, as a share 
   pkg_add "$m" nftables >/dev/null 2>&1
   command -v nft >/dev/null || { conflict "nftables did not install"; return 1; }
 }
-# arm MINUTES UNDO: journal how to undo this, and start the timer. The plan's next signed run stops the timer.
-fw_arm() { [[ -n $1 ]] || return 0; "$FW" note "$2"; "$FW" arm "$1"; }
+# arm MINUTES UNDO [UNIT]: journal how to undo this, and start the timer. The plan's next signed run stops the timer.
+# UNIT is sf-fw-rollback unless named (sf-lock-rollback: the lockdown's own, undone apart).
+fw_arm() { [[ -n $1 ]] || return 0; "$FW" note ${3:+"$3"} "$2"; "$FW" arm "$1" ${3:+"$3"}; }
 
 t_fw_rule() { local action=$1 proto=$2 port=$3 src=${4:--} iface=${5:--} hook=${6:-input} state=${7:-present} roll=${8:-} id
   fw_tool

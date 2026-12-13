@@ -20,7 +20,7 @@ from . import pvenode
 
 MEASURE_EVERY = 6 * 3600
 OFF_KEY = 'infra.read.off'
-SECTIONS = ('tools', 'fw_state', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
+SECTIONS = ('tools', 'fw_state', 'fwrules', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
             'incus', 'lxc', 'proxmox', 'proxmox_node', 'podman', 'wireguard', 'ip_forward', 'tailscale', 'netbird', 'headscale', 'tailscale_json', 'netbird_json', 'zt_info', 'zt_networks', 'zt_peers', 'headscale_json',
             'openvpn_status', 'openvpn_pki', 'nebula_conf', 'nebula_cert', 'netmaker_json', 'swan_sas', 'swan_conns', 'ziti_status', 'tp_status', 'tp_nodes', 'tp_conf',
             'tp_login', 'boundary_targets', 'boundary_conf', 'pomerium_conf', 'cloudflared', 'frp', 'ngrok', 'tunnel_procs', 'tunnel_cmdline', 'caddy', 'nginx', 'units', 'vm_mac', 'quadlet', 'wl_units', 'end')
@@ -33,6 +33,13 @@ capped() { head -c "$1"; }                 # a section cut short fails to parse 
 one() { base64 | tr -d '\n'; }
 sec tools; for c in nft iptables iptables-save ip6tables-save ufw firewall-cmd ss virsh incus lxc-ls qm pct pvesm podman wg tailscale netbird headscale zerotier-cli nebula netclient swanctl ziti-edge-tunnel tctl tsh boundary pomerium cloudflared frpc ngrok newt caddy nginx; do has "$c" && echo "$c"; done
 sec fw_state; has firewall-cmd && try firewall-cmd --state
+# which storageforge-fwrules is here (a v1 program has no version verb), and its rollback units armed and not confirmed
+sec fwrules
+fw=/usr/local/sbin/storageforge-fwrules
+if [ -x "$fw" ]; then
+  printf 'v\t%s\n' "$(try "$fw" version | head -n 1)"
+  try "$fw" pending | head -n 8 | while read -r u at; do printf 'p\t%s\t%s\n' "$u" "$at"; done
+fi
 sec nft
 # table by table, and without iptables-nft's tables when iptables-save reads them better: with Docker and ufw those run to hundreds of KB as JSON
 if has nft; then
@@ -414,6 +421,26 @@ def parse_tunnels(s: dict) -> list[dict]:
     return [t | {'token_on_command_line': True} if t.get('tool') in exposed else t for t in out]
 
 
+def parse_fwrules(lines: list[str]) -> dict | None:
+    """{'version', 'pending': {unit: deadline}} of the host's storageforge-fwrules; None when it has none. A program that does not
+    know `version` is v1, from before the named rollback units."""
+    version, pending = None, {}
+    for line in lines:
+        parts = line.rstrip('\n').split('\t')
+        if parts[0] == 'v' and len(parts) == 2:
+            version = int(parts[1]) if re.fullmatch(r'[1-9][0-9]{0,2}', parts[1]) else 1
+        elif parts[0] == 'p' and len(parts) == 3 and re.fullmatch(r'sf-[a-z]+-rollback', parts[1]) and re.fullmatch(r'[0-9]{1,12}', parts[2]):
+            pending[parts[1]] = int(parts[2])
+    if version is None:
+        return None
+    return {'version': version, 'pending': pending}
+
+
+def fwrules_version(reading: dict | None) -> int | None:
+    """The storageforge-fwrules version a reading found on the host (1 for one before named rollback units), None when none."""
+    return ((reading or {}).get('fwrules') or {}).get('version')
+
+
 def parse_access(s: dict, tools: list[str]) -> dict:
     read = parse_overlays(s)
     # the JSON says more than the text and is not cut at 200 lines; the text is what an older tailscale still gives
@@ -435,7 +462,7 @@ def parse(text: str) -> dict | None:
     joined = {k: '\n'.join(v).strip() for k, v in s.items()}
     fw = firewall.model({'tools': tools, 'nft': joined.get('nft'), 'iptables': joined.get('iptables'), 'ip6tables': joined.get('ip6tables'),
                          'ufw': joined.get('ufw'), 'firewalld': joined.get('firewalld'), 'firewalld_state': joined.get('fw_state')})
-    return {'tools': tools, 'firewall': fw, 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
+    return {'tools': tools, 'firewall': fw, 'fwrules': parse_fwrules(s.get('fwrules', [])), 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
             'libvirt': guests.with_snapshots(guests.parse_libvirt(s.get('libvirt', [])), guests.parse_libvirt_snapshots(s.get('libvirt_snap', []))), 'libvirt_networks': guests.parse_libvirt_networks(s.get('libvirt_net', [])),
             'libvirt_pools': guests.parse_libvirt_pools(s.get('libvirt_pool', [])), 'incus': guests.parse_incus(s.get('incus', [])), 'lxc': guests.parse_lxc(s.get('lxc', [])),
             'proxmox': guests.parse_proxmox(s.get('proxmox', [])),
