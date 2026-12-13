@@ -242,7 +242,7 @@ case "$op" in
       # a setuid or setgid program is never rewritten from a web page: its mode would hand the new content root's or a group's rights
       (( 8#$(stat -L -c %a /proc/self/fd/3) & 8#6000 )) && die denied 'a setuid or setgid file is not changed from here'
       have=$(sha256sum <&3 | cut -d' ' -f1) || die io 'the file cannot be read'
-      [ "$have" = "$want" ] || die conflict "the file changed since it was loaded: $have"
+      [ "$have" = "$want" ] || die conflict 'the file changed since it was loaded'
     else
       [ "$want" = new ] || die conflict 'the file is gone since it was loaded'
     fi

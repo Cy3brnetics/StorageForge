@@ -346,8 +346,8 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         except TransportError as exc:
             store.audit(conn(), audit_key, actor(), 'file.write', f'refused: {exc.kind}', f'{host}:{paths.display(path)}', detail)
             if exc.kind == 'conflict':
-                now = re.search(r'[0-9a-f]{64}', str(exc))
-                raise Refused(409, str(exc), conflict=True, sha256=now.group(0) if now else None) from None
+                # not the hash the file has now: with it, a save over someone else's change would need no second factor
+                raise Refused(409, str(exc), conflict=True) from None
             raise
         backup = paths.display(done['backup']) if done['backup'] else None
         store.audit(conn(), audit_key, actor(), 'file.write', 'ok', f'{host}:{paths.display(path)}',

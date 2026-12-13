@@ -93,7 +93,7 @@ class HelperWrite(unittest.TestCase):
         with self.assertRaises(transport.TransportError) as caught:
             self.write(self.file, b'mine\n', sha(b'first\n'))
         self.assertEqual(caught.exception.kind, 'conflict')
-        self.assertIn(sha(b'someone else\n'), str(caught.exception))
+        self.assertNotIn(sha(b'someone else\n'), str(caught.exception))     # what it is now is not handed out (review L1)
         self.assertEqual(self.file.read_bytes(), b'someone else\n')
 
     def test_new_makes_a_file_only_when_none_is_there(self):
@@ -189,10 +189,12 @@ class WriteRoute(unittest.TestCase):
         r = self.ed.get(f'/api/bytes?host=nas&p={paths.b64(b"/srv/a.txt")}')
         self.assertEqual(r.headers['X-File-SHA256'], sha(b'one\n'))
 
-    def test_a_conflict_says_so_with_the_hash_now_and_a_forced_save_waits_for_the_second_factor(self):
+    def test_a_conflict_says_so_without_the_hash_now_and_a_forced_save_waits_for_the_second_factor(self):
         r = self.save(self.ed, loaded=sha(b'something else'))
         self.assertEqual(r.status_code, 409)
-        self.assertEqual((r.get_json()['conflict'], r.get_json()['sha256']), (True, sha(b'one\n')))
+        self.assertTrue(r.get_json()['conflict'])
+        self.assertNotIn('sha256', r.get_json())                         # no hash to resend: forcing waits for the second factor
+        self.assertNotIn(sha(b'one\n'), r.get_data(as_text=True))
         r = self.save(self.ed, loaded=sha(b'something else'), force=True)
         self.assertEqual(r.status_code, 403)
         self.assertTrue(r.get_json()['second_factor'])

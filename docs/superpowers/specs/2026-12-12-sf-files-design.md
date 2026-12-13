@@ -556,7 +556,11 @@ editor of Photopea's class**, in plain JavaScript, in the same workspace:
 Every editor saves through one path:
 
 - **Conflict check:** the file's SHA-256 at load is a precondition of the save, checked by the helper on the host in the same run as
-  the write, so a change made in between is never overwritten silently; a mismatch opens the diff view.
+  the write, so a change made in between is never overwritten silently; a mismatch opens the diff view. A refused save does not say
+  what the file's hash is now (the security review of phase 2, L1): with it, resending would overwrite someone else's change with no
+  second factor; a forced overwrite goes through the second factor only. The hash at load does come with the file
+  (`X-File-SHA256` on `/api/bytes`): that is the hash of content the person just read and may read, so it tells them nothing new,
+  and it is what lets a save prove it was made from that content.
 - **A backup copy** to the host's one trash (concepts rule 9: `.storageforge-trash/<date>/<the whole path>`).
 - **An atomic write:** a temporary file in the same folder and one rename, keeping owner, group and mode. Built so a person who can
   write in that folder cannot turn root's save against another file (the security review of phase 2): the helper stands in the

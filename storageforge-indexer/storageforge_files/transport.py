@@ -76,7 +76,7 @@ class Transport:
     def write(self, host: str, path: bytes, content, size: int, loaded_sha256: str | None, actor: str = '') -> dict:
         """Replace path with content (bytes, or a binary file object of exactly size bytes), only when the file's SHA-256 is still
         loaded_sha256 (None: make a new file, refused when one is there). {size, sha256, backup (bytes path or None)}. TransportError
-        'conflict' when the file changed or is gone since it was loaded, with the hash it has now in the message."""
+        'conflict' when the file changed or is gone since it was loaded."""
         raise NotImplementedError
 
 
@@ -462,7 +462,7 @@ class FakeTransport(Transport):
             if loaded_sha256 is None:
                 raise TransportError('conflict', 'a file of that name is there already')
             if have != loaded_sha256:
-                raise TransportError('conflict', f'the file changed since it was loaded: {have}')
+                raise TransportError('conflict', 'the file changed since it was loaded')
             backup = b'/.storageforge-trash/' + _time.strftime('%Y-%m-%d').encode() + path
             tree[backup] = old
         elif loaded_sha256 is not None:
