@@ -241,6 +241,17 @@ class WriteRoute(unittest.TestCase):
         self.assertEqual((entry['detail']['old_sha256'], entry['detail']['new_sha256']), (sha(b'one\n'), sha(b'two\n')))
         self.assertNotIn('two', str(entry['detail']).replace(sha(b'two\n'), ''))
 
+    def test_a_save_checks_the_size_and_hash_before_auditing_success(self):
+        real = self.f.transport.write
+        for name, wrong in [(b'short', {'size': 3}), (b'changed', {'sha256': '0' * 64})]:
+            with self.subTest(name=name):
+                self.f.transport.write = lambda *a, **k: real(*a, **k) | wrong
+                r = self.save(self.ed, path=b'/srv/' + name, loaded=None)
+                self.assertEqual(r.status_code, 502)
+                entry = next(e for e in self.f.audit() if e['action'] == 'file.write')
+                self.assertEqual(entry['outcome'], 'mismatch')
+                self.assertEqual(entry['detail']['new_sha256'], sha(b'two\n'))
+
     def test_the_hash_at_load_comes_with_the_file(self):
         r = self.ed.get(f'/api/bytes?host=nas&p={paths.b64(b"/srv/a.txt")}')
         self.assertEqual(r.headers['X-File-SHA256'], sha(b'one\n'))

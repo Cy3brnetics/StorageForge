@@ -377,10 +377,16 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                 # not the hash the file has now: with it, a save over someone else's change would need no second factor
                 raise refusal(409, str(exc), conflict=True) from None
             raise
+        # The host may have changed the file even if its receipt does not match the submitted bytes.
+        library.verifier.forget(host, paths.parent(path))
+        digest = hashlib.sha256(content).hexdigest()
+        if done.get('size') != len(content) or done.get('sha256') != digest:
+            store.audit(conn(), audit_key, actor(), 'file.write', 'mismatch', f'{host}:{paths.display(path)}',
+                        detail | {'new_sha256': digest, 'host_sha256': done.get('sha256'), 'host_size': done.get('size')})
+            raise refusal(502, f'{host} reports other content than what was submitted: check the file there')
         backup = paths.display(done['backup']) if done['backup'] else None
         store.audit(conn(), audit_key, actor(), 'file.write', 'ok', f'{host}:{paths.display(path)}',
                     detail | {'new_sha256': done['sha256'], 'backup': backup})
-        library.verifier.forget(host, paths.parent(path))
         return jsonify(host=host, **paths.wire(path), size=done['size'], sha256=done['sha256'], backup=backup, managed=managed)
 
     def byte_range(size: int):
