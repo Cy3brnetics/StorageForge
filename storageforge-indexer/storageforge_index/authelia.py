@@ -46,6 +46,8 @@ from pathlib import Path
 import yaml
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
+from storageforge_common import keyfiles
+
 USER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')          # users.USERNAME: the same names the web UI had
 GROUP = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,127}')
 MIN_PASSWORD = 12                                                 # users.MIN_PASSWORD
@@ -472,14 +474,17 @@ def write_assets(where, conn) -> dict:
 def _users(where) -> dict:
     path = Path(where) / 'users_database.yml'
     try:
-        data = yaml.safe_load(path.read_bytes()[:4 * 1024 * 1024]) or {}
+        data = yaml.safe_load(keyfiles.read_private(path, 4 * 1024 * 1024)) or {}
     except FileNotFoundError:
         raise AutheliaError(f'{path} is not there: run storageforge-index authelia init first') from None
     return data.get('users') or {}
 
 
 def _save_users(where, users: dict) -> None:
-    _private(Path(where) / 'users_database.yml', yaml.safe_dump({'users': users}, sort_keys=True).encode())
+    path = Path(where) / 'users_database.yml'
+    tmp = path.with_name(f'.{path.name}.{os.urandom(4).hex()}')
+    keyfiles.write_private(tmp, yaml.safe_dump({'users': users}, sort_keys=True).encode())
+    os.replace(tmp, path)
 
 
 def list_users(where) -> list[dict]:

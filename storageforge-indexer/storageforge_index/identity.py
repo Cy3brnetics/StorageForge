@@ -39,6 +39,7 @@ import ipaddress
 import os
 import re
 import stat as stat_
+import threading
 import time
 
 from . import users
@@ -120,6 +121,40 @@ def role_for(conn, groups, groups_to_roles: dict[str, str]) -> str | None:
 
 
 # ── trusted proxies ─────────────────────────────────────────────────
+class NamedProxy:
+    """One bounded lookup at startup; refresh outside requests, including after a proxy is recreated."""
+    LOOKUP_SECS = 2.0
+
+    def __init__(self, proxy_host: str):
+        self.proxy_host = proxy_host
+        self.addrs: frozenset[str] = frozenset()
+        self.at = 0.0
+        self._busy = threading.Lock()
+        if proxy_host:
+            self._refresh()
+
+    def _refresh(self):
+        if not self._busy.acquire(blocking=False):
+            return                                  # one lookup at a time; the others keep the addresses they have
+        try:
+            from .vault import resolve_ips
+            self.addrs = frozenset(ip.compressed for ip in resolve_ips(self.proxy_host, timeout=self.LOOKUP_SECS))
+            self._addresses_changed()
+            self.at = time.time()
+        finally:
+            self._busy.release()
+
+    def _addresses_changed(self):
+        """The web UI also tracks its own addresses toward this proxy for TLS reporting."""
+
+    def _is_proxy(self, peer: str) -> bool:
+        now = time.time()
+        if now - self.at > 30 or (peer not in self.addrs and now - self.at > 5):
+            self.at = now                           # stamped now, so a slow lookup is not started again by every request
+            threading.Thread(target=self._refresh, name='proxy-lookup', daemon=True).start()
+        return peer in self.addrs
+
+
 TRUSTED_ENV = 'STORAGEFORGE_AUTH_TRUSTED'
 SECRET_ENV = 'STORAGEFORGE_AUTH_PROXY_SECRET_FILE'
 SECRET_HEADER = 'X-SF-Proxy-Auth'

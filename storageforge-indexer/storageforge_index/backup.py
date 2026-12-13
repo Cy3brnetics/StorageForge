@@ -46,6 +46,7 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'host_locations',                       # where each machine stands and its note, typed on the Datacenter page
              'host_paths',                           # the addresses each host is reached at and their order, some typed by an operator
              'access_lists', 'access_rules',         # rule lists and each scope's rules in order (accessrules.py): typed by people
+             'files_index_tokens',                   # SF Files' read tokens, as their hash (filesindex.py): made by an admin
              'sfnet_operators',                      # operator devices (sfnetdevices.py): who has one, its addresses, hubs and public key
              'ssh_certificates', 'ssh_ca_hosts',     # which SSH certificates were issued and revoked, and the hosts opted in: the revocation list is made from the first
              'agents',                               # each agent's pinned key and the last manifest counter signed for its host, which must not start again from 1

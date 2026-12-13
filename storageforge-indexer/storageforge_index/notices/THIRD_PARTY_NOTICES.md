@@ -48,6 +48,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | NSD | from Wolfi | BSD-3-Clause | Edge exit: the secondary nameserver of the domains it serves | [nlnetlabs.nl](https://github.com/NLnetLabs/nsd) |
 | workerd | v1.20261210.1, the project's release binary pinned by SHA-256 (Wolfi does not package it); its LICENSE in the image at /usr/share/licenses/workerd | Apache-2.0 | Edge exit: the edge functions' container, which runs the workers attached to the resources an exit serves | [cloudflare/workerd](https://github.com/cloudflare/workerd) |
 | DB-IP Lite country and ASN databases (data, not a program) | monthly, fetched by each exit at run time, not in the image | CC BY 4.0: "IP Geolocation by DB-IP" | Edge exit: the country and network of a visitor's address, shown on the edge controller's Visitors page | [db-ip.com](https://db-ip.com/db/lite.php) |
+| ClamAV (`clamd`, `freshclam`) | from Wolfi | GPL-2.0-only, run as separate programs | SF Files image: scans every upload before it reaches a host | [clamav.net](https://www.clamav.net) |
 
 StorageForge runs these programs as separate programs. It does not link to the GPL ones.
 

@@ -20,6 +20,8 @@ COPY pyproject.toml README.md ./
 COPY docker/requirements.lock docker/requirements-postgres.lock ./docker/
 COPY storageforge_index ./storageforge_index
 COPY storageforge_edge ./storageforge_edge
+COPY storageforge_common ./storageforge_common
+COPY storageforge_files ./storageforge_files
 RUN lock="docker/requirements${EXTRAS:+-$EXTRAS}.lock" \
  && { [ -f "$lock" ] || { echo "no $lock: EXTRAS is empty or postgres" >&2; exit 1; }; } \
  && python3.14 -m venv /opt/venv \
@@ -589,6 +591,91 @@ USER 10007:10007
 VOLUME ["/data"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/storageforge-edge-worker"]
+
+# ── files: SF Files, storageforge-files (docker-compose.files.yml; docs/files.md). One library of every file on every managed host:
+# it reads StorageForge's index through the main controller's read API and reaches a host for one folder or one file at a time, over
+# SSH with certificates of minutes from its own CA. The same Python and package as the runtime and the ssh client built above (no
+# Kerberos, PKCS#11 or security keys): no nmap, no enclave, no agent.
+FROM ${BASE_IMAGE} AS files
+ARG VERSION=0.6.13
+LABEL org.opencontainers.image.title="StorageForge SF Files" \
+      org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
+      org.opencontainers.image.version="${VERSION}"
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
+ && echo 'sffiles:!::0:::::' >> /etc/shadow \
+ && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /tls /authelia /proxy-auth \
+ && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=build /opt/venv /opt/venv
+COPY --from=openssh /out/ssh /usr/bin/ssh
+COPY --chmod=0755 docker/files/entrypoint.sh /usr/local/bin/storageforge-files-entrypoint
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STORAGEFORGE_FILES_DATA=/var/lib/storageforge-files
+RUN ["/opt/venv/bin/storageforge-files", "--help"]
+RUN ["/usr/bin/ssh", "-V"]
+USER 10004:10004
+VOLUME ["/var/lib/storageforge-files"]
+EXPOSE 8480
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/opt/venv/bin/storageforge-files", "healthcheck", "--listen", "127.0.0.1:8480"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-entrypoint"]
+
+# ── filesscan: SF Files' virus scanner, clamd and freshclam (the owner's answers 10 and 11), in a container of its own under a user
+# of its own (10005), so what parses an upload never holds what the web app holds (the security review of phase 2, H1). It sees no
+# file: SF Files streams each upload to clamd over a Unix socket in a volume only the two share. GPL-2.0, run as separate programs.
+FROM ${BASE_IMAGE} AS filesscan
+RUN apk add --no-cache tini clamav ca-certificates-bundle \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sfscan:x:10005:10004::/var/lib/clamav:/sbin/nologin' >> /etc/passwd \
+ && echo 'sfscan:!::0:::::' >> /etc/shadow \
+ && install -d -o 10005 -g 10004 -m 0700 /var/lib/clamav \
+ && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --chmod=0755 docker/files/scanner.sh /usr/local/bin/storageforge-files-scanner
+RUN clamd --version && freshclam --version
+USER 10005:10004
+VOLUME ["/var/lib/clamav"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-scanner"]
+
+# ── filesproxy: nginx in front of SF Files and its sign-in service (docker/files/nginx.conf), built as edgeproxy is
+FROM nginx AS filesproxy-check
+RUN apk add --no-cache openssl \
+ && echo 'nginx:x:101:' >> /etc/group \
+ && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
+COPY docker/files/nginx.conf /check/nginx.conf
+RUN install -d /tls /proxy-auth \
+ && printf 'proxy_set_header X-SF-Proxy-Auth "proxy-check";\n' > /proxy-auth/proxy_auth.conf \
+ && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=check \
+        -keyout /tls/tls.key -out /tls/tls.crt 2>/dev/null \
+ && cp /tls/tls.crt /tls/internal.crt \
+ && /out/usr/bin/nginx -e /dev/stderr -t -c /check/nginx.conf \
+ && install -d /ok && cp /check/nginx.conf /ok/
+
+FROM ${BASE_IMAGE} AS filesproxy
+RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sffiles:x:10004:10004::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'sffiles:!::0:::::' >> /etc/shadow \
+ && install -d -m 0755 /etc/nginx /var/lib/nginx \
+ && install -d -o 10004 -g 10004 -m 0700 /tls /proxy-auth \
+ && rm -rf /var/cache/apk /etc/apk/cache \
+ && cp /bin/busybox /tmp/busybox \
+ && apk del --no-cache wolfi-base apk-tools busybox \
+ && for l in /usr/bin/*; do if [ "$(/tmp/busybox readlink "$l")" = /bin/busybox ]; then /tmp/busybox rm "$l"; fi; done \
+ && /tmp/busybox rm /tmp/busybox
+COPY --from=nginx /out/ /
+RUN ["/usr/bin/nginx", "-V"]
+COPY --from=filesproxy-check /ok/nginx.conf /etc/nginx/nginx.conf
+COPY docker/files/errors/ /etc/nginx/_errors/
+EXPOSE 8443
+STOPSIGNAL SIGQUIT
+USER 10004:10004
+ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
