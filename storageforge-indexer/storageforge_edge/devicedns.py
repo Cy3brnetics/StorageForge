@@ -19,7 +19,12 @@ set it as its system's encrypted DNS: Android's Private DNS (DNS over TLS only),
                    external domain above it): dns.<zone> and *.dns.<zone> from the ACME authority, as the other DNS-01 names
                    (edgedns.dns_certs). Otherwise the exit's own authority: a CA it makes and keeps (its key never leaves the exit),
                    name-constrained to dns.<zone>, so a device that installs it trusts it for that name and nothing else; the exit
-                   sends the CA's certificate with its status, and the Apple profile carries it
+                   sends the CA's certificate with its status, and the Apple profile carries it once the controller has checked
+                   it (check_ca: that constraint, path length 0, certificate signing only, every IP address excluded) and pinned
+                   it: another one after that is refused until a plan resets the pin (ca_reset)
+    public records published under a domain proved over DNS-01: the controller writes dns.<zone> and *.dns.<zone> (A or AAAA)
+                   to the exit's endpoint (edgedns.managed_for, labelled device-dns:<exit>), one exit per name. Nothing else
+                   may be put under dns.<zone> while it is on: no resource, no record
     logging        counts per device (questions, NXDOMAIN, refused, SERVFAIL) by default, no name; with log_names, every name asked
                    too. Kept keep_days (1 to 14, 7 by default) on the exit and here. Shipped as the exit's other logs are (logship
                    kind dns). Turning log_names off deletes the names kept here
@@ -57,6 +62,8 @@ KEEP_DEFAULT, KEEP_MAX = 7, 14
 MAX_UPSTREAMS = 3
 DEFAULT = {'on': False, 'publish': False, 'zone': SUFFIX, 'auth': 'token', 'log_names': False, 'keep_days': KEEP_DEFAULT, 'upstream': []}
 CA_FOLDER = '_dns-ca'                 # the exit's own authority for dns.<zone>, under its certs/ (exitdoh.py)
+MANAGED = 'device-dns:'               # the label of the public records the controller writes (edgedns.managed_for)
+CA_PINS = 'device_dns_ca'             # {exit: {name, sha256, at}}: the authority first accepted from each exit
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]')
 
 
@@ -202,6 +209,11 @@ def check_set(conn, p: dict) -> dict:
         s['zone'] = z
     if 'upstream' in p:
         s['upstream'] = _upstreams(p['upstream'])
+    reset = p.get('ca_reset', False)
+    if not isinstance(reset, bool):
+        raise DnsClientError('ca_reset is true or false')
+    if reset and not _pins(conn).get(exit_):
+        raise DnsClientError(f'{exit_} has no pinned authority to reset')
     if not s['on']:
         s['publish'] = False
     if s['publish'] and s['auth'] != 'token':
@@ -214,16 +226,94 @@ def check_set(conn, p: dict) -> dict:
                              'or keep the devices\' DNS under another internal domain (zone)')
     if s['on'] and s['zone'] != SUFFIX:
         z = s['zone']
+        name = service_name(z)
         if conn.execute('SELECT 1 FROM edge_resources WHERE name = ? AND zone = ?', (LABEL, z)).fetchone():
-            raise DnsClientError(f'{service_name(z)} is a resource\'s name already')
-        if conn.execute("SELECT 1 FROM edge_records WHERE zone = ? AND (name = ? OR name LIKE ?)", (z, LABEL, f'%.{LABEL}')).fetchone():
-            raise DnsClientError(f'{z} has records at {service_name(z)} already: the devices\' DNS answers that name itself')
-    if s == before:
+            raise DnsClientError(f'{name} is a resource\'s name already')
+        for (dom,) in conn.execute('SELECT domain FROM edge_resources').fetchall():
+            if dom == name or str(dom).endswith('.' + name):
+                raise DnsClientError(f'{dom} is a resource\'s domain already, under {name}')
+        if s['publish'] and cert_of(conn, z)['kind'] == 'acme':
+            for e, o in _all(conn).items():
+                if e != exit_ and isinstance(o, dict) and o.get('on') and o.get('publish') and o.get('zone') == z:
+                    raise DnsClientError(f'{name} is published by exit {e} already: its public records point at one exit')
+        for rz, base in _spots(conn, z):
+            for rname, rtype, managed in conn.execute('SELECT name, type, managed FROM edge_records WHERE zone = ? AND (name = ? OR name LIKE ?)',
+                                                      (rz, base, f'%.{base}')).fetchall():
+                if not str(managed or '').startswith(MANAGED):    # any exit's: one publisher per zone is checked above
+                    raise DnsClientError(f'{rz} has a record at {rname}.{rz} ({rtype}) already: the devices\' DNS answers that name, and '
+                                         'the controller writes its public records itself. Remove it first')
+    if s['on']:
+        held = clash(conn, exit_)
+        if held:
+            raise DnsClientError(f'tcp {cn.DNS_DOT_PORT} on {exit_} is resource {held}\'s, and DNS over TLS listens there: move the resource '
+                                 'to another port or exit first')
+    if s == before and not reset:
         raise DnsClientError('that changes nothing')
-    return {'exit': exit_, **{k: s[k] for k in DEFAULT}}
+    return {'exit': exit_, **{k: s[k] for k in DEFAULT}, **({'ca_reset': True} if reset else {})}
 
 
-def text(conn, exit_: str, s: dict | None = None) -> dict:
+def _spots(conn, zone: str) -> list[tuple[str, str]]:
+    """Where dns.<zone>'s records would be: (the domain they are kept in, the name relative to it). The zone itself, and with an
+    internal zone proved in an external one above it, that one too (where its public records go)."""
+    out = [(zone, LABEL)]
+    c = cert_of(conn, zone)
+    if c['kind'] == 'acme' and c['txt_zone'] != zone:
+        out.append((c['txt_zone'], f'{LABEL}.{zone[:-len(c["txt_zone"]) - 1]}'))
+    return out
+
+
+def holder(conn, fqdn: str) -> str | None:
+    """The exit whose devices' DNS answers fqdn itself (dns.<zone> or a name under it), or None: a resource or a record there
+    would never be reached."""
+    n = str(fqdn or '').lower().rstrip('.')
+    for e, o in sorted(_all(conn).items()):
+        if isinstance(o, dict) and o.get('on'):
+            name = service_name(o.get('zone') or SUFFIX)
+            if n == name or n.endswith('.' + name):
+                return e
+    return None
+
+
+def clash(conn, exit_: str) -> str | None:
+    """A tcp resource on port 853 that this exit serves or passes on (from before 853 was the devices' DNS over TLS), or None:
+    two listeners on 853 and nginx refuses the exit's whole bundle."""
+    rows = conn.execute("SELECT name FROM edge_resources WHERE protocol = 'tcp' AND public_port = ? ORDER BY name", (cn.DNS_DOT_PORT,)).fetchall()
+    if not rows:
+        return None
+    from . import edgeexits
+    here = set(edgeexits.resources_on(conn, exit_)) | set(edgeexits.relayed_on(conn, edgenet.load(conn), exit_))
+    return next((r[0] for r in rows if r[0] in here), None)
+
+
+def public_records(conn, network) -> list[dict]:
+    """The public records of the published names (edgedns.managed_for): [{'zone' (the external domain they go in), 'names', 'exit',
+    'address' (its endpoint)}], for each exit with its DNS published under a domain proved over DNS-01. Android's Private DNS looks
+    <token>.dns.<zone> up through the network's own DNS, so it needs them with the tunnel down."""
+    out = []
+    for e, o in sorted(_all(conn).items()):
+        if not (isinstance(o, dict) and o.get('on') and o.get('publish')):
+            continue
+        zone = o.get('zone') or SUFFIX
+        c = cert_of(conn, zone)
+        m = edgenet.member(network, e) if network else None
+        if c['kind'] == 'acme' and m and m.get('state') == 'active' and m.get('endpoint'):
+            name = service_name(zone)
+            out.append({'zone': c['txt_zone'], 'names': [name, f'*.{name}'], 'exit': e, 'address': m['endpoint']})
+    return out
+
+
+def forget(conn, exit_: str) -> None:
+    """A removed exit's settings, its pinned authority, and its logged counts and names, inside the caller's transaction: nothing
+    comes back if an exit is enrolled again under the name, and nothing is kept past its keep_days unpruned."""
+    allv = _all(conn)
+    if allv.pop(exit_, None) is not None:
+        store.set_setting(conn, KEY, json.dumps(allv, sort_keys=True))
+    _set_pin(conn, exit_, None)
+    conn.execute('DELETE FROM edge_dns_counts WHERE exit = ?', (exit_,))
+    conn.execute('DELETE FROM edge_dns_names WHERE exit = ?', (exit_,))
+
+
+def text(conn, exit_: str, s: dict | None = None, ca_reset: bool = False) -> dict:
     """An exit's encrypted DNS as a plan's diff shows it, and the page."""
     s = s or of(conn, exit_)
     if not s['on']:
@@ -247,6 +337,21 @@ def text(conn, exit_: str, s: dict | None = None) -> dict:
                        else f'counts per device only (questions, NXDOMAIN, refused), no name, kept {s["keep_days"]} days'),
            'other names': ('passed on over DNS over TLS to ' + ', '.join(f'{u["address"]}#{u["name"]}' for u in s['upstream'])
                            if s['upstream'] else 'passed on to the exit\'s own resolver, as the plain DNS does')}
+    if c['kind'] == 'acme' and s['publish']:
+        out['public records'] = (f'{name} and *.{name} (A or AAAA) to {endpoint_of(conn, exit_)}, in {c["txt_zone"]}: written and kept by '
+                                 'the controller')
+    if c['kind'] == 'private':
+        if ca_reset:
+            out['the exit\'s own authority'] = 'pin reset: the next one the exit reports is checked and pinned'
+        elif s['zone'] != of(conn, exit_)['zone']:
+            out['the exit\'s own authority'] = f'a new one for {name}, checked and pinned when first handed to a device'
+        else:
+            st = ca_state(conn, exit_)
+            out['the exit\'s own authority'] = st['problem'] or (f'pinned, SHA-256 {st["sha256"]}' if st['sha256'] else
+                                                                 'checked and pinned when first handed to a device')
+    held = clash(conn, exit_)
+    if held:
+        out['left out'] = f'not in {exit_}\'s bundle: tcp {cn.DNS_DOT_PORT} there is resource {held}\'s. Move or remove it'
     return out
 
 
@@ -268,7 +373,7 @@ def plan(ctl, conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str
         kept = check_set(conn, p)
         exit_ = kept['exit']
         s = {k: kept[k] for k in DEFAULT}
-        after = text(conn, exit_, s)
+        after = text(conn, exit_, s, ca_reset=bool(kept.get('ca_reset')))
         before = text(conn, exit_)
         summary = (f'encrypted DNS for devices on exit {exit_}: '
                    + ('off' if not s['on'] else 'on' + (', published on its public address' if s['publish'] else ', client address only')))
@@ -306,12 +411,15 @@ def do(ctl, conn, plan_: dict, actor: str, now: int, shown: dict) -> dict:
         was = of(conn, p['exit'])
         s = {k: p[k] for k in DEFAULT}
         _save(conn, p['exit'], s)
+        if p.get('ca_reset') or was['zone'] != s['zone']:
+            _set_pin(conn, p['exit'], None)
         dropped = 0
         if was['log_names'] and not s['log_names']:
             dropped = conn.execute('DELETE FROM edge_dns_names WHERE exit = ?', (p['exit'],)).rowcount
         ctl.audit(conn, actor, 'dns-client-set', 'ok', f'device-dns:{p["exit"]}',
                   {**{k: s[k] for k in ('on', 'publish', 'zone', 'auth', 'log_names', 'keep_days')},
                    'upstream': [f'{u["address"]}#{u["name"]}' for u in s['upstream']], 'plan': plan_['id'],
+                   **({'ca_reset': True} if p.get('ca_reset') else {}),
                    **({'names_deleted': dropped} if dropped else {})})
         return {'name': service_name(s['zone']) if s['on'] else None}
     if kind == 'dns-client-token':
@@ -337,14 +445,102 @@ def on_device_added(conn, d: dict, now: int) -> dict | None:
 
 
 # ── what a device sets ──────────────────────────────────────────────
-def ca_of(conn, exit_: str) -> str | None:
-    """The exit's own authority's certificate (PEM), as its last status gave it, or None."""
+def _reported_ca(conn, exit_: str) -> str | None:
     row = conn.execute('SELECT status_json FROM edge_nodes WHERE name = ?', (exit_,)).fetchone()
     try:
         pem = ((json.loads(row[0] or '{}') if row else {}).get('device_dns') or {}).get('ca')
     except ValueError:
         return None
     return pem if isinstance(pem, str) and pem.startswith('-----BEGIN CERTIFICATE-----') and len(pem) < 8192 else None
+
+
+def check_ca(pem: str, name: str) -> tuple[str | None, str | None]:
+    """(its SHA-256, hex, None) when pem is an authority a device may trust: one self-signed CA certificate, path length 0, for
+    signing certificates only, with a critical name constraint permitting name and nothing else and excluding every IPv4 and IPv6
+    address. Else (None, why). The exit is internet-facing: what it reports is checked here, not taken on its word."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    if pem.count('-----BEGIN CERTIFICATE-----') != 1:
+        return None, 'not one certificate'
+    try:
+        cert = x509.load_pem_x509_certificate(pem.encode('ascii'))
+        got = []
+        for cls, what in ((x509.BasicConstraints, 'basic constraints'), (x509.KeyUsage, 'key usage'), (x509.NameConstraints, 'name constraint')):
+            try:
+                got.append(cert.extensions.get_extension_for_class(cls))
+            except x509.ExtensionNotFound:
+                return None, f'it has no {what}'
+    except (ValueError, UnicodeError) as exc:
+        return None, f'not a certificate ({str(exc)[:80]})'
+    bc, ku, nc = got
+    if not (bc.critical and bc.value.ca and bc.value.path_length == 0):
+        return None, 'it is not a critical CA with path length 0'
+    k = ku.value
+    if not (ku.critical and k.key_cert_sign) or k.digital_signature or k.key_encipherment or k.data_encipherment or k.content_commitment \
+            or k.key_agreement:
+        return None, 'its key usage is not certificate signing only'
+    v = nc.value
+    if not nc.critical or list(v.permitted_subtrees or []) != [x509.DNSName(name)]:
+        return None, f'its name constraint does not permit {name} and nothing else'
+    excluded = {str(e.value) for e in v.excluded_subtrees or [] if isinstance(e, x509.IPAddress)}
+    if not {'0.0.0.0/0', '::/0'} <= excluded:
+        return None, 'its name constraint does not exclude every IPv4 and IPv6 address'
+    if cert.subject != cert.issuer:
+        return None, 'it is not self-signed'
+    try:
+        cert.verify_directly_issued_by(cert)
+    except Exception:          # noqa: BLE001 - InvalidSignature, or a key type it cannot check: refused either way
+        return None, 'its signature does not verify'
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest(), None
+
+
+def _pins(conn) -> dict:
+    try:
+        v = json.loads(store.get_setting(conn, CA_PINS) or '{}')
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _set_pin(conn, exit_: str, pin: dict | None) -> None:
+    allv = _pins(conn)
+    if pin is None:
+        if allv.pop(exit_, None) is None:
+            return
+    else:
+        allv[exit_] = pin
+    store.set_setting(conn, CA_PINS, json.dumps(allv, sort_keys=True))
+
+
+def ca_state(conn, exit_: str, pin: bool = False) -> dict:
+    """The exit's own authority as its last status gave it: {'pem': it, when a device may trust it, else None; 'problem': why not,
+    or None; 'sha256': the pinned one}. The first one accepted for a name is pinned (pin: when it is about to be handed to a
+    device); another one after that is refused until a plan resets the pin (dns-client-set ca_reset), as a changed authority is
+    what a taken-over exit would send."""
+    name = service_name(of(conn, exit_)['zone'])
+    held = _pins(conn).get(exit_)
+    held = held if isinstance(held, dict) and held.get('name') == name else None
+    out = {'pem': None, 'problem': None, 'sha256': held.get('sha256') if held else None}
+    pem = _reported_ca(conn, exit_)
+    if pem is None:
+        return out
+    fp, why = check_ca(pem, name)
+    if fp is None:
+        out['problem'] = f'the authority the exit reported is refused: {why}'
+    elif held and held.get('sha256') != fp:
+        out['problem'] = (f'the exit reported another authority (SHA-256 {fp[:16]}...) than the one pinned ({held["sha256"][:16]}...): '
+                          'refused. If the exit was rebuilt, reset the pin (dns-client-set ca_reset)')
+    else:
+        out['pem'] = pem
+        if not held and pin:
+            _set_pin(conn, exit_, {'name': name, 'sha256': fp, 'at': int(time.time())})
+            out['sha256'] = fp
+    return out
+
+
+def ca_of(conn, exit_: str) -> str | None:
+    """The exit's own authority's certificate (PEM), checked and matching its pin, or None."""
+    return ca_state(conn, exit_)['pem']
 
 
 def _internal_zones(conn) -> list[str]:
@@ -362,18 +558,19 @@ def setup(conn, d: dict, token: str | None) -> dict:
     doh = f'https://{name}/dns-query' + (f'/{token}' if token else '')
     dot = f'{token}.{name}' if token else name
     c = cert_of(conn, s['zone'])
-    ca = ca_of(conn, d['exit']) if c['kind'] == 'private' else None
+    st = ca_state(conn, d['exit'], pin=True) if c['kind'] == 'private' else {'pem': None, 'problem': None}
+    ca = st['pem']
     # with the DNS on the client address only, a device sends only the private names there: the rest goes its usual way, so its
     # DNS keeps working when the tunnel is down. Published, it may send every name there
     split = [SUFFIX, *_internal_zones(conn)] if not s['publish'] else []
     out = {'device': d['name'], 'exit': d['exit'], 'doh_url': doh, 'dot_host': dot, 'dot_port': cn.DNS_DOT_PORT,
            'addresses': [a for a in (addr, public) if a], 'token_included': bool(token), 'published': bool(public),
-           'certificate': c['kind'], 'ca_pem': ca or '', 'split_domains': split,
+           'certificate': c['kind'], 'ca_pem': ca or '', 'ca_problem': st['problem'] or '', 'split_domains': split,
            'mobileconfig': mobileconfig(d['name'], doh, [a for a in (public or addr,) if a], split, ca),
            'mobileconfig_filename': f'{d["name"][:40]}-dns.mobileconfig',
            'android': android_text(dot, bool(public), c['kind']),
            'windows': windows_text(doh, addr, public),
-           'linux': linux_text(dot, addr, split, c['kind']),
+           'linux': linux_text(dot, addr, split, c['kind']) + (f'# {st["problem"]}: nothing to install until it is resolved\n' if st['problem'] else ''),
            'qr_svg': edgedevices.qr_svg(doh)}
     return out
 
@@ -461,7 +658,7 @@ def exit_part(conn, exit_: str, clients: dict | None) -> dict | None:
         {'cfg': doh.json, 'http': http/_dns.conf, 'stream': stream/_dns.conf, 'public': bool, 'domain': its certs.json entry or None}
     """
     s = of(conn, exit_)
-    if not s['on'] or not clients:
+    if not s['on'] or not clients or clash(conn, exit_):
         return None
     name = service_name(s['zone'])
     c = cert_of(conn, s['zone'])
@@ -537,7 +734,8 @@ def listing(conn) -> dict:
     net = edgedevices.load(conn)
     exits = sorted(e for e in (net or {}).get('exits', {}) if conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (e,)).fetchone())
     return {'exits': [{'exit': e, **of(conn, e), 'name': service_name(of(conn, e)['zone']), 'text': text(conn, e),
-                       'certificate': cert_of(conn, of(conn, e)['zone'])['kind'], 'ca': bool(ca_of(conn, e))} for e in exits],
+                       'certificate': cert_of(conn, of(conn, e)['zone'])['kind'], 'ca': bool(ca_of(conn, e)),
+                       'ca_problem': ca_state(conn, e)['problem'] or ''} for e in exits],
             'counts': counts(conn, int(time.time()) - KEEP_MAX * 86400), 'zones': zones(conn),
             'tokens': {r[0]: r[1] for r in conn.execute('SELECT name, dns_token_at FROM edge_devices WHERE dns_token IS NOT NULL').fetchall()}}
 

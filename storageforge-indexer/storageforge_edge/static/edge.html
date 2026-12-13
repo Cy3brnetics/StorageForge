@@ -281,6 +281,7 @@
       <label class="field">Name <select name="zone"></select></label>
       <label class="field">Who <select name="auth"><option value="token">a device's token</option><option value="tunnel">the tunnel only (client address, no token)</option></select></label>
       <label class="check"><input type="checkbox" name="log_names"> log every name asked (otherwise counts per device only)</label>
+      <label class="check"><input type="checkbox" name="ca_reset"> forget the pinned authority: the exit made a new one, and its devices need the new profile</label>
       <label class="field">Keep the log (days, 1 to 14) <input name="keep_days" type="number" min="1" max="14"></label>
       <label class="field">Other names over DNS over TLS to (address#name, up to 3) <input name="upstream" placeholder="9.9.9.9#dns.quad9.net"></label>
       <span class="row"><button id="dnsplan" class="btn pri" type="button">Plan it</button><button id="dnscancel" class="btn" type="button">Cancel</button></span>

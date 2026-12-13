@@ -177,22 +177,80 @@ def failure(q: Question, rcode: int) -> bytes:
 
 
 def forward(packet: bytes, servers: list[str], timeout: float = FORWARD_TIMEOUT) -> bytes | None:
-    """The upstream's reply to packet, as it came (its id checked against a fresh one of ours), or None."""
+    """The upstream's reply to packet, as it came (its id checked against a fresh one of ours), or None. A truncated reply (TC) is
+    asked again over TCP, so a DoH, DoT or TCP client, which never retries, gets the whole answer; a UDP client gets it cut to its
+    size by fit()."""
     ident = random.randrange(65536)
     asked = struct.pack('!H', ident) + packet[2:]
     for server in servers:
         fam = socket.AF_INET6 if ':' in server else socket.AF_INET
+        data = None
         with socket.socket(fam, socket.SOCK_DGRAM) as s:
             s.settimeout(timeout)
             try:
                 s.sendto(asked, (server, UPSTREAM_PORT))
                 while True:
-                    data, src = s.recvfrom(65535)
-                    if src[0] == server and len(data) >= 12 and data[:2] == asked[:2]:
-                        return packet[:2] + data[2:]
+                    got, src = s.recvfrom(65535)
+                    if src[0] == server and len(got) >= 12 and got[:2] == asked[:2]:
+                        data = got
+                        break
             except OSError:
                 continue
+        if data[2] & 0x02:
+            data = _forward_tcp(asked, server, fam, timeout)
+            if data is None:
+                continue
+        return packet[:2] + data[2:]
     return None
+
+
+def _forward_tcp(asked: bytes, server: str, fam: int, timeout: float) -> bytes | None:
+    try:
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect((server, UPSTREAM_PORT))
+            s.sendall(struct.pack('!H', len(asked)) + asked)
+            head = _read(s, 2)
+            data = _read(s, struct.unpack('!H', head)[0]) if head else b''
+    except (OSError, struct.error):
+        return None
+    return data if len(data) >= 12 and data[:2] == asked[:2] else None
+
+
+def udp_limit(packet: bytes) -> int:
+    """The largest reply the asker takes over UDP: its EDNS buffer (RFC 6891), 512 without one."""
+    q = parse(packet)
+    if q is None:
+        return 512
+    ar = struct.unpack('!H', packet[10:12])[0]
+    i = 12 + len(q.raw_question)
+    for _ in range(ar):
+        while i < len(packet):                    # the owner name: labels, or a pointer that ends it
+            n = packet[i]
+            if n & 0xC0:
+                i += 2
+                break
+            i += 1 + n
+            if n == 0:
+                break
+        if i + 10 > len(packet):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack('!HHIH', packet[i:i + 10])
+        if rtype == 41:
+            return max(512, rclass)
+        i += 10 + rdlen
+    return 512
+
+
+def fit(packet: bytes, data: bytes | None) -> bytes | None:
+    """data cut for a UDP asker: past its limit, the header and question alone with TC set, so it asks again over TCP."""
+    if not data or len(data) <= udp_limit(packet):
+        return data
+    q = parse(packet)
+    if q is None or len(data) < 12:
+        return None
+    flags = struct.unpack('!H', data[2:4])[0] | 0x0200
+    return struct.pack('!6H', q.ident, flags, 1, 0, 0, 0) + q.raw_question
 
 
 def forward_tls(packet: bytes, servers: list[dict], timeout: float = FORWARD_TIMEOUT) -> bytes | None:
@@ -280,6 +338,10 @@ class Resolver:
         self.stopping.set()
         for s in self.socks:
             try:
+                s.shutdown(socket.SHUT_RDWR)      # wakes a thread in accept() or recvfrom(); close() alone leaves the port held
+            except OSError:
+                pass
+            try:
                 s.close()
             except OSError:
                 pass
@@ -317,13 +379,15 @@ class Resolver:
                 packet, src = s.recvfrom(4096)
             except OSError:
                 return
+            if src is None:                       # shut down by stop()
+                return
             if not self.allowed(src[0]):
                 continue
             q = parse(packet)
             if q is not None and (ours(q.name) or under(q.name, self.service) or zone_of(q.name, self.zones)):
-                self._send(s, self.reply(packet), src)
+                self._send(s, fit(packet, self.reply(packet)), src)
             else:
-                threading.Thread(target=lambda p=packet, a=src: self._send(s, self.reply(p), a), daemon=True).start()
+                threading.Thread(target=lambda p=packet, a=src: self._send(s, fit(p, self.reply(p)), a), daemon=True).start()
 
     @staticmethod
     def _send(s: socket.socket, data: bytes | None, to) -> None:

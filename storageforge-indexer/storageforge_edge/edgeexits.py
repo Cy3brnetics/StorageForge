@@ -408,6 +408,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         g = (v4, v6)
     ctl = edgenet.controller_of(network)
     # encrypted DNS for the remote devices (devicedns.py): 853 on the client interface; published, 853 and 443 from anyone
+    # (nft_ruleset opens those two by dns_public: the gate stays on the stream ports, and nginx's rules on 443)
     ddns = devicedns.exit_part(conn, name, clients)
     if ddns:
         files[devicedns.FILE] = devicedns.config_text(ddns['cfg'])
@@ -416,8 +417,6 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         clients['firewall']['tcp'] = sorted(set(clients['firewall']['tcp']) | {cn.DNS_DOT_PORT})
         if ddns['domain']:
             domains.append(ddns['domain'])
-        if ddns['public']:
-            g = None          # a device asks from wherever it is: no address could be listed for 443
     if clients:
         files[edgedevices.FILE] = edgedevices.config_text(clients['cfg'])
         files['http/_clients.conf'] = cn.clients_conf(client)

@@ -897,6 +897,8 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
         domain, role = d['domain'], d.get('role', 'exit')
         info = cert_info(state, domain)
         due = info['state'] == 'none' or info.get('placeholder') or info.get('not_after', 0) - now < RENEW_DAYS * 86400
+        # a name the exit's own authority signed while it had no public one, and has one now: replaced, not kept for a year
+        due = due or bool(d.get('dns') and exitdoh.own_issued(certs_dir(state), cn._domain(domain)))
         if not due and domain not in (force or []):
             continue
         last = st.get(domain) or {}
@@ -1407,6 +1409,21 @@ def _boot_firewall(info: dict, out) -> None:
         raise ExitError(said)
 
 
+def stop_parts(proc, signin, secondary, doh, out=sys.stderr) -> None:
+    """What SIGTERM stops, nginx first. A part not made yet is None. The counts are flushed last and without waiting: the handler
+    runs on the main thread, which may be inside the flush's lock."""
+    if proc and proc.poll() is None:
+        proc.send_signal(signal.SIGQUIT)
+    signin.stop()
+    if secondary is not None:
+        secondary.stop()
+    if doh is not None:
+        try:
+            doh.flush(force=True, wait=False)
+        except (OSError, ValueError) as exc:
+            print(f'edge exit: the devices\' DNS counts: {exc}', file=out)
+
+
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
     ok, said = lockdown()
@@ -1426,12 +1443,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     proc = start_nginx(out)
     signin = Signin(state, out)
 
+    secondary = doh = None
+
     def _stop(*_):
-        doh.flush(force=True)
-        if proc and proc.poll() is None:
-            proc.send_signal(signal.SIGQUIT)
-        signin.stop()
-        secondary.stop()
+        stop_parts(proc, signin, secondary, doh, out)
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()

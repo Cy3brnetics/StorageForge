@@ -144,10 +144,24 @@ It is a plan (`dns-client-set`): reviewed, applied with your second factor, audi
 | :--- | :--- |
 | **zone** | The name is `dns.<zone>`: `edge.internal` (the default) or one of your internal domains. Under a domain the exits can prove over DNS-01 it gets a public certificate; otherwise the exit's own authority signs it (below). |
 | **auth** | `token` (the default): each device has a token of its own in its URL and host name. `tunnel`: no token, the device is known by its tunnel address; only on the client network. |
-| **publish** | Off by default: only devices in the tunnel can ask. On: the exit's public address answers too, on 443 and 853, to devices with a token only. Refused with `auth tunnel` (that would be an open resolver). |
+| **publish** | Off by default: only devices in the tunnel can ask. On: the exit's public address answers too, on 443 and 853, to devices with a token only (on 853 the bare `dns.<zone>`, with no token in front, is closed from outside before anything else happens). Refused with `auth tunnel` (that would be an open resolver). The firewall then lets anyone reach 443, where your resources stay behind their own rules; every other port keeps its address limits. Under a zone with a public certificate, the controller keeps the `A`/`AAAA` records for `dns.<zone>` and `*.dns.<zone>` pointing at the exit; one exit publishes per zone. |
 | **log names** | Off by default: counts only. On: the names asked, per device. Turning it off deletes the names kept. |
 | **keep days** | How long the exit keeps its DNS log, 1 to 14 (default 7). |
 | **upstream** | Up to three DNS-over-TLS resolvers, as `address#name`, for the names that are not yours. Empty: the exit's own resolver, as before. |
+
+**Refused.** Turning it on while a TCP resource on that exit (or relayed to its devices) uses 853; a resource or record named `dns`
+in a zone an exit's DNS answers for, while it does; resources on 9471 to 9473, which the exit uses itself.
+
+**The exit's own authority.** It is limited to `dns.<zone>` and excludes every IP address, so it can sign nothing else a device
+would trust. The controller checks that before it puts the authority in a profile (one certificate, a CA with path length 0,
+certificate signing only, that limit, critical), and **pins** the first one it accepts from each exit (SHA-256, shown on the
+setting). If the exit reports another one later, the controller refuses it and the page says so, since a changed authority
+on a public host is what a taken-over exit would do. If you rebuilt the exit or know why it changed, tick **forget the pinned
+authority** (`storageforge-edge dns-client set EXIT --reset-ca`): the next one is checked and pinned, and each device needs the
+new profile. Moving the zone to one with a public certificate makes the exit ask for one at its next check.
+
+**Limits.** On 853, 16 connections at a time per address (nginx) and 64 at once in all (the exit); a device's token is checked on
+every question, so one taken away ends an open connection.
 
 **Tokens.** A device added while it is on gets its token with its configuration, shown once. A device added before, or one whose
 token was seen by someone, gets a new one with **New DNS token…** (`storageforge-edge dns-client token alex-phone --apply`); the

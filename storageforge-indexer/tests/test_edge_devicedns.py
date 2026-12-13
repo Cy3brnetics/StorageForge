@@ -78,11 +78,13 @@ class Compile(unittest.TestCase):
         text = cn.dns_stream_conf(self.DNS, CLIENT)
         self.assertIn('ssl_preread on;', text)
         self.assertIn(f'listen {cn.DNS_DOT_PORT};', text)
-        self.assertIn('"~^([a-z2-7]{32}\\.)?dns\\.edge\\.internal$" 1;', text)
-        self.assertIn('map "${sfe__dot_name}${sfe__dot_client}" $sfe__dot_pass', text, 'not published: the client network only')
+        self.assertIn('"~^[a-z2-7]{32}\\.dns\\.edge\\.internal$" 2;', text)
+        self.assertIn('"~^dns\\.edge\\.internal$" 1;', text)
+        self.assertIn('map "${sfe__dot_name}${sfe__dot_client}" $sfe__dot_pass', text)
+        self.assertNotIn('    20 sfe__dot;', text, 'not published: the client network only')
         self.assertIn('proxy_protocol on;', text)
         self.assertIn(f'server 127.0.0.1:{cn.DNS_DOT_LOCAL}', text)
-        self.assertIn('map "${sfe__dot_name}1" $sfe__dot_pass', cn.dns_stream_conf({**self.DNS, 'public': True}, CLIENT))
+        self.assertIn('    20 sfe__dot;', cn.dns_stream_conf({**self.DNS, 'public': True}, CLIENT), 'published: <token>.<name> from anywhere')
 
     def test_a_public_resolver_without_a_token_is_refused_by_the_compiler(self):
         for f in (cn.dns_http_conf, cn.dns_stream_conf):
@@ -509,7 +511,7 @@ class Plans(DeviceCase):
         self.plan('dns-client-set', exit='exit1', publish=True, auth='token')
         fw = json.loads(self.exit_files()['exit/firewall.json']['content'])
         self.assertTrue(fw['dns_public'])
-        self.assertIsNone(fw['gate'], 'a device asks from wherever it is: 443 is open to every address')
+        self.assertIsNotNone(fw['gate'], 'the gate stays for the stream ports: nft_ruleset opens 443 and 853 by dns_public')
         self.assertIn('    listen 443 ssl;', self.exit_files()['exit/http/_dns.conf']['content'])
         self.assertTrue(self.doh_json()[0]['public'])
 

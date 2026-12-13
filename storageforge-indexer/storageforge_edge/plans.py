@@ -302,6 +302,13 @@ def _internal_zone(conn, zone, audience: str) -> str:
     return d['name']
 
 
+def _not_devices_dns(conn, fqdn: str) -> None:
+    """A resource's name at dns.<zone> or under it, while an exit's devices' DNS answers that name itself, would never be reached."""
+    e = devicedns.holder(conn, fqdn)
+    if e:
+        raise PlanError(f'{fqdn} is the remote devices\' DNS name on exit {e} (dns-client-set): give the resource another name')
+
+
 def _change(conn, obj: str, after) -> dict:
     return {'object': obj, 'before': current(conn, obj), 'after': after}
 
@@ -374,7 +381,10 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             after['audience'] = _audience_text(audience, name)
         if p.get('zone'):
             kept['zone'] = _internal_zone(conn, p['zone'], audience)
+            _not_devices_dns(conn, f'{name}.{kept["zone"]}')
             after['internal name'] = f'{name}.{kept["zone"]} (remote devices, and the internal domain\'s DNS)'
+        if audience != 'private':
+            _not_devices_dns(conn, domain)
         if http:
             after['rate limit'], after['paranoia'] = compile_nginx.DEFAULT_RATE, 1
             if p.get('port') is not None:
@@ -475,6 +485,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         if 'zone' in p:
             aud = p.get('audience') or ('private' if 'private:' in str(before.get('audience', '')) else ('both' if before.get('audience') else 'public'))
             kept['zone'] = _internal_zone(conn, p['zone'], aud) if p['zone'] else None
+            if kept['zone']:
+                _not_devices_dns(conn, f'{name}.{kept["zone"]}')
             after.pop('internal name', None)
             if kept['zone']:
                 after['internal name'] = f'{name}.{kept["zone"]} (remote devices, and the internal domain\'s DNS)'
@@ -973,6 +985,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_tokens WHERE name = ? AND used_at IS NULL', (p['name'],))
         conn.execute('DELETE FROM edge_nonces WHERE node = ?', (p['name'],))
         conn.execute('DELETE FROM edge_nodes WHERE name = ?', (p['name'],))
+        devicedns.forget(conn, p['name'])
         off = resourceexits.remove_exit(conn, p['name'])
         ctl.audit(conn, actor, 'node-remove', 'ok', p['name'], {'bundles': bundles, 'plan': plan['id'], **({'off_resources': off} if off else {})})
         network = edgenet.load(conn)

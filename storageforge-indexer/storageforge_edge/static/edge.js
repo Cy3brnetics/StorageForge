@@ -723,6 +723,7 @@ function dnsForm(x, zones) {
   f.querySelector('[name=publish]').checked = x.publish;
   f.querySelector('[name=auth]').value = x.auth;
   f.querySelector('[name=log_names]').checked = x.log_names;
+  f.querySelector('[name=ca_reset]').checked = false;
   f.querySelector('[name=keep_days]').value = String(x.keep_days);
   f.querySelector('[name=upstream]').value = x.upstream.map((u) => `${u.address}${u.port !== 853 ? `:${u.port}` : ''}#${u.name}`).join(', ');
   f.hidden = false;
@@ -731,7 +732,8 @@ $('#dnsplan').addEventListener('click', () => {
   const f = $('#dnsform');
   const v = (n) => f.querySelector(`[name=${n}]`);
   plan('dns-client-set', { exit: dnsEditing, on: v('on').checked, publish: v('publish').checked, zone: v('zone').value, auth: v('auth').value,
-    log_names: v('log_names').checked, keep_days: Number(v('keep_days').value) || 7, upstream: splitList(v('upstream').value) });
+    log_names: v('log_names').checked, keep_days: Number(v('keep_days').value) || 7, upstream: splitList(v('upstream').value),
+    ...(v('ca_reset').checked ? { ca_reset: true } : {}) });
   f.hidden = true;
 });
 $('#dnscancel').addEventListener('click', () => { $('#dnsform').hidden = true; });

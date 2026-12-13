@@ -99,7 +99,11 @@ AUDIENCES = ('public', 'private', 'both')
 PRIVATE_SUFFIX = 'edge.internal'
 PEER_ACME_PORT = 8480               # an exit's HTTP-01 tokens, for the other exits, on its edge network address only
 RELAY_PORTS = (39000, 39999)        # a resource's relay port, on the exits that serve it: for the exits of remote devices that do not
-RESERVED_PORTS = (PEER_ACME_PORT,)  # no TCP or UDP resource listens on these, or in RELAY_PORTS
+AUDIT_PORT = 9471                   # the exit's ModSecurity audit sink (exit.AUDIT_PORT): 127.0.0.1 only
+DNS_DOH_LOCAL = 9472                # the exit's DNS over HTTPS behind nginx: 127.0.0.1 only
+DNS_DOT_LOCAL = 9473                # its DNS over TLS behind nginx's stream (PROXY protocol, then TLS): 127.0.0.1 only
+# no TCP or UDP resource listens on these, or in RELAY_PORTS: a resource's listener takes the port's wildcard
+RESERVED_PORTS = (PEER_ACME_PORT, AUDIT_PORT, DNS_DOH_LOCAL, DNS_DOT_LOCAL)
 
 
 class CompileError(ValueError):
@@ -572,11 +576,10 @@ def clients_conf(client: dict) -> str:
 
 
 # ── encrypted DNS for remote devices (devicedns.py, exitdoh.py) ─────
-DNS_DOH_LOCAL = 9472                # the exit's DNS over HTTPS behind nginx: 127.0.0.1 only
-DNS_DOT_LOCAL = 9473                # its DNS over TLS behind nginx's stream (PROXY protocol, then TLS): 127.0.0.1 only
 DNS_DOT_PORT = 853
 DNS_TOKEN = '[a-z2-7]{32}'          # a device's token: 160 random bits in lower-case base32, one DNS label (devicedns.make_token)
 DNS_RATE = '50r/s'
+DNS_DOT_CONN = 16                   # DNS over TLS connections an address holds at once
 
 
 def _dns_check(dns: dict) -> dict:
@@ -618,7 +621,8 @@ def dns_http_conf(dns: dict, client: dict) -> str:
 def dns_stream_conf(dns: dict, client: dict) -> str:
     """stream/_dns.conf: DNS over TLS (RFC 7858) for remote devices, on port 853. nginx reads the TLS hello's server name only
     (ssl_preread): a connection whose name is not <name> or <token>.<name> is closed at once, and so is one from outside the client
-    network unless the DNS is published; the rest is passed, still encrypted, with the PROXY protocol, to the exit's own DNS on
+    network unless the DNS is published, and then one from outside with the bare <name> (no token could ever be found in it); an
+    address holds DNS_DOT_CONN connections at most; the rest is passed, still encrypted, with the PROXY protocol, to the exit's own DNS on
     127.0.0.1 (exitdoh.py), which terminates TLS (its groups, hybrid first), takes the token from the server name and answers. It
     listens on the port's wildcard, as a private TCP resource does: the firewall opens 853 on the client interface, and to every
     address only when published. No access log: the server name holds the token."""
@@ -626,10 +630,13 @@ def dns_stream_conf(dns: dict, client: dict) -> str:
     name_rx = re.escape(d['name'])
     out = ['# encrypted DNS for remote devices (DNS over TLS): written by the edge controller. No access log: the server name holds a token.',
            'geo $remote_addr $sfe__dot_client {', '    default 0;', f'    {client["range"]} 1;', '}',
-           'map $ssl_preread_server_name $sfe__dot_name {', '    default 0;', f'    "~^({DNS_TOKEN}\\.)?{name_rx}$" 1;', '}',
-           f'map "${{sfe__dot_name}}{"1" if d["public"] else "${sfe__dot_client}"}" $sfe__dot_pass {{', '    default sfe_closed;', '    11 sfe__dot;', '}',
+           # 2: <token>.<name>, 1: the bare <name>, which only the client network may use
+           'map $ssl_preread_server_name $sfe__dot_name {', '    default 0;', f'    "~^{DNS_TOKEN}\\.{name_rx}$" 2;', f'    "~^{name_rx}$" 1;', '}',
+           'map "${sfe__dot_name}${sfe__dot_client}" $sfe__dot_pass {', '    default sfe_closed;', '    21 sfe__dot;', '    11 sfe__dot;',
+           *(['    20 sfe__dot;'] if d['public'] else []), '}',
+           'limit_conn_zone $binary_remote_addr zone=sfe__dot:1m;',
            'upstream sfe__dot {', f'    server 127.0.0.1:{DNS_DOT_LOCAL} max_fails=0;', '}',
-           'server {', f'    listen {DNS_DOT_PORT};', '    ssl_preread on;', '    preread_timeout 10s;', '    access_log off;',
+           'server {', f'    listen {DNS_DOT_PORT};', '    ssl_preread on;', '    preread_timeout 10s;', f'    limit_conn sfe__dot {DNS_DOT_CONN};', '    access_log off;',
            '    set $sfe_resource "";', '    set $sfe_verdict "";', '    set $sfe_rkey "";',
            '    proxy_protocol on;', '    proxy_pass $sfe__dot_pass;', '    proxy_connect_timeout 2s;', '    proxy_timeout 60s;', '}']
     return '\n'.join(out) + '\n'
@@ -1033,8 +1040,9 @@ def nft_ruleset(cfg: dict) -> str:
           clients: {iface, address, range, port, tcp: [port], udp: [port]} or None,
           dns: {port, primary: (address, port)} or None: the exit is a nameserver (exitdns.py): its port from anyone (53 outside), NOTIFY
           in from the hidden primary on the edge interface, and zone transfers out to it there,
-          dns_public: the remote devices' encrypted DNS is published (devicedns.py): 853 from anyone (443 is open to anyone then too:
-          the controller gives no gate),
+          dns_public: the remote devices' encrypted DNS is published (devicedns.py): 853 from anyone, and 443 from anyone too, since a
+          device asks from wherever it is and nftables cannot tell its DoH from a resource on 443 (the resources there stay gated by
+          their nginx rules); the stream ports keep their gate,
           workers: {exit, worker} or None: the workers network's two addresses (compile_workers.py), when the exit runs workers}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
@@ -1090,7 +1098,7 @@ def nft_ruleset(cfg: dict) -> str:
           '\t\ttcp dport 80 counter accept comment "http: certificates and the redirect to https"']
     ports = [('tcp', 443)] + sorted(set((p, int(n)) for p, n in cfg.get('stream') or []))
     for proto, port in ports:
-        if g is None:
+        if g is None or (cfg.get('dns_public') and (proto, port) == ('tcp', 443)):
             L.append(f'\t\t{proto} dport {port} counter accept')
         else:
             L.append(f'\t\tip saddr @allowed_v4 {proto} dport {port} counter accept')

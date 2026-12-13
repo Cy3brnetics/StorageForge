@@ -51,6 +51,8 @@ MAX_QUESTION = 4096
 FLUSH_EVERY = 60
 MAX_NAMES = 20000                     # name lines held between flushes; past that they are counted, not kept
 MAX_PER_CONNECTION = 1000
+MAX_DOT = 64                          # DNS over TLS connections handled at once; past that one is closed as it comes
+CA_NAME = 'Encrypted DNS authority for '
 CA_DIR = '_dns-ca'
 CA_DAYS, LEAF_DAYS, RENEW_DAYS = 3650, 397, 30
 NOERROR, SERVFAIL, NXDOMAIN, REFUSED = 0, 2, 3, 5
@@ -160,14 +162,20 @@ def ensure_cert(certs: Path, name: str, now: float | None = None) -> str | None:
     now_dt = dt.datetime.fromtimestamp(now if now is not None else time.time(), dt.timezone.utc)
     ca_dir, leaf_dir = certs / CA_DIR, certs / name
     made = []
+    # the name only, and no address: a constraint on DNS names alone leaves IP addresses open (RFC 5280)
+    limits = x509.NameConstraints(permitted_subtrees=[x509.DNSName(name)],
+                                  excluded_subtrees=[x509.IPAddress(ipaddress.ip_network('0.0.0.0/0')),
+                                                     x509.IPAddress(ipaddress.ip_network('::/0'))])
     try:
         ca = x509.load_pem_x509_certificate((ca_dir / 'ca.pem').read_bytes())
         ca_key = serialization.load_pem_private_key((ca_dir / 'ca.key').read_bytes(), None)
         if (ca_dir / 'name').read_text().strip() != name or ca.not_valid_after_utc - now_dt < dt.timedelta(days=RENEW_DAYS):
             raise ValueError('another name, or ending')
-    except (OSError, ValueError):
+        if ca.extensions.get_extension_for_class(x509.NameConstraints).value != limits:
+            raise ValueError('made without the address limit')
+    except (OSError, ValueError, x509.ExtensionNotFound):
         ca_key = ec.generate_private_key(ec.SECP384R1())
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'Encrypted DNS authority for {name}'[:64])])
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'{CA_NAME}{name}'[:64])])
         ca = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(ca_key.public_key())
               .serial_number(x509.random_serial_number()).not_valid_before(now_dt - dt.timedelta(minutes=5))
               .not_valid_after(now_dt + dt.timedelta(days=CA_DAYS))
@@ -175,7 +183,7 @@ def ensure_cert(certs: Path, name: str, now: float | None = None) -> str | None:
               .add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
                                            key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False),
                              critical=True)
-              .add_extension(x509.NameConstraints(permitted_subtrees=[x509.DNSName(name)], excluded_subtrees=None), critical=True)
+              .add_extension(limits, critical=True)
               .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
               .sign(ca_key, hashes.SHA384()))
         ca_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -211,6 +219,23 @@ def ensure_cert(certs: Path, name: str, now: float | None = None) -> str | None:
     return ' and '.join(made) + ' made' if made else None
 
 
+def own_issued(certs: Path, name: str) -> bool:
+    """Whether certs/<name>/'s certificate is from the exit's own authority (ensure_cert): one the ACME authority must replace when
+    the name has a public one now."""
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    try:
+        leaf = x509.load_pem_x509_certificate((certs / name / 'fullchain.pem').read_bytes())
+    except (OSError, ValueError):
+        return False
+    try:
+        if leaf.issuer == x509.load_pem_x509_certificate((certs / CA_DIR / 'ca.pem').read_bytes()).subject:
+            return True
+    except (OSError, ValueError):
+        pass
+    return any(str(a.value).startswith(CA_NAME) for a in leaf.issuer.get_attributes_for_oid(NameOID.COMMON_NAME))
+
+
 def ca_pem(certs: Path, name: str) -> str | None:
     try:
         if (certs / CA_DIR / 'name').read_text().strip() == name:
@@ -242,6 +267,7 @@ class Service:
         self.http: ThreadingHTTPServer | None = None
         self.dot: socket.socket | None = None
         self.stopping = threading.Event()
+        self.slots = threading.BoundedSemaphore(MAX_DOT)
         self._ctx: ssl.SSLContext | None = None
         self._ctx_stamp = None
 
@@ -289,14 +315,19 @@ class Service:
         self.count(device, got[3] & 0xF, q.name, q.qtype)
         return got
 
-    def flush(self, now: float | None = None, force: bool = False) -> int:
-        """The counts since the last flush (and the names, with log names on) appended to logs/dns.json. Returns how many lines."""
+    def flush(self, now: float | None = None, force: bool = False, wait: bool = True) -> int:
+        """The counts since the last flush (and the names, with log names on) appended to logs/dns.json. Returns how many lines.
+        wait=False (a signal handler, which may have stopped this thread inside the lock) gives up when the lock is held."""
         now = now if now is not None else time.time()
         if not force and now - self.last_flush < FLUSH_EVERY:
             return 0
-        with self.lock:
+        if not self.lock.acquire(blocking=wait):
+            return 0
+        try:
             counts, names, lost = self.counts, self.names, self.names_lost
             self.counts, self.names, self.names_lost, self.last_flush = {}, [], 0, now
+        finally:
+            self.lock.release()
         lines = [{'kind': 'counts', 'time': _iso(now), 'at': int(now), 'device': d, 'queries': c[0], 'nxdomain': c[1], 'refused': c[2],
                   'servfail': c[3]} for d, c in sorted(counts.items())] + names
         if lost:
@@ -389,9 +420,22 @@ class Service:
                 c, _ = s.accept()
             except OSError:
                 return
-            threading.Thread(target=self._dot_conn, args=(c,), daemon=True).start()
+            if not self.slots.acquire(blocking=False):
+                _close(c)                 # as many as it takes at once: no thread for more, before any handshake
+                continue
+            try:
+                threading.Thread(target=self._dot_conn, args=(c,), daemon=True).start()
+            except Exception:             # no thread to be had (RuntimeError): this one closed, the loop kept
+                self.slots.release()
+                _close(c)
 
     def _dot_conn(self, c: socket.socket) -> None:
+        try:
+            self._dot_one(c)
+        finally:
+            self.slots.release()
+
+    def _dot_one(self, c: socket.socket) -> None:
         with c:
             c.settimeout(10)
             try:
@@ -413,6 +457,8 @@ class Service:
                         head = clientdns._read(t, 2)
                         if not head:
                             return
+                        if self.who(via, src, token) != device:
+                            return                # its token taken away, or no longer answered there: asked again each time
                         n = struct.unpack('!H', head)[0]
                         if n > MAX_QUESTION:
                             return
@@ -422,6 +468,13 @@ class Service:
                         t.sendall(struct.pack('!H', len(got)) + got)
             except (OSError, ssl.SSLError, ValueError, struct.error):
                 return
+
+
+def _close(c: socket.socket) -> None:
+    try:
+        c.close()
+    except OSError:
+        pass
 
 
 def _keep_sni(sock, name, _ctx):

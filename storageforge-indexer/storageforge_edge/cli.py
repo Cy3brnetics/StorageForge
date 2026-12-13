@@ -40,7 +40,7 @@
                                [--memory-mb N] | detach RESOURCE | remove NAME | logs [--resource R] [--exit E]
                                                               edge functions (edgeworkers.py, docs/edge-workers.md): each change a
                                                               plan, shown with its code diff, applied with --apply or plan apply
-    storageforge-edge dns-client show [--json] | set EXIT [--on|--off] [--publish|--no-publish] [--zone Z] [--auth token|tunnel]
+    storageforge-edge dns-client show [--json] | set EXIT [--on|--off] [--publish|--no-publish] [--zone Z] [--auth token|tunnel] [--reset-ca]
                      [--log-names|--no-log-names] [--keep-days N] [--upstream ADDR#NAME]... [--apply] | token DEVICE [--mobileconfig FILE]
                      [--apply] | names [--device D] [--json]
                                                               the remote devices' encrypted DNS (devicedns.py, docs/edge-devices.md):
@@ -620,6 +620,8 @@ def _dns_client(args, ctl: Controller) -> int:
                 p[k] = getattr(args, k)
         if args.upstream is not None:
             p['upstream'] = [] if args.upstream == ['none'] else args.upstream
+        if args.reset_ca:
+            p['ca_reset'] = True
         return planned('dns-client-set', p)
     if args.sub == 'token':
         return planned('dns-client-token', {'device': args.device})
@@ -1160,6 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
     dset.add_argument('--no-log-names', dest='log_names', action='store_const', const=False)
     dset.add_argument('--keep-days', type=int, help='how long its log is kept, 1 to 14 days')
     dset.add_argument('--upstream', action='append', help='ADDRESS#NAME: other names over DNS over TLS (repeat, up to 3; none to clear)')
+    dset.add_argument('--reset-ca', action='store_true', help='forget the exit\'s pinned authority: the next one it reports is checked and pinned')
     dset.add_argument('--apply', action='store_true')
     dtok = dcs.add_parser('token', help='a device\'s new token and its setup, shown once (a plan)')
     dtok.add_argument('device')
