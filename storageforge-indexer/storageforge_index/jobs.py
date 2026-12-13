@@ -2040,7 +2040,7 @@ def _catchup_targets(conn: Conn, startup: bool, now: int) -> tuple[list[str], di
 
 def _scan_catchup_host(db, conn: Conn, host: str, now: int) -> int:
     """Lightweight read-only SSH catch-up when a host has scan access in the vault rather than root deploy access."""
-    from . import confirm, runner, scansign, security, sshcerts
+    from . import confirm, hostpaths, runner, scansign, security, sshcerts
     from .remote import Transport
     from .vault import AuditLog, NoBinding, Vault
 
@@ -2058,8 +2058,8 @@ def _scan_catchup_host(db, conn: Conn, host: str, now: int) -> int:
         try:
             with sshcerts.login_options(vault, address=addr, binding=b, purpose='scan', actor='system', audit_log=audit) as cert, \
                     runner.ephemeral_agent(runner._for_scans(vault.decrypt_key(b.key_id))) as sock:
-                t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, extra_opts=cert,
-                              known_hosts=str(runner.known_hosts_path()), isolated=True)
+                t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='catch-up', audit=audit,
+                                             user=b.user, agent_sock=sock, extra_opts=cert, known_hosts=str(runner.known_hosts_path()), isolated=True)
                 t.signing = scansign.for_scan(conn, addr, b.port, str(runner.known_hosts_path()))
                 out = t.run(SCAN_CATCHUP_SH, timeout=25)
         except Exception as exc:

@@ -289,14 +289,20 @@ class Database(Dialect):
                     f'{t.host} says it is {inv.hostname!r}, but {why}. Refused: nothing about {name} was changed. '
                     f'If {name} was reinstalled or moved, run: storageforge-index hosts rekey {name}')
             if same_name:
-                mine = (hid, old)
+                mine = (hid, old, ssh)
         p = {'hn': inv.hostname, 'ip': inv.ip, 'os': inv.os_info, 'sh': t.host, 'su': t.user,
              'sp': None if t.local else t.port, 'inv': inv.to_json(), 'mid': inv.machine_id or None}
         if mine:
             p.update(id=mine[0], keys=json.dumps(sorted(mine[1] | keys)) if mine[1] | keys else None)
-            conn.execute(f"""UPDATE hosts SET ip_address = :ip, os_info = :os, ssh_host = :sh, ssh_user = :su, ssh_port = :sp,
+            # the same pinned keys at another address: one more path to the host (hostpaths.py), and it keeps the address it is known by
+            learned = bool(mine[2] and mine[2] != t.host and not t.local and mine[1] & keys)
+            where = '' if learned else 'ssh_host = :sh, ssh_user = :su, ssh_port = :sp,'
+            conn.execute(f"""UPDATE hosts SET ip_address = :ip, os_info = :os, {where}
                                 inventory_json = {self.jsonp(':inv')}, host_keys = :keys, machine_id = :mid
                              WHERE host_id = :id""", p)
+            if learned:
+                from . import hostpaths
+                hostpaths.learn(conn, mine[0], t.host, t.port)
             return mine[0]
         p['keys'] = json.dumps(sorted(keys)) if keys else None
         return conn.scalar(f"""
@@ -312,6 +318,8 @@ class Database(Dialect):
         if not rows:
             raise LookupError(f'no indexed host {name!r}')
         conn.execute('UPDATE hosts SET host_keys = NULL, ssh_host = NULL WHERE lower(hostname) = lower(:n)', {'n': name})
+        # its other paths were proved with the old keys: a new machine proves each again
+        conn.execute('DELETE FROM host_paths WHERE host_id IN (SELECT host_id FROM hosts WHERE lower(hostname) = lower(:n))', {'n': name})
         # a person confirmed the old keys: if one of them shows up again, that is not the reinstalled machine
         conn.execute('DELETE FROM host_key_confirmations WHERE lower(address) IN (lower(:h), lower(:a))',
                      {'h': rows[0][0], 'a': rows[0][1] or rows[0][0]})

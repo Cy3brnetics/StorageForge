@@ -53,7 +53,7 @@ import time
 from pathlib import Path
 
 
-from . import agenttunnel, agentwatch, deploy, names, pqsign
+from . import agenttunnel, agentwatch, deploy, hostpaths, names, pqsign
 from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
@@ -901,8 +901,9 @@ def _send(vault: Vault, conn, name: str, req: bytes, timeout: int) -> tuple[int,
     if kid is None:
         raise AgentError('no agent login key yet: set the agent up on a host first')
     with ephemeral_agent(vault.decrypt_key(kid, 'deploy'), ttl=timeout + 60) as sock:
-        t = Transport(host=addr, user=MANAGER, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
-                      subject_type='host', subject=name)
+        t = hostpaths.open_transport(conn, Transport, host=addr, port=port, what='agent', audit=AuditLog(vault.db, conn, vault.audit_key),
+                                     user=MANAGER, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
+                                     subject_type='host', subject=name)
         try:
             # the account can start one program whatever is asked for here, so what is asked for is its name
             p = subprocess.run(t.argv('storageforge-agentctl'), input=req, capture_output=True, timeout=timeout, env=child_env())
