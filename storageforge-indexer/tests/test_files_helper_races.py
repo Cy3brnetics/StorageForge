@@ -123,6 +123,15 @@ class Races(unittest.TestCase):
         out = self.finish(self.start(target, 1, hashlib.sha256(b'c').hexdigest()), b'd')
         self.assertTrue(out.startswith(b'ERR denied'), out)
 
+    def test_a_setuid_or_setgid_file_is_not_rewritten(self):
+        for mode in (0o4755, 0o2755):
+            tool = self.root / 'home' / f'tool{mode:o}'
+            tool.write_bytes(b'x')
+            os.chmod(tool, mode)
+            out = self.finish(self.start(tool, 2, hashlib.sha256(b'x').hexdigest()), b'yy')
+            self.assertTrue(out.startswith(b'ERR denied'), out)
+            self.assertEqual((tool.read_bytes(), tool.stat().st_mode & 0o7777), (b'x', mode))
+
 
 if __name__ == '__main__':
     unittest.main()

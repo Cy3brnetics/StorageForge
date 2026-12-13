@@ -215,6 +215,8 @@ case "$op" in
       [ -f "./$name" ] || die notfile 'not a regular file'
       [ "$want" != new ] || die conflict 'a file of that name is there already'
       open3
+      # a setuid or setgid program is never rewritten from a web page: its mode would hand the new content root's or a group's rights
+      (( 8#$(stat -L -c %a /proc/self/fd/3) & 8#6000 )) && die denied 'a setuid or setgid file is not changed from here'
       have=$(sha256sum <&3 | cut -d' ' -f1) || die io 'the file cannot be read'
       [ "$have" = "$want" ] || die conflict "the file changed since it was loaded: $have"
     else
@@ -235,7 +237,7 @@ case "$op" in
     backup=-
     if [ -n "${have:-}" ]; then
       chown --reference=/proc/self/fd/3 /proc/self/fd/4 && chmod --reference=/proc/self/fd/3 /proc/self/fd/4 \
-        || die io 'owner and mode could not be kept'
+        && chmod u-s,g-s /proc/self/fd/4 || die io 'owner and mode could not be kept'
       backup=$(trash_copy) || { printf '%s\n' "$backup"; exit 3; }
     else
       chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
