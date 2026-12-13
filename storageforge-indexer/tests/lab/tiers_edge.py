@@ -91,6 +91,9 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
                         in the audit, by system), the marker still served through the first exit; started again, it is back
     edge-multi-device   the operator's phone (edge-phone's device, on the first exit) opens a private resource only exit2 serves
                         (the tier waits and prints what to do); the first exit's log names it, decided there
+    edge-worker         a worker (edge function) added and attached to the resource with the edge controller's CLI: the marker
+                        page comes back through the domain with the worker's header on it, a request the WAF blocks never reaches
+                        the worker (no line of it in the worker's logs), and once detached the page comes back without the header
     edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
                         connection forgotten and the last backup still on the main controller
 
@@ -130,7 +133,7 @@ CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'ed
           'edge-mgmt-private', 'edge-mgmt-way', 'edge-admin-page', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
           'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-dns-zone', 'edge-dns-notify', 'edge-dns-closed', 'edge-dns-acme',
-          'edge-dns-key-scope', 'edge-multi-join', 'edge-multi-serve', 'edge-multi-failover', 'edge-multi-device', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
+          'edge-dns-key-scope', 'edge-multi-join', 'edge-multi-serve', 'edge-multi-failover', 'edge-multi-device', 'edge-worker', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
           'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
 HOME = CHECKS[CHECKS.index('edge-home-plan'):]
 EDGE_DB = ('python3 -c "import json, os, sqlite3; c = sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\', \'/data\') + \'/edge.db\'); '
@@ -533,6 +536,38 @@ def tier30(r):
         r.check('edge-dns-key-scope', state['guest'], dns_key_scope)
 
     multi_checks(r, hwf, state, dom, pve, target_ip, port)
+
+    def worker():
+        # NOT RUN on hardware yet (built 2026-12-12): the heavy block's test_edge_worker_image does the same in Docker on one machine
+        code = ('export default { async fetch(req, env) { console.log("lab " + new URL(req.url).search);'
+                ' const r = await env.ORIGIN.fetch(req); const out = new Response(r.body, r);'
+                ' out.headers.set("x-lab-worker", "1"); return out; } };\n')
+        d = json.dumps({'main': 'index.js', 'compatibility_date': '2025-09-01', 'modules': [{'name': 'index.js', 'type': 'esm', 'content': code}]})
+        g = f'sfadmin@{state["guest_ip"]}'
+        hw(g, f'{EDGE_CLI} worker add lab --definition /dev/stdin --apply', stdin=d)
+        hw(g, f'{EDGE_CLI} worker attach labfiles lab --apply')
+        deadline = time.time() + 180
+        while True:
+            req = urllib.request.Request(f'https://{dom["resource"]}/')
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+                    if resp.headers.get('x-lab-worker') == '1' and MARKER in resp.read(65536).decode(errors='replace'):
+                        break
+            except urllib.error.URLError:
+                pass
+            want(time.time() < deadline, 'the worker\'s header did not come back within 3 minutes')
+            time.sleep(10)
+        status, _ = fetch(f'https://{dom["resource"]}/?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E')
+        want(status == 403, f'the WAF did not block the probe: {status}')
+        time.sleep(90)                                      # the exit ships its logs every 30 s
+        logs = hw(g, f'{EDGE_CLI} worker logs --resource labfiles --limit 200', check=False)
+        want('script' not in logs.lower(), 'the blocked request reached the worker')
+        hw(g, f'{EDGE_CLI} worker detach labfiles --apply')
+        hw(g, f'{EDGE_CLI} worker remove lab --apply')
+        return 'served through the worker, the WAF in front of it, and taken off again'
+    r.check('edge-worker', state['guest'], worker)
 
     def remove():
         made = api.post('/api/edge/plan', {'remove': True})
