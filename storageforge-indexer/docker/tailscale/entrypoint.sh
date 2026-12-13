@@ -2,7 +2,8 @@
 # The stack's own place on a tailnet (docker-compose.yml, service tailscale). It shares the StorageForge container's network,
 # as the remote-node tunnel does, so:
 #   - the web UI is served on the tailnet at https://<hostname>.<tailnet>.ts.net (tailscale serve, a tailnet certificate),
-#     passed to the proxy like any browser, so the proxy's limits and headers still apply;
+#     passed to the proxy like any browser, with the Host the tailnet browser sent, so the proxy's limits and headers still apply
+#     and the sign-in service sees that name; people sign in there once STORAGEFORGE_TS_DOMAIN is that name (said below);
 #   - the server reaches tailnet addresses (100.64.0.0/10) over the tailnet, and everything else (the LAN) the way it always
 #     did: no subnet routes, no exit node and no tailnet DNS are taken, so a LAN host stays on the LAN and service names resolve;
 #   - from the tailnet, only the web UI comes in: the server's own plain-HTTP port and anything else listening beside it are
@@ -132,11 +133,47 @@ fi
 [ -z "$keytmp" ] || rm -f "$keytmp"
 say "joined as $NAME ($(tailscale --socket="$SOCK" ip -4 2>/dev/null || echo 'no IPv4 yet'))"
 
-if tailscale --socket="$SOCK" serve --bg --https=443 "$UPSTREAM"; then
-  say "web UI on the tailnet: https://$NAME.<your tailnet>.ts.net, passed to $UPSTREAM"
-else
-  say "the web UI is not served on the tailnet: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then restart this container"
-fi
+# This node's full name as the tailnet gave it (MagicDNS; another node may hold $NAME already, and this one is then $NAME-1): the
+# first DNSName of the status is this node's own. People sign in at that name only once the stack is told it, in
+# STORAGEFORGE_TS_DOMAIN: the sign-in service keeps a cookie and a portal address for it, and the proxy answers to it. It is never
+# guessed from $NAME. A name in .env that is not this node's (it was renamed, or re-joined as $NAME-1) is not served at all: the
+# stack would still sign people in by it, and the tailnet may since have given that name, with a valid certificate, to another
+# machine, which could then pass a session cookie or a whole sign-in on through this node. So the web UI is off the tailnet until
+# .env says this node's name, and it is taken off again when the node is renamed while this runs (watched below).
+WANT=$(printf '%s' "${STORAGEFORGE_TS_DOMAIN:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+WANT=${WANT%.}
+node_name() {
+  n=$(tailscale --socket="$SOCK" status --json --peers=false 2>/dev/null | awk -F'"' '/"DNSName"[ \t]*:/ { print tolower($4); exit }')
+  printf '%s' "${n%.}"
+}
+serving=0     # 1 serving, 0 not (failed), 2 held back: .env names another node
+serve_as() {
+  self=$1
+  if [ -n "$WANT" ] && [ -n "$self" ] && [ "$self" != "$WANT" ]; then
+    tailscale --socket="$SOCK" serve reset >/dev/null 2>&1 || :     # what a start before this one served stays in the node's state
+    serving=2
+    say "the web UI is not served on the tailnet: .env says STORAGEFORGE_TS_DOMAIN=$WANT, which is not this node's name ($self), and the stack would sign people in by a name the tailnet may have given another machine. Put this line in .env, then run: docker compose up -d"
+    say "STORAGEFORGE_TS_DOMAIN=$self"
+    return 0
+  fi
+  if ! tailscale --socket="$SOCK" serve --bg --https=443 "$UPSTREAM"; then
+    serving=0
+    say "the web UI is not served on the tailnet: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then restart this container"
+    return 0
+  fi
+  serving=1
+  if [ -z "$self" ]; then
+    say "web UI on the tailnet: https://$NAME.<your tailnet>.ts.net, passed to $UPSTREAM"
+  elif [ "$self" = "$WANT" ]; then
+    say "web UI on the tailnet: https://$self, passed to $UPSTREAM; people sign in there too"
+  else
+    say "web UI on the tailnet: https://$self, passed to $UPSTREAM"
+    say "nobody can sign in at https://$self yet. Put this line in .env, then run: docker compose up -d"
+    say "STORAGEFORGE_TS_DOMAIN=$self"
+  fi
+}
+SELF=$(node_name)
+serve_as "$SELF"
 
 # This shares the server container's network. When that container is made again alone (an update, or a manager such as Arcane
 # recreating it outside compose's depends_on), its network is made again and this is left in the old one, where only lo and
@@ -153,6 +190,14 @@ alone() {
 stopping=0
 trap 'stopping=1; kill "$daemon" 2>/dev/null' TERM INT
 while [ "$stopping" = 0 ] && kill -0 "$daemon" 2>/dev/null; do
+  # renamed while running (the admin console): the name .env holds is no longer this node's, so stop serving; named back, serve again
+  if [ -n "$WANT" ] && [ "$serving" != 0 ]; then
+    now=$(node_name)
+    if [ -n "$now" ] && [ "$now" != "$SELF" ]; then
+      SELF=$now
+      serve_as "$SELF"
+    fi
+  fi
   if alone; then
     say "the network this was started in is gone (the server container was made again): stopping, to be started again in the one it has now"
     kill "$daemon" 2>/dev/null || :

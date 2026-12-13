@@ -65,6 +65,9 @@ Usage: install.sh [options]
   --port PORT          publish the web UI on this port (default 8443)
   --auth-domain NAME   the name browsers open the web UI by, with a dot in it (such as sf.home.lan): people sign in at
                        https://NAME:PORT. Default: this machine's full name when it has a dot. Also added to the certificate
+  --auth-domains LIST  more names people sign in by, on the same port, separated by commas (such as nas.example.org):
+                       each has its own sign-in session, the same accounts. "none" takes away the ones set before.
+                       The name on your tailnet is not given here: it is added once the stack has joined
   --no-start           clone and configure, but do not build or start
   --auto-update        also install a systemd timer that installs each new signed release of this branch
                        (main, or the --branch you name), checked against the release key in the repository
@@ -83,7 +86,7 @@ Usage: install.sh [options]
                        copied to DIR/secrets/ts-authkey (0600), never into .env
   --tailscale-hostname NAME
                        the name on the tailnet (default storageforge): https://NAME.<tailnet>.ts.net. It needs a key,
-                       unless the installation joined before. With the sign-in service, sign in from the LAN, not there
+                       unless the installation joined before. People sign in there too, once it has joined
   --no-tailscale       do not join a tailnet, and do not ask. An installation that joined one stays on it
   --answers FILE       take the answers from FILE, KEY=VALUE lines (also $STORAGEFORGE_INSTALL_ANSWERS). In a terminal
                        it asks with them as the answers already chosen; with --non-interactive it installs straight
@@ -113,7 +116,7 @@ q() {
 
 main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
-    features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''
+    features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
     ts_from=''; ts_keyfile_from=''; ts_unowned=0              # answers or option: where ts=no and ts_keyfile came from
     interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
@@ -140,6 +143,7 @@ main() {
             --localhost) localhost=1; shift ;;
             --port) [ $# -ge 2 ] || die "--port needs a value"; port=$2; shift 2 ;;
             --auth-domain) [ $# -ge 2 ] || die "--auth-domain needs a value"; auth_domain=$(domain_check "$2") || exit 1; shift 2 ;;
+            --auth-domains) [ $# -ge 2 ] || die "--auth-domains needs a value"; auth_domains=$(domains_check "$2") || exit 1; shift 2 ;;
             --no-start) start=0; shift ;;
             --auto-update) auto=1; shift ;;
             --features) [ $# -ge 2 ] || die "--features needs a value"; features=$(features_check "$2") || exit 1; shift 2 ;;
@@ -317,6 +321,34 @@ main() {
     if [ "$needs_auth" -eq 1 ] && [ -z "$auth_domain" ]; then
         die "$target signs in at a sign-in service, which needs the name browsers open the web UI by, with a dot in it (such as sf.home.lan), and this machine's own name has none. Run this again with --auth-domain NAME. Nothing was started."
     fi
+    # More names people sign in by (STORAGEFORGE_AUTH_DOMAINS): the ones given, else the ones .env has. The tailnet's name is not
+    # among them: it is read from the tailscale container once it has joined, below, and kept in STORAGEFORGE_TS_DOMAIN. Checked with
+    # the main name, wherever either comes from, before anything is written: a pair that clashes would stop the deploy half way
+    many=0; names_in "$app/docker-compose.yml" && many=1
+    extra_given=$auth_domains
+    extra_before=$(env_get STORAGEFORGE_AUTH_DOMAINS "$env"),$(env_get STORAGEFORGE_TLS_NAMES "$env")   # what the certificate may name already
+    extra_had=$(env_get STORAGEFORGE_AUTH_DOMAINS "$env")
+    if [ "$auth_domains" = none ]; then
+        auth_domains=''
+    elif [ -n "$auth_domains" ]; then
+        if [ "$needs_auth" -eq 0 ] || [ "$many" -eq 0 ]; then
+            die "$target signs people in at one name only: --auth-domains needs a newer release or branch. Nothing was started."
+        fi
+        why=$(names_clash "$auth_domain" "$auth_domains")
+        [ -z "$why" ] || die "--auth-domains: $why. Nothing was started."
+        auth_domains=$(names_without "$(env_get STORAGEFORGE_TS_DOMAIN "$env" | tr '[:upper:]' '[:lower:]')" "$auth_domains")   # the tailnet's already
+    elif [ "$needs_auth" -eq 1 ] && [ "$many" -eq 1 ]; then
+        auth_domains=$(env_extra "$env")
+        if [ -n "$auth_domains" ]; then
+            got=$(domains_check "$auth_domains" 2>&1) || die "STORAGEFORGE_AUTH_DOMAINS in $env: ${got#error: }. Change it there, or run this again with --auth-domains. Nothing was started."
+            auth_domains=$got
+            why=$(names_clash "$auth_domain" "$auth_domains")
+            [ -z "$why" ] || die "STORAGEFORGE_AUTH_DOMAINS in $env: $why. Change it there, or run this again with --auth-domains. Nothing was started."
+        fi
+    else
+        auth_domains=''                                # a version that signs in at one name: the extra ones mean nothing to it
+    fi
+
     if [ -n "$auth_domain" ] && { [ "$needs_auth" -eq 1 ] || [ -n "$auth_given" ]; }; then
         set_env STORAGEFORGE_AUTH_DOMAIN "$auth_domain"
         names=$(env_get STORAGEFORGE_TLS_NAMES "$env")
@@ -325,6 +357,14 @@ main() {
             *) set_env STORAGEFORGE_TLS_NAMES "${names:+$names,}$auth_domain" ;;
         esac
         [ "$needs_auth" -eq 0 ] || say "People sign in at https://$auth_domain (STORAGEFORGE_AUTH_DOMAIN)"
+    fi
+    if [ "$extra_given" = none ]; then
+        [ -z "$extra_had" ] || set_env STORAGEFORGE_AUTH_DOMAINS ''
+    elif [ -n "$extra_given" ]; then
+        set_env STORAGEFORGE_AUTH_DOMAINS "$auth_domains"
+        [ -z "$auth_domains" ] || say "People also sign in at: $(printf '%s' "$auth_domains" | sed 's/,/, /g') (STORAGEFORGE_AUTH_DOMAINS)"
+    elif [ "$many" -eq 1 ] && [ "$needs_auth" -eq 1 ] && [ "$auth_domains" != "$extra_had" ]; then
+        set_env STORAGEFORGE_AUTH_DOMAINS "$auth_domains"              # as checked: lower case, each once, not the tailnet's
     fi
 
     auto_note=''
@@ -351,6 +391,41 @@ main() {
 
     ts_url=''
     { [ "$ts" = join ] || [ "$ts" = kept ]; } && [ "$ts_ready" -eq 1 ] && ts_wait
+    # The name the tailnet gave this stack, as its own tailscale container reports it (never worked out from the name asked for:
+    # the tailnet may have given another). Kept in .env, so the sign-in service and the proxy are set up for it at every start;
+    # they are started again once, now, to take it. A name from before that is no longer this node's is replaced the same way.
+    ts_signin=0
+    if [ "$needs_auth" -eq 1 ] && [ "$many" -eq 1 ] && [ -n "$ts_url" ]; then
+        ts_name=${ts_url#https://}
+        case $ts_name in
+            *.*.ts.net)
+                if [ "$ts_name" = "$auth_domain" ]; then
+                    warn "the tailnet name $ts_name is the sign-in name too (STORAGEFORGE_AUTH_DOMAIN), which is for the LAN port: it is not set up as the tailnet's. Give STORAGEFORGE_AUTH_DOMAIN the name browsers on your LAN open"
+                    ts_name=''
+                else
+                    # a name among the extra ones is the tailnet's from now on, served by tailscale on 443, never on the published port:
+                    # given in both, the deploy would stop on it
+                    rest=$(names_without "$ts_name" "$auth_domains")
+                    if [ "$rest" != "$auth_domains" ]; then
+                        auth_domains=$rest
+                        set_env STORAGEFORGE_AUTH_DOMAINS "$auth_domains"
+                    fi
+                fi
+                if [ -n "$ts_name" ] && [ "$(env_get STORAGEFORGE_TS_DOMAIN "$env")" != "$ts_name" ]; then
+                    set_env STORAGEFORGE_TS_DOMAIN "$ts_name"
+                    say "Setting up the sign-in for $ts_name too (STORAGEFORGE_TS_DOMAIN), and starting again to take it"
+                    $DOCKER compose up -d
+                    i=0
+                    until $DOCKER compose exec -T storageforge storageforge-index healthcheck >/dev/null 2>&1; do
+                        i=$((i + 1))
+                        [ "$i" -le 60 ] || die "it did not become healthy again within 5 minutes. See: cd $app && ${sudo_prefix}docker compose logs"
+                        sleep 5
+                    done
+                fi
+                [ -z "$ts_name" ] || ts_signin=1 ;;
+            *) warn "the tailnet name $ts_name is not a ts.net name, so nobody signs in there: the sign-in is set up for names of a tailnet's own (MagicDNS)" ;;
+        esac
+    fi
 
     addr=$(hostname -I 2>/dev/null | awk '{print $1}')
     [ "$localhost" -eq 1 ] && addr=127.0.0.1
@@ -364,17 +439,43 @@ main() {
     fi
     open_step="3. Open $url"
     if [ "$needs_auth" -eq 1 ]; then
-        url="https://$auth_domain"; [ "$https_port" = 443 ] || url="$url:$https_port"
-        open_step="3. Open $url
-   Your DNS, or the hosts file of each computer you browse from, must point $auth_domain at this machine${addr:+ ($addr)}.
+        suffix=''; [ "$https_port" = 443 ] || suffix=":$https_port"
+        url="https://$auth_domain$suffix"
+        also=''; also_names=''
+        for one in $(printf '%s' "$auth_domains" | tr ',' ' '); do
+            also="$also
+           or $(printf 'https://%s%s' "$one" "$suffix")"
+            also_names="$also_names, $one"
+        done
+        [ "$ts_signin" -eq 0 ] || also="$also
+           or $ts_url   (on your tailnet, with a certificate browsers trust)"
+        [ -z "$also" ] || also="$also
+   Each address has its own sign-in session, with the same accounts: signing in at one does not sign you in at another."
+        open_step="3. Open $url$also
+   Your DNS, or the hosts file of each computer you browse from, must point $auth_domain$also_names at this machine${addr:+ ($addr)}.
    Sign in, then register a second factor: an authenticator app or a security key. The portal asks for a one-time code
    to confirm it is you, which it writes on this machine. Read it with:
 
      cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia codes
 "
+        # names the certificate lacks: on a move into the sign-in service every one (it was made before any), else the extra names
+        # given now that .env did not have before (init-secrets names the ones it had when it made the certificate, and says at each
+        # deploy which ones it lacks)
+        cert_names=''
         if [ "$moved_in" -eq 1 ]; then
+            cert_names=$auth_domain${auth_domains:+,$auth_domains}
+        elif [ "$upgrading" -eq 1 ] && [ -n "$extra_given" ] && [ "$extra_given" != none ]; then
+            for one in $(printf '%s' "$auth_domains" | tr ',' ' '); do
+                case ",$(printf '%s' "$extra_before" | tr -d ' ' | tr '[:upper:]' '[:lower:]')," in
+                    *",$one,"*) ;;
+                    *) cert_names="${cert_names:+$cert_names,}$one" ;;
+                esac
+            done
+        fi
+        if [ -n "$cert_names" ]; then
+            cert_names=$(printf '%s' "$cert_names" | sed 's/,/, /g')
             open_step="$open_step
-   The certificate was made before and does not name $auth_domain, so browsers warn about the name. To make a new
+   The certificate was made before and does not name $cert_names, so browsers warn about the name. To make a new
    one that does (docs/operations.md, Certificates):
 
      cd $app && ${sudo_prefix}docker compose run --rm --no-deps --entrypoint sh init-secrets -c 'rm -f /secrets/proxy/tls_cert /secrets/proxy/tls_key'
@@ -398,11 +499,16 @@ main() {
     first_run
     [ "$moved_in" -eq 0 ] || move_accounts
     tailnet_step=''
-    if [ -n "$ts_url" ] && [ "$needs_auth" -eq 1 ]; then
-        # the sign-in service's cookie and portal are for $auth_domain alone, which the tailnet does not reach
+    if [ "$ts_signin" -eq 1 ]; then
         tailnet_step="
 
-   It is on your tailnet as $ts_url, but nobody can sign in at that address yet: the sign-in service
+   On your tailnet people sign in at $ts_url, with a certificate browsers trust and nothing to compare.
+   Over the tailnet, StorageForge reaches your hosts by their 100.x address."
+    elif [ -n "$ts_url" ] && [ "$needs_auth" -eq 1 ]; then
+        # a version whose sign-in is for one name, or a tailnet name that is not a ts.net one
+        tailnet_step="
+
+   It is on your tailnet as $ts_url, but nobody can sign in at that address yet: $target
    signs in at $auth_domain only, which a computer on the tailnet alone cannot reach. Sign in from your LAN
    at $url (docs/install.md, Tailscale). Over the tailnet, StorageForge reaches your hosts by their 100.x address."
     elif [ -n "$ts_url" ]; then
@@ -553,6 +659,53 @@ domain_check() {
     printf 'error: %s is not a name with a dot in it, such as sf.home.lan (an address will not do: the sign-in is for a name)\n' "${1:-an empty name}" >&2
     return 1
 }
+# domains_check LIST: more sign-in names, separated by commas or spaces, each checked as domain_check does and given once, on stdout
+# with commas between them; "none" (take away the ones set before) stays as it is. No name on a tailnet's own suffix alone
+# (tail1234.ts.net): the sign-in cookie would go to every machine there. A machine's full tailnet name is taken (this machine's own
+# tailscale reaching the published port); the stack's own, which its tailscale container serves on 443, is added by itself once it
+# has joined (STORAGEFORGE_TS_DOMAIN) and taken out of these then. Always run in $(...), so set -f stays here: a name such as
+# *.example.org is refused, never matched against the files of this folder
+domains_check() {
+    set -f
+    case $1 in none) printf 'none\n'; return 0 ;; esac
+    out=''
+    for one in $(printf '%s' "$1" | tr ',' ' '); do
+        one=$(domain_check "$one") || return 1
+        case $one in
+            ts.net|*.ts.net)
+                case $one in
+                    *.*.*.*) ;;
+                    *) printf 'error: %s is a whole tailnet, not one machine on it: give a machine'"'"'s full name\n' "$one" >&2; return 1 ;;
+                esac ;;
+        esac
+        case ",$out," in *",$one,"*) ;; *) out="${out:+$out,}$one" ;; esac
+    done
+    [ -n "$out" ] || { printf 'error: no name was given: names with a dot in them, separated by commas, or none\n' >&2; return 1; }
+    printf '%s\n' "$out"
+}
+# names_clash MAIN LIST: why the sign-in names cannot be used together, on stdout, or nothing: a name given twice, or one inside
+# another (a.sf.home.lan beside sf.home.lan), whose sign-in cookie would be sent to both
+names_clash() {
+    all=$(printf '%s' "$1,$2" | tr ',' ' ')
+    for a in $(printf '%s' "$2" | tr ',' ' '); do
+        [ "$a" != "$1" ] || { printf '%s is the sign-in name already: give it once' "$a"; return 0; }
+    done
+    for a in $all; do
+        for b in $all; do
+            case $a in *".$b") printf '%s is inside %s: the sign-in cookie of %s would be sent to it too. Give one of them' "$a" "$b" "$b"; return 0 ;; esac
+        done
+    done
+}
+# names_without NAME LIST: LIST (names with commas between them) without NAME
+names_without() {
+    printf '%s' "$2" | tr ',' '\n' | awk -v t="${1%.}" 'NF && $0 != t' | paste -sd, -
+}
+# env_extra ENV: the extra sign-in names ENV has (STORAGEFORGE_AUTH_DOMAINS), without its tailnet name (STORAGEFORGE_TS_DOMAIN):
+# one typed there by hand is the tailnet's, which the stack takes from STORAGEFORGE_TS_DOMAIN alone
+env_extra() {
+    _tail=$(env_get STORAGEFORGE_TS_DOMAIN "$1" | tr -d ' ' | tr '[:upper:]' '[:lower:]')
+    env_get STORAGEFORGE_AUTH_DOMAINS "$1" | tr -d ' ' | tr ',' '\n' | awk -v t="$_tail" 'NF { n = tolower($0); sub(/\.$/, "", n); if (n != t) print }' | paste -sd, -
+}
 # default_domain: this machine's full name, when it is one domain_check takes; else nothing
 default_domain() {
     domain_check "$(hostname -f 2>/dev/null || true)" 2>/dev/null || true
@@ -606,6 +759,11 @@ env_get() {
 # auth_in COMPOSE_FILE: true when that version of the stack signs in at the sign-in service (it needs STORAGEFORGE_AUTH_DOMAIN)
 auth_in() {
     grep -q 'STORAGEFORGE_AUTH_DOMAIN' "$1" 2>/dev/null
+}
+# names_in COMPOSE_FILE: true when that version signs people in at more names than one (STORAGEFORGE_AUTH_DOMAINS, and the tailnet's
+# STORAGEFORGE_TS_DOMAIN)
+names_in() {
+    grep -q 'STORAGEFORGE_TS_DOMAIN' "$1" 2>/dev/null
 }
 
 # location_check DIR: what is there, in loc_state (new, upgrade, foreign or unwritable, with loc_why), and loc_low, a warning when
@@ -784,7 +942,12 @@ ts_wait() {
         case $st in
             *'"BackendState": "Running"'*|*'"BackendState":"Running"'*)
                 served=$($tsx serve status --json 2>/dev/null || true)
-                case $served in *'"Web"'*) break ;; esac ;;
+                case $served in *'"Web"'*) break ;; esac
+                # the container serves nothing while .env names another node (docker/tailscale/entrypoint.sh): the name it has is
+                # what is wanted here, to put in .env
+                name=$(printf '%s\n' "$st" | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')
+                had=$(env_get STORAGEFORGE_TS_DOMAIN "$env" | tr '[:upper:]' '[:lower:]')
+                [ -z "${name%.}" ] || [ -z "$had" ] || [ "${had%.}" = "${name%.}" ] || break ;;
         esac
         i=$((i + 1))
         if [ "$i" -gt 24 ]; then
@@ -796,7 +959,7 @@ ts_wait() {
         fi
         sleep 5
     done
-    name=$(printf '%s\n' "$st" | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -n 1)
+    name=$(printf '%s\n' "$st" | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')
     name=${name%.}
     [ -z "$name" ] || ts_url="https://$name"
 }
@@ -846,6 +1009,7 @@ answer() {
             if [ "$v" -lt 1 ] || [ "$v" -gt 65535 ]; then aerr="port is a number from 1 to 65535, not $v"; return 1; fi
             port=$v ;;
         auth_domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; auth_domain=$got ;;
+        auth_domains) got=$(domains_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; auth_domains=$got ;;
         display_name) [ ${#v} -le 64 ] || { aerr='display_name is at most 64 characters'; return 1; }; display_name=$v ;;
         site_name) site_name=$v ;;
         logo) got=$(logo_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; logo=$v ;;
@@ -890,6 +1054,7 @@ write_answers() {
         printf 'postgres=%s\nlocalhost=%s\n' "$(word "$postgres")" "$(word "$localhost")"
         [ -z "$port" ] || printf 'port=%s\n' "$port"
         [ -z "$auth_domain" ] || printf 'auth_domain=%s\n' "$auth_domain"
+        [ -z "${auth_domains:-}" ] || printf 'auth_domains=%s\n' "$auth_domains"
         [ -z "$display_name" ] || printf 'display_name=%s\n' "$display_name"
         [ -z "$logo" ] || printf 'logo=%s\n' "$logo"
         [ -z "$site_name" ] || printf 'site_name=%s\n' "$site_name"
@@ -1105,6 +1270,7 @@ prefill() {
     grep -q '^STORAGEFORGE_HTTPS_BIND=127.0.0.1$' "$e" && localhost=1
     grep -q '^COMPOSE_FILE=.*postgres' "$e" && postgres=1
     v=$(env_get STORAGEFORGE_AUTH_DOMAIN "$e"); [ -z "$v" ] || [ -n "$auth_domain" ] || auth_domain=$v
+    v=$(env_extra "$e"); [ -z "$v" ] || [ -n "$auth_domains" ] || auth_domains=$(domains_check "$v" 2>/dev/null || true)
     v=$(grep '^STORAGEFORGE_FEATURES=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || features=$(features_check "$v" 2>/dev/null || true)
     v=$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true)
     case $v in main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;; esac
@@ -1157,7 +1323,7 @@ step_tailscale() {
         ts=''                                          # another folder was picked: a new installation
     fi
     def=no; { [ "$ts" = join ] || [ "$ts_yes" -eq 1 ]; } && def='join'
-    ask_menu 'Tailscale' 'Put StorageForge on your tailnet too: hosts reached by their Tailscale address, and the web UI served at https://NAME.<your tailnet>.ts.net. With the sign-in service, nobody can sign in at that address yet: people sign in from the LAN, by the sign-in name. It needs an auth key (Tailscale admin console, Settings, Keys) and MagicDNS and HTTPS certificates turned on there. The key is used once: the node is kept.' "$def" \
+    ask_menu 'Tailscale' 'Put StorageForge on your tailnet too: hosts reached by their Tailscale address, and the web UI served at https://NAME.<your tailnet>.ts.net, where people sign in too once it has joined. It needs an auth key (Tailscale admin console, Settings, Keys) and MagicDNS and HTTPS certificates turned on there. The key is used once: the node is kept.' "$def" \
         no 'No: the LAN only (add it later: docs/install.md, Tailscale)' \
         join 'Join my tailnet with an auth key'
     if [ "$ans" != join ]; then ts=no; ts_key=''; ts_keyfile=''; ts_host=''; return 0; fi
@@ -1199,6 +1365,22 @@ step_signin() {
         if [ -z "$ans" ]; then tell 'Sign-in name' "A name is needed: this machine's own name has no dot in it. Pick one your DNS or hosts files will give this machine, such as sf.home.lan."; continue; fi
         if got=$(domain_check "$ans" 2>&1); then auth_domain=$got; def=$got; break; fi
         tell 'Sign-in name' "${got#error: }"
+    done
+    def=$auth_domains; [ "$def" != none ] || def=''
+    while :; do
+        ask_input 'More sign-in names' 'More names people open the web UI by, on the same port, separated by commas, such as nas.example.org. Each has its own sign-in session, with the same accounts. Optional: leave it empty for none. The name on your tailnet is not given here: it is added once StorageForge has joined.' "$def" optional
+        if [ -z "$ans" ]; then
+            if [ -n "$auth_domains" ]; then auth_domains=none; fi      # the ones an installation had are taken away
+            break
+        fi
+        if got=$(domains_check "$ans" 2>&1); then
+            why=''; [ "$got" = none ] || why=$(names_clash "$auth_domain" "$got")
+            if [ -z "$why" ]; then auth_domains=$got; break; fi
+            tell 'More sign-in names' "$why."
+        else
+            tell 'More sign-in names' "${got#error: }"
+        fi
+        def=$ans
     done
     if [ -n "$upgrade_dir" ]; then return 0; fi       # an installation has its accounts
     while :; do
@@ -1253,6 +1435,7 @@ reproduce() {
     [ "$localhost" -eq 0 ] || printf ' --localhost'
     [ -z "$port" ] || printf ' --port %s' "$port"
     [ -z "$auth_domain" ] || printf ' --auth-domain %s' "$(q "$auth_domain")"
+    [ -z "${auth_domains:-}" ] || printf ' --auth-domains %s' "$(q "$auth_domains")"
     [ -z "$display_name" ] || printf ' --display-name %s' "$(q "$display_name")"
     [ -z "$logo" ] || printf ' --logo %s' "$(q "$logo")"
     [ -z "$site_name" ] || printf ' --site-name %s' "$(q "$site_name")"
@@ -1289,6 +1472,9 @@ summary() {
         join) tsn="joins your tailnet as ${ts_host:-storageforge}" ;;
         kept) tsn='kept: it joined before (to leave it: docs/install.md, Tailscale)' ;;
     esac
+    more_names=''
+    case ${auth_domains:-} in ''|none) ;; *) more_names=", and $(printf '%s' "$auth_domains" | sed 's/,/, /g')" ;; esac
+    case $ts in join|kept) [ -z "$auth_domain" ] || more_names="$more_names, and the name on your tailnet (with a version that signs in there)" ;; esac
     pwnote=''
     [ -z "$admin_user" ] || pwnote="
 (with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
@@ -1300,7 +1486,7 @@ Edition:        $edition
 Database:       $db
 Web UI:         port ${port:-8443}, $reach
 Tailscale:      $tsn
-Sign-in name:   ${auth_domain:-none}
+Sign-in name:   ${auth_domain:-none}$more_names
 Display name:   ${display_name:-none}${logo:+, logo $logo}
 First admin:    $admin
 Auto updates:   $upd
