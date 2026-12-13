@@ -106,15 +106,15 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) sfScheduleWatch(200);
 });
 
-// [key, href, label, the permission it needs]
+// [key, href, label, the permission it needs, the feature it belongs to (Admin → Features), if it can be turned off]
 const SF_PAGES = [
   ['main', '/', t('page.main'), 'hosts.view'],
   ['datacenter', '/datacenter', t('page.datacenter'), 'hosts.view'],
-  ['planner', '/planner', t('page.planner'), 'hosts.view'],
-  ['manage', '/manage', t('page.manage'), 'devices.view'],
+  ['planner', '/planner', t('page.planner'), 'hosts.view', 'planner'],
+  ['manage', '/manage', t('page.manage'), 'devices.view', 'network'],
   ['security', '/security', t('page.security'), 'security.view'],
-  ['workloads', '/workloads', t('page.workloads'), 'workloads.view'],
-  ['logs', '/logs', t('page.logs'), 'hostlogs.view'],
+  ['workloads', '/workloads', t('page.workloads'), 'workloads.view', 'workloads'],
+  ['logs', '/logs', t('page.logs'), 'hostlogs.view', 'hostlogs'],
   ['admin', '/admin', t('page.admin'), 'hosts.view'],
 ];
 const SF_PAGE_ICONS = {
@@ -140,9 +140,11 @@ function sfPageIcon(key) {
 }
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
-const SF_PLAN = [['changes', '/#/topo/changes', t('page.changes'), 'plans.view'], ['moves', '/#/topo/moves', t('page.moves'), 'plans.view'], ['schedule', '/#/topo/schedule', t('page.schedule'), ['plans.view', 'deploy.view']]];
+const SF_PLAN = [['changes', '/#/topo/changes', t('page.changes'), 'plans.view'], ['moves', '/#/topo/moves', t('page.moves'), 'plans.view', 'moves'], ['schedule', '/#/topo/schedule', t('page.schedule'), ['plans.view', 'deploy.view'], 'schedule']];
 const SF_SEARCH_PAGE = ['search', '/search', t('page.search'), 'search.files'];
 const sfHasNeed = (perms, need) => (Array.isArray(need) ? need.every((p) => perms.has(p)) : perms.has(need));
+const SF_KEY_FEATURE = Object.fromEntries([...SF_PAGES, ...SF_PLAN].map(([key, , , , feature]) => [key, feature]));
+const sfLinkOn = ([key]) => sfFeatureOn(SF_KEY_FEATURE[key]);       // a link to a feature turned off is not offered
 
 /* Links to Host Logs (/logs), shared across Topology, Details, Notifications and /manage. */
 function hlUrlTime(secs) {
@@ -155,7 +157,7 @@ function hlLink(host, { q = '', unit = '', from = null } = {}) {
 }
 function hlLinkEl(host, label = t('logs.link'), opts = {}) {
   const title = opts.q ? t('logs.link.title.q', { host, q: opts.q }) : opts.unit ? t('logs.link.title.unit', { host, unit: opts.unit }) : t('logs.link.title', { host });
-  return sfNode('a', { class: opts.small ? 'btn ghost sm' : 'btn', href: hlLink(host, opts), title }, label);
+  return sfNode('a', { class: opts.small ? 'btn ghost sm' : 'btn', href: hlLink(host, opts), title, 'data-feature': 'hostlogs' }, label);
 }
 function hlDeviceWord(kind, name) {
   const v = String(name || '').trim();
@@ -164,7 +166,7 @@ function hlDeviceWord(kind, name) {
   return v.replace(/^\/dev\/(mapper\/)?/, '').slice(0, 200);
 }
 function hlDeviceLinkEl(host, kind, name) {
-  if (!host || typeof can !== 'function' || !can('hostlogs.view')) return null;
+  if (!host || typeof can !== 'function' || !can('hostlogs.view') || !sfFeatureOn('hostlogs')) return null;
   const q = hlDeviceWord(kind, name);
   return q ? hlLinkEl(host, t('logs.link'), { q, small: true }) : null;
 }
@@ -253,7 +255,7 @@ async function sfMountSidebar(sidebar) {
     const cached = JSON.parse(sessionStorage.getItem('sf.sidebar.links') || 'null');
     if (cached && Array.isArray(cached.links)) {
       const planKeys = new Set(SF_PLAN.map(([k]) => k));
-      renderLinks(main ? cached.links.filter(([k]) => !planKeys.has(k)) : cached.links);
+      renderLinks((main ? cached.links.filter(([k]) => !planKeys.has(k)) : cached.links).filter(sfLinkOn));
       if (cached.user) lock.textContent = t('chrome.signout.user', { user: cached.user });
       if (cached.site) setSite(cached.site);
     }
@@ -262,7 +264,7 @@ async function sfMountSidebar(sidebar) {
   let me;
   try { me = await sfMe(); } catch { return; }
   const perms = new Set(me.permissions || []);
-  const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter(([, , , need]) => sfHasNeed(perms, need));
+  const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter((link) => sfHasNeed(perms, link[3]) && sfLinkOn(link)).map((link) => link.slice(0, 4));
   if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
   renderLinks(links);
   lock.textContent = me.username ? t('chrome.signout.user', { user: me.username }) : t('chrome.signout');
@@ -438,13 +440,16 @@ sfPaletteSource(() => {
   if (!sfPerms) return [];
   const mainHasPanels = !!document.querySelector('.tabs button[data-tab]');            // there the panels are offered by the page itself
   const items = [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
-    .filter(([, href, , need]) => sfHasNeed(sfPerms, need) && href !== location.pathname)
+    .filter((link) => sfHasNeed(sfPerms, link[3]) && sfLinkOn(link) && link[1] !== location.pathname)
     .map(([, href, label]) => ({ label: t('palette.goto', { label }), hint: t('palette.page'), run: () => { location.href = href; } }));
-  if (sfPerms.has('devices.view')) {
+  if (sfPerms.has('settings.manage') && location.pathname !== '/admin') {
+    items.push({ label: t('palette.goto', { label: t('features.title') }), hint: t('palette.page'), run: () => { location.href = '/admin#/features'; } });
+  }
+  if (sfPerms.has('devices.view') && sfFeatureOn('network')) {
     items.push({ label: 'Go to Network Map', hint: 'Map', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('map'); else location.href = '/manage#/map'; } });
     items.push({ label: 'Go to Firewall', hint: 'Firewall', run: () => { if (location.pathname === '/manage' && typeof openWinBox === 'function') openWinBox('firewall'); else location.href = '/manage#/winbox/firewall'; } });
   }
-  if (sfPerms.has('netscan.view')) {
+  if (sfPerms.has('netscan.view') && sfFeatureOn('network')) {
     items.push({ label: 'Go to Network Scan', hint: 'Scan', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('scan'); else location.href = '/manage#/scan'; } });
   }
   return items;

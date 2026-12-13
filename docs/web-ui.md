@@ -173,6 +173,62 @@ The web UI is white label: once installed it shows no product name. Give it the 
 
 The About dialog (Preferences → About this app, or the palette) shows the version, the Apache licence and the third-party licences in the app itself, without the product name. Commands, program and account names on hosts (`storageforge-index`, `storageforge-agentctl`, `storageforge-deploy`), paths, environment variables and these docs keep the name.
 
+## Feature switches
+
+Turn off the parts of the web UI nobody on this server uses. The switches are for every account, not per person.
+
+**Where.** **Admin → Features** (also in the command palette), for an account whose role has `settings.manage` (admins have it). The installer asks the same question (`install.sh --features`), and so does `storageforge-index features`.
+
+**How.** It works like a plan, in three steps:
+
+1. Tick or untick the switches. A feature that needs another follows it: untick Moves and Backup jobs goes off with it, tick Toolbox and Workloads comes on with it. The page says so as it happens.
+2. **Review the changes** lists what goes off and what comes back. Anything that still runs on the hosts by itself is listed too, and stops you until it is paused or switched off.
+3. **Confirm** saves it. It asks for your password again unless you typed it in the last 5 minutes. The page then loads again, and so does every other page you open after it.
+
+| Feature | What it covers | Needs |
+| :--- | :--- | :--- |
+| Backup jobs | Backup and snapshot jobs found or made on hosts, and the controller's starts of backup jobs whose key is released at each run | Moves |
+| Moves | Move plans and the jobs deployed from them, and the Moves tab and link | |
+| Schedule | The scheduler and its Schedule panel and link | |
+| Planner | The `/planner` page and what only it uses: saved design versions, offsite, activity, staged changes. Topology still reads designs | |
+| Workloads | The `/workloads` page and the Workloads view of the Infra panel | |
+| Toolbox | The Toolbox view and its catalog | Workloads |
+| Network devices | The `/manage` page (map, dashboard, workbench), device polling, the network dashboard's samples and the network scan | |
+| Storage network | The overlay network's view, and its access rules | |
+| Host logs | The `/logs` page, the Datacenter's log card, the links to logs, and the pickup of host logs by scans, the agent, netconsole and pstore | |
+| Agent | The agent's section of Admin, the controller's checks of agents, and the pickup of what agents send | |
+
+**Always on:** Topology, Datacenter, hosts and scans, search, deployments, notifications, Security, Admin with keys and vault, and the sign-in. Security stays on because its ransomware defence and emergency actions must not be one tick box away from being switched off.
+
+**What "off" means:**
+
+- **Hidden:** its pages, sidebar links, tabs, panels, buttons and command palette entries are left out. The server marks each page with `<html data-off="…">`, and `/api/me` gives `features_off`.
+- **Refused:** its API answers `409` with `{"turned_off": true, "feature": "moves"}`, and its pages answer `404`. This is checked after the permission check: a role that may not use a route still gets its `403`, and someone not signed in gets `401`. A switch only ever refuses more, never less.
+- **Stopped:** the controller's background work for it does not run (device polling, network scans, backup job starts, agent checks, host log pickup).
+- **Kept:** nothing is deleted. Turned on again, it shows its data as it was.
+
+**What has to stop first.** A switch can't be turned off while something of it still runs on the hosts by itself, since the server could not stop that:
+
+- Backup jobs: no deployed backup or snapshot job may be running unpaused.
+- Moves: no deployed move job may be running unpaused.
+- Schedule: every schedule must be paused.
+- Agent: the agent must be off on every host.
+
+The review lists what is left, with how many.
+
+**Saved where.** In the `settings` table, key `features`, as the names that are off. A feature added in a later version is therefore on until someone turns it off. Until it is first saved, `STORAGEFORGE_FEATURES` in `.env` holds the default: the names that are on, separated by commas, or `all` or `none`. The installer writes it.
+
+**Audit.** Every change, from the web UI or the command line, is in the audit log as `settings.features`. A refused change is recorded too, with the reason.
+
+**From the command line:**
+
+```bash
+storageforge-index features                      # each feature, on or off, and what it needs
+storageforge-index features off planner network  # hidden, refused and not run; data kept
+storageforge-index features on network
+storageforge-index features set backups,moves,hostlogs   # exactly these on, the rest off (or all, or none)
+```
+
 ## First run
 
 On an install with no hosts yet, the main page shows a checklist: enrol a host, run the first scan, set up a backup alert. Each item opens the panel that does it and says *Done* or *To do*. It goes away when you dismiss it (remembered for your account) or when every item is done.

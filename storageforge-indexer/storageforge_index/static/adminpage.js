@@ -10,6 +10,7 @@ const AD_SECS = {
   users: ['User Management', 'Manage user accounts, one-time invite links, password resets and role permissions.'],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and essentials backups of this server.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
+  features: [t('features.title'), t('features.sub')],
   account: ['My Password', 'Change the password and the hardware keys of your signed-in account.'],
 };
 
@@ -20,6 +21,7 @@ function adAllowed(sec) {
   if (sec === 'keys' || sec === 'enclave' || sec === 'secrets') return can('keys.view');
   if (sec === 'users') return can('users.manage') || can('roles.manage');
   if (sec === 'audit') return can('audit.view') || can('audit.verify') || can('backups.view');
+  if (sec === 'features') return can('settings.manage');
   return true;
 }
 
@@ -50,11 +52,12 @@ function adOpen(sec, push = true) {
   if (push && AD.booted) sfPushHash(sfFormatHash([sec]));
   if (sec === 'keys') loadKeys();
   if (sec === 'connections') loadConnections();
-  if (sec === 'enclave') { loadEnclave(); loadAgents(); loadSshCa(); }
+  if (sec === 'enclave') { loadEnclave(); if (sfFeatureOn('agent')) loadAgents(); loadSshCa(); }
   if (sec === 'secrets') loadSecrets();
   if (sec === 'users') loadUsers();
   if (sec === 'audit') loadAudit();
   if (sec === 'maintenance' && typeof loadMaintenance === 'function') loadMaintenance();
+  if (sec === 'features') loadFeatures();
   if (sec === 'account' && typeof loadAccountKeys === 'function') loadAccountKeys();
 }
 

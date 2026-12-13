@@ -471,6 +471,13 @@ function sfShortcutHelp() {
 }
 sfShortcut({ id: 'shortcut-help', key: '?', label: 'Show the keyboard shortcuts', run: (ev) => { ev.preventDefault(); sfShortcutHelp(); } });
 
+/* ── feature switches (Admin → Features) ─────────────────────────── */
+/* The server writes the features that are off into <html data-off="moves toolbox"> (features.py), so a page hides them from its first
+   paint: components.css hides every element marked data-feature with one of those names, and code asks sfFeatureOn before it offers
+   or fetches anything of one. Hiding is only the courtesy: the server refuses a feature that is off (409) whatever the page does. */
+const sfOff = new Set(String(document.documentElement?.dataset?.off || '').split(/\s+/).filter(Boolean));
+const sfFeatureOn = (name) => !name || !sfOff.has(name);
+
 /* ── password again before commands run on hosts ─────────────────── */
 let sfMePromise = null;
 function sfMe() {                 // who is signed in and what they may do, asked once for the page

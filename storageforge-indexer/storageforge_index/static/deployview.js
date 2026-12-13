@@ -19,8 +19,10 @@ async function loadDeploy() {
     DP.data = data;
     DP.err = '';
     if (DEPLOY_SUB === 'jobs') {
-      getJSON('/api/deploy/snapjobs').then((r) => { DP.found = r.found; renderSnapFound(); }).catch(() => {});
-      getJSON('/api/deploy/backupjobs').then((r) => { DP.bfound = r.found; renderSnapFound(); }).catch(() => {});
+      if (sfFeatureOn('backups')) {        // backup jobs found on hosts; nothing of them while the feature is turned off
+        getJSON('/api/deploy/snapjobs').then((r) => { DP.found = r.found; renderSnapFound(); }).catch(() => {});
+        getJSON('/api/deploy/backupjobs').then((r) => { DP.bfound = r.found; renderSnapFound(); }).catch(() => {});
+      }
     }
     // If no deploy panel is open, resume watching any active deploy from recent groups
     if (!DP.group && DP.data?.groups) {
