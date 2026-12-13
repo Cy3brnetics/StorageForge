@@ -191,6 +191,7 @@ async function dcJobs() {
   } catch (err) { dcError('dc-jobs', err, dcJobs); }
 }
 async function dcLogs() {
+  if (!sfFeatureOn('hostlogs')) return;           // turned off in Admin → Features: its card is hidden (data-feature)
   if (!can('hostlogs.view')) { dcDenied('dc-logs'); return; }
   dcLoading('dc-logs');
   try {
