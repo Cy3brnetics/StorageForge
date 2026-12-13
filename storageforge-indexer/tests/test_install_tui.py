@@ -756,6 +756,20 @@ class Dialogs(Base):
         self.assertIn('nothing was installed or changed', shown)
         self.assertFalse(self.dir.exists())
 
+    def test_cancel_at_the_answers_file_question_still_installs(self):
+        # asked after Install was chosen: Cancel or Escape there means no file
+        for key in ('<no>', '<esc>'):
+            shutil.rmtree(self.dir, True)
+            self.fake('whiptail', self.bin)
+            self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no',
+                         'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
+                         'Answers file|' + key)
+            code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
+            self.assertEqual(code, 0, shown)
+            self.assertNotIn('nothing was installed or changed', shown, key)
+            self.assertIn('STORAGEFORGE_FEATURES=planner', self.dotenv())
+            self.assertIn('is running in', shown)
+
     def test_dialog_when_there_is_no_whiptail(self):
         tools = self.tmp / 'tools'                     # what install.sh runs, and no whiptail
         tools.mkdir()
@@ -839,6 +853,118 @@ class Tailscale(Base):
         self.assertIn(f'sudo chown root:root {self.keyfile}', got.stderr)
         self.assertNotIn('status --json', '\n'.join(self.calls()), 'not waited for: it cannot read the key')
         self.assertNotIn(TS_KEY, self.everything_said(got))
+
+    def test_the_last_step_says_how_to_finish_when_root_cannot_be_given_the_key(self):
+        if os.geteuid() == 0:
+            self.skipTest('root needs no sudo')
+        (self.bin / 'sudo').write_text('#!/bin/sh\nexit 1\n')
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        steps = got.stdout[got.stdout.index('From here to the first working connection'):]
+        self.assertIn(f'sudo chown root:root {self.keyfile}', steps)
+        self.assertIn('docker compose up -d', steps)
+        self.assertNotIn('The reason is in', steps, 'the logs only say there is no key')
+
+    def sudo_docker(self, chown_works):
+        """an account that reaches Docker only through sudo"""
+        real = self.bin / 'docker-real'
+        (self.bin / 'docker').rename(real)
+        (self.bin / 'docker').write_text(f'#!/bin/sh\n[ "$1" != info ] || [ -n "${{VIA_SUDO:-}}" ] || [ "$2" = --format ] || exit 1\nexec {real} "$@"\n')
+        (self.bin / 'docker').chmod(0o755)
+        (self.bin / 'sudo').write_text(f'#!/bin/sh\necho "sudo $*" >> {self.tmp}/calls\n'
+                                       f'case $1 in docker) shift; VIA_SUDO=1 exec docker "$@" ;; chown) exit {0 if chown_works else 1} ;; esac\nexit 1\n')
+
+    def test_with_docker_through_sudo_the_tailscale_hints_say_sudo(self):
+        if os.geteuid() == 0:
+            self.skipTest('root needs no sudo')
+        self.sudo_docker(chown_works=True)
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("can't reach Docker", got.stderr)
+        self.assertIn('did not join your tailnet within 2 minutes', got.stderr)
+        self.assertIn('&& sudo docker compose logs tailscale', got.stderr)
+        self.assertNotIn('&& docker compose', got.stdout + got.stderr)
+        shutil.rmtree(self.dir)
+        (self.bin / 'docker-real').rename(self.bin / 'docker')
+        self.sudo_docker(chown_works=False)
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('then cd ' + str(self.dir / 'storageforge-indexer') + ' && sudo docker compose up -d', got.stderr)
+        self.assertNotIn('&& docker compose', got.stdout + got.stderr)
+
+    def test_a_name_without_a_key_joins_nothing_and_is_not_taken_as_joined(self):
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale_hostname=lab\n')
+        for args in (('--non-interactive', '--dir', str(self.dir), '--tailscale-hostname', 'lab'), ('--answers', str(f), '--non-interactive')):
+            got = self.install(*args)
+            self.assertEqual(got.returncode, 1, args)
+            self.assertIn('a tailnet name needs the key', got.stderr, args)
+        self.assertFalse(self.dir.exists())
+        # an installation whose .env holds a name alone (as this installer wrote one before) is not on a tailnet
+        self.assertEqual(self.install('--dir', str(self.dir)).returncode, 0)
+        with open(self.dir / 'storageforge-indexer' / '.env', 'a') as e:
+            e.write('STORAGEFORGE_TS_HOSTNAME=lab\n')
+        (self.tmp / 'calls').unlink()
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('status --json', '\n'.join(self.calls()), 'no two-minute wait for a node that was never told to join')
+        self.assertNotIn('tailnet', got.stdout.split('From here')[1].split('4. Add')[0])
+        # the name of an installation that joined may be changed alone
+        shutil.rmtree(self.dir)
+        self.joined()
+        self.assertEqual(self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY).returncode, 0)
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab2')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_TS_HOSTNAME=lab2', self.dotenv())
+
+    def test_the_environment_key_wins_over_the_answers_file_and_an_option_over_both(self):
+        old = 'tskey-auth-kOLDOLD1CNTRL-0123456789abcdefOLD'
+        oldfile = self.secret_file('old-key', old)
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale=yes\ntailscale_authkey_file={oldfile}\n')
+        got = self.install('--answers', str(f), '--non-interactive', STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.keyfile.read_text(), TS_KEY + '\n', 'the environment key, as docs/install.md says')
+        newer = 'tskey-auth-kNEWNEW1CNTRL-0123456789abcdefNEW'
+        got = self.install('--answers', str(f), '--non-interactive', '--tailscale-authkey-file', str(self.secret_file('new', newer)),
+                           STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.keyfile.read_text(), newer + '\n', 'the option wins over both')
+
+    def test_an_option_wins_over_tailscale_no_in_the_answers_file(self):
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale=no\n')
+        got = self.install('--answers', str(f), '--non-interactive', '--tailscale-authkey-file', str(self.secret_file('k', TS_KEY)))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.check_the_key_went_only_into_its_file(got)
+
+    def test_no_tailscale_on_an_installation_that_joined_keeps_it_and_says_so(self):
+        self.joined()
+        self.assertEqual(self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY).returncode, 0)
+        got = self.install('--dir', str(self.dir), '--no-tailscale')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('stays on it', got.stdout)
+        self.assertIn('https://lab.tail1234.ts.net', got.stdout, 'the last steps still give the address')
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
+                 (r'== Branch ==[\s\S]*Choose 1 to 7', ''), (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
+                 (r'== Features ==[\s\S]*press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-tailscale', '--dir', str(self.dir)], self.env(), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertNotIn('== Tailscale ==', shown)
+        self.assertIn('Tailscale:      kept: it joined before', shown)
+
+    def test_with_the_sign_in_service_the_tailnet_address_is_not_offered_as_a_way_in(self):
+        compose = self.upstream / 'storageforge-indexer' / 'docker-compose.yml'
+        compose.write_text(AUTH_COMPOSE + '  tailscale: {}\n')
+        git(self.upstream, 'commit', '-q', '-am', 'both')
+        git(self.upstream, 'tag', '-a', '-m', '0.7.3', 'v0.7.3')
+        self.joined()
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('nobody can sign in at that address yet', got.stdout)
+        self.assertIn('Sign in from your LAN\n   at https://sf.home.lan:8443', got.stdout)
+        self.assertNotIn('a certificate browsers trust', got.stdout)
 
     def test_wrong_keys_names_and_files_stop_before_anything_happens(self):
         loose = self.secret_file('loose-key', TS_KEY, 0o644)
