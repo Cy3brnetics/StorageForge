@@ -323,7 +323,9 @@ class LinkV3(unittest.TestCase):
     def test_the_link_carries_the_probe_and_refuses_a_configuration_for_another_interface(self):
         self.assertEqual(sfcontroller.LINK_VERSION, 3)
         self.assertIn('VERSION=3\n', sfcontroller.LINK)
-        self.assertIn(rp.AGENT, sfcontroller.LINK)
+        self.assertIn(base64.b64encode(rp.AGENT.encode()).decode(), sfcontroller.LINK)
+        self.assertNotIn("'", sfcontroller.LINK)
+        self.assertNotIn('dump', rp.AGENT, 'the probe never reads the private key a dump begins with')
         self.assertIn('grep -qxF "iface $IFACE" "$PWANT"', sfcontroller.LINK)
         self.assertIn('grep -q "^paths " "$PWANT"', sfcontroller.LINK)
         p = subprocess.run(['bash', '-n'], input=sfcontroller.LINK, capture_output=True, text=True)
@@ -384,6 +386,7 @@ class Steer(unittest.TestCase):
         # wg: a set is kept (and the endpoint it gave); show endpoints says that one, or where the peer roamed to ($FAKE/roam)
         (self.bin / 'wg').write_text('#!/bin/bash\nif [[ $1 == set ]]; then echo "$*" >>"$FAKE/set"; printf "%s\\t%s\\n" "$4" "$6" >"$FAKE/ep"; exit 0; fi\n'
                                      'if [[ $3 == endpoints ]]; then if [[ -s $FAKE/roam ]]; then cat "$FAKE/roam"; else cat "$FAKE/ep" 2>/dev/null; fi; exit 0; fi\n'
+                                     'case ${3:-} in latest-handshakes) cut -f1,5 "$FAKE/dump" 2>/dev/null; exit 0 ;; transfer) cut -f1,6,7 "$FAKE/dump" 2>/dev/null; exit 0 ;; esac\n'
                                      'printf "priv\\tpub\\t51903\\toff\\n"\ncat "$FAKE/dump" 2>/dev/null\n')
         self.agent = self.d / 'storageforge-path'
         self.agent.write_text(rp.AGENT.replace('export LC_ALL=C PATH=', f'export LC_ALL=C PATH={self.bin}:', 1))

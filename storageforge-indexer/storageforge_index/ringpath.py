@@ -1145,11 +1145,17 @@ round() {
   wait
   # after the pings: the reply to this round is in the bytes now, so it is not taken for traffic in the next round
   EPN=()
+  # three reads rather than the whole listing, whose first line is the private key of the interface: the probe has no need of it
   if command -v wg >/dev/null; then
-    while IFS=$'\t' read -r key _ ep _ hs rx _ _; do
-      [[ $key =~ $KEY_RE && $hs =~ ^[0-9]+$ && $rx =~ ^[0-9]+$ ]] || continue
-      DHS[$key]=$hs DRX[$key]=$rx EPN[$key]=$ep
-    done < <(wg show "$IFACE" dump 2>/dev/null | tail -n +2)
+    while IFS=$'\t' read -r key hs; do
+      [[ $key =~ $KEY_RE && $hs =~ ^[0-9]+$ ]] && DHS[$key]=$hs
+    done < <(wg show "$IFACE" latest-handshakes 2>/dev/null)
+    while IFS=$'\t' read -r key rx _; do
+      [[ $key =~ $KEY_RE && $rx =~ ^[0-9]+$ ]] && DRX[$key]=$rx
+    done < <(wg show "$IFACE" transfer 2>/dev/null)
+    while IFS=$'\t' read -r key ep; do
+      [[ $key =~ $KEY_RE ]] && EPN[$key]=$ep
+    done < <(wg show "$IFACE" endpoints 2>/dev/null)
   fi
   now=${PATH_NOW:-$EPOCHSECONDS}
   load_force "$now"

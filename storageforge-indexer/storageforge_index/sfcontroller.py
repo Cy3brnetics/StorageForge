@@ -36,6 +36,7 @@ want or state file, in a log or on a command line.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import time
@@ -258,7 +259,7 @@ LINK = r'''#!/usr/bin/env bash
 # The preshared keys of the peers come from the controller, one file each in $IFACE.psk.d beside the want file (want version 2).
 # Version 3 runs the path probe of the network on $IFACE (storageforge-path, carried below) with the configuration the controller
 # writes beside the want file ($IFACE.path): it pings the peers over the tunnel, writes what it saw to $IFACE.path.json in the state
-# folder, and points a peer's endpoint at a relay for a pair whose caller this end is. A configuration that names another
+# folder, and points the endpoint of a peer at a relay for a pair whose caller this end is. A configuration that names another
 # interface, or a file to read, is refused.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
@@ -438,13 +439,13 @@ PWANT=$WANT_DIR/$IFACE.path; PSTATE=$STATE_DIR/$IFACE.path.json; PDIR=""; PPID_=
 probe_stop() { [[ -n $PPID_ ]] && kill "$PPID_" 2>/dev/null; PPID_=""; rm -f "$PSTATE"; }
 probe_sync() { local n
   if [[ ! -f $PWANT || -L $PWANT ]] || (( $(stat -c %s "$PWANT") > @MAXPATH@ )); then probe_stop; return 0; fi
-  # only this interface, the state where the link says, and no file of the host's to read
+  # only this interface, the state where the link says, and no file of the host to read
   n=$(grep -c "^iface " "$PWANT" || true)
   if [[ $n != 1 ]] || ! grep -qxF "iface $IFACE" "$PWANT" || grep -q "^paths " "$PWANT"; then probe_stop; return 0; fi
   if [[ -z $PDIR ]]; then
     PDIR=$(mktemp -d) || return 0
-    cat >"$PDIR/storageforge-path" <<"SF_PATH_AGENT"
-@AGENT@SF_PATH_AGENT
+    # the probe as base64: its own text holds apostrophes, and none of it is read here
+    printf "%s" "@AGENT_B64@" | base64 -d >"$PDIR/storageforge-path" || { rm -rf -- "$PDIR"; PDIR=; return 0; }
   fi
   cmp -s "$PWANT" "$PDIR/path.conf" || { cp -f "$PWANT" "$PDIR/path.conf.tmp" && mv -f "$PDIR/path.conf.tmp" "$PDIR/path.conf"; }
   if [[ -z $PPID_ ]] || ! kill -0 "$PPID_" 2>/dev/null; then
@@ -468,4 +469,4 @@ case ${1:-run} in
        done ;;
   *) echo "usage: storageforge-sfnet-link run|once" >&2; exit 2 ;;
 esac
-'''.replace('@AGENT@', ringpath.AGENT).replace('@MAXPATH@', str(MAX_PATH_CONF))
+'''.replace('@AGENT_B64@', base64.b64encode(ringpath.AGENT.encode()).decode()).replace('@MAXPATH@', str(MAX_PATH_CONF))
