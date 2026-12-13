@@ -266,6 +266,33 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                                  **extra})
 
     # ── one file, written (phase 2) ──────────────────────────────────
+    def audited(action: str):
+        """Every refusal of a change is in the audit log, the ones before the host is reached too (the security review of phase 2, L4):
+        what is not audited where it happens (marked .audited) is audited here, with the host and path it was for."""
+        import functools
+
+        def wrap(view):
+            @functools.wraps(view)
+            def inner(*a, **k):
+                try:
+                    return view(*a, **k)
+                except (Refused, authn.SecondFactorPending, paths.PathError) as exc:
+                    if not getattr(exc, 'audited', False):
+                        status = exc.status if isinstance(exc, Refused) else 403 if isinstance(exc, authn.SecondFactorPending) else 400
+                        b = request.get_json(silent=True) if request.is_json else None
+                        where = {'host': str((b or {}).get('host') or request.args.get('host') or '')[:253],
+                                 'p': str((b or {}).get('p') or request.args.get('p') or '')[:200], 'why': str(exc)[:200]}
+                        store.audit(conn(), audit_key, actor(), action, f'refused: {status}', where['host'] or None, where)
+                    raise
+            return inner
+        return wrap
+
+    def refusal(status: int, message: str, **extra) -> Refused:
+        """A refusal that is already in the audit log."""
+        r = Refused(status, message, **extra)
+        r.audited = True
+        return r
+
     def confirm_managed(host: str, path: bytes, confirmed: bool):
         """A change to a file StorageForge manages is drift, so it is confirmed first; and so is one where the controller could not be
         asked (the security review of phase 2, M5: not knowing is not 'no'). Returns True, False or 'unknown' for the audit."""
@@ -314,9 +341,10 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         qid = staging.quarantine_part(part, g.user['username'], verdict.wire(), about)
         store.audit(conn(), audit_key, actor(), 'file.write', f'quarantined: {verdict.state}', f'{host}:{about["path"]}',
                     about | {'size': len(content), 'sha256': part['sha256'], 'verdict': verdict.state, 'why': verdict.why, 'quarantine': qid})
-        raise Refused(422, f'not saved: {verdict.why}', quarantined=qid, verdict=verdict.wire())
+        raise refusal(422, f'not saved: {verdict.why}', quarantined=qid, verdict=verdict.wire())
 
     @route('/api/write', 'edit', ('POST',))
+    @audited('file.write')
     def api_write():
         b = request.get_json(silent=True)
         if not isinstance(b, dict):
@@ -347,7 +375,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
             store.audit(conn(), audit_key, actor(), 'file.write', f'refused: {exc.kind}', f'{host}:{paths.display(path)}', detail)
             if exc.kind == 'conflict':
                 # not the hash the file has now: with it, a save over someone else's change would need no second factor
-                raise Refused(409, str(exc), conflict=True) from None
+                raise refusal(409, str(exc), conflict=True) from None
             raise
         backup = paths.display(done['backup']) if done['backup'] else None
         store.audit(conn(), audit_key, actor(), 'file.write', 'ok', f'{host}:{paths.display(path)}',
@@ -420,6 +448,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
 
     # ── uploads: staged, scanned, then written (phase 2, the owner's answers 10 and 11) ──────
     @route('/api/upload', 'edit', ('POST',))
+    @audited('file.upload')
     def api_upload():
         from . import staging as staging_mod
         if staging is None or scanner is None:
@@ -435,12 +464,12 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
             raise Refused(400, 'sha256: the hash of the file it replaces, when it replaces one')
         library.may_write(conn(), g.user, host, path)
         managed = confirm_managed(host, path, request.args.get('managed_ok') == '1')
-        about = {'host': host, 'path': paths.display(path), 'name': paths.display(name), 'managed': managed}
+        about = {'host': host, 'path': paths.display(path), 'name': paths.display(name), 'managed': managed, 'old_sha256': loaded}
         try:
             part = staging.receive(g.user['username'], request.stream, request.content_length)
         except staging_mod.StagingError as exc:
             store.audit(conn(), audit_key, actor(), 'file.upload', f'refused: {exc}', f'{host}:{about["path"]}', about)
-            raise Refused(exc.status, str(exc)) from None
+            raise refusal(exc.status, str(exc)) from None
         verdict = scanner.scan(part['path'])
         detail = about | {'size': part['size'], 'sha256': part['sha256'], 'verdict': verdict.state, 'why': verdict.why,
                           'signatures': verdict.signatures}
@@ -448,7 +477,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
             qid = staging.quarantine_part(part, g.user['username'], verdict.wire(), about)
             store.audit(conn(), audit_key, actor(), 'file.upload', f'quarantined: {verdict.state}', f'{host}:{about["path"]}',
                         detail | {'quarantine': qid})
-            raise Refused(422, f'not copied to {host}: {verdict.why}' if verdict.state == 'flagged'
+            raise refusal(422, f'not copied to {host}: {verdict.why}' if verdict.state == 'flagged'
                           else f'not copied to {host}: it could not be scanned ({verdict.why})', quarantined=qid, verdict=verdict.wire())
         try:
             with open(part['path'], 'rb') as f:
@@ -456,10 +485,14 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         except TransportError as exc:
             store.audit(conn(), audit_key, actor(), 'file.upload', f'refused: {exc.kind}', f'{host}:{about["path"]}', detail)
             if exc.kind == 'conflict':
-                raise Refused(409, str(exc), conflict=True) from None
+                raise refusal(409, str(exc), conflict=True) from None
             raise
         finally:
             staging.drop(part['id'])
+        if done['sha256'] != part['sha256']:
+            # what the host wrote is not what was scanned: said, audited, and not called a success
+            store.audit(conn(), audit_key, actor(), 'file.upload', 'mismatch', f'{host}:{about["path"]}', detail | {'host_sha256': done['sha256']})
+            raise refusal(502, f'{host} reports other content than what was scanned: check the file there')
         backup = paths.display(done['backup']) if done['backup'] else None
         store.audit(conn(), audit_key, actor(), 'file.upload', 'ok', f'{host}:{about["path"]}', detail | {'backup': backup})
         library.verifier.forget(host, folder)

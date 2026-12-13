@@ -258,6 +258,17 @@ class UploadRoute(Base):
         self.assertEqual((r.status_code, r.get_json()['managed']), (409, 'unknown'))
         self.assertEqual(self.upload(b'hello', managed_ok='1').status_code, 200)
 
+    def test_an_upload_records_the_hash_it_replaced_and_checks_the_hosts_hash(self):
+        r = self.upload(b'x', b'old.txt', sha256=hashlib.sha256(b'old').hexdigest())
+        self.assertEqual(r.status_code, 200)
+        entry = [e for e in self.f.audit() if e['action'] == 'file.upload'][0]
+        self.assertEqual((entry['detail']['old_sha256'], entry['detail']['managed']), (hashlib.sha256(b'old').hexdigest(), False))
+        real = self.f.transport.write
+        self.f.transport.write = lambda *a, **k: real(*a, **k) | {'sha256': '0' * 64}      # a host that wrote something else
+        r = self.upload(b'other', b'new2.txt')
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual([e for e in self.f.audit() if e['action'] == 'file.upload'][0]['outcome'], 'mismatch')
+
     def test_replacing_a_file_needs_its_hash_and_an_upload_needs_its_header(self):
         self.assertEqual(self.upload(b'x', b'old.txt').status_code, 409)
         r = self.upload(b'x', b'old.txt', sha256=hashlib.sha256(b'old').hexdigest())

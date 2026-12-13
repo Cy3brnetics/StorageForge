@@ -228,6 +228,15 @@ class WriteRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 415)
         self.assertEqual(self.f.transport.files['nas'][b'/srv/a.txt'][3], b'one\n')
 
+    def test_refusals_before_the_host_is_reached_are_audited(self):
+        self.f.set_rules([allow(ops=('read',))])
+        self.assertEqual(self.save(self.ed).status_code, 403)
+        self.f.set_rules([allow(ops=('read', 'write'))])
+        self.assertEqual(self.save(self.ed, loaded=sha(b'x'), force=True).status_code, 403)          # the second factor
+        self.assertEqual(self.save(self.ed, b'/etc/fstab', b'# mine\n', sha(b'# fstab\n')).status_code, 409)   # managed
+        outcomes = [e['outcome'] for e in self.f.audit() if e['action'] == 'file.write']
+        self.assertEqual(sorted(outcomes), ['refused: 403', 'refused: 403', 'refused: 409'])
+
     def test_bad_values_are_refused(self):
         for extra in ({'sha256': 'abc'}, {'content': '!!'}, {'host': 'nas;x'}, {'p': paths.b64(b'/srv/../etc/shadow')}):
             r = self.ed.post('/api/write', {'host': 'nas', 'p': paths.b64(b'/srv/a.txt'), 'sha256': sha(b'one\n'), 'content': '', **extra})
