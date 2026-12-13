@@ -3,6 +3,7 @@
 // expressions, and the text a save writes back, in the encoding, line endings and BOM the file came with. No DOM here: the view
 // (view.js) and the input model (input.js) drive it, and the tests run it in Node.
 import { PieceTable, decode } from './buffer.js';
+import { pattern as findPattern, search } from './find.js';
 
 const WORD = /[\p{L}\p{N}_]/u;
 const GROUP_MS = 800;              // typing within this of the last keystroke joins the same undo step
@@ -199,25 +200,14 @@ export class Editor {
   }
 
   // ── find and replace ──────────────────────────────────────────────
-  pattern(query, { regex = false, caseSensitive = false, wholeWord = false } = {}) {
-    let src = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (wholeWord) src = `(?<![\\p{L}\\p{N}_])(?:${src})(?![\\p{L}\\p{N}_])`;
-    return new RegExp(src, 'gu' + (caseSensitive ? '' : 'i'));
-  }
+  pattern(query, opts = {}) { return findPattern(query, opts); }
 
   findAll(query, opts = {}, limit = 10000) {
-    if (!query) return [];
-    const re = this.pattern(query, opts), text = this.text, out = [];
-    let m;
-    while ((m = re.exec(text)) && out.length < limit) {
-      if (m[0] === '') { re.lastIndex++; continue; }
-      out.push({ from: m.index, to: m.index + m[0].length, match: m });
-    }
-    return out;
+    // on this thread: for what a person did not type as a pattern (Ctrl+Shift+L's word); the page's find runs in a Worker (find.js)
+    return search(this.text, query, opts, limit).matches;
   }
 
-  findNext(query, opts = {}) {
-    const all = this.findAll(query, opts);
+  selectNext(all) {
     if (!all.length) return null;
     const from = hi(this.cursors[this.cursors.length - 1]);
     const m = all.find(x => x.from >= from) || all[0];
@@ -225,15 +215,18 @@ export class Editor {
     return m;
   }
 
-  replaceAll(query, replacement, opts = {}) {
+  findNext(query, opts = {}) { return this.selectNext(this.findAll(query, opts)); }
+
+  replaceAll(query, replacement, opts = {}) { return this.replaceMatches(this.findAll(query, opts, Infinity), replacement, opts); }
+
+  replaceMatches(all, replacement, opts = {}) {
     // one undo step; $1 and $<name> in the replacement when a regular expression is used, as JavaScript's replace takes them
-    const all = this.findAll(query, opts, Infinity);
     if (!all.length) return 0;
     const text = this.text;
     this.cursors = all.map(m => ({ anchor: m.from, head: m.to }));
     // each replacement expanded from its own match, in the whole text, as String.prototype.replace expands it: never by running the
     // pattern again on the matched text alone, where a lookaround sees other neighbours
-    const texts = new Map(all.map(m => [m.from, opts.regex ? expand(replacement, m.match, text) : replacement]));
+    const texts = new Map(all.map(m => [m.from, opts.regex ? expand(replacement, revive(m.match), text) : replacement]));
     this.edit(c => ({ from: lo(c), to: hi(c), text: texts.get(lo(c)) ?? '' }), 'replace');
     return all.length;
   }
@@ -259,6 +252,11 @@ export class Editor {
   }
 
   markSaved() { this.original = this.text; this._changed('saved'); }
+}
+
+function revive(plain) {
+  const m = plain.parts.slice(); m.index = plain.index; m.groups = plain.groups || undefined;
+  return m;
 }
 
 function expand(template, m, whole) {

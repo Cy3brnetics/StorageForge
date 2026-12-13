@@ -226,3 +226,37 @@ class ReplaceAsJavaScriptDoes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         for pattern, (ours, js) in json.loads(r.stdout.strip().splitlines()[-1]).items():
             self.assertEqual(ours, js, pattern)
+
+
+FINDER = r'''
+const { search, WorkerFinder, LIMIT } = await import(process.argv[1] + '/find.js');
+const { Editor } = await import(process.argv[1] + '/editor.js');
+const out = {};
+const r = search('x'.repeat(20), 'x', {}, 5);
+out.capped = [r.matches.length, r.capped];
+// what crosses from a Worker is cloned: replace from a clone as from the original
+const ed = new Editor('k=v');
+const cloned = structuredClone(search('k=v', '(?<k>\\w)=(?<v>\\w)', { regex: true, caseSensitive: true }).matches);
+ed.replaceMatches(cloned, '$<v>=$1', { regex: true });
+out.fromClone = ed.text;
+// a Worker that never answers is ended at the deadline, and the search says so
+let ended = false;
+const silent = () => ({ postMessage() {}, terminate() { ended = true; }, onmessage: null });
+const t0 = Date.now();
+try { await new WorkerFinder(silent, 200).find('aaaa', '(a+)+$', { regex: true }); out.timeout = 'answered'; }
+catch (e) { out.timeout = e.message.includes('took longer') && ended && Date.now() - t0 < 2000 ? 'stopped' : e.message; }
+out.limit = LIMIT;
+console.log(JSON.stringify(out));
+'''
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class FindInAWorker(unittest.TestCase):
+    """The security review of phase 2, L3: a person's pattern runs in a Worker with a deadline and a cap on matches."""
+
+    def test_capped_cloned_and_stopped_at_the_deadline(self):
+        r = subprocess.run(['node', '--input-type=module', '-e', FINDER, str(EDITOR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got['capped'], [5, True])
+        self.assertEqual((got['fromClone'], got['timeout'], got['limit']), ('v=k', 'stopped', 10000))

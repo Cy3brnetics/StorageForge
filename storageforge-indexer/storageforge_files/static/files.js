@@ -8,6 +8,7 @@ import { TextView } from './editor/view.js';
 import { HexView } from './editor/hex.js';
 import { Editor, editable, lineDiff } from './editor/editor.js';
 import { EditView } from './editor/editview.js';
+import { WorkerFinder } from './editor/find.js';
 
 const $ = id => document.getElementById(id);
 const B64_ROOT = 'Lw';
@@ -293,9 +294,22 @@ function startEditing(body, f) {
   } });
   editor.onChange(tell); tell();
   const guard = q => { try { editor.pattern(q, opts()); return true; } catch (e) { say(`Not a regular expression: ${e.message}`); return false; } };
-  next.addEventListener('click', () => { if (guard(findIn.value)) { say(editor.findNext(findIn.value, opts()) ? 'Found' : 'Not found'); view.focus(); } });
+  // a person's pattern runs in a Worker, stopped after a time, at most so many matches (find.js)
+  const finder = new WorkerFinder(() => new Worker(new URL('./editor/find.js', import.meta.url), { type: 'module' }));
+  const found = async () => {
+    const before = editor.text;
+    try {
+      const r = await finder.find(before, findIn.value, opts());
+      if (editor.text !== before) { say('The text changed during the search: search again'); return null; }
+      if (r.capped) say(`More than ${r.matches.length} matches: only those`);
+      return r.matches;
+    } catch (e) { say(`✕ ${e.message}`); return null; }
+  };
+  next.addEventListener('click', async () => { if (!guard(findIn.value)) return; const all = await found();
+    if (all) { say(editor.selectNext(all) ? 'Found' : 'Not found'); view.focus(); } });
   findIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); next.click(); } });
-  all.addEventListener('click', () => { if (guard(findIn.value)) say(`${editor.replaceAll(findIn.value, replIn.value, opts())} replaced`); });
+  all.addEventListener('click', async () => { if (!guard(findIn.value)) return; const m = await found();
+    if (m) say(`${editor.replaceMatches(m, replIn.value, opts())} replaced`); });
   save.addEventListener('click', () => reviewAndSave(editor, f, tell));
   view.focus();
 }
