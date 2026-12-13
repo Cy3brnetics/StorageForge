@@ -111,6 +111,13 @@ class Scanner(Base):
             self.assertEqual(c.scan(f).state, state, content[:12])
         self.assertEqual(c.scan(self.tmp / 'f').signatures.split('/')[1], '27493')
 
+    def test_failed_unix_connect_closes_the_socket(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            with patch.object(socket, 'socket', return_value=sock):
+                result = scanner.Clamd(str(self.tmp / 'missing.sock')).scan(self.tmp / 'f')
+            self.assertEqual(result.state, 'unscannable')
+            self.assertEqual(sock.fileno(), -1)
+
     def test_it_fails_closed_when_the_scanner_is_down_or_its_signatures_are_old(self):
         f = self.tmp / 'f'
         f.write_bytes(b'hello')

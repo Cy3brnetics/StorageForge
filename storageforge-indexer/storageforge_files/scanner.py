@@ -50,8 +50,12 @@ class Clamd:
             s = socket.create_connection((host, int(port)), timeout=self.timeout)
         else:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(self.timeout)
-            s.connect(self.address)
+            try:
+                s.settimeout(self.timeout)
+                s.connect(self.address)
+            except BaseException:
+                s.close()
+                raise
         return s
 
     @staticmethod
