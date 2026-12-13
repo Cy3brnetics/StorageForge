@@ -344,6 +344,36 @@ class Branding(unittest.TestCase):
         self.assertNotRegex(got['licence'], re.compile('storageforge', re.I))
         self.assertEqual(self.web.test_client().get('/api/licences').status_code, 401)
 
+    def test_the_sign_in_portal_carries_no_product_name(self):
+        """The portal is Authelia's: its logo and icon are the operator's (test_authelia.Portal), its configuration names no product, and
+        its text and web app manifest come through the app with Authelia's name taken out (authelia.portal_text), since Authelia refuses
+        a translation of its own that leaves the name out. The proxy must send them there."""
+        import os
+        from unittest import mock
+        from storageforge_index import authelia, identity
+        where = Path(self.tmp.name) / 'authelia'
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where)}):
+            os.environ.pop('STORAGEFORGE_AUTHELIA_TLS_DIR', None)
+            authelia.write(where, 'lab.example.org', 8443, identity.DEFAULT_GROUPS)
+            import yaml
+            cfg = yaml.safe_load((where / 'configuration.yml').read_text())
+            self.assertNotRegex(json.dumps(cfg), re.compile('storageforge', re.I))
+            # what an authenticator app and a browser's security-key prompt show (the portal's path, /authelia/, is a path, as JOIN has it)
+            self.assertEqual((cfg['totp']['issuer'], cfg['webauthn']['display_name']), ('lab.example.org', 'lab.example.org'))
+            nginx = re.sub(r'#[^\n]*', '', (ROOT / 'docker' / 'nginx-http.conf').read_text())
+            self.assertRegex(nginx, r'location ~ \^/authelia/locales/[^{]+\{\s*set \$app http://storageforge:8080/sign-in/locales/')
+            self.assertRegex(nginx, r'location = /authelia/manifest.json \{\s*set \$app http://storageforge:8080/sign-in/manifest.json;')
+            authelia._portal_cache.clear()
+            self.addCleanup(authelia._portal_cache.clear)
+            self.web.config['SF_AUTHELIA_SEND'] = lambda *a: (200, {'Powered by {{authelia}}': 'Powered by {{authelia}}',
+                                                                    'Login - {{authelia}}': 'Login - {{authelia}}', 'x': 'Authelia'}, [])
+            c = self.web.test_client()
+            for path in ('/sign-in/locales/en/portal.json', '/sign-in/manifest.json'):
+                r = c.get(path)
+                self.assertEqual(r.status_code, 200, path)
+                shown = json.dumps(list(r.get_json().values()))
+                self.assertNotRegex(shown, re.compile('authelia|storageforge', re.I), path)
+
     def test_the_packaged_notices_are_the_repository_s(self):
         """The package carries its own copy, since an installed wheel or image has no repository around it: keep them the same."""
         repo = ROOT.parent

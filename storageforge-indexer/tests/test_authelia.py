@@ -120,8 +120,10 @@ class Spoofing(Base):
             if '""' not in body:
                 self.assertIn('auth_request /_authz;', body, where)
         open_ones = sorted(w for w, b in reaching if 'auth_request' not in b)
-        self.assertEqual(open_ones, ['~ ^/(healthz|sfnet/directory\\.json)$', '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report)$'],
-                         'only the bearer reports, the health check and the signed directory go past the sign-in')
+        self.assertEqual(open_ones, ['= /authelia/manifest.json', '~ ^/(healthz|sfnet/directory\\.json)$',
+                                     '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report)$',
+                                     '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$'],
+                         'only the bearer reports, the health check, the signed directory and the portal\'s text go past the sign-in')
         self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
         self.assertIn('proxy_ssl_verify on;', (DOCKER / 'nginx-authelia-hop.conf').read_text())
         self.assertIn('TLSv1.3', (DOCKER / 'nginx-authelia-hop.conf').read_text())
@@ -510,6 +512,41 @@ class Portal(Base):
         cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
         self.assertEqual((cfg['totp']['issuer'], cfg['webauthn']['display_name']), ('Acme Lab', 'Acme Lab'))
 
+    SAMPLE = {'Powered by {{authelia}}': 'Bereitgestellt von {{authelia}}', 'Login - {{authelia}}': 'Anmelden - {{authelia}}',
+              'Sign in': 'Anmelden', 'nested': {'x': 'Authelia says hi'}}
+
+    def test_the_portals_text_names_the_operator_and_no_product(self):
+        got = authelia.white_label_text(self.SAMPLE, 'Acme Lab')
+        self.assertEqual(got, {'Powered by {{authelia}}': '', 'Login - {{authelia}}': 'Anmelden - Acme Lab', 'Sign in': 'Anmelden',
+                               'nested': {'x': 'Acme Lab says hi'}})
+        authelia._portal_cache.clear()
+        self.addCleanup(authelia._portal_cache.clear)
+        asked = []
+
+        def send(method, url, headers, body):
+            asked.append(url)
+            return 200, self.SAMPLE, []
+        self.web.config['SF_AUTHELIA_SEND'] = send
+        self.init(domain='lab.example.org')
+        c = self.web.test_client()
+        r = c.get('/sign-in/locales/de/portal.json')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(asked, ['https://authelia:9091/authelia/locales/de/portal.json'])
+        values = json.dumps(list(r.get_json().values()))
+        self.assertNotIn('authelia', values.lower())
+        self.assertIn('Anmelden - lab.example.org', values, 'no name set: the address')
+        c.get('/sign-in/locales/de/portal.json')
+        self.assertEqual(len(asked), 1, 'asked once an hour')
+        for bad in ('/sign-in/locales/de/other.json', '/sign-in/locales/..%2f..%2fetc/portal.json', '/sign-in/locales/x_y/portal.json'):
+            self.assertEqual(c.get(bad).status_code, 404, bad)
+        self.assertEqual(len(asked), 1)
+        m = c.get('/sign-in/manifest.json')
+        self.assertEqual((m.status_code, m.get_json()['name']), (200, 'lab.example.org'))
+        self.assertNotIn('authelia', m.get_data(as_text=True).lower())
+        self.web.config['SF_AUTHELIA_SEND'] = lambda *a: (0, {}, [])
+        authelia._portal_cache.clear()
+        self.assertEqual(c.get('/sign-in/locales/fr/portal.json').status_code, 404, 'Authelia not answering: nothing, not its own text')
+
     def test_an_svg_logo_leaves_the_portal_without_one(self):
         self.init()
         users.create(self.conn, 'root', PW, 'admin')
@@ -600,6 +637,9 @@ def sign_in(user, step):
 
 now = int(time.time()) // 30
 anon, _ = browser()
+out['portal_text'] = {f'{lang}/{ns}': call(anon, 'GET', f'/authelia/locales/{lang}/{ns}.json') for lang in ('en', 'de', 'fr')
+                      for ns in ('portal', 'settings', 'consent')}
+out['portal_manifest'] = call(anon, 'GET', '/authelia/manifest.json')
 out['page'] = call(anon, 'GET', '/planner')
 out['api'] = call(anon, 'GET', '/api/me')
 out['spoof_anon'] = call(anon, 'GET', '/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
@@ -624,6 +664,12 @@ except urllib.error.HTTPError as e:
     out['direct'] = e.code
 print(json.dumps(out))
 """
+
+
+def _strings(data) -> list[str]:
+    if isinstance(data, dict):
+        return [s for v in data.values() for s in _strings(v)]
+    return [data] if isinstance(data, str) else []
 
 
 def _site_packages() -> str:
@@ -758,6 +804,14 @@ class LiveStack(unittest.TestCase):
         self.assertEqual(got['spoof_anon']['status'], 401)
         self.assertEqual(got['report']['status'], 401, 'the report route reaches the app, which wants its bearer token, not a person')
         self.assertEqual(got['health']['status'], 200)
+        # the portal's text and manifest, through the proxy: Authelia's own, with no product's name in anything a person reads
+        for where, r in got['portal_text'].items():
+            self.assertEqual(r['status'], 200, where)
+            self.assertGreater(len(r['body']), 20, where)
+            self.assertEqual([v for v in _strings(r['body']) if 'authelia' in v.lower()], [], where)     # what is shown; keys are not
+        self.assertEqual(got['portal_text']['en/portal']['body']['Powered by {{authelia}}'], '')
+        self.assertEqual(got['portal_text']['en/portal']['body']['Login - {{authelia}}'], f'Login - {self.DOMAIN}')
+        self.assertNotIn('authelia', json.dumps(got['portal_manifest']['body']).lower())
         # signed in with a password and a TOTP code: 200, as the person and role Authelia says
         self.assertEqual((got['alice_first'], got['alice_second']), (200, 200), logs())
         self.assertEqual((got['alice_me']['status'], got['alice_me']['body']['username'], got['alice_me']['body']['role']), (200, 'alice', 'admin'))

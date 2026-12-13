@@ -34,6 +34,7 @@ import re
 import secrets
 import ssl
 import struct
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -416,6 +417,53 @@ def _has_table(conn, name: str) -> bool:
         return True
     except Exception:
         return False
+
+
+# ── the portal's text, without a product's name ─────────────────────
+# Authelia's portal puts its own name into its text through one placeholder, {{authelia}}: the footer ("Powered by {{authelia}}") and
+# the tab titles ("Login - {{authelia}}"). It refuses translations of its own (asset_path/locales) that leave the placeholder out, so the
+# proxy sends the portal's requests for its text (/authelia/locales/<language>/<namespace>.json) and its web app manifest here instead,
+# and portal_text hands back Authelia's own text with the placeholder made the operator's name (or the address) and the footer empty.
+PORTAL_NAMESPACES = ('consent', 'portal', 'settings')
+LOCALE = re.compile(r'[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}')
+PLACEHOLDER = '{{authelia}}'
+FOOTER = 'Powered by {{authelia}}'
+PORTAL_TEXT_SECONDS = 3600
+_portal_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_NAME = re.compile(r'\bauthelia\b', re.I)
+
+
+def white_label_text(data, name: str):
+    """Authelia's translations with its name taken out: the footer is empty, the placeholder and the name itself are name."""
+    if isinstance(data, dict):
+        return {k: ('' if k == FOOTER else white_label_text(v, name)) for k, v in data.items()}
+    if isinstance(data, str):
+        return _NAME.sub(name, data.replace(PLACEHOLDER, name))
+    return data
+
+
+def portal_text(lang: str, namespace: str, name: str, send=None, cafile=None, base: str | None = None) -> dict | None:
+    """Authelia's text for this language and namespace, white label (white_label_text). Asked of Authelia over the internal TLS hop at
+    most once an hour each; None when the language or namespace is not one, or Authelia does not answer."""
+    if namespace not in PORTAL_NAMESPACES or not LOCALE.fullmatch(lang or ''):
+        return None
+    key, now = (lang, namespace), time.time()
+    hit = _portal_cache.get(key)
+    if not hit or now - hit[0] > PORTAL_TEXT_SECONDS:
+        base = (base or os.environ.get('STORAGEFORGE_AUTHELIA_URL') or f'https://authelia:{PORT}/authelia').rstrip('/')
+        got = (send or (lambda *a: _send(*a, cafile=cafile)))('GET', f'{base}/locales/{lang}/{namespace}.json', {'Accept': 'application/json'}, None)
+        if got[0] != 200 or not isinstance(got[1], dict):
+            return white_label_text(hit[1], name) if hit else None
+        if len(_portal_cache) > 400:
+            _portal_cache.clear()
+        hit = _portal_cache[key] = (now, got[1])
+    return white_label_text(hit[1], name)
+
+
+def portal_manifest(name: str) -> dict:
+    """The portal's web app manifest (Authelia's own names the product)."""
+    return {'short_name': name, 'name': name, 'icons': [{'src': 'favicon.ico', 'sizes': '64x64 32x32 24x24 16x16', 'type': 'image/x-icon'}],
+            'start_url': '.', 'display': 'standalone', 'theme_color': '#000000', 'background_color': '#ffffff'}
 
 
 # ── the fresh second factor ─────────────────────────────────────────

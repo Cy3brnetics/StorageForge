@@ -1468,6 +1468,7 @@ class ServerTests(DBCase):
         public = {('GET', '/login'), ('GET', '/healthz'), ('POST', '/api/logout'),
                   ('GET', '/sfnet/directory.json'),       # the signed SFNet directory a roaming peer pulls, and only once it was signed to be published
                   ('GET', '/api/branding'), ('GET', '/branding/<any("logo", "favicon"):kind>'),   # the operator's name and logo: the sign-in page shows them
+                  ('GET', '/sign-in/locales/<lang>/<ns>.json'), ('GET', '/sign-in/manifest.json'),   # the sign-in portal's text, before anyone signs in
                   ('GET', '/<any("login.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')}
         answered = []
         for rule in self.web.url_map.iter_rules():

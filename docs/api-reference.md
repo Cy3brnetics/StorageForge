@@ -32,6 +32,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | :--- | :--- | :--- |
 | GET | `/authelia/` | the sign-in service's portal; a page asked for without a session is redirected here by the proxy |
 | GET | `/` | main page |
+| GET | `/sign-in/locales/<language>/<namespace>.json`, `/sign-in/manifest.json` | no session needed: the portal's text and web app manifest without the sign-in service's own name (the proxy serves them as `/authelia/locales/…` and `/authelia/manifest.json`) |
 | GET | `/planner` | planner; likewise |
 | GET | `/datacenter` | the Datacenter overview page (`hosts.view`); likewise |
 | GET | `/search` | the plain search page; without a session, a redirect to sign in |

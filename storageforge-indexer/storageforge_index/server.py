@@ -1176,6 +1176,28 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
+    def portal_name() -> str:
+        """What the sign-in portal is called: the operator's name, else the address browsers open (as Authelia's own config has it)."""
+        return branding.name(conn()) or authelia.site(authelia.folder()).get('domain') or request.host.split(':')[0]
+
+    @web.get('/sign-in/locales/<lang>/<ns>.json')
+    def portal_locale(lang, ns):
+        """The sign-in portal's text with no product name in it (authelia.portal_text): the proxy sends /authelia/locales/ here."""
+        ca = authelia.tls_folder(authelia.folder()) / 'authelia.crt'
+        got = authelia.portal_text(lang, ns, portal_name(), send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
+        if got is None:
+            abort(404)
+        resp = jsonify(got)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
+    @web.get('/sign-in/manifest.json')
+    def portal_manifest():
+        resp = jsonify(authelia.portal_manifest(portal_name()))
+        resp.headers['Content-Type'] = 'application/manifest+json'
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
     @web.get('/healthz')
     def healthz():
         checks = {}
