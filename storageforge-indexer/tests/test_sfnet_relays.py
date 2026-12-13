@@ -476,6 +476,116 @@ class Steer(unittest.TestCase):
         self.assertFalse((self.fake / 'set').exists())
 
 
+NS_OK = bool(shutil.which('nft') and shutil.which('unshare') and shutil.which('nsenter')) \
+    and subprocess.run(['unshare', '-rn', 'true'], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(NS_OK, 'needs nft, unshare and nsenter, and a user namespace')
+class RelayOnAHost(unittest.TestCase):
+    """The sfnet-relay step in bash, with storageforge-fwrules and the real nft of a network namespace, a stand-in systemctl and a
+    stand-in socat: the units, the ports and the relay table go in under the rollback timer, the timer takes them all back, a second
+    run changes nothing, absent takes them away, and a relay is refused without its timer or with a socat that has no max-children."""
+
+    WORK = [{'port': 44000, 'to': '198.51.100.8:51903', 'pair': 'a\nb', 'gen': 1, 'pin': '198.51.100.7'},
+            {'port': 44001, 'to': '198.51.100.9:51903', 'pair': 'c\nd', 'gen': 1, 'pin': None}]
+
+    def setUp(self):
+        try:
+            from test_fwrules_v2 import STUBS, fwrules_text
+            from test_wave_net import Namespace
+        except ImportError:
+            from tests.test_fwrules_v2 import STUBS, fwrules_text
+            from tests.test_wave_net import Namespace
+        from storageforge_index import steps_infra
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+        self.bin = self.d / 'bin'
+        self.bin.mkdir()
+        for name, body in {**STUBS, 'socat': 'echo "    max-children  groups=CHILD"'}.items():
+            (self.bin / name).write_text(f'#!/bin/bash\n{body}\n')
+            (self.bin / name).chmod(0o755)
+        prog = self.d / 'storageforge-fwrules'
+        prog.write_text(fwrules_text(self.bin))
+        prog.chmod(0o755)
+        (self.d / 'units').mkdir()
+        self.env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'LOG': str(self.d / 'log'), 'SF_FW_DIR': str(self.d / 'fw'),
+                    'SF_FW_UNDO': str(self.d / 'undo'), 'PROG': str(prog), 'FW': str(prog), 'SF_UNIT_DIR': str(self.d / 'units'),
+                    'SF_SYSTEMD_RUN': str(self.d)}
+        self.ns = Namespace()
+        self.addCleanup(lambda: self.ns.close())
+        self.body = (changes.bash_fn(steps_infra.BASH, 'fw_need_nft', 'fw_arm', 'fw_note', 'fw_id') + steps_sfnetpath.RELAY_BASH)
+
+    def sh(self, script, ok=True):
+        r = self.ns.run(script, self.env)
+        if ok:
+            self.assertEqual(r.returncode, 0, f'{r.stdout}{r.stderr}')
+        return r.stdout
+
+    def step(self, state='present', roll='10', work=None):
+        blob = steps_sfnetpath.relay_blob(self.WORK if work is None else work).encode()
+        words = [state, roll, base64.b64encode(blob).decode(), hashlib.sha256(blob).hexdigest(), '2'] if state == 'present' else [state, roll, '', '', '0']
+        harness = ('set -u\nok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; PROBLEMS=$((PROBLEMS + 1)); }; info() { echo "info: $*"; }\n'
+                   'act() { echo "doing: $*"; }\npkg_add() { return 1; }\nPROBLEMS=0 APPLY=1\nfw_tool() { FW=$PROG; }\n')
+        return self.sh(harness + self.body + '\nt_sfnet_relay ' + ' '.join(f"'{w}'" for w in words) + '\nexit $((PROBLEMS > 0))\n', ok=False)
+
+    def units(self):
+        return sorted(p.name for p in (self.d / 'units').iterdir() if not p.name.startswith('.'))
+
+    def has_port(self, port):
+        i = hashlib.sha256(f'allow udp {port} - - input'.encode()).hexdigest()[:12]
+        return self.ns.run(f'"$FW" has {i} allow udp {port} - - input', self.env).returncode == 0
+
+    def table(self):
+        return self.ns.run('nft list table inet storageforge_relay', self.env).stdout
+
+    def test_in_under_the_timer_back_with_it_and_away_with_absent(self):
+        out = self.step()
+        self.assertNotIn('conflict', out)
+        self.assertIn('doing: relay 2 pair(s) of the storage network: UDP 44000 44001', out)
+        self.assertEqual(self.units(), ['storageforge-relay@44000.service', 'storageforge-relay@44001.service'])
+        self.assertEqual((self.d / 'units' / 'storageforge-relay@44000.service').read_text(), steps_sfnetpath.relay_unit(44000, '198.51.100.8:51903', 'a and b'))
+        self.assertTrue(self.has_port(44000) and self.has_port(44001))
+        self.assertIn('ip saddr != 198.51.100.7', self.table())
+        sha = hashlib.sha256(steps_sfnetpath.relay_blob(self.WORK).encode()).hexdigest()
+        self.assertIn(f'RELAY-UNITS {sha} 44000 44001', out)
+        self.assertRegex(out, steps_sfnetpath.RELAY_PUT.pattern.replace('^', '(?m)^', 1))
+        log = (self.d / 'log').read_text()
+        self.assertIn('systemctl restart storageforge-relay@44000.service', log)
+        self.assertIn('systemd-run', log, 'the rollback timer is armed')
+        # the timer fires: the table, the ports and the units go
+        self.assertIn('FW-ROLLBACK reverted', self.sh('"$FW" revert'))
+        self.assertEqual(self.table(), '')
+        self.assertFalse(self.has_port(44000) or self.has_port(44001))
+        self.assertEqual(self.units(), [])
+        # in again and confirmed; a second run changes nothing
+        self.step()
+        self.sh('"$FW" confirm')
+        out = self.step()
+        self.assertNotIn('doing:', out)
+        self.assertIn('ok: this host relays 2 port(s): 44000 44001', out)
+        # one pair fewer: its port and unit go, the other stays
+        out = self.step(work=self.WORK[:1])
+        self.assertIn('doing:', out)
+        self.assertEqual(self.units(), ['storageforge-relay@44000.service'])
+        self.assertFalse(self.has_port(44001))
+        self.assertNotIn('44001', self.table())
+        self.sh('"$FW" confirm')
+        # absent: everything away, under the timer too
+        out = self.step('absent')
+        self.assertIn('doing: stop the relay of the storage network on this host', out)
+        self.assertEqual((self.units(), self.table(), self.has_port(44000)), ([], '', False))
+        self.assertIn('RELAY-UNITS - ', out)
+        self.sh('"$FW" revert')
+        self.assertEqual(self.units(), ['storageforge-relay@44000.service'], 'the timer brings back what absent took')
+        self.assertTrue(self.has_port(44000))
+
+    def test_refused_without_a_timer_or_with_an_old_socat(self):
+        self.assertIn('conflict: a relay needs a rollback timer', self.step(roll=''))
+        (self.bin / 'socat').write_text('#!/bin/bash\necho "socat version 1.7.3.3"\n')
+        self.assertIn('older than 1.7.4', self.step())
+        self.assertEqual((self.units(), self.table()), ([], ''))
+
+
 class Pull(unittest.TestCase):
     """The pull script on both ends of a relayed pair: it leaves the endpoint alone, and the caller's steer file is what
     ringpath.steer_text writes."""
