@@ -1153,7 +1153,7 @@ loaders.network = async () => {
 const PATH_WHY = {
   'no-relay': 'no node may relay for it', down: 'direct down', 'no-candidate': 'direct down, no relay reaches both ends',
   blip: 'direct down, not for long enough yet', up: 'direct up', unknown: 'not measured yet', back: 'direct back, held long enough',
-  returning: 'direct back, not for long enough yet',
+  returning: 'direct back, not for long enough yet', stale: 'the last test is too old to act on',
 };
 const secsAgo = (ts, now) => (ts ? `${Math.max(0, now - ts)} s ago` : 'never');
 function netPaths(p) {

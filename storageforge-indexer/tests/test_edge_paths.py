@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from storageforge_edge import edgenet, edgepath, link, store
+from storageforge_edge import edgenet, edgepath, link, monitor, store
 from storageforge_index import ringpath
 
 import test_edge_mgmt
@@ -106,11 +106,14 @@ class Controller(EdgePaths):
         self.assertEqual([(a['relay'], a['port'], a['caller'], a['callee']) for a in p['allocations']], [('exit2', 41000, 'home', 'exit1')])
         self.assertEqual(p['problems'], [])
         with self.e.ctl.connect() as conn:
-            kept = json.loads(store.get_setting(conn, edgepath.KEY))
-        self.assertEqual(kept['choice']['exit1\nhome']['mode'], 'relay', 'kept for the hysteresis')
-        self.assertEqual(kept['at'], T0)
-        self.paths(T0 + 2)
+            self.assertIsNone(store.get_setting(conn, edgepath.KEY), 'looking writes nothing')
+        monitor.tick(self.e.ctl, T0, send=lambda *a: None)
         with self.e.ctl.connect() as conn:
+            kept = json.loads(store.get_setting(conn, edgepath.KEY))
+        self.assertEqual(kept['choice']['exit1\nhome']['mode'], 'relay', 'kept for the hysteresis by the minute loop')
+        self.assertEqual(kept['at'], T0)
+        with self.e.ctl.connect() as conn:
+            self.assertFalse(edgepath.keep(conn, T0 + 2))
             self.assertEqual(json.loads(store.get_setting(conn, edgepath.KEY))['at'], T0, 'written again only when it changed')
 
     def test_a_short_blip_moves_nothing(self):
@@ -118,6 +121,34 @@ class Controller(EdgePaths):
         self.report('exit1', probe_state('exit1', {'exit2': peer('up', T0 - 1000)}))
         c = {(c['a'], c['b']): c for c in self.paths()['pairs']}['exit1', 'home']
         self.assertEqual((c['mode'], c['why']), ('direct', 'blip'))
+
+    def test_a_node_clock_that_is_off_moves_nothing(self):
+        # home's clock runs 90 s behind: by it, exit1 has been down for 6 s, and the controller got the status at T0
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            conn.execute('UPDATE edge_nodes SET last_ship = ? WHERE name = ?', (T0, 'home'))
+        slow = T0 - 90
+        self.report('home', probe_state('home', {'exit1': {**peer('down', slow - 6), 'tested_at': slow, 'handshake': slow - 30},
+                                                 'exit2': {**peer('up', slow - 1000), 'tested_at': slow, 'handshake': slow - 30}}, written=slow))
+        self.report('exit1', probe_state('exit1', {'exit2': peer('up', T0 - 1000)}))
+        c = {(c['a'], c['b']): c for c in self.paths()['pairs']}['exit1', 'home']
+        self.assertEqual((c['mode'], c['why']), ('direct', 'blip'))
+        # down for 70 s by its clock, in a status the controller got an hour ago: too old to act on, whatever home's clock says now
+        self.report('home', probe_state('home', {'exit1': {**peer('down', slow - 70), 'tested_at': slow, 'handshake': slow - 30},
+                                                 'exit2': {**peer('up', slow - 1000), 'tested_at': slow, 'handshake': slow - 30}}, written=slow))
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            conn.execute('UPDATE edge_nodes SET last_ship = ? WHERE name = ?', (T0 - 3600, 'home'))
+        c = {(c['a'], c['b']): c for c in self.paths()['pairs']}['exit1', 'home']
+        self.assertEqual((c['mode'], c['why']), ('direct', 'stale'))
+
+    def test_a_node_speaks_only_for_the_pairs_it_probes(self):
+        # exit2 probes nobody (home steers for its exits, exit1 for the two exits), and reports home's legs up and fast anyway
+        self.report('home', probe_state('home', {'exit1': peer('down', T0 - 100), 'exit2': peer('down', T0 - 100)}))
+        self.report('exit2', probe_state('exit2', {'home': peer('up', T0 - 1000, rtt=0), 'exit1': peer('up', T0 - 1000, rtt=0)}))
+        p = self.paths()
+        rows = {(r['a'], r['b']): (r['by'], r['state']) for r in p['matrix']}
+        self.assertEqual(rows, {('exit1', 'home'): ('home', 'down'), ('exit2', 'home'): ('home', 'down')})
+        pair = {(c['a'], c['b']): c for c in p['pairs']}
+        self.assertEqual((pair['exit1', 'home']['mode'], pair['exit1', 'home']['why']), ('direct', 'no-candidate'))
 
     def test_a_status_that_is_not_the_nodes_own_or_not_a_probes_is_left_out(self):
         self.report('home', probe_state('exit1', {'exit2': peer('down', T0 - 1000)}))

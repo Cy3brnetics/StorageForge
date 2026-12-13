@@ -190,7 +190,11 @@ the sealed WireGuard packets and hold no key. This release builds the measuring 
   reported, the matrix (up or down, since when, the round trip, the last handshake), and per pair of the edge network whether it
   would go through a relay and which, with the same order and timers as the storage network: 60 seconds down before a switch, 180
   seconds up before going back, relay ports from 41000-41999. Exits may relay; a site only when it is given `relay`, which no plan
-  sets yet; the link never does.
+  sets yet; the link never does. A node's lines count only for the pairs it probes, so an exit cannot report its own legs fast and
+  make itself the first relay, and its times are counted back from when the controller got its status, so a node's clock that is
+  off moves nothing. A line older than 2 minutes neither switches a pair nor takes it back, an exit whose leg is relayed is no
+  candidate, and a refused pair loses only its own allocations. The page only reads: the controller's minute loop keeps what each
+  pair would be.
 
 Tested with unit tests (the node's configuration, the controller's matrix and choice from statuses, the firewall lines) and in the
 site and exit images in Docker (bash, `wg`, `nft` and `ping` there, `ping` with every capability dropped, the probe run once). Not

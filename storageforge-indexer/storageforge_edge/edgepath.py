@@ -8,8 +8,10 @@ edge network address and its name. It pings each over the edge interface every 2
 path.json in the node's run folder, which the node ships with its status as `paths`. It sets no endpoint, no route and no rule.
 
 **On the controller**: paths() builds the ring from the edge network (every edges() pair is a pair that matters), takes each
-node's last `paths`, and asks ringpath.matrix() and choose() what each pair would do. Exits may relay; a site only when it is given
-`relay` (later, by the ring-policy plan); the controller's link never does. Nothing is shipped and nothing switches.
+node's last `paths` with when the controller got it, and asks ringpath.matrix() and choose() what each pair would do. A node's rows
+count only for the pairs it probes, and its times by their age when it wrote them. Exits may relay; a site only when it is given
+`relay` (later, by the ring-policy plan); the controller's link never does. Nothing is shipped and nothing switches. paths() only
+reads; keep(), from the minute loop (monitor.tick), keeps choose()'s hysteresis.
 """
 from __future__ import annotations
 
@@ -171,10 +173,11 @@ def edge_ring(network: dict, links_: set, exits_eligible: bool = True) -> dict:
     return {'network': 'sfedge', 'nodes': nodes, 'edges': edges, 'pairs': edges}
 
 
-def states(conn) -> dict:
-    """{node: what its path probe last saw}, from each node's last status."""
-    out = {}
-    for name, raw in conn.execute('SELECT name, status_json FROM edge_nodes').fetchall():
+def states(conn, now: int | None = None) -> tuple[dict, dict]:
+    """({node: what its path probe last saw}, {node: when the controller got it}), from each node's last status and its last ship
+    (now for a node that has not shipped)."""
+    out, at = {}, {}
+    for name, raw, shipped in conn.execute('SELECT name, status_json, last_ship FROM edge_nodes').fetchall():
         try:
             st = json.loads(raw or '{}')
         except ValueError:
@@ -182,33 +185,55 @@ def states(conn) -> dict:
         got = ringpath.parse_state(st.get('paths')) if isinstance(st, dict) and st.get('paths') else None
         if got is not None and got['self'] == name:
             out[name] = got
-    return out
+            at[name] = shipped if type(shipped) is int and shipped > 0 else now
+    return out, at
 
 
-def paths(conn, now: int | None = None) -> dict:
-    """The relay paths of the edge network, measured only: each node's probe as its last status carried it, the matrix, and per pair
-    whether it would go through a relay and which ones. What choose() said is kept for its hysteresis when it changed."""
-    now = int(now if now is not None else time.time())
-    network = edgenet.load(conn)
-    if network is None:
-        return {'network': None, 'observe': True, 'nodes': [], 'matrix': [], 'pairs': [], 'allocations': [], 'problems': []}
+def _choose(conn, network: dict, now: int) -> tuple:
+    """(settings, ring, states, matrix, kept, choice): what choose() says now from the nodes' last statuses and what it said last."""
     s = settings(conn)
     ring = edge_ring(network, edgenet.links(conn), s['exits_eligible'])
-    seen = states(conn)
-    m = ringpath.matrix(seen, now, s['policy'])
+    seen, at = states(conn, now)
+    m = ringpath.matrix(seen, now, s['policy'], ring, at)
     try:
         kept = json.loads(store.get_setting(conn, KEY) or '{}')
     except ValueError:
         kept = {}
-    choice = ringpath.choose(ring, m, kept.get('choice') if isinstance(kept, dict) else None, s['policy'], now)
-    problems = []
+    kept = kept if isinstance(kept, dict) else {}
+    choice = ringpath.choose(ring, m, kept.get('choice'), s['policy'], now)
+    return s, ring, seen, m, kept, choice
+
+
+def keep(conn, now: int | None = None) -> bool:
+    """Keep what choose() says now for its hysteresis, when it changed: from the minute loop, so the hysteresis moves with time and
+    not with who opens the page. True when it was written."""
+    now = int(now if now is not None else time.time())
+    network = edgenet.load(conn)
+    if network is None:
+        return False
+    *_, kept, choice = _choose(conn, network, now)
+    if ringpath.kept(choice) == kept.get('choice'):
+        return False
+    with store.tx(conn):
+        store.set_setting(conn, KEY, json.dumps({'choice': ringpath.kept(choice), 'at': now}, sort_keys=True))
+    return True
+
+
+def paths(conn, now: int | None = None) -> dict:
+    """The relay paths of the edge network, measured only: each node's probe as its last status carried it, the matrix, and per pair
+    whether it would go through a relay and which ones. It writes nothing: keep() keeps the hysteresis."""
+    now = int(now if now is not None else time.time())
+    network = edgenet.load(conn)
+    if network is None:
+        return {'network': None, 'observe': True, 'nodes': [], 'matrix': [], 'pairs': [], 'allocations': [], 'problems': []}
+    s, ring, seen, m, _, choice = _choose(conn, network, now)
     try:
-        allocs = ringpath.validate(ring, ringpath.allocations(ring, choice))
+        allocs, problems = ringpath.checked(ring, ringpath.allocations(ring, choice))
     except ringpath.RingError as exc:
         allocs, problems = [], [str(exc)]
-    if ringpath.kept(choice) != (kept or {}).get('choice'):
-        with store.tx(conn):
-            store.set_setting(conn, KEY, json.dumps({'choice': ringpath.kept(choice), 'at': now}, sort_keys=True))
+    for name in ringpath.unprobed(ring):
+        problems.append(f'{name}: the path probe takes names of letters, digits, space, dot, dash and underscore, up to 63, '
+                        'so it runs none and its peers do not probe it')
     nodes = [{'name': n, 'kind': x['kind'], 'endpoint': x['endpoint'], 'relay': x['relay'], 'domain': x['domain'],
               'probes': ringpath.probes_of(ring, n), 'probe': {'seen': n in seen, 'written': (seen.get(n) or {}).get('written')}}
              for n, x in sorted(ring['nodes'].items())]
