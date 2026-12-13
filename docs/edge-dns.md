@@ -160,6 +160,10 @@ from its exits' health, wherever the domain's DNS lives: on the exits as nameser
   use it, and no longer get one each.
 - **Internal names**: a private resource's name in an internal domain gets a real certificate when an external domain here is
   above the internal one (`home.example.org` under `example.org`); without one it is self-signed.
+- **The remote devices' encrypted DNS**, `dns.<zone>` and `*.dns.<zone>` (the wildcard carries each device's DoT token as a
+  label), the same way, when its zone is an external domain here or an internal one under one. Otherwise the exit makes an
+  authority of its own, name-constrained to `dns.<zone>`, and the devices' profile carries it (Android does not take it: see
+  [encrypted DNS](edge-devices.md#encrypted-dns)).
 
 The exit's acme.sh proves the name with a hook of its own: it asks the controller, over the edge network with a signed request, to
 put the `_acme-challenge` TXT in place and to take it away. The controller takes only those names, for that exit's own DNS-01
@@ -168,7 +172,8 @@ provider). Renewal is acme.sh's, 30 days ahead. A failed issue or renewal raises
 
 ## Internal names on the LAN
 
-Remote devices ask their exit, which answers the internal domains from the records the controller sends it.
+Remote devices ask their exit, which answers the internal domains from the records the controller sends it: in the tunnel on
+port 53, and, when an admin turns it on, over HTTPS and TLS ([encrypted DNS](edge-devices.md#encrypted-dns)) with the same answers.
 
 On the LAN there are two ways:
 
@@ -245,6 +250,10 @@ Hybrid where a standard allows it, a recorded exception in the crypto inventory 
 | `dns-provider-tls` | the providers' APIs: TLS with X25519MLKEM768 offered first; the provider chooses. OVH's request signature is SHA-1 of its own scheme | classical exception, when a provider is in use |
 | `dns-primary-api` | the controller to the hidden primary's API: the link's TLS 1.3, hybrid groups first, the certificate pinned | hybrid |
 | `dns-keys` | the PowerDNS-compatible API's keys: random 256-bit, kept as SHA-256, over the page's TLS | post-quantum |
+| `device-dns-tls` | the devices' DNS over HTTPS and over TLS: hybrid groups first, then X25519, P-384, P-256 for resolvers without one | classical exception, for those resolvers |
+| `device-dns-tokens` | the devices' DNS tokens: random 160-bit, kept as SHA-256, compared in constant time; a DoT token is in the clear in the TLS hello | post-quantum |
+| `device-dns-ca` | an exit's own authority for that name: ECDSA P-384, name-constrained | classical exception, when an exit uses it |
+| `device-dns-upstream` | an exit to its DNS-over-TLS upstream: hybrid offered first, the upstream chooses | classical exception, when one is set |
 
 Provider tokens, LAN servers' secrets and TSIG keys are sealed with the controller's `dns.seal` (X25519 + ML-KEM-1024) and never
 appear in plans, logs or the page after they are typed. The edge controller's backup carries `dns.seal` and the hidden primary's
@@ -262,4 +271,6 @@ database.
 | The Domains page and its zone editor | Chromium (`test_edge_domains_browser.py`) |
 | Records that follow the exits: the set, the hysteresis, never empty, the TTL and each provider's least, pinning, the audit and the alerts | unit tests against stand-ins (`test_edge_multiexit.py`) |
 | An exit stopped leaving the hidden primary's answer, and coming back | two exits, a site and the pinned PowerDNS image in Docker (`test_edge_exit_smoke.SeveralExits`) |
-| The exit's DNS-01 hook through the controller, Proxmox VE's SDN plugin itself, a registrar, a real provider, Let's Encrypt | **not run**: lab tier 30 has checks for the exit's DNS-01 hook, the exit as a nameserver from the internet and a scoped key (`edge-dns-*`), and has not run |
+| The devices' encrypted DNS: nginx's and the stream's configuration, tokens, the refusals, the firewall's rules, the profile, the plans and logs | unit tests (`test_edge_devicedns.py`) |
+| DoH and DoT through the exit's nginx to its listeners, with and without a token, from inside and outside the client range, the hybrid group | the exit's image in Docker (`test_edge_doh_image.EncryptedDns`) |
+| The exit's DNS-01 hook through the controller, Proxmox VE's SDN plugin itself, a registrar, a real provider, Let's Encrypt, a real phone's encrypted DNS | **not run**: lab tier 30 has checks for the exit's DNS-01 hook, the exit as a nameserver from the internet, a scoped key (`edge-dns-*`) and the devices' encrypted DNS (`edge-device-dns`), and has not run |
