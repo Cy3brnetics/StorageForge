@@ -367,7 +367,7 @@ class Branding(unittest.TestCase):
             self.assertNotRegex(json.dumps(cfg), re.compile('storageforge', re.I))
             # what an authenticator app and a browser's security-key prompt show (the portal's path, /authelia/, is a path, as JOIN has it)
             self.assertEqual((cfg['totp']['issuer'], cfg['webauthn']['display_name']), ('lab.example.org', 'lab.example.org'))
-            nginx = re.sub(r'#[^\n]*', '', (ROOT / 'docker' / 'nginx-http.conf').read_text())
+            nginx = re.sub(r'#[^\n]*', '', (ROOT / 'docker' / 'nginx-signin.conf').read_text())     # the sign-in servers' locations
             self.assertRegex(nginx, r'location ~ \^/authelia/locales/[^{]+\{\s*set \$app http://storageforge:8080/sign-in/locales/')
             self.assertRegex(nginx, r'location = /authelia/manifest.json \{\s*set \$app http://storageforge:8080/sign-in/manifest.json;')
             authelia._portal_cache.clear()
