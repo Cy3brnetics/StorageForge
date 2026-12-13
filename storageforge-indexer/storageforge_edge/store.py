@@ -554,6 +554,25 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX edge_dns_names_device ON edge_dns_names (device, id);
     """,
+    # 14: encrypted DNS beside a site connector (sitedns.py): the tokens of the outside clients a site answers, as SHA-256 only; and
+    # which node, and which kind of node, each DNS count and name is from (an exit's, as before, or a site's)
+    """
+    CREATE TABLE edge_site_dns_clients (
+        id INTEGER PRIMARY KEY,
+        site TEXT NOT NULL,
+        label TEXT NOT NULL,
+        token_sha256 TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        revoked INTEGER
+    );
+    CREATE INDEX edge_site_dns_clients_site ON edge_site_dns_clients (site, revoked);
+    ALTER TABLE edge_dns_counts ADD COLUMN node TEXT;
+    ALTER TABLE edge_dns_counts ADD COLUMN kind TEXT NOT NULL DEFAULT 'exit';
+    UPDATE edge_dns_counts SET node = exit;
+    ALTER TABLE edge_dns_names ADD COLUMN node TEXT;
+    ALTER TABLE edge_dns_names ADD COLUMN kind TEXT NOT NULL DEFAULT 'exit';
+    UPDATE edge_dns_names SET node = exit;
+    """,
 ]
 
 

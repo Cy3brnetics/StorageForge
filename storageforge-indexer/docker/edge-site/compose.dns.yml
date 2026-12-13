@@ -1,0 +1,21 @@
+# The LAN's DNS beside the site connector (sitedns.py): plain DNS on 53, DNS over TLS on 853 and DNS over HTTPS on
+# STORAGEFORGE_EDGE_SITE_DOH_PORT (8853 by default, so a reverse proxy on this machine keeps 443), on the LAN address of this machine
+# only. Turn it on for the site on the edge controller first (dns-site-set, with this address as listen), then start the connector
+# with both files:
+#   docker compose -f compose.yml -f compose.dns.yml up -d
+# Without this file the connector publishes nothing, as before. Port 53 or 853 already taken on that address (a resolver of this
+# machine's, other than systemd-resolved's stub on 127.0.0.53) makes docker compose up fail: give the machine a second LAN address.
+#
+# Settings, in .env beside this file or the environment:
+#   STORAGEFORGE_EDGE_SITE_DNS_BIND   the LAN address of this machine the DNS is published on (required)
+#   STORAGEFORGE_EDGE_SITE_DOH_PORT   DNS over HTTPS's port (default 8853)
+services:
+  site:
+    ports:
+      - "${STORAGEFORGE_EDGE_SITE_DNS_BIND:?the LAN address the DNS is published on}:53:10053/udp"
+      - "${STORAGEFORGE_EDGE_SITE_DNS_BIND}:53:10053/tcp"
+      - "${STORAGEFORGE_EDGE_SITE_DNS_BIND}:853:10853/tcp"
+      - "${STORAGEFORGE_EDGE_SITE_DNS_BIND}:${STORAGEFORGE_EDGE_SITE_DOH_PORT:-8853}:10443/tcp"
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 192m, pids: 96 }

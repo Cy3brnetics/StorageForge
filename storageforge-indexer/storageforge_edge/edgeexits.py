@@ -455,7 +455,8 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         files['probes.json'] = json.dumps({'version': 1, 'every': exithealth.settings(conn)['probe_every'], 'probes': probes}, sort_keys=True)
     from . import edgedns
     # certificates proved over DNS-01: a domain's wildcard, and names in internal domains (the controller writes the TXT)
-    domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit'} for c in edgedns.dns_certs(conn, name, network)]
+    domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit', **{k: c[k] for k in ('csr', 'site') if k in c}}
+                for c in edgedns.dns_certs(conn, name, network)]
     have = {d['domain'] for d in domains}
     for m in models:                     # a name in an internal domain with no external one above: self-signed, as edge.internal's
         for _n, cert in m.get('private_names') or []:

@@ -169,6 +169,12 @@ the records at once, audited and alerted, without a plan ([the exit](edge-exit.m
 [domains](edge-dns.md#records-that-follow-the-exits)). The exits peer with each other on the edge network, so a remote device on any
 exit reaches every private resource it is allowed ([remote devices](edge-devices.md#private-resources)). Built, not lab-tested.
 
+## A site's LAN DNS
+
+A site connector can also answer its own LAN's DNS, plain and encrypted, on the LAN address of its machine only: local resources
+with their LAN target, other names over DNS over TLS to upstreams, an outside source only with a token. Off until a plan turns it on
+([a site's LAN DNS](edge-site-dns.md)). Built, not lab-tested.
+
 ## Not lab-tested
 
 Every phase has run in containers on one machine (controller, site connector, target, exit, clients, Pebble for certificates, a

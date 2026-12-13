@@ -231,6 +231,8 @@ def ensure_placeholders(files: dict, state: Path) -> list[str]:
     for d in _json(files, 'certs.json', {}).get('domains') or []:
         domain = cn._domain(d['domain'])
         folder = certs_dir(state) / domain
+        if d.get('csr'):
+            continue          # a site's name, signed here for the site's own key (issue_csr): nothing of it is served here
         if d.get('dns_ca'):
             # the devices' encrypted DNS with no public authority: the exit's own, name-constrained to that name (exitdoh.py)
             if exitdoh.ensure_cert(certs_dir(state), domain):
@@ -869,6 +871,62 @@ def issue_dns(state: Path, d: dict, cfg: dict, force: bool = False) -> tuple[boo
     return True, f'a certificate for {", ".join(names)} (DNS-01) is in place; {said}'
 
 
+def csr_key_matches(state: Path, d: dict) -> bool:
+    """Whether the certificate held for a site's name is for the key of the request the site sends now (it was rebuilt: no)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    der = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)  # noqa: E731
+    try:
+        leaf = x509.load_pem_x509_certificate((certs_dir(state) / cn._domain(d['domain']) / 'fullchain.pem').read_bytes())
+        return der(leaf.public_key()) == der(x509.load_pem_x509_csr(d['csr'].encode('ascii')).public_key())
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def issue_csr(state: Path, d: dict, cfg: dict, force: bool = False) -> tuple[bool, str]:
+    """A site's certificate (sitedns.py): its connector's request signed by the ACME authority, proved over DNS-01 as the exit's own
+    names are (the controller writes each TXT). The key stays on the connector: only the request comes here, and only the chain
+    goes back, with the status."""
+    acme = _tool('acme.sh')
+    if not acme:
+        return False, 'acme.sh is not here'
+    name = cn._domain(d['domain'])
+    dns_hook(state)
+    common = acme_args(state, cfg)
+    home = state / 'acme' / 'csr'
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write(home / f'{name}.csr', d['csr'], 0o600)
+    argv = [acme, '--sign-csr', '--csr', str(home / f'{name}.csr'), '--dns', DNS_HOOK, '--dnssleep',
+            os.environ.get('STORAGEFORGE_EDGE_EXIT_DNS_SLEEP', '20'), *common]
+    if cfg.get('email'):
+        argv += ['--accountemail', cfg['email']]
+    if force:
+        argv.append('--force')
+    code, out = _call(argv, timeout=900)
+    if code not in (0, 2):
+        return False, f'the authority did not sign site {d.get("site")}\'s request for {name} over DNS-01 (acme.sh {code}):\n{out[-800:]}'
+    got = next((p for p in (state / 'acme' / 'certs' / f'{name}_ecc' / 'fullchain.cer', state / 'acme' / 'certs' / name / 'fullchain.cer')
+                if p.is_file()), None)
+    if got is None:
+        return False, f'acme.sh signed {name} but its chain is not where it keeps one'
+    folder = certs_dir(state) / name
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write(folder / 'fullchain.pem', got.read_text(), 0o644)
+    return True, f'site {d.get("site")}\'s certificate for {name} (DNS-01) is signed: it goes back with the status'
+
+
+def site_certs(state: Path, files: dict) -> dict:
+    """{site: chain} of the sites' certificates signed here, for the status: only those for the key of the request in use."""
+    out = {}
+    for d in _json(files, 'certs.json', {}).get('domains') or []:
+        if d.get('csr') and d.get('site') and csr_key_matches(state, d):
+            try:
+                out[str(d['site'])] = (certs_dir(state) / cn._domain(d['domain']) / 'fullchain.pem').read_text()[:16384]
+            except OSError:
+                continue
+    return out
+
+
 def acme_dns(state: Path, op: str, fqdn: str, value: str, transport=None) -> tuple[bool, str]:
     """The hook's call: the controller writes (add) or takes away (rm) the TXT record of a proof."""
     n = edgenode.Node(state)
@@ -899,11 +957,18 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
         due = info['state'] == 'none' or info.get('placeholder') or info.get('not_after', 0) - now < RENEW_DAYS * 86400
         # a name the exit's own authority signed while it had no public one, and has one now: replaced, not kept for a year
         due = due or bool(d.get('dns') and exitdoh.own_issued(certs_dir(state), cn._domain(domain)))
+        due = due or bool(d.get('csr') and not csr_key_matches(state, d))     # a site's new key: signed again
+
         if not due and domain not in (force or []):
             continue
         last = st.get(domain) or {}
         wait = RETRY_AFTER * (6 if role == 'standby' else 1)
         if not last.get('ok', True) and now - last.get('at', 0) < wait and domain not in (force or []):
+            continue
+        if d.get('csr'):
+            ok, text = issue_csr(state, d, cfg, force=info['state'] != 'none')
+            st[domain] = {'ok': ok, 'at': int(now), 'why': text.splitlines()[0][:300]}
+            said.append(text.splitlines()[0])
             continue
         if d.get('dns'):
             ok, text = issue_dns(state, d, cfg, force=not info.get('placeholder') and info['state'] != 'none')
@@ -1157,7 +1222,8 @@ def ship_status(state: Path, now: float | None = None) -> dict:
                                                for d in _json(files, 'certs.json', {}).get('domains') or []],
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
-            'workers': exitworkers.status(files, now), 'device_dns': exitdoh.status(certs_dir(state), files), 'at': int(now)}
+            'workers': exitworkers.status(files, now), 'device_dns': exitdoh.status(certs_dir(state), files),
+            'site_certs': site_certs(state, files), 'at': int(now)}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──

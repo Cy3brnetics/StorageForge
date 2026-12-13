@@ -285,10 +285,17 @@ def forward_tls(packet: bytes, servers: list[dict], timeout: float = FORWARD_TIM
 
 class Resolver:
     """The resolver on (address, port), for the client network range: names is the map it answers. sync() moves it when the
-    address changes and stops it when there is none."""
+    address changes and stops it when there is none.
 
-    def __init__(self, servers: list[str] | None = None):
+    A site connector's (sitedns.py) is the same resolver for its LAN: cfg has ranges (several LAN networks) in place of range, it
+    binds where the container listens and answers its service name with the LAN address it is published on (service_address), and
+    with plain off, a name it does not hold goes over DNS over TLS or nowhere (SERVFAIL), never in the clear."""
+
+    def __init__(self, servers: list[str] | None = None, plain: bool = True):
         self.servers = servers
+        self.plain = plain                               # other names to the resolv.conf servers in the clear when no upstream is set
+        self.service_address: str | None = None          # what the service name answers, when not the address it binds
+        self.ranges: list = []                           # a site's LAN ranges; an exit has its one range
         self.names: dict[str, str] = {}
         self.zones: dict[str, list[dict]] = {}          # the internal domains' records (exitdns.parse_internal)
         self.service: str | None = None                  # dns.<zone> of the encrypted DNS, when it is on (exitdoh.py)
@@ -307,7 +314,8 @@ class Resolver:
                 return 'the devices\' DNS stopped: no client network here'
             return None
         self.names = {k.lower(): v for k, v in cfg['names'].items()}
-        self.range = ipaddress.ip_network(cfg['range'])
+        self.ranges = [ipaddress.ip_network(r) for r in cfg.get('ranges') or []]
+        self.range = ipaddress.ip_network(cfg['range']) if 'range' in cfg else None
         if cfg['address'] == self.address and self.socks:
             return None
         self.stop()
@@ -349,21 +357,26 @@ class Resolver:
 
     def allowed(self, src: str) -> bool:
         try:
-            return self.range is not None and ipaddress.ip_address(src) in self.range
+            a = ipaddress.ip_address(src)
         except ValueError:
             return False
+        if a.version == 6 and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        return any(a in r for r in (self.ranges or ([self.range] if self.range is not None else [])))
 
     def reply(self, packet: bytes) -> bytes | None:
         q = parse(packet)
         if q is None:
             return None
-        if under(q.name, self.service) and self.address:
-            return answer_service(q, self.address)
+        if under(q.name, self.service) and (self.service_address or self.address):
+            return answer_service(q, self.service_address or self.address)
         if ours(q.name):
             return answer(q, self.names)
         z = zone_of(q.name, self.zones)
         if z is not None:
             return answer_zone(packet, z, self.zones[z]) or failure(q, SERVFAIL)
+        if not self.tls_upstreams and not self.plain:
+            return failure(q, SERVFAIL)                  # strict: no upstream over TLS, and never in the clear
         if not self.slots.acquire(blocking=False):
             return failure(q, SERVFAIL)
         try:

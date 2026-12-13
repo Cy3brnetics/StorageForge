@@ -370,6 +370,7 @@ class Controller:
         status = json.dumps(batch.get('status') or {}, sort_keys=True)
         if len(status) > MAX_STATUS:
             status = json.dumps({'error': f'the status was over {MAX_STATUS} bytes'})
+        republish = False
         with store.tx(conn):
             seq, last = conn.execute('SELECT ship_seq, last_ship FROM edge_nodes WHERE name = ?', (node['name'],)).fetchone()
             if batch['seq'] == seq:
@@ -379,6 +380,14 @@ class Controller:
             if last and now - last < SHIP_GAP:
                 raise Refused(429, f'at most one batch every {SHIP_GAP} seconds')
             counted = edgevisitors.ingest(conn, node['name'], batch, now)
+            if node.get('kind') == 'site':
+                # the site's DNS (sitedns.py): its counts, and a new certificate request goes to the exit that has it signed
+                from . import devicedns, sitedns
+                counted = {**counted, 'dns': devicedns.take_logs(conn, node['name'], (batch.get('lines') or {}).get('dns'), now, 'site',
+                                                                  sitedns.of(conn, node['name']))}
+                before = sitedns.csr_of(conn, node['name'])
+                conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (status, node['name']))
+                republish = sitedns.csr_of(conn, node['name']) != before
             if node.get('kind') == 'exit':
                 edgedevices.take_status(conn, node['name'], batch.get('status') or {})
                 from . import edgeworkers
@@ -387,8 +396,12 @@ class Controller:
                 counted = {**counted, 'dns': devicedns.take_logs(conn, node['name'], (batch.get('lines') or {}).get('dns'), now)}
                 from . import exithealth
                 exithealth.take_probes(conn, node['name'], batch.get('status') or {}, now)
+                from . import sitedns
+                republish = bool(sitedns.take_certs(conn, node['name'], batch.get('status') or {}, now))
             conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',
                          (batch['seq'], now, status, node['name']))
+        if republish:
+            self.publish(conn, 'system', quiet=True)
         return {'ok': True, **counted}
 
     # ── bundles ──────────────────────────────────────────────────────

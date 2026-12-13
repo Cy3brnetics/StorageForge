@@ -18,10 +18,16 @@ The firewall is made from targets.conf and nothing else (edgesites.nft_ruleset):
 WireGuard from the exits and, on the edge interface, each exit to the ports of its own targets; the only ways out are the targets,
 the controller and DNS. Everything else is dropped, counted and logged at a limited rate, its address noted in the table's drop sets
 (drops.py), which the connector ships to the controller with its status.
+
+With site/dns.json in the set (sitedns.py), the connector also runs the LAN's DNS (SiteDns: clientdns.Resolver and exitdoh.Service
+with front direct): plain DNS, DNS over TLS and DNS over HTTPS on 10053, 10853 and 10443 inside the container, which
+compose.dns.yml publishes on the LAN address only; the firewall lets the LAN ranges in on the LAN side. It answers from the set in
+use with the controller away, says stale after valid_days without it, and its counts go to logs/dns.json, shipped as kind dns.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import ipaddress
 import json
 import os
@@ -30,10 +36,11 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
-from . import drops, edgenet, edgesites, keys, logship, node as edgenode, tokens
+from . import clientdns, drops, edgenet, edgesites, exitdns, exitdoh, keys, logship, node as edgenode, sitedns, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-site'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -142,16 +149,59 @@ def net_of(folder: Path | None) -> dict | None:
         return None
 
 
+def dns_ports() -> dict:
+    """The LAN's DNS listeners inside the container (compose.dns.yml publishes them on the LAN address)."""
+    return {k: int(_env(f'STORAGEFORGE_EDGE_SITE_{k.upper()}_PORT', str(v))) for k, v in sitedns.PORTS.items()}
+
+
+def own_networks(run=None) -> list[str]:
+    """The networks of the container's own interfaces but loopback and the edge network's (its Docker networks): no LAN range may
+    meet one."""
+    ip = _tool('ip')
+    if not ip:
+        return []
+    code, text = (run or _call)([ip, '-j', 'addr', 'show'])
+    try:
+        links = json.loads(text) if code == 0 else []
+    except ValueError:
+        return []
+    out = []
+    for link in links if isinstance(links, list) else []:
+        name = str(link.get('ifname') or '')
+        if name == 'lo' or name.startswith('sfe-'):
+            continue
+        for a in link.get('addr_info') or []:
+            try:
+                n = ipaddress.ip_interface(f'{a["local"]}/{a["prefixlen"]}').network
+            except (KeyError, ValueError):
+                continue
+            if not n.is_link_local and str(n) not in out:
+                out.append(str(n))
+    return out
+
+
+def dns_of(folder: Path | None, node: str | None = None, avoid=None) -> dict | None:
+    """The set's site/dns.json, checked (sitedns.parse), or None when it has none. SiteDnsError when it is not one to take."""
+    if folder is None:
+        return None
+    text = sitedns.files_of(folder).get(sitedns.FILE)
+    return sitedns.parse(text, node, own_networks() if avoid is None else avoid) if text else None
+
+
 def render(text: str, state: Path, folder: Path | None = None) -> tuple[dict, str, str]:
     """(parsed, nft ruleset, nginx configuration) from a targets.conf's text; folder: the set it is in (its net.json and
-    controller.json: the exits it dials, and the controller on the edge network)."""
+    controller.json: the exits it dials, and the controller on the edge network; site/dns.json: the LAN's DNS)."""
     t = edgesites.parse_targets(text)
     tunnel, net = tunnel_of(folder), net_of(folder)
     urls = sorted({a for u in _controller_urls(state) for a in controller_addresses(u)} - ({tunnel} if tunnel else set()))
     if t['off']:
         ruleset = edgesites.lockdown_ruleset(urls, resolvers(), tunnel=tunnel, net=net)
     else:
-        ruleset = edgesites.nft_ruleset(t, urls, resolvers(), tunnel, (net or {}).get('peers', ()))
+        try:
+            dns = edgesites.dns_part(dns_of(folder, t['site']), dns_ports())
+        except sitedns.SiteDnsError:
+            dns = None                    # check() refuses such a set; one in use anyway lets no DNS in
+        ruleset = edgesites.nft_ruleset(t, urls, resolvers(), tunnel, (net or {}).get('peers', ()), dns)
     conf = nginx_conf(t)
     return t, ruleset, conf
 
@@ -175,6 +225,17 @@ def check(folder, state: Path) -> tuple[bool, str]:
     except edgesites.SiteError as exc:
         return False, str(exc)
     said = [f'{edgesites.TARGETS_FILE}: site {t["site"]}, ' + ('off' if t['off'] else f'{len(t["forwards"])} target(s), {len(t["exits"])} exit(s)')]
+    try:
+        dns = dns_of(folder, t['site'])
+        files = sitedns.files_of(folder)
+        exitdns.parse_internal(files.get(sitedns.INTERNAL))
+        if sitedns.CERT in files:
+            from cryptography import x509
+            x509.load_pem_x509_certificates(files[sitedns.CERT].encode('ascii'))
+    except (sitedns.SiteDnsError, exitdns.DnsConfError, ValueError, UnicodeError) as exc:
+        return False, f'the LAN\'s DNS: {exc}'
+    if dns:
+        said.append(f'the LAN\'s DNS: {dns["name"]} on {dns["listen"]} for {", ".join(dns["ranges"])}')
     work = run_dir() / f'.check-{os.getpid()}'
     work.mkdir(mode=0o700, exist_ok=True)
     try:
@@ -297,6 +358,201 @@ def _boot_firewall(info: dict, out) -> None:
         raise SiteError(said)
 
 
+# ── the LAN's DNS (sitedns.py) ──────────────────────────────────────
+def logs_dir(state: Path) -> Path:
+    return Path(_env('STORAGEFORGE_EDGE_SITE_LOGS', str(state / 'logs')))
+
+
+def ensure_csr(certs: Path, name: str) -> str:
+    """The connector's key for name (ECDSA P-384, made here once, never sent) and its request for name and *.name, which goes to the
+    controller with the status for an exit to have signed (sitedns.py). Made again for another name."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    folder = certs / '_csr'
+    try:
+        if (folder / 'name').read_text().strip() == name:
+            return (folder / 'csr.pem').read_text()
+    except OSError:
+        pass
+    key = ec.generate_private_key(ec.SECP384R1())
+    csr = (x509.CertificateSigningRequestBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+           .add_extension(x509.SubjectAlternativeName([x509.DNSName(name), x509.DNSName(f'*.{name}')]), critical=False)
+           .sign(key, hashes.SHA384()))
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    exitdoh._write(folder / 'key.pem', key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                        serialization.NoEncryption()), 0o600)
+    pem = csr.public_bytes(serialization.Encoding.PEM).decode('ascii')
+    exitdoh._write(folder / 'csr.pem', pem.encode('ascii'), 0o644)
+    exitdoh._write(folder / 'name', (name + '\n').encode(), 0o644)
+    return pem
+
+
+def install_cert(certs: Path, name: str, chain: str, now: float | None = None) -> bool:
+    """The chain an exit had signed for this connector's request, put in place with the request's key when its first certificate is
+    for that key and name and in date. Returns whether it changed what is served."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    now_dt = dt.datetime.fromtimestamp(now if now is not None else time.time(), dt.timezone.utc)
+    try:
+        key = serialization.load_pem_private_key((certs / '_csr' / 'key.pem').read_bytes(), None)
+        leaf = x509.load_pem_x509_certificates(chain.encode('ascii'))[0]
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    except (OSError, ValueError, UnicodeError, IndexError, x509.ExtensionNotFound):
+        return False
+    spki = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)  # noqa: E731
+    if spki(leaf.public_key()) != spki(key.public_key()) or name not in names or not leaf.not_valid_before_utc <= now_dt < leaf.not_valid_after_utc:
+        return False
+    folder = certs / name
+    try:
+        if (folder / 'fullchain.pem').read_text() == chain and (folder / 'acme').exists():
+            return False
+    except OSError:
+        pass
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    exitdoh._write(folder / 'key.pem', (certs / '_csr' / 'key.pem').read_bytes(), 0o600)
+    exitdoh._write(folder / 'fullchain.pem', chain.encode('ascii'), 0o644)
+    exitdoh._write(folder / 'acme', b'signed by an exit over DNS-01 for this key\n', 0o644)
+    return True
+
+
+def rotate_dns_log(logs: Path, keep: int, today: dt.date | None = None) -> list[str]:
+    """dns.json moved aside under yesterday's date once a day, and those older than keep days removed."""
+    today = today or dt.date.today()
+    said = []
+    stamp = (today - dt.timedelta(days=1)).isoformat()
+    p = logs / 'dns.json'
+    if p.exists() and p.stat().st_size and not (logs / f'dns.json.{stamp}').exists():
+        os.rename(p, logs / f'dns.json.{stamp}')
+    for old in logs.glob('dns.json.*'):
+        try:
+            if dt.date.fromisoformat(old.name.rpartition('.')[2]) < today - dt.timedelta(days=keep):
+                old.unlink()
+                said.append(f'{old.name} removed (older than {keep} days)')
+        except ValueError:
+            pass
+    return said
+
+
+class SiteDns:
+    """The LAN's DNS beside the connector: the resolver (plain DNS) and the DoT and DoH listeners, from the set in use. sync() each
+    round; heard(): the controller answered. Never stops answering for want of the controller: stale is said, not acted on."""
+
+    LABEL = 'the LAN\'s encrypted DNS'
+
+    def __init__(self, state: Path, out=sys.stderr, bind: str | None = None, ports: dict | None = None):
+        self.state, self.out = Path(state), out
+        self.bind = bind or _env('STORAGEFORGE_EDGE_SITE_DNS_ADDRESS', '0.0.0.0')
+        self.ports = ports or dns_ports()
+        self.certs = self.state / 'dns-certs'
+        self.logs = logs_dir(self.state)
+        self.resolver = clientdns.Resolver(plain=False)
+        self.service = exitdoh.Service(self.resolver, self.certs, self.logs, out, front='direct', bind=self.bind,
+                                       ports=(self.ports['dot'], self.ports['doh']), label=self.LABEL)
+        self.cfg: dict | None = None
+        self.error: str | None = None
+        self.last_heard: float | None = None
+        self.stale = False
+        self.day = None
+
+    def heard(self, now: float | None = None) -> None:
+        self.last_heard = now if now is not None else time.time()
+
+    def _say(self, text: str | None) -> None:
+        if text:
+            print(f'edge site: {text}', file=self.out)
+
+    def sync(self, folder: Path | None, node: str | None = None, now: float | None = None, avoid=None) -> None:
+        now = now if now is not None else time.time()
+        try:
+            cfg = dns_of(folder, node, avoid)
+            files = sitedns.files_of(folder) if cfg else {}
+            zones = exitdns.parse_internal(files.get(sitedns.INTERNAL)) if cfg else {}
+        except (sitedns.SiteDnsError, exitdns.DnsConfError) as exc:
+            if str(exc) != self.error:
+                self._say(f'the LAN\'s DNS: {exc}')
+            self.error, cfg = str(exc), None
+        else:
+            self.error = None
+        if cfg is None:
+            if self.cfg is not None or self.resolver.socks:
+                self._say(self.resolver.sync(None))
+                self._say(self.service.sync(None, None))
+            self.cfg = None
+            return
+        if self.last_heard is None:
+            try:
+                self.last_heard = (Path(folder) / sitedns.FILE).stat().st_mtime      # when the set came: the controller then answered
+            except OSError:
+                self.last_heard = now
+        self.cert(cfg, files, now)
+        r = self.resolver
+        r.zones, r.service, r.service_address = zones, cfg['name'], cfg['listen']
+        r.tls_upstreams, r.plain = cfg['upstream'], cfg['fallback_plain']
+        self._say(r.sync({'names': cfg['names'], 'ranges': cfg['ranges'], 'address': self.bind}, self.ports['dns']))
+        self._say(self.service.sync(cfg, {'ranges': cfg['ranges'], 'address': cfg['listen']}))
+        self.cfg = cfg
+        stale = now - self.last_heard > cfg['valid_days'] * 86400
+        if stale != self.stale:
+            self._say(f'the LAN\'s DNS: stale, no word from the controller for {cfg["valid_days"]} days: it keeps answering from the set '
+                      'it has' if stale else 'the LAN\'s DNS: the controller answered again, no longer stale')
+        self.stale = stale
+        try:
+            self.service.flush(now)
+            today = dt.datetime.fromtimestamp(now).date()
+            if self.day != today and self.logs.is_dir():
+                self.day = today
+                for said in rotate_dns_log(self.logs, cfg['log']['keep_days'], today):
+                    self._say(said)
+        except OSError as exc:
+            self._say(f'the LAN\'s DNS log: {exc}')
+
+    def cert(self, cfg: dict, files: dict, now: float) -> None:
+        """The certificate served: the one an exit had signed (cert acme, once the bundle has it), else the connector's own authority."""
+        name = cfg['name']
+        try:
+            if cfg['cert'] == 'acme':
+                ensure_csr(self.certs, name)
+                if files.get(sitedns.CERT) and install_cert(self.certs, name, files[sitedns.CERT], now):
+                    self._say(f'the LAN\'s DNS: the certificate an exit had signed for {name} is in place')
+                if (self.certs / name / 'acme').exists():
+                    return
+            elif (self.certs / name / 'acme').exists():
+                (self.certs / name / 'acme').unlink()
+                (self.certs / name / 'fullchain.pem').unlink(missing_ok=True)
+            made = exitdoh.ensure_cert(self.certs, name, now)
+            if made:
+                self._say(f'the LAN\'s DNS: {made}')
+        except OSError as exc:
+            self._say(f'the LAN\'s DNS certificate: {exc}')
+
+    def status(self) -> dict:
+        """Its part of the connector's status: on, stale, the request for an exit to sign, its own authority, its Docker networks."""
+        cfg = self.cfg
+        if cfg is None:
+            return {'state': f'error: {self.error[:200]}' if self.error else 'off', 'docker_nets': own_networks()}
+        name = cfg['name']
+        acme = (self.certs / name / 'acme').exists()
+        csr = None
+        if cfg['cert'] == 'acme':
+            try:
+                csr = (self.certs / '_csr' / 'csr.pem').read_text()
+            except OSError:
+                csr = None
+        return {'state': 'stale' if self.stale else 'ok', 'name': name, 'heard': int(self.last_heard or 0), 'csr': csr,
+                'certificate': 'acme' if acme else ('private, waiting for an exit\'s' if cfg['cert'] == 'acme' else 'private'),
+                'ca': None if acme else exitdoh.ca_pem(self.certs, name), 'docker_nets': own_networks()}
+
+    def stop(self) -> None:
+        try:
+            self.service.flush(force=True, wait=False)
+        except (OSError, ValueError):
+            pass
+        self.service.stop()
+        self.resolver.stop()
+
+
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
     joined = (state / 'node.json').exists()
@@ -314,10 +570,12 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     n.on_switched = lambda: print(f'edge site: the controller is reached over the edge network only now; {reload(state, Path(n.state["root"]))[1]}',
                                   file=out)
     proc = start_nginx(out)
+    dns = SiteDns(state, out)
 
     def _stop(*_):
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
+        dns.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -325,13 +583,21 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         print(f'edge site: the set in use: {back[1]}', file=out)
     if (Path(n.state['root']) / 'current' / edgesites.TARGETS_FILE).exists():
         print(f'edge site: {reload(state, Path(n.state["root"]))[1]}', file=out)
-    transport = n.transport()
-    shipper = logship.Shipper(state, None, lambda: ship_status(state))
+    reach = n.transport()
+
+    def transport(*a, **k):
+        got = reach(*a, **k)
+        if got and isinstance(got[0], int) and got[0] < 500:
+            dns.heard()                   # the controller answered: the set in use is not stale
+        return got
+    shipper = logship.Shipper(state, logs_dir(state), lambda: ship_status(state, dns))
 
     def ship():
+        dns.sync(Path(n.state['root']) / 'current', n.name)
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
+    dns.sync(Path(n.state['root']) / 'current', n.name)
     edgenode.pull_loop(n, transport, every, out=out, after=ship)
     return 0
 
@@ -348,17 +614,16 @@ def handshakes(iface: str | None) -> list[dict]:
     return [{'peer': p[0][:44], 'at': int(p[1])} for p in (line.split() for line in text.splitlines()) if len(p) == 2 and p[1].isdigit()]
 
 
-def ship_status(state: Path) -> dict:
+def ship_status(state: Path, dns: SiteDns | None = None) -> dict:
     """What the connector ships after each pull (logship.py): its firewall's counters, the addresses it dropped coming in and the
-    destinations it refused going out (the design's egress drops), and its handshakes with its exits."""
-    import time
+    destinations it refused going out (the design's egress drops), its handshakes with its exits, and its LAN's DNS."""
     n = edgenode.Node(state)
     try:
         iface = json.loads((Path(n.state['root']) / 'current' / edgenet.NET_FILE).read_text()).get('iface')
     except (OSError, ValueError):
         iface = None
     return {**drops.read(_tool('nft'), edgesites.TABLE), 'handshakes': handshakes(iface), 'applied': n.state.get('last_applied'),
-            'at': int(time.time())}
+            **({sitedns.STATUS: dns.status()} if dns is not None else {}), 'at': int(time.time())}
 
 
 def status(state: Path) -> dict:

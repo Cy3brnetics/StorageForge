@@ -445,10 +445,10 @@ def on_device_added(conn, d: dict, now: int) -> dict | None:
 
 
 # ── what a device sets ──────────────────────────────────────────────
-def _reported_ca(conn, exit_: str) -> str | None:
-    row = conn.execute('SELECT status_json FROM edge_nodes WHERE name = ?', (exit_,)).fetchone()
+def _reported_ca(conn, node: str, part: str = 'device_dns') -> str | None:
+    row = conn.execute('SELECT status_json FROM edge_nodes WHERE name = ?', (node,)).fetchone()
     try:
-        pem = ((json.loads(row[0] or '{}') if row else {}).get('device_dns') or {}).get('ca')
+        pem = ((json.loads(row[0] or '{}') if row else {}).get(part) or {}).get('ca')
     except ValueError:
         return None
     return pem if isinstance(pem, str) and pem.startswith('-----BEGIN CERTIFICATE-----') and len(pem) < 8192 else None
@@ -494,22 +494,22 @@ def check_ca(pem: str, name: str) -> tuple[str | None, str | None]:
     return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest(), None
 
 
-def _pins(conn) -> dict:
+def _pins(conn, key: str = CA_PINS) -> dict:
     try:
-        v = json.loads(store.get_setting(conn, CA_PINS) or '{}')
+        v = json.loads(store.get_setting(conn, key) or '{}')
         return v if isinstance(v, dict) else {}
     except ValueError:
         return {}
 
 
-def _set_pin(conn, exit_: str, pin: dict | None) -> None:
-    allv = _pins(conn)
+def _set_pin(conn, node: str, pin: dict | None, key: str = CA_PINS) -> None:
+    allv = _pins(conn, key)
     if pin is None:
-        if allv.pop(exit_, None) is None:
+        if allv.pop(node, None) is None:
             return
     else:
-        allv[exit_] = pin
-    store.set_setting(conn, CA_PINS, json.dumps(allv, sort_keys=True))
+        allv[node] = pin
+    store.set_setting(conn, key, json.dumps(allv, sort_keys=True))
 
 
 def ca_state(conn, exit_: str, pin: bool = False) -> dict:
@@ -517,23 +517,29 @@ def ca_state(conn, exit_: str, pin: bool = False) -> dict:
     or None; 'sha256': the pinned one}. The first one accepted for a name is pinned (pin: when it is about to be handed to a
     device); another one after that is refused until a plan resets the pin (dns-client-set ca_reset), as a changed authority is
     what a taken-over exit would send."""
-    name = service_name(of(conn, exit_)['zone'])
-    held = _pins(conn).get(exit_)
+    return pinned_ca(conn, exit_, service_name(of(conn, exit_)['zone']), pin)
+
+
+def pinned_ca(conn, node: str, name: str, pin: bool = False, key: str = CA_PINS, part: str = 'device_dns', what: str = 'exit',
+              reset: str = 'dns-client-set ca_reset') -> dict:
+    """ca_state for any node that reports its own authority in its status (part): an exit's devices' DNS, or a site's DNS
+    (sitedns.py, its pins under another key)."""
+    held = _pins(conn, key).get(node)
     held = held if isinstance(held, dict) and held.get('name') == name else None
     out = {'pem': None, 'problem': None, 'sha256': held.get('sha256') if held else None}
-    pem = _reported_ca(conn, exit_)
+    pem = _reported_ca(conn, node, part)
     if pem is None:
         return out
     fp, why = check_ca(pem, name)
     if fp is None:
-        out['problem'] = f'the authority the exit reported is refused: {why}'
+        out['problem'] = f'the authority the {what} reported is refused: {why}'
     elif held and held.get('sha256') != fp:
-        out['problem'] = (f'the exit reported another authority (SHA-256 {fp[:16]}...) than the one pinned ({held["sha256"][:16]}...): '
-                          'refused. If the exit was rebuilt, reset the pin (dns-client-set ca_reset)')
+        out['problem'] = (f'the {what} reported another authority (SHA-256 {fp[:16]}...) than the one pinned ({held["sha256"][:16]}...): '
+                          f'refused. If the {what} was rebuilt, reset the pin ({reset})')
     else:
         out['pem'] = pem
         if not held and pin:
-            _set_pin(conn, exit_, {'name': name, 'sha256': fp, 'at': int(time.time())})
+            _set_pin(conn, node, {'name': name, 'sha256': fp, 'at': int(time.time())}, key)
             out['sha256'] = fp
     return out
 
@@ -681,10 +687,11 @@ def config_text(cfg: dict) -> str:
 
 
 # ── logs: what the exits count ──────────────────────────────────────
-def take_logs(conn, exit_: str, lines, now: int) -> int:
+def take_logs(conn, exit_: str, lines, now: int, kind: str = 'exit', settings: dict | None = None) -> int:
     """An exit's DNS lines (logship kind dns), inside the caller's transaction: counts per device and day; with the exit's log_names
-    on, each name too. Both kept for the exit's keep_days."""
-    s = of(conn, exit_)
+    on, each name too. Both kept for the exit's keep_days. A site connector's the same way (kind site, its settings: sitedns.py),
+    its LAN askers counted as lan and a token's client by its label."""
+    s = settings or of(conn, exit_)
     n = 0
     for x in lines or []:
         if not isinstance(x, dict):
@@ -694,15 +701,16 @@ def take_logs(conn, exit_: str, lines, now: int) -> int:
         if x.get('kind') == 'counts':
             vals = [x.get(k) if type(x.get(k)) is int and x.get(k) >= 0 else 0 for k in ('queries', 'nxdomain', 'refused', 'servfail')]
             day = at - at % 86400
-            conn.execute('INSERT INTO edge_dns_counts (exit, device, day, queries, nxdomain, refused, servfail) VALUES (?, ?, ?, ?, ?, ?, ?) '
+            conn.execute('INSERT INTO edge_dns_counts (exit, device, day, queries, nxdomain, refused, servfail, node, kind) '
+                         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
                          'ON CONFLICT (exit, device, day) DO UPDATE SET queries = queries + excluded.queries, '
                          'nxdomain = nxdomain + excluded.nxdomain, refused = refused + excluded.refused, servfail = servfail + excluded.servfail',
-                         (exit_, device, day, *vals))
+                         (exit_, device, day, *vals, exit_, kind))
             n += 1
         elif x.get('kind') == 'name' and s['log_names']:
             name = ''.join(ch for ch in str(x.get('name') or '') if ch.isalnum() or ch in '.-_*')[:253]
-            conn.execute('INSERT INTO edge_dns_names (exit, device, at, name, type, rcode) VALUES (?, ?, ?, ?, ?, ?)',
-                         (exit_, device, at, name, str(x.get('type') or '')[:10], str(x.get('rcode') or '')[:10]))
+            conn.execute('INSERT INTO edge_dns_names (exit, device, at, name, type, rcode, node, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                         (exit_, device, at, name, str(x.get('type') or '')[:10], str(x.get('rcode') or '')[:10], exit_, kind))
             n += 1
     cutoff = now - s['keep_days'] * 86400
     conn.execute('DELETE FROM edge_dns_counts WHERE exit = ? AND day < ?', (exit_, cutoff - cutoff % 86400))
@@ -710,17 +718,19 @@ def take_logs(conn, exit_: str, lines, now: int) -> int:
     return n
 
 
-def counts(conn, since: int | None = None) -> list[dict]:
-    rows = conn.execute('SELECT exit, device, sum(queries), sum(nxdomain), sum(refused), sum(servfail) FROM edge_dns_counts'
-                        + (' WHERE day >= ?' if since else '') + ' GROUP BY exit, device ORDER BY exit, sum(queries) DESC',
-                        (since - since % 86400,) if since else ()).fetchall()
-    return [dict(zip(('exit', 'device', 'queries', 'nxdomain', 'refused', 'servfail'), r)) for r in rows]
+def counts(conn, since: int | None = None, kind: str | None = None) -> list[dict]:
+    """Counts per node and device: exit is the node's name (an exit's, or with kind site a site's), node and kind say which."""
+    where = [w for w, on in ((' day >= ?', bool(since)), (' kind = ?', bool(kind))) if on]
+    rows = conn.execute('SELECT exit, device, sum(queries), sum(nxdomain), sum(refused), sum(servfail), coalesce(node, exit), kind FROM edge_dns_counts'
+                        + (' WHERE' + ' AND'.join(where) if where else '') + ' GROUP BY exit, device ORDER BY exit, sum(queries) DESC',
+                        (*((since - since % 86400,) if since else ()), *((kind,) if kind else ()))).fetchall()
+    return [dict(zip(('exit', 'device', 'queries', 'nxdomain', 'refused', 'servfail', 'node', 'kind'), r)) for r in rows]
 
 
 def names(conn, device: str | None = None, limit: int = 200) -> list[dict]:
-    rows = conn.execute('SELECT exit, device, at, name, type, rcode FROM edge_dns_names' + (' WHERE device = ?' if device else '')
+    rows = conn.execute('SELECT exit, device, at, name, type, rcode, coalesce(node, exit), kind FROM edge_dns_names' + (' WHERE device = ?' if device else '')
                         + ' ORDER BY id DESC LIMIT ?', (*((device,) if device else ()), min(max(int(limit), 1), 2000))).fetchall()
-    return [dict(zip(('exit', 'device', 'at', 'name', 'type', 'rcode'), r)) for r in rows]
+    return [dict(zip(('exit', 'device', 'at', 'name', 'type', 'rcode', 'node', 'kind'), r)) for r in rows]
 
 
 def zones(conn) -> list[str]:
@@ -736,7 +746,7 @@ def listing(conn) -> dict:
     return {'exits': [{'exit': e, **of(conn, e), 'name': service_name(of(conn, e)['zone']), 'text': text(conn, e),
                        'certificate': cert_of(conn, of(conn, e)['zone'])['kind'], 'ca': bool(ca_of(conn, e)),
                        'ca_problem': ca_state(conn, e)['problem'] or ''} for e in exits],
-            'counts': counts(conn, int(time.time()) - KEEP_MAX * 86400), 'zones': zones(conn),
+            'counts': counts(conn, int(time.time()) - KEEP_MAX * 86400, 'exit'), 'zones': zones(conn),
             'tokens': {r[0]: r[1] for r in conn.execute('SELECT name, dns_token_at FROM edge_devices WHERE dns_token IS NOT NULL').fetchall()}}
 
 

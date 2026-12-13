@@ -1096,10 +1096,11 @@ def dns_certs(conn, exit_: str, network=None) -> list[dict]:
                     wild_done.add(rzone)
             else:
                 out.append({'domain': f'{name}.{rzone}', 'names': [f'{name}.{rzone}'], 'zone': parent})
-    from . import devicedns
+    from . import devicedns, sitedns
     mine = devicedns.acme_cert(conn, exit_)      # the remote devices' encrypted DNS: dns.<zone> and *.dns.<zone>
     if mine:
         out.append(mine)
+    out += sitedns.acme_certs(conn, exit_, network)    # sites' DNS names, signed here for the connector's own key (its request)
     return out
 
 
@@ -1187,6 +1188,39 @@ def exit_files(conn, network, exit_: str) -> dict[str, str]:
     if internal:
         files['internal.json'] = json.dumps({'version': 1, 'zones': internal}, sort_keys=True)
     return files
+
+
+def site_files(conn, network, sites: list[str]) -> dict:
+    """A site connector's split horizon (sitedns.py): {'names': {<resource>.edge.internal: LAN address}, 'zones': {internal domain:
+    rrsets}}. A resource with a target on one of sites (the site, and its pair) answers with that target's LAN address, its first
+    that is not a backup; a resource's managed record elsewhere is left out, so another site's private resource is NXDOMAIN here and
+    not an exit's address the LAN cannot use. A person's own records stay as they are."""
+    from . import edgesites
+    local = {}
+    for site in sites:
+        for t in sorted(edgesites.targets(conn, site), key=lambda t: (t['backup'], -int(t['weight'] or 0), t['address'])):
+            if ':' not in t['address']:
+                local.setdefault(t['resource'], t['address'])
+    names = {}
+    for name, audience in conn.execute('SELECT name, audience FROM edge_resources ORDER BY name').fetchall():
+        if name in local and (audience or 'public') in ('private', 'both'):
+            names[edgedevices.private_name(name)] = local[name]
+    zones = {}
+    for d in domains(conn):
+        if d['kind'] != 'internal':
+            continue
+        rrs = []
+        for r in records(conn, d['name']):
+            m = r['managed'] or ''
+            if m.startswith('resource:'):
+                res = m[len('resource:'):]
+                if r['type'] != 'A' or res not in local:
+                    continue
+                rrs.append({'name': r['name'], 'type': 'A', 'ttl': r['ttl'], 'values': [local[res]]})
+                continue
+            rrs.append({k: r[k] for k in ('name', 'type', 'ttl', 'values')})
+        zones[d['name']] = rrs
+    return {'names': names, 'zones': zones}
 
 
 def private_certs(conn, resource: str) -> list[list[str]]:

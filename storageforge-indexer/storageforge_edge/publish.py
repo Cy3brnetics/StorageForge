@@ -7,6 +7,8 @@ bundle had them (a file put there with `storageforge-edge bundle new`, say):
                       preshared key sealed to it (edgenet.py)
     targets.conf      every site: its exits and the targets it forwards to, from which its connector makes its firewall and its
                       nginx (edgesites.py); a site's bundle is checked and reloaded by the connector (edgesites.CHECK, RELOAD)
+    site/...          a site with its LAN's DNS on (sitedns.py): dns.json (0600), internal.json, and cert.pem once an exit had its
+                      request signed
     exit/...          every exit: the nginx, ModSecurity and firewall configuration compiled from the resources it serves (each
                       exit a resource lists, in any role: resourceexits.py) or passes on over the mesh to the exit that serves
                       them (edgeexits.relayed_on), their access rules and the rule lists (edgeexits.py, compile_nginx.py); checked and reloaded
@@ -28,7 +30,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import access, authelia, edgedevices, edgeexits, edgelogin, edgenet, edgesites, link, store
+from . import access, authelia, edgedevices, edgeexits, edgelogin, edgenet, edgesites, link, sitedns, store
 
 
 def _last(conn, node: str) -> dict | None:
@@ -101,6 +103,11 @@ def desired(ctl, conn, now: int | None = None) -> dict:
                 # a site the network has no place for (retired, not a member) keeps a targets.conf that forwards nothing
                 files[edgesites.TARGETS_FILE] = (0o644, conf if conf is not None else edgesites.off_text(name))
                 check, reload = list(edgesites.CHECK), list(edgesites.RELOAD)
+            # the site's DNS for its LAN (sitedns.py): site/dns.json (0600), site/internal.json and its certificate once signed
+            part = sitedns.site_part(conn, network, name, now) if conf is not None else None
+            for p in [p for p in files if p.startswith(sitedns.DIR + '/')]:
+                del files[p]
+            files.update(part or {})
         if kind == 'exit':
             had = any(p.startswith('exit/') for p in files)
             # an exit that serves nothing and never did gets no exit files: it runs its own empty set until it has a resource

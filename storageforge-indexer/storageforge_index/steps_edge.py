@@ -8,7 +8,9 @@ compose file hands to the container as a secret. The connector's keys are made i
 
     edge-site         present: <dir>/compose.yml and <dir>/token (0600), and `docker compose up -d`; looks before it acts, so a
                       rerun with the same settings and the connector running changes nothing. absent: `docker compose down` and the
-                      two files removed, the volumes kept: the connector's keys, so it comes back as the same node
+                      two files removed, the volumes kept: the connector's keys, so it comes back as the same node. With dns_bind,
+                      the site's LAN DNS (the edge controller's dns-site-set, sitedns.py) is published on that LAN address only:
+                      53, 853 and doh_port (8853 by default); the check refuses ports another listener of the host holds there
     edge-site-purge   destructive: removes the two volumes (its keys and the bundles it applied). The site then has to be added
                       again on the controller and enrol with a new token
 
@@ -17,37 +19,43 @@ the step says so and does nothing.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 
 from . import changes, steps_tunnels
 from .changes import F
 from .secretstore import SECRET_DIR, secret_ok
-from storageforge_edge.composefiles import EDGE_URL, IMAGE  # noqa: F401  (one source, shared with the edge controller's own wizard)
+from storageforge_edge.composefiles import EDGE_URL, IMAGE, site_dns_ports  # noqa: F401  (one source, shared with the edge controller's own wizard)
 
 PROJECT = 'sf-edge-site'
-SITE_ARGS = ('secret', 'url', 'image', 'state')
+SITE_ARGS = ('secret', 'url', 'image', 'state', 'dns_bind', 'doh_port')
 PURGE_ARGS = ('project',)
 
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
 # ── the edge site connector, as a compose service ───────────────────
-edge_site_compose() { # $1 the URL (empty: the token enrols over the edge network), $2 the image, $3 the token file: the compose file, on stdout
-  local env=("    environment:")
+edge_site_compose() { # $1 the URL (empty: the token enrols over the edge network), $2 the image, $3 the token file, $4 the LAN address its DNS is published on (empty: none), $5 its DNS over HTTPS port: the compose file, on stdout
+  local env=("    environment:") ports=() head="it opens no port on this host" h=${4:-} limits="    deploy: {resources: {limits: {cpus: \"0.5\", memory: 128m, pids: 64}}}"
   [[ -n $1 ]] && env+=("      STORAGEFORGE_EDGE_URL: \"$1\"")
-  printf "%s\n" "# the edge site connector, written by StorageForge (edge-site step): it opens no port on this host" \
+  if [[ -n ${4:-} ]]; then
+    [[ $h == *:* ]] && h="[$h]"
+    ports=("    ports:" "      - \"$h:53:10053/udp\"" "      - \"$h:53:10053/tcp\"" "      - \"$h:853:10853/tcp\"" "      - \"$h:${5:-8853}:10443/tcp\"")
+    head="it publishes its LAN DNS on $4 only"; limits="    deploy: {resources: {limits: {cpus: \"0.5\", memory: 192m, pids: 96}}}"
+  fi
+  printf "%s\n" "# the edge site connector, written by StorageForge (edge-site step): $head" \
     "name: sf-edge-site" "services:" "  site:" "    image: $2" "    restart: unless-stopped" "    read_only: true" "    user: \"0:0\"" \
     "    cap_drop: [ALL]" "    cap_add: [NET_ADMIN, SETUID, SETGID]" "    security_opt: [\"no-new-privileges:true\"]" \
     "${env[@]}" "      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-site-token" \
     "    secrets: [edge-site-token]" "    volumes:" "      - state:/var/lib/storageforge-edge-site" "      - root:/etc/storageforge-edge" \
     "    tmpfs:" "      - /run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700" "      - /tmp:rw,noexec,nosuid,nodev,size=4m" \
-    "    deploy: {resources: {limits: {cpus: \"0.5\", memory: 128m, pids: 64}}}" \
+    "${ports[@]}" "$limits" \
     "    logging: {driver: json-file, options: {max-size: 5m, max-file: \"3\"}}" \
     "secrets:" "  edge-site-token:" "    file: $3" "volumes:" "  state:" "  root:"
 }
 edge_site_running() { [[ -n $(docker compose -p sf-edge-site -f "$1" ps --status running -q site 2>/dev/null) ]]; }
 
-t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} d=${SF_EDGE_SITE_DIR:-/etc/storageforge-edge-site} f compose want rc i
+t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} dns_bind=${5:-} doh_port=${6:-8853} d=${SF_EDGE_SITE_DIR:-/etc/storageforge-edge-site} f compose want rc i
   f=$(tun_secret_file "$secret"); compose=$d/compose.yml
   if ! command -v docker >/dev/null; then
     if [[ $state == absent ]]; then ok "Docker is not installed, so no site connector runs here from it"; return 0; fi
@@ -62,7 +70,7 @@ t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} d=${SF_EDGE_
     return 0
   fi
   docker compose version >/dev/null 2>&1 || { conflict "the docker compose plugin is not installed"; return 0; }
-  want=$(edge_site_compose "$url" "$image" "$d/token")
+  want=$(edge_site_compose "$url" "$image" "$d/token" "$dns_bind" "$doh_port")
   if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token ]] && edge_site_running "$compose"; then
     ok "the site connector runs here ($image), for ${url:-its edge controller over the edge network}"; return 0
   fi
@@ -116,8 +124,45 @@ def _check_site(conn, c, h, p, say):
         say('crit', 'the image is the site connector\'s image, built from the Dockerfile\'s edgesite target, such as registry.example.net/storageforge-edgesite:0.6.13')
     say('note', f'the enrolment token is read on {h["name"]} from {SECRET_DIR}/{p["secret"]}: before running, storageforge-index vault send-secret {p["secret"]} --host {h["name"]}. '
                 'It is put in a file only root reads and handed to the container as a secret, never on a command line. Its keys are made in its own volume')
-    say('note', 'needs Docker with the compose plugin. The connector opens no port on this host; it forwards only to the targets its site allows on the edge '
-                'controller, and its firewall drops and logs everything else. Not lab-tested')
+    dns_check(conn, h, p, say)
+    if not p.get('dns_bind'):
+        say('note', 'needs Docker with the compose plugin. The connector opens no port on this host; it forwards only to the targets its site allows on the edge '
+                    'controller, and its firewall drops and logs everything else. Not lab-tested')
+
+
+def dns_check(conn, h, p, say) -> None:
+    """dns_bind: the site's LAN DNS published on that address, 53 (udp, tcp), 853 and doh_port. Refused on an address that is not a
+    private one, and where the host's last reading has another listener on one of those ports (systemd-resolved's stub on 127.0.0.53
+    is not on the address, so it does not count)."""
+    bind = str(p.get('dns_bind') or '')
+    if not bind:
+        return
+    try:
+        doh = int(p.get('doh_port') or 8853)
+        site_dns_ports(bind, doh)
+    except ValueError as exc:
+        say('crit', str(exc))
+        return
+    want = {('udp', 53), ('tcp', 53), ('tcp', 853), ('tcp', doh)}
+    held = []
+    if conn is not None:
+        from . import netfacts
+        for x in (netfacts.reading(conn, h['name']) or {}).get('listeners') or []:
+            proto, port, addr = str(x.get('proto') or '')[:3], x.get('port'), str(x.get('addr') or '').strip('[]')
+            if (proto, port) in want and addr in (bind, '0.0.0.0', '::', '*'):
+                held.append((proto, port, addr))
+    if held and {(pr, po) for pr, po, a in held} == want and all(a == bind for _, _, a in held):
+        say('note', f'53, 853 and {doh} on {bind} are all held already: that is this connector\'s own when it runs here with its DNS on')
+    elif held:
+        say('crit', f'{", ".join(f"{pr} {po} on {a}" for pr, po, a in sorted(held))} is held by another listener on {h["name"]}: give the machine a '
+                    f'second LAN address for the DNS, or move that listener')
+    say('note', f'publishes the site\'s LAN DNS on {bind} only: 53 (udp, tcp), 853 (DNS over TLS) and {doh} (DNS over HTTPS). Turn it on for the site on '
+                'the edge controller too (dns-site-set, listen ' + bind + '); its firewall lets only the LAN ranges set there in. Not lab-tested')
+    try:
+        if ipaddress.ip_address(bind).is_loopback:
+            say('crit', 'a loopback address is not on the LAN')
+    except ValueError:
+        pass
 
 
 def _check_purge(conn, c, h, p, say):
@@ -137,7 +182,9 @@ changes.register('edge-site', {'group': 'Network', 'label': 'Run an edge site co
     F('secret', 'name', 'Enrolment token (a vault secret)', required=True, placeholder='edge-site-token'),
     F('url', 'text', 'Edge controller (only for a token that enrols at its URL)', placeholder='https://edge.example.net:8470'),
     F('image', 'image', 'Image', required=True, placeholder='storageforge-edgesite:0.6.13'),
-    F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
+    F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present'),
+    F('dns_bind', 'text', 'Publish the site\'s LAN DNS on (a LAN address of this host; empty: none)', added=True, placeholder='192.168.1.5'),
+    F('doh_port', 'number', 'DNS over HTTPS port', added=True, placeholder='8853')],
     'help': 'Runs the site connector as a compose service: it enrols with the one-time token the edge controller showed when the site was added, '
             'makes its keys in its own volume, calls out to its exits and forwards only to its targets. The token reaches the host with vault send-secret. '
             'Removing it keeps its keys; edge-site-purge removes them.'},

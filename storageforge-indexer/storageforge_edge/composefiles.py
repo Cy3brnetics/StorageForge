@@ -6,7 +6,8 @@ main controller) write the same thing.
                      network, as the edge-exit step writes it (docker/edge-exit/compose.yml with its settings filled in)
     controller_compose  the edge controller, the sign-in service, the proxy and the controller's link to the edge network, as
                      the edge-controller step writes it (docker-compose.edge.yml with images instead of builds)
-    site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml)
+    site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml); with dns_bind, the LAN's
+                     DNS published on that address only (site_dns_compose: docker/edge-site/compose.dns.yml with its settings filled in)
     dnat_ruleset     table ip storageforge_edge_dnat for a Proxmox VE host with one public address: 80, 443 and the WireGuard port(s)
                      to the exit's guest, and 53 (udp and tcp) when the exit is a nameserver, and nothing else; a management port
                      (NEVER) never
@@ -235,20 +236,51 @@ def ui_guard_ruleset(port: int, nets) -> str:
 
 
 # ── the site connector's compose file ───────────────────────────────
-def site_compose(url: str, image: str, token_file: str = '/etc/storageforge-edge-site/token') -> str:
+SITE_DNS_PORTS = (10053, 10853, 10443)          # the LAN's DNS inside the container: plain, DoT, DoH (sitedns.PORTS)
+SITE_LIMITS = '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}'
+SITE_DNS_LIMITS = '    deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 96}}}'
+
+
+def site_dns_ports(bind: str, doh_port: int = 8853) -> list[str]:
+    """The site service's port lines for its LAN's DNS (sitedns.py): 53 (udp, tcp), 853 and doh_port, on bind only: the LAN address
+    of the connector's machine, a private one, never the internet's."""
+    try:
+        a = ipaddress.ip_address(bind)
+    except ValueError:
+        raise ValueError('the LAN\'s DNS is published on an IP address of this host on the LAN') from None
+    if a.is_unspecified or a.is_loopback or not any(a in ipaddress.ip_network(n) for n in PRIVATE_NETS if n != '100.64.0.0/10'):
+        raise ValueError('the LAN\'s DNS is published on a private address of this host only, never every address or the internet')
+    if type(doh_port) is not int or doh_port in (53, 853) or not (doh_port == 443 or 1024 <= doh_port <= 65535):
+        raise ValueError('DNS over HTTPS is on 8853 (the default), 443, or another port from 1024')
+    host = f'[{a}]' if a.version == 6 else str(a)
+    dns, dot, doh = SITE_DNS_PORTS
+    return [f'      - "{host}:53:{dns}/udp"', f'      - "{host}:53:{dns}/tcp"', f'      - "{host}:853:{dot}/tcp"', f'      - "{host}:{doh_port}:{doh}/tcp"']
+
+
+def site_dns_compose(bind: str, doh_port: int = 8853) -> str:
+    """The override file that turns the LAN's DNS on (compose.dns.yml): `docker compose -f compose.yml -f compose.dns.yml up -d`.
+    Without it the connector publishes nothing, as before."""
+    return '\n'.join(['# the LAN\'s DNS beside the site connector: 53, 853 and DNS over HTTPS on the LAN address only', 'services:', '  site:',
+                      '    ports:', *site_dns_ports(bind, doh_port), SITE_DNS_LIMITS]) + '\n'
+
+
+def site_compose(url: str, image: str, token_file: str = '/etc/storageforge-edge-site/token', dns_bind: str = '', doh_port: int = 8853) -> str:
     """The compose file edge-site writes (steps_edge.edge_site_compose, in the host's script, has the same lines): the connector,
     which opens no port, with its token in a file only root reads. url: only for a token that enrols at the controller's URL (sfe1);
-    empty when it enrols over the edge network, through its exit."""
+    empty when it enrols over the edge network, through its exit. dns_bind: the LAN's DNS published there (site_dns_ports), in the
+    one file."""
     if (url and not EDGE_URL.fullmatch(url)) or not IMAGE.fullmatch(image):
         raise ValueError('the site connector\'s settings are not valid')
+    ports = ['    ports:', *site_dns_ports(dns_bind, doh_port)] if dns_bind else []
     return '\n'.join([
-        '# the edge site connector, written by StorageForge (edge-site step): it opens no port on this host',
+        '# the edge site connector, written by StorageForge (edge-site step): ' + (f'it publishes its LAN DNS on {dns_bind} only' if dns_bind
+                                                                                 else 'it opens no port on this host'),
         f'name: {SITE_PROJECT}', 'services:', '  site:', f'    image: {image}', '    restart: unless-stopped', '    read_only: true', '    user: "0:0"',
         '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID]', '    security_opt: ["no-new-privileges:true"]',
         '    environment:', *([f'      STORAGEFORGE_EDGE_URL: "{url}"'] if url else []), '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-site-token',
         '    secrets: [edge-site-token]', '    volumes:', '      - state:/var/lib/storageforge-edge-site', '      - root:/etc/storageforge-edge',
         '    tmpfs:', '      - /run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700', '      - /tmp:rw,noexec,nosuid,nodev,size=4m',
-        '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}',
+        *ports, SITE_DNS_LIMITS if dns_bind else SITE_LIMITS,
         '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}',
         'secrets:', '  edge-site-token:', f'    file: {token_file}', 'volumes:', '  state:', '  root:']) + '\n'
 

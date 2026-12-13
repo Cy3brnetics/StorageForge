@@ -32,7 +32,7 @@ from flask import abort, g, jsonify, request
 from storageforge_index import __version__
 
 from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
-               edgeworkers, exithealth, inventory, monitor, plans, resourceexits, store, tls)
+               edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -260,6 +260,19 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/sites', 'view')
     def api_sites():
         return jsonify(sites=edgesites.listing(conn()), targets=edgesites.targets(conn()))
+
+    @route('/api/site-dns', 'view')
+    def api_site_dns():
+        return jsonify(**sitedns.listing(conn()))
+
+    @route('/api/site-dns/<site>/setup', 'view')
+    def api_site_dns_setup(site):
+        # what the LAN's devices and DHCP are set to, with no token; the connector's own authority is checked and pinned here
+        c = conn()
+        if not sitedns.of(c, site)['on'] or not sitedns._is_site(c, site):
+            return jsonify(error=f'no site {site[:63]} with its DNS on'), 404
+        with store.tx(c):
+            return jsonify(**sitedns.setup(c, site))
 
     @route('/api/net', 'view')
     def api_net():

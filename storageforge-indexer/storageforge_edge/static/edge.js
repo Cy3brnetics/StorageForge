@@ -188,6 +188,7 @@ async function applyWith(confirmation) {
     }
     if (done.shown_once.device) showDevice(done.shown_once.device);
     if (done.shown_once.device_dns) showDns(done.shown_once.device_dns, true);
+    if (done.shown_once.site_dns) showSiteDns(done.shown_once.site_dns);
     if (done.shown_once.kit) showKit(done.shown_once.kit);
     if (done.shown_once.dns_key) {
       $('#shownvalue').textContent = done.shown_once.dns_key.key;
@@ -770,7 +771,79 @@ loaders.sites = async () => {
   fill($('#targets'), data.targets.map((t) => [t.resource, t.site, targetText(t), t.listen_port ? String(t.listen_port) : '',
     t.exits.join(', ') || 'none yet',
     may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('target-remove', { resource: t.resource, site: t.site, address: t.address, port: t.port }) }, 'Remove…') : '']));
+  await loadSiteDns();
 };
+// a site's LAN DNS (sitedns.py): its settings, its outside clients' tokens, and what LAN devices and DHCP are set to
+let siteDnsData = null;
+async function loadSiteDns() {
+  siteDnsData = await api('GET', '/api/site-dns');
+  fill($('#sitedns'), siteDnsData.sites.map((x) => {
+    const acts = el('span', { class: 'row' });
+    if (may('settings')) acts.append(el('button', { class: 'btn sm', onclick: () => siteDnsForm(x) }, 'Change…'));
+    if (x.on) {
+      acts.append(el('button', { class: 'btn sm', onclick: () => siteDnsSetup(x.site) }, 'Setup…'));
+      if (may('change')) {
+        acts.append(el('button', { class: 'btn sm', onclick: () => {
+          const label = prompt(`A name for the outside client of ${x.site}'s DNS (lower-case letters, digits and -)`);
+          if (label) plan('dns-site-client', { site: x.site, label: label.trim() });
+        } }, 'Token…'));
+      }
+    }
+    const tokens = x.clients.map((c) => may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('dns-site-client', { site: x.site, label: c.label, revoke: true }) }, `${c.label} ✕`) : c.label);
+    return [x.site, x.on ? x.state : 'off', x.on ? x.name : '', x.on ? `${x.listen}: 53, 853${x.doh ? `, ${x.doh_port}` : ''}` : '',
+      x.on ? x.lan_ranges.join(', ') + (x.any_with_token ? `; with a token: ${x.token_sources.join(', ')}` : '') : '',
+      x.certificate === 'acme' ? (x.cert_not_after ? `signed by ${x.issuer}` : `waiting for ${x.issuer || 'an exit of the site'}`) : `the connector's own authority${x.on && !x.ca ? ' (not reported yet)' : ''}`,
+      el('span', { class: 'row' }, ...(tokens.length ? tokens : ['none'])), acts];
+  }));
+}
+function siteDnsForm(x) {
+  const f = $('#sitednsform');
+  const v = (n) => f.querySelector(`[name=${n}]`);
+  $('#sitednstitle').textContent = `Encrypted DNS for ${x.site}'s LAN`;
+  v('site').replaceChildren(...siteDnsData.sites.map((s) => el('option', { value: s.site }, s.site)));
+  v('site').value = x.site;
+  v('zone').replaceChildren(...siteDnsData.zones.map((n) => el('option', { value: n }, `${x.site}.dns.${n}`)));
+  v('zone').value = x.zone;
+  v('pair').replaceChildren(el('option', { value: '' }, 'none'), ...siteDnsData.sites.filter((s) => s.site !== x.site).map((s) => el('option', { value: s.site }, s.site)));
+  v('pair').value = x.pair || '';
+  for (const k of ['on', 'dot', 'doh', 'fallback_plain', 'any_with_token', 'log_names']) v(k).checked = !!x[k];
+  v('ca_reset').checked = false;
+  v('listen').value = x.listen || '';
+  v('lan_ranges').value = x.lan_ranges.join(', ');
+  v('token_sources').value = x.token_sources.join(', ');
+  v('doh_port').value = String(x.doh_port);
+  v('keep_days').value = String(x.keep_days);
+  v('upstream').value = x.upstream.map((u) => `${u.address}${u.port !== 853 ? `:${u.port}` : ''}#${u.name}`).join(', ');
+  v('site').onchange = () => siteDnsForm(siteDnsData.sites.find((s) => s.site === v('site').value));
+  f.hidden = false;
+}
+$('#sitednsplan').addEventListener('click', () => {
+  const f = $('#sitednsform');
+  const v = (n) => f.querySelector(`[name=${n}]`);
+  plan('dns-site-set', { site: v('site').value, on: v('on').checked, listen: v('listen').value.trim(), lan_ranges: splitList(v('lan_ranges').value),
+    zone: v('zone').value, dot: v('dot').checked, doh: v('doh').checked, doh_port: Number(v('doh_port').value) || 8853,
+    upstream: splitList(v('upstream').value), fallback_plain: v('fallback_plain').checked, any_with_token: v('any_with_token').checked,
+    token_sources: splitList(v('token_sources').value), pair: v('pair').value || null, log_names: v('log_names').checked,
+    keep_days: Number(v('keep_days').value) || 7, ...(v('ca_reset').checked ? { ca_reset: true } : {}) });
+  f.hidden = true;
+});
+$('#sitednscancel').addEventListener('click', () => { $('#sitednsform').hidden = true; });
+// what LAN devices and DHCP are set to, with the connector's own authority to download when it is that one; a token only right after it is made
+function showSiteDns(x) {
+  const box = $('#sitednsshown');
+  const download = (text, name, type) => el('a', { class: 'btn sm', download: name, href: `data:${type};charset=utf-8,${encodeURIComponent(text)}` }, `Download ${name}`);
+  const kids = [el('h3', {}, `Encrypted DNS of ${x.site}'s LAN`),
+    el('dl', { class: 'facts' }, el('dt', {}, 'DHCP'), el('dd', {}, x.dhcp), el('dt', {}, 'DNS over HTTPS'), el('dd', {}, el('code', {}, x.doh_url)),
+      el('dt', {}, 'DNS over TLS'), el('dd', {}, el('code', {}, x.dot_host), ` (port ${x.dot_port})`)),
+    el('span', { class: 'row' }, download(x.mobileconfig, `${x.site}-dns.mobileconfig`, 'application/x-apple-aspen-config'),
+      x.ca_pem ? download(x.ca_pem, `${x.site}-dns-ca.crt`, 'application/x-x509-ca-cert') : '')];
+  if (x.ca_problem) kids.push(el('p', { class: 'bad' }, x.ca_problem));
+  for (const [title, text] of [['Android', x.android], ['Windows 11', x.windows], ['Linux (systemd-resolved)', x.linux]]) kids.push(el('h4', {}, title), el('pre', {}, text));
+  if (x.token_included) kids.push(el('p', { class: 'muted small' }, 'These hold the token: it is shown only now and kept here as a hash only.'));
+  box.replaceChildren(...kids);
+  box.hidden = false;
+}
+async function siteDnsSetup(site) { showSiteDns(await api('GET', `/api/site-dns/${encodeURIComponent(site)}/setup`)); }
 $('#siteform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
