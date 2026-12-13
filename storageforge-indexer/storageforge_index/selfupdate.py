@@ -2,12 +2,13 @@
 
     STORAGEFORGE_UPDATE_URL=https://github.com/Cy3brnetics/StorageForge.git      (or a Forgejo, Gitea or GitLab on the LAN)
 
-A release is a tag in that repository, one series of them for each of the four branches, its channel:
+A release is a tag in that repository, one series of them for each of the five branches, its channel:
 
     main        vX.Y.Z  or vX.Y.Z.N
     mcp         vX.Y.Z-mcp        (and vX.Y.Z.N-mcp)
     proxy       vX.Y.Z-proxy
     mcp-proxy   vX.Y.Z-mcp-proxy
+    sf-files    vX.Y.Z-sf-files
 
 STORAGEFORGE_UPDATE_CHANNEL says which one this installation follows (main when unset; install.sh writes the branch it installed),
 and only that channel's releases are offered: an installation of the mcp branch is never told about a release of main. The server asks the repository for its list of tags, the same
@@ -33,13 +34,13 @@ from . import __version__, tlspeers
 
 SOURCE_ENV = 'STORAGEFORGE_UPDATE_URL'
 CHANNEL_ENV = 'STORAGEFORGE_UPDATE_CHANNEL'
-CHANNELS = ('main', 'mcp', 'proxy', 'mcp-proxy')      # the four maintained branches; a tag's suffix is one of these, or none for main
+CHANNELS = ('main', 'mcp', 'proxy', 'mcp-proxy', 'sf-files')      # the five maintained branches; a tag's suffix is one of these, or none for main
 INTERVAL = 6 * 3600
 FIRST_AFTER = 120
 MAX_ANSWER = 4 * 1024 * 1024          # a repository with tens of thousands of refs is not this one
 # Release tags only, of any channel: `v0.5.5-rc1`, `v0.7.0-nightly`, `nightly` and the like are not offered to anyone.
-TAG_RE = re.compile(rb'^(?:0000)?[0-9a-f]{4}[0-9a-f]{40,64} refs/tags/(v\d{1,5}(?:\.\d{1,5}){2,3})(?:-(mcp-proxy|mcp|proxy))?(\^\{\})?$', re.MULTILINE)
-RELEASE_RE = re.compile(r'v(\d{1,5}(?:\.\d{1,5}){2,3})(?:-(mcp-proxy|mcp|proxy))?', re.ASCII)
+TAG_RE = re.compile(rb'^(?:0000)?[0-9a-f]{4}[0-9a-f]{40,64} refs/tags/(v\d{1,5}(?:\.\d{1,5}){2,3})(?:-(mcp-proxy|mcp|proxy|sf-files))?(\^\{\})?$', re.MULTILINE)
+RELEASE_RE = re.compile(r'v(\d{1,5}(?:\.\d{1,5}){2,3})(?:-(mcp-proxy|mcp|proxy|sf-files))?', re.ASCII)
 VERSION_RE = re.compile(r'v?(\d{1,5}(?:\.\d{1,5}){2,3})')
 
 _lock = threading.Lock()

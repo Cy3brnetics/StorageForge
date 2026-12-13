@@ -21,10 +21,11 @@ from unittest import mock
 
 try:
     import dbfactory
+    import signin
     import test_tailscale_stack as tsstack
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import dbfactory, test_tailscale_stack as tsstack, test_wave_pqnet as pqnet
+    from tests import dbfactory, signin, test_tailscale_stack as tsstack, test_wave_pqnet as pqnet
 from storageforge_index import alerts, apiconn, cli, cryptoinventory, pqtls, server, tlspeers
 
 HAS_GROUP = hasattr(ssl.SSLSocket, 'group')     # Python 3.15: a connection names its group
@@ -1080,7 +1081,7 @@ class FromHere(pqnet.VisibleBase):
         client = web.test_client()
         where = {'environ_base': {'REMOTE_ADDR': '127.0.0.2'},
                  'headers': {'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3', 'X-Forwarded-For': forwarded}}
-        where['headers'].update({'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+        where['headers'].update(signin.headers_for('alice', ['admins']))          # with the proxy's secret
         r = client.get('/api/me', **where)
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         return r.get_json()['tls']

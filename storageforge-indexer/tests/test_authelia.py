@@ -18,8 +18,11 @@ import shutil
 import socket
 import stat
 import struct
+import secrets
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,6 +30,8 @@ from unittest import mock
 
 import yaml
 
+import dbfactory
+import signin
 from signin import CODE, COOKIE_VALUE, KEY_ID, confirm, sign_in
 from storageforge_index import authelia, branding, breakglass, cli, identity, permissions, server, users
 from storageforge_index.db import Database
@@ -34,6 +39,7 @@ from storageforge_index.db import Database
 ROOT = Path(__file__).resolve().parent.parent
 DOCKER = ROOT / 'docker'
 PW = 'a long enough password'
+PROXY_HEADER = {identity.SECRET_HEADER: signin.SECRET}      # what the proxy adds to every request
 IMAGE = re.search(r'image: (docker\.io/authelia/authelia:[^\s]+)', (ROOT / 'docker-compose.yml').read_text())[1]
 
 
@@ -53,7 +59,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(self.where), 'STORAGEFORGE_DATA_DIR': str(self.tmp)})
         env.start()
         self.addCleanup(env.stop)
-        for k in ('STORAGEFORGE_AUTH_TRUSTED', 'STORAGEFORGE_AUTHELIA_TLS_DIR', 'STORAGEFORGE_AUTH_DOMAIN', 'STORAGEFORGE_BREAKGLASS_SOCKET'):
+        for k in ('STORAGEFORGE_AUTHELIA_TLS_DIR', 'STORAGEFORGE_AUTH_DOMAIN', 'STORAGEFORGE_BREAKGLASS_SOCKET'):
             os.environ.pop(k, None)
         self.db = Database(f'sqlite:///{self.tmp}/idx.db')
         self.conn = self.db.connect()
@@ -89,11 +95,15 @@ class Spoofing(Base):
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'web.login'"), 0, 'nobody was signed in')
 
     def test_behind_a_named_proxy_only_the_proxy_is_believed_not_this_containers_loopback(self):
-        """The tailscale sidecar shares the app's network namespace: with the proxy named, 127.0.0.1 is not trusted."""
-        web = server.create_app(server.App(self.db), 's' * 48, proxy_hops=1, proxy_host='127.0.0.2')
+        """The tailscale sidecar shares the app's network namespace: with the proxy named, 127.0.0.1 is not trusted. The proxy's address
+        is believed only with its secret, as in the compose stack."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop(identity.TRUSTED_ENV)
+            web = server.create_app(server.App(self.db), 's' * 48, proxy_hops=1, proxy_host='127.0.0.2')
         c = web.test_client()
-        self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.1'}).status_code, 403)
-        self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 200)
+        self.assertEqual(c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER}, environ_base={'REMOTE_ADDR': '127.0.0.1'}).status_code, 403)
+        self.assertEqual(c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER}, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 200)
+        self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 403, 'not without the secret')
 
     def test_what_the_proxy_sends_is_checked_too(self):
         c = self.web.test_client()
@@ -106,8 +116,10 @@ class Spoofing(Base):
         self.assertIn('10.0.0.0/8', [str(n) for n in identity.Trusted('10.0.0.0/8 ::1').nets])
         with self.assertRaises(identity.IdentityError):
             identity.Trusted('proxy')                       # a name is never looked up inside a request
-        self.assertEqual(identity.default_trusted('proxy'), '')
-        self.assertEqual(identity.default_trusted(''), '127.0.0.1 ::1')
+        with mock.patch.dict(os.environ):
+            os.environ.pop(identity.TRUSTED_ENV)
+            self.assertEqual(identity.default_trusted('proxy'), '')
+            self.assertEqual(identity.default_trusted(''), '', 'nothing is trusted by default, loopback least of all')
 
     def test_the_proxy_sets_every_identity_header_itself_in_every_location_that_reaches_the_app(self):
         text = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-http.conf').read_text())
@@ -125,6 +137,27 @@ class Spoofing(Base):
                                      '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$'],
                          'only the bearer reports, the health check, the signed directory and the portal\'s text go past the sign-in')
         self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
+        # and the proxy's secret: set on every request to the app by the hop every such location includes, whatever the client sent;
+        # never passed to Authelia; set nowhere else
+        hop = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-app-hop.conf').read_text())
+        self.assertIn('include /run/secrets/proxy_auth.conf;', hop)
+        for where, body in reaching:
+            self.assertIn('include nginx-app-hop.conf;', body, where)
+        auth_hop = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-authelia-hop.conf').read_text())
+        self.assertIn('proxy_set_header X-SF-Proxy-Auth "";', auth_hop)
+        to_authelia = [(w.strip(), b) for w, b in locations if 'https://authelia:9091' in b]
+        self.assertEqual(len(to_authelia), 2)
+        for where, body in to_authelia:
+            self.assertIn('include nginx-authelia-hop.conf;', body, where)
+        self.assertNotIn('X-SF-Proxy-Auth', text, 'only the include file and the Authelia hop name it')
+        compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())
+        self.assertEqual(compose['services']['storageforge']['environment'][identity.SECRET_ENV], '/run/sf-secrets/proxy_auth')
+        self.assertIn('sf-tls:/run/secrets:ro', compose['services']['proxy']['volumes'])
+        holders = sorted(n for n, svc in compose['services'].items() if any(str(v).startswith(('sf-secrets:', 'sf-tls:')) for v in svc.get('volumes', [])))
+        self.assertEqual(holders, ['admin', 'init-secrets', 'proxy', 'storageforge'], 'the secret is in no other container')
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        self.assertIn("s#/run/secrets/proxy_auth.conf#/check/proxy_auth.conf#", dockerfile, 'nginx -t at build sees a throwaway secret')
+        self.assertIn('cp app-hop.orig /ok/nginx-app-hop.conf', dockerfile, 'and the image gets the hop that reads the real one')
         self.assertIn('proxy_ssl_verify on;', (DOCKER / 'nginx-authelia-hop.conf').read_text())
         self.assertIn('TLSv1.3', (DOCKER / 'nginx-authelia-hop.conf').read_text())
 
@@ -132,6 +165,222 @@ class Spoofing(Base):
         bg = server.create_app(server.App(self.db), 'b' * 48, breakglass_mode=True)
         users.create(self.conn, 'mallory', PW, 'admin')
         self.assertEqual(bg.test_client().get('/api/me', headers=self.HEADERS).status_code, 403)
+
+
+# ── the proxy's secret (the 0.6.12 loopback hole) ────────────────────
+class ProxySecret(Base):
+    """Identity headers are believed from a trusted peer that also carries the proxy's secret. In 0.6.12 a server with no proxy named
+    believed them from loopback with nothing else, so any program on the machine could be an admin there."""
+    HEADERS = {'Remote-User': 'mallory', 'Remote-Groups': 'admins'}
+
+    def app(self, trusted: str | None = None, secret_file: str | None = None, **kw):
+        with mock.patch.dict(os.environ):
+            for k, v in ((identity.TRUSTED_ENV, trusted), (identity.SECRET_ENV, secret_file)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            return server.create_app(server.App(self.db), 's' * 48, **kw)
+
+    def secret_file(self, value: str | None = None, mode: int = 0o600) -> Path:
+        path = self.tmp / f'proxy_auth-{secrets.token_hex(4)}'
+        path.write_text(value if value is not None else secrets.token_urlsafe(48))
+        path.chmod(mode)
+        return path
+
+    def test_forged_headers_from_loopback_are_refused_by_default_and_without_the_secret(self):
+        users.create(self.conn, 'mallory', PW, 'admin')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fresh_install = self.app().test_client()           # what serve --listen 127.0.0.1 is now with nothing set
+            r = fresh_install.get('/api/me', headers=self.HEADERS)
+            self.assertEqual(r.status_code, 403)
+            self.assertIn('trusts no proxy yet', r.get_json()['error'])
+            for path in ('/api/me', '/api/hosts', '/', '/api/jobs/report'):
+                r = self.web.test_client().get(path, headers=self.HEADERS)          # loopback trusted, with a secret: not sent
+                self.assertEqual(r.status_code, 403, path)
+                self.assertIn(f'no {identity.SECRET_HEADER}', r.get_json()['error'])
+            r = self.web.test_client().get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '::1'})
+            self.assertEqual(r.status_code, 403, 'IPv6 loopback too')
+        self.assertIn('refused: identity headers', err.getvalue(), 'logged, as any refused identity header is')
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'web.login'"), 0, 'nobody was signed in')
+
+    def test_the_wrong_secret_is_refused_and_never_written_anywhere(self):
+        users.create(self.conn, 'mallory', PW, 'admin')
+        wrong = 'w' * 64
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for value in (wrong, signin.SECRET[:-1], signin.SECRET + 'x', '', 'é' * 50):
+                r = self.web.test_client().get('/api/me', headers={**self.HEADERS, identity.SECRET_HEADER: value})
+                self.assertEqual(r.status_code, 403, value)
+            self.assertIn(f'a wrong {identity.SECRET_HEADER}', self.web.test_client().get(
+                '/api/me', headers={**self.HEADERS, identity.SECRET_HEADER: wrong}).get_json()['error'])
+        self.assertNotIn(wrong, err.getvalue())
+        self.assertNotIn(signin.SECRET, err.getvalue())
+
+    def test_the_right_secret_from_a_trusted_peer_is_believed_and_from_anyone_else_is_not(self):
+        users.create(self.conn, 'mallory', PW, 'admin')
+        c = self.web.test_client()
+        r = c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER})
+        self.assertEqual((r.status_code, r.get_json()['username']), (200, 'mallory'))
+        r = c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER}, environ_base={'REMOTE_ADDR': '192.0.2.5'})
+        self.assertEqual(r.status_code, 403, 'the secret alone is not enough: it must come from the trusted proxy too')
+        self.assertIn('not the trusted proxy', r.get_json()['error'])
+        r = c.get('/api/me', headers=PROXY_HEADER)
+        self.assertEqual(r.status_code, 401, 'the secret is no sign-in: without identity headers nobody is signed in')
+
+    def test_the_secret_leaves_the_request_before_the_app_sees_it(self):
+        seen = {}
+
+        def inner(environ, start_response):
+            seen.update(environ)
+            start_response('200 OK', [])
+            return [b'']
+        trusted = identity.Trusted('127.0.0.1', secret=signin.SECRET.encode())
+        proof = identity.ProxyProof(inner, trusted)
+        for value, want in ((signin.SECRET, identity.OK), ('nope', identity.WRONG), (None, identity.MISSING)):
+            seen.clear()
+            environ = {'REMOTE_ADDR': '127.0.0.1', **({identity.SECRET_ENVIRON: value} if value is not None else {})}
+            proof(environ, lambda *a: None)
+            self.assertNotIn(identity.SECRET_ENVIRON, seen)
+            self.assertEqual(seen[identity.PROOF], want)
+            self.assertNotIn(signin.SECRET, repr(seen))
+        seen.clear()
+        identity.ProxyProof(inner, identity.Trusted('127.0.0.1'))({identity.SECRET_ENVIRON: 'from a client'}, lambda *a: None)
+        self.assertNotIn(identity.SECRET_ENVIRON, seen, 'with no secret set, a client\'s header is dropped all the same')
+
+    def test_the_secret_file_must_be_private_long_and_plain(self):
+        good = self.secret_file()
+        self.assertEqual(identity.read_secret(str(good)), good.read_bytes().strip())
+        self.assertIsNotNone(identity.read_secret(str(self.secret_file(mode=0o400))))
+        for path, why in ((self.secret_file(mode=0o640), 'mode 0640'), (self.secret_file(mode=0o604), 'mode 0604'),
+                          (self.secret_file('short'), 'at least 32 random bytes'), (self.secret_file('a b' * 30), 'at least 32 random bytes'),
+                          (self.secret_file('"$x;' * 20), 'at least 32 random bytes'), (self.tmp / 'missing', 'no such file'),
+                          (self.tmp, 'is not a file')):
+            with self.assertRaises(identity.IdentityError, msg=why) as caught:
+                identity.read_secret(str(path))
+            self.assertIn(why, str(caught.exception))
+        self.assertIsNone(identity.read_secret(''))
+        with self.assertRaises(identity.IdentityError):
+            self.app('127.0.0.1', str(self.secret_file(mode=0o644)))             # create_app reads it too
+
+    def test_startup_refuses_loopback_trust_without_the_secret(self):
+        for spec in ('127.0.0.1', '::1', '127.0.0.0/8', '10.0.0.0/8 127.0.0.53', '0.0.0.0/0', '::/0'):
+            with self.assertRaises(identity.IdentityError, msg=spec) as caught:
+                identity.check_start(identity.Trusted(spec))
+            self.assertIn('refusing to start', str(caught.exception))
+            self.assertIn(identity.SECRET_ENV, str(caught.exception))
+            self.assertIn('--listen unix:', str(caught.exception), 'and the Unix socket as the other way')
+        with self.assertRaises(identity.IdentityError, msg='a proxy name that resolves to loopback'):
+            identity.check_start(identity.Trusted(''), {'127.0.0.1'})
+        secret = b's' * 64
+        self.assertEqual(identity.check_start(identity.Trusted('127.0.0.1 ::1', secret=secret)), [])
+        self.assertEqual(identity.check_start(identity.Trusted('', secret=secret), {'127.0.0.1'}), [])
+        self.assertEqual(identity.check_start(identity.Trusted(''), via_socket=True), [])
+        self.assertEqual(identity.check_start(identity.Trusted('', secret=secret), named=True), [],
+                         'the stack: its proxy is named and resolves to nothing yet when the app starts, and that is no warning')
+        warn = identity.check_start(identity.Trusted(''))
+        self.assertEqual(len(warn), 1)
+        self.assertIn('NOBODY CAN SIGN IN', warn[0])
+        self.assertIn('401', warn[0])
+        self.assertIn(identity.TRUSTED_ENV, warn[0])
+        self.assertEqual(identity.check_start(identity.Trusted(''), signin=False), [], 'no sign-in set up: nothing to warn about')
+        self.assertIn(identity.SECRET_ENV, identity.check_start(identity.Trusted('10.0.0.9'))[0], 'an address alone: a warning')
+
+    def test_serve_refuses_to_start_with_loopback_trusted_and_no_secret(self):
+        env = {k: v for k, v in os.environ.items() if k not in (identity.SECRET_ENV, 'STORAGEFORGE_PROXY_HOST', 'STORAGEFORGE_PROXY_HOPS')}
+        env.update({identity.TRUSTED_ENV: '127.0.0.1 ::1', 'STORAGEFORGE_SESSION_SECRET': 'x' * 48, 'PYTHONPATH': str(ROOT)})
+        r = subprocess.run([sys.executable, '-c', 'import sys; from storageforge_index.cli import main; sys.exit(main(sys.argv[1:]))', '--db', self.db.url, 'serve', '--listen', '127.0.0.1', '--port', '0'],
+                           capture_output=True, text=True, timeout=60, env=env, cwd=str(self.tmp))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('refusing to start', r.stderr)
+        self.assertIn(identity.SECRET_ENV, r.stderr)
+        self.assertNotIn('listening on', r.stderr)
+        env.update({identity.TRUSTED_ENV: '127.0.0.1', 'STORAGEFORGE_PROXY_HOST': 'localhost', 'STORAGEFORGE_PROXY_HOPS': '1'})
+        env.pop(identity.TRUSTED_ENV)
+        r = subprocess.run([sys.executable, '-c', 'import sys; from storageforge_index.cli import main; sys.exit(main(sys.argv[1:]))', '--db', self.db.url, 'serve', '--listen', '127.0.0.1', '--port', '0'],
+                           capture_output=True, text=True, timeout=60, env=env, cwd=str(self.tmp))
+        self.assertIn('refusing to start', r.stderr, 'STORAGEFORGE_PROXY_HOST=localhost is loopback as well')
+
+    def test_a_named_proxy_at_a_loopback_address_is_not_the_proxy_without_the_secret(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop(identity.TRUSTED_ENV)
+            os.environ.pop(identity.SECRET_ENV)
+            web = server.create_app(server.App(self.db), 's' * 48, proxy_hops=1, proxy_host='127.0.0.1')
+        users.create(self.conn, 'mallory', PW, 'admin')
+        self.assertEqual(web.test_client().get('/api/me', headers=self.HEADERS).status_code, 403)
+
+    def test_the_unix_socket_is_the_proxy_and_its_folder_must_be_closed(self):
+        sock_dir = Path(tempfile.mkdtemp(prefix='sfweb-', dir='/tmp'))          # AF_UNIX paths are short
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_dir.chmod(0o777)
+        with self.assertRaises(SystemExit) as caught:
+            server.prepare_socket(str(sock_dir / 'web.sock'))
+        self.assertIn('closed to others', str(caught.exception))
+        with self.assertRaises(SystemExit):
+            server.prepare_socket('relative/web.sock')
+        sock_dir.chmod(0o750)
+        path = server.prepare_socket(str(sock_dir / 'web.sock'))
+        from waitress import create_server
+        users.create(self.conn, 'mallory', PW, 'admin')
+        web = self.app()                                                       # nothing trusted, no secret: only the socket
+        srv = create_server(server.on_socket(web), unix_socket=path, unix_socket_perms='660', threads=2)
+        self.addCleanup(srv.close)
+        threading.Thread(target=srv.run, daemon=True).start()
+        self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o660)
+        status, me = _UnixHTTP(path).request('GET', '/api/me', headers=self.HEADERS)
+        self.assertEqual((status, me['username']), (200, 'mallory'))
+        self.assertEqual(identity.check_start(identity.Trusted(''), via_socket=True), [], 'and serve starts with it and no secret')
+        self.assertEqual(web.test_client().get('/api/me', headers=self.HEADERS).status_code, 403, 'but not over TCP')
+
+
+class StackSecret(unittest.TestCase):
+    """docker/init-volumes.sh, the init-secrets service, run as written but on folders of a temporary directory, and with chown made a
+    no-op (it runs as root in the stack; here it is not)."""
+
+    def run_init(self, tmp: Path) -> subprocess.CompletedProcess:
+        script = (DOCKER / 'init-volumes.sh').read_text()
+        for old, new in (('/secrets/', f'{tmp}/secrets/'), ('SEED=/seed', f'SEED={tmp}/seed'), ('/app/data/', f'{tmp}/data/')):
+            script = script.replace(old, new)
+        script = script.replace('set -eu\n', 'set -eu\nchown() { :; }\n', 1)
+        for d in tmp.glob('secrets/*'):               # root writes into its 0500 folders and over 0400 files; this test is not root
+            d.chmod(0o700)
+            for f in d.iterdir():
+                f.chmod(0o600)
+        return subprocess.run(['sh', '-c', script], capture_output=True, text=True, timeout=60, cwd=str(tmp))
+
+    def test_the_entrypoint_makes_the_secret_once_and_gives_nginx_the_line_that_sends_it(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sfinit-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        app, proxy = tmp / 'secrets' / 'app', tmp / 'secrets' / 'proxy'
+        for d in (app, proxy, tmp / 'seed', tmp / 'data'):
+            d.mkdir(parents=True)
+        # an installation from before the secret: everything else already there, as the volumes of 0.6.12 hold it
+        (app / 'vault_secret').write_text('v' * 64)
+        (app / 'session_secret').write_text('s' * 64)
+        (proxy / 'tls_cert').write_text('cert')
+        (proxy / 'tls_key').write_text('key')
+        (tmp / 'data' / 'index.db').write_text('')
+        r = self.run_init(tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('proxy_auth created', r.stderr)
+        made = (app / 'proxy_auth').read_bytes()
+        self.assertTrue(identity.SECRET_SHAPE.fullmatch(made) and len(made) >= identity.SECRET_MIN, made)
+        self.assertEqual(len(base64.b64decode(made)), 48, '48 random bytes')
+        line = (proxy / 'proxy_auth.conf').read_text()
+        self.assertEqual(line, f'proxy_set_header X-SF-Proxy-Auth "{made.decode()}";\n')
+        for f in (app / 'proxy_auth', proxy / 'proxy_auth.conf'):
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o400, f'{f.name}: its owner reads it, nobody else')
+        self.assertEqual(stat.S_IMODE(app.stat().st_mode), 0o500)
+        self.assertEqual(identity.read_secret(str(app / 'proxy_auth')), made, 'the app takes what the entrypoint made')
+        # the next deploy keeps it, and writes nginx's line again from it
+        (proxy / 'proxy_auth.conf').chmod(0o600)
+        (proxy / 'proxy_auth.conf').write_text('proxy_set_header X-SF-Proxy-Auth "stale";\n')
+        r = self.run_init(tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('proxy_auth created', r.stderr)
+        self.assertEqual((app / 'proxy_auth').read_bytes(), made)
+        self.assertEqual((proxy / 'proxy_auth.conf').read_text(), line)
 
 
 # ── groups give roles ───────────────────────────────────────────────
@@ -155,6 +404,30 @@ class Mapping(Base):
             r = sign_in(self.web.test_client(), 'nina', groups=groups, fresh=False)
             self.assertEqual(r.status_code, 403, groups)
             self.assertIn('no group', r.get_json()['error'])
+
+    def test_several_groups_lose_no_right_when_one_role_holds_the_others_and_keep_a_fixed_order_when_none_does(self):
+        """The reviewer's case: a custom role with more permissions than operator but without one of operator's. By count it won, and
+        the person lost that one right; now operator comes first in the fixed order. And a custom role that holds all of viewer's
+        and more wins over viewer, as it loses nothing."""
+        op = sorted(users.permissions_of(self.conn, 'operator'))
+        dropped = 'deploy.apply'
+        self.assertIn(dropped, op)
+        bigger = [p for p in sorted(permissions.ALL) if p != dropped][:len(op) + 3]
+        self.assertGreater(len(bigger), len(op))
+        self.assertNotIn(dropped, bigger)
+        users.save_role(self.conn, 'bigger', '', bigger, 'test', True)
+        viewer_plus = sorted(users.permissions_of(self.conn, 'viewer') | {'scans.run'})
+        users.save_role(self.conn, 'viewer-plus', '', viewer_plus, 'test', True)
+        identity.set_mapping(self.conn, {**identity.DEFAULT_GROUPS, 'big': 'bigger', 'vplus': 'viewer-plus'}, 'test')
+        m = identity.mapping(self.conn)
+        self.assertEqual(identity.role_for(self.conn, ['big', 'operators'], m), 'operator', 'a fixed order, not the count')
+        self.assertEqual(identity.role_for(self.conn, ['operators', 'big'], m), 'operator', 'whatever order the groups come in')
+        self.assertEqual(identity.role_for(self.conn, ['vplus', 'viewers'], m), 'viewer-plus', 'it holds all of viewer\'s: nothing lost')
+        self.assertEqual(identity.role_for(self.conn, ['big', 'operators', 'admins'], m), 'admin')
+        self.assertEqual(identity.role_for(self.conn, ['viewers', 'operators'], m), 'operator')
+        r = sign_in(self.web.test_client(), 'quinn', groups=['big', 'operators'], fresh=False)
+        self.assertEqual(r.get_json()['role'], 'operator')
+        self.assertIn(dropped, r.get_json()['permissions'])
 
     def test_a_group_changed_at_the_sign_in_service_counts_at_the_next_request(self):
         c = self.web.test_client()
@@ -434,6 +707,57 @@ class BreakGlass(Base):
         self.assertIsNone(self.conn.scalar("SELECT user_id FROM users WHERE username = :n", {'n': breakglass.USERNAME}),
                           'not an account: it counts toward no quorum of admins')
 
+    def test_a_code_used_twice_at_the_same_moment_works_once(self):
+        """redeem read the codes, then wrote them back without the one taken: two tries in between both found it. Now the write is a
+        compare-and-swap. Many threads, each on its own connection, try the same code at once; exactly one gets a session."""
+        for _ in range(5):
+            code, _until = breakglass.make(self.conn, 5)
+            start, got = threading.Barrier(8), []
+
+            def take():
+                c = self.db.connect()
+                try:
+                    start.wait()
+                    got.append(breakglass.redeem(c, code))
+                finally:
+                    c.close()
+            threads = [threading.Thread(target=take) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            self.assertEqual(len([u for u in got if u]), 1, got)
+            self.assertIsNone(breakglass.redeem(self.conn, code))
+
+    def test_a_code_taken_while_another_is_made_still_works_once(self):
+        code, _ = breakglass.make(self.conn, 5)
+        real = self.conn.execute
+        calls = []
+
+        def racing(sql, params=None):
+            if sql.startswith('UPDATE settings') and not calls:          # another code is made between the read and the swap
+                calls.append(1)
+                breakglass.make(self.conn, 5)
+            return real(sql, params)
+        with mock.patch.object(self.conn, 'execute', racing):
+            self.assertIsNotNone(breakglass.redeem(self.conn, code), 'read again, then taken')
+        self.assertIsNone(breakglass.redeem(self.conn, code))
+        self.assertEqual(len(breakglass._live(self.conn)), 1, 'the code made in between is kept')
+
+    def test_signing_out_ends_the_session_for_a_copy_of_its_cookie_too(self):
+        bg = server.create_app(server.App(self.db), 'b' * 48, breakglass_mode=True)
+        c = bg.test_client()
+        code, _ = breakglass.make(self.conn, 30)
+        self.assertEqual(c.post('/api/breakglass', json={'code': code}).status_code, 200)
+        self.assertEqual(c.get('/api/me').status_code, 200)
+        cookie = c.get_cookie(bg.config['SESSION_COOKIE_NAME'])
+        copy = bg.test_client()
+        copy.set_cookie(cookie.key, cookie.value)
+        self.assertEqual(copy.get('/api/me').status_code, 200, 'the copy works while the session is open')
+        self.assertEqual(c.post('/api/logout').status_code, 200)
+        self.assertEqual(c.get('/api/me').status_code, 401)
+        self.assertEqual(copy.get('/api/me').status_code, 401, 'and not after the sign-out, though its cookie still says until when')
+
     def test_it_is_served_on_a_socket_only_its_owner_opens_and_on_no_network(self):
         sock_dir = Path(tempfile.mkdtemp(prefix='sfbg-', dir='/tmp'))          # AF_UNIX paths are short
         self.addCleanup(shutil.rmtree, sock_dir, True)
@@ -558,6 +882,88 @@ class Portal(Base):
         self.assertIn('an SVG logo', self.cli('authelia', 'assets')[1])
 
 
+# ── its own PostgreSQL login ────────────────────────────────────────
+class PostgresPassword(Base):
+    def test_the_sign_in_service_gets_a_password_of_its_own(self):
+        (self.where / 'secrets').mkdir(parents=True)
+        made = authelia.postgres_password(self.where, 'the-servers-password')
+        self.assertEqual(len(made), 64)
+        (self.where / 'secrets' / 'postgres_password').write_text('the-servers-password')
+        self.assertNotEqual(authelia.postgres_password(self.where, 'the-servers-password'), 'the-servers-password',
+                            'what init wrote there before, this server\'s own password, is replaced')
+        (self.where / 'secrets' / 'postgres_password').write_text('its-own')
+        self.assertEqual(authelia.postgres_password(self.where, 'the-servers-password'), 'its-own', 'and its own one is kept')
+
+
+@unittest.skipUnless(dbfactory.PG, 'needs STORAGEFORGE_TEST_PG')
+class PostgresLogin(unittest.TestCase):
+    """With PostgreSQL, Authelia logged in as this server's role, the stack's superuser. Now it has a login of its own, which owns its
+    database and nothing else. Each test uses names of its own on the shared server, and drops them."""
+
+    def setUp(self):
+        import psycopg
+        self.psycopg = psycopg
+        tag = secrets.token_hex(4)
+        self.database, self.role = f'authelia_t{tag}', f'authelia_t{tag}'
+        self.addCleanup(self.drop)
+
+    def drop(self):
+        with self.psycopg.connect(dbfactory.PG, autocommit=True) as c:
+            c.execute(f'DROP DATABASE IF EXISTS {self.database} WITH (FORCE)')
+            c.execute(f'DROP TABLE IF EXISTS app_only_{self.role}')
+            c.execute(f'DROP ROLE IF EXISTS {self.role}')
+
+    def test_an_installation_from_before_is_moved_to_a_login_that_owns_its_database_and_nothing_else(self):
+        from psycopg.conninfo import make_conninfo
+        psycopg = self.psycopg
+        with psycopg.connect(dbfactory.PG, autocommit=True) as c:          # as 0.6.12 left it: the server's role owns it all
+            c.execute(f'CREATE DATABASE {self.database}')
+            c.execute(f'CREATE TABLE app_only_{self.role} (x int)')
+        with psycopg.connect(make_conninfo(dbfactory.PG, dbname=self.database), autocommit=True) as c:
+            c.execute('CREATE TABLE totp_configurations (id serial PRIMARY KEY, secret bytea)')
+        pw = secrets.token_hex(32)
+        done = cli._authelia_database(dbfactory.PG, pw, self.database, self.role)
+        self.assertTrue(any('made the PostgreSQL login' in d for d in done), done)
+        self.assertTrue(any('gave the PostgreSQL database' in d for d in done), done)
+        self.assertTrue(any('tables and sequences' in d for d in done), done)
+        as_it = make_conninfo(dbfactory.PG, user=self.role, password=pw, dbname=self.database)
+        with psycopg.connect(as_it, autocommit=True) as c:
+            self.assertEqual(c.execute('SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user').fetchone(),
+                             (False, False, False))
+            c.execute('INSERT INTO totp_configurations (secret) VALUES (%s)', (b'x',))
+            c.execute('ALTER TABLE totp_configurations ADD COLUMN y int')        # Authelia migrates its own tables
+        with psycopg.connect(make_conninfo(dbfactory.PG, user=self.role, password=pw), autocommit=True) as c:
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg='the index is not its to read'):
+                c.execute(f'SELECT * FROM app_only_{self.role}')
+        # again, as at each start: nothing to do, and the password is not sent again
+        self.assertEqual(cli._authelia_database(dbfactory.PG, pw, self.database, self.role), [])
+        # a new password in its secrets is set
+        pw2 = secrets.token_hex(32)
+        self.assertTrue(any('set the password' in d for d in cli._authelia_database(dbfactory.PG, pw2, self.database, self.role)))
+        psycopg.connect(make_conninfo(dbfactory.PG, user=self.role, password=pw2, dbname=self.database)).close()
+
+    def test_init_writes_the_login_into_the_configuration(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sfauthpg-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        where = tmp / 'authelia'
+        db = dbfactory.make(self, tmp / 'x.db')
+        conn = db.connect()
+        db.migrate(conn)
+        conn.close()
+        calls = []
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where), 'PGPASSWORD': 'the-servers-password'}), \
+                mock.patch.object(cli, '_authelia_database', lambda url, pw, *a: calls.append(pw) or []), \
+                contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop('STORAGEFORGE_AUTHELIA_TLS_DIR', None)
+            self.assertEqual(cli.main(['--db', db.url, 'authelia', 'init', '--domain', 'sf.home.lan']), 0)
+        cfg = yaml.safe_load((where / 'configuration.yml').read_text())
+        self.assertEqual(cfg['storage']['postgres']['username'], 'authelia')
+        stored = (where / 'secrets' / 'postgres_password').read_text()
+        self.assertEqual(calls, [stored])
+        self.assertNotEqual(stored, 'the-servers-password')
+        self.assertEqual(stat.S_IMODE((where / 'secrets' / 'postgres_password').stat().st_mode), 0o600)
+
+
 # ── Authelia itself ─────────────────────────────────────────────────
 def _docker_image_here() -> bool:
     if not shutil.which('docker'):
@@ -667,12 +1073,20 @@ out['alice_after'] = call(op, 'DELETE', '/api/keys/nothing')
 op2, _, out['victor_first'], out['victor_second'] = sign_in('victor', now)
 out['victor_me'] = call(op2, 'GET', '/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
 out['victor_post'] = call(op2, 'POST', '/api/scan', {'host': 'nas'})
+out['victor_own_secret'] = call(op2, 'GET', '/api/me', headers={'X-SF-Proxy-Auth': 'from-the-browser'})
+out['spoof_secret'] = call(anon, 'GET', '/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins', 'X-SF-Proxy-Auth': 'guess'})
 direct = urllib.request.build_opener(NoRedirect())
 try:
     r = direct.open(urllib.request.Request('http://127.0.0.1:8080/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'}), timeout=10)
     out['direct'] = r.status
 except urllib.error.HTTPError as e:
     out['direct'] = e.code
+try:
+    r = direct.open(urllib.request.Request('http://127.0.0.1:8080/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins',
+                                                                                 'X-SF-Proxy-Auth': 'guess'}), timeout=10)
+    out['direct_guess'] = r.status
+except urllib.error.HTTPError as e:
+    out['direct_guess'] = e.code
 print(json.dumps(out))
 """
 
@@ -749,6 +1163,12 @@ class LiveStack(unittest.TestCase):
         (live / 'proxy.key').write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         (live / 'proxy.key').chmod(0o644)               # the proxy's uid 101 reads it; a throwaway key
         (live / 'client.py').write_text(LIVE_CLIENT)
+        # the proxy's secret, as init-secrets makes it: the app's copy, its own and private, and the line nginx includes
+        proxy_secret = secrets.token_urlsafe(48)
+        (live / 'proxy_auth').write_text(proxy_secret)
+        (live / 'proxy_auth').chmod(0o600)
+        (live / 'proxy_auth.conf').write_text(f'proxy_set_header X-SF-Proxy-Auth "{proxy_secret}";\n')
+        (live / 'proxy_auth.conf').chmod(0o644)          # the proxy's uid 101 reads it; a throwaway secret
         # the sign-in service's files, as `authelia init` and `authelia user add` write them
         with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where)}):
             os.environ.pop('STORAGEFORGE_AUTHELIA_TLS_DIR', None)
@@ -781,12 +1201,14 @@ class LiveStack(unittest.TestCase):
                            '-v', f'{live}:/live:ro', '-e', 'PYTHONPATH=/src:/sp', '-e', 'HOME=/data', '-e', 'STORAGEFORGE_DATA_DIR=/data',
                            '-e', 'STORAGEFORGE_PROXY_HOST=proxy', '-e', 'STORAGEFORGE_PROXY_HOPS=1', '-e', f'STORAGEFORGE_AUTH_DOMAIN={self.DOMAIN}',
                            '-e', f'STORAGEFORGE_HTTPS_PORT={self.PORT}', '-e', 'STORAGEFORGE_AUTHELIA_DIR=/auth',
-                           '-e', 'STORAGEFORGE_SESSION_SECRET=' + 'l' * 48, self.PY_IMAGE, 'python', '-c',
+                           '-e', 'STORAGEFORGE_SESSION_SECRET=' + 'l' * 48, '-e', 'STORAGEFORGE_AUTH_PROXY_SECRET_FILE=/live/proxy_auth',
+                           self.PY_IMAGE, 'python', '-c',
                            'import sys; from storageforge_index.cli import main; '
                            'main(["--db", "sqlite:////data/idx.db", "migrate"]); '
                            'sys.exit(main(["--db", "sqlite:////data/idx.db", "serve", "--listen", "0.0.0.0", "--port", "8080"]))')
         self.run_container(self.proxy, '--network-alias', 'proxy', '--network-alias', self.DOMAIN, '--read-only', '--tmpfs', '/tmp:uid=101,gid=101',
                            '-v', f'{live / "proxy.crt"}:/run/secrets/tls_cert:ro', '-v', f'{live / "proxy.key"}:/run/secrets/tls_key:ro',
+                           '-v', f'{live / "proxy_auth.conf"}:/run/secrets/proxy_auth.conf:ro',
                            '-v', f'{where / "tls"}:/run/authelia-tls:ro', self.PROXY_IMAGE, '-c', '/etc/nginx/nginx.conf')
         for _ in range(90):
             r = self.docker('exec', self.app, 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2)', check=False)
@@ -837,8 +1259,13 @@ class LiveStack(unittest.TestCase):
         self.assertEqual((got['victor_first'], got['victor_second']), (200, 200))
         self.assertEqual((got['victor_me']['body']['username'], got['victor_me']['body']['role']), ('victor', 'viewer'))
         self.assertEqual(got['victor_post']['status'], 403)
-        # past the proxy, straight to the app (from inside its own container, loopback): the headers are not believed
+        # a browser's own X-SF-Proxy-Auth is replaced by the proxy's: signed in still, and no use to anyone not signed in
+        self.assertEqual((got['victor_own_secret']['status'], got['victor_own_secret']['body']['username']), (200, 'victor'))
+        self.assertEqual(got['spoof_secret']['status'], 401)
+        # past the proxy, straight to the app (from inside its own container, loopback): the headers are not believed, with a guessed
+        # secret neither
         self.assertEqual(got['direct'], 403)
+        self.assertEqual(got['direct_guess'], 403)
 
 
 if __name__ == '__main__':

@@ -7,7 +7,7 @@ from werkzeug.serving import make_server
 
 from storageforge_files import paths
 
-from filesfake import Files, allow
+from filesfake import PROOF, Files, allow
 
 try:
     from playwright.sync_api import sync_playwright
@@ -34,7 +34,7 @@ class BrowserFilesEditor(unittest.TestCase):
         self.addCleanup(self.pw.stop)
         self.browser = self.pw.chromium.launch()
         self.addCleanup(self.browser.close)
-        ctx = self.browser.new_context(extra_http_headers={'Remote-User': 'erin', 'Remote-Groups': 'files-editors'})
+        ctx = self.browser.new_context(extra_http_headers={**PROOF, 'Remote-User': 'erin', 'Remote-Groups': 'files-editors'})
         self.page = ctx.new_page()
         self.page.set_default_timeout(6000)
         self.errors = []

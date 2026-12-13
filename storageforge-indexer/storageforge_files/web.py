@@ -77,6 +77,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
     app = Flask('storageforge_files', static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024)
     trusted = trusted or authn.trusted()
+    authn.protect(app, trusted)
     needs: dict[str, str] = app.extensions.setdefault('sffiles_needs', {})
     audit_key = data.audit_key()
 
@@ -103,7 +104,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
     @app.before_request
     def gate():
         try:
-            g.user = authn.identity(request.remote_addr, request.headers, trusted, authn.mapping(conn()))
+            g.user = authn.identity(request.environ, request.headers, trusted, authn.mapping(conn()))
         except authn.AccessError as exc:
             return jsonify(error=f'refused: {exc}'), 403
         if request.endpoint is None:

@@ -41,10 +41,13 @@ services:
       STORAGEFORGE_FILES_AUTHELIA_DIR: /authelia
       STORAGEFORGE_FILES_INTERNAL: "1"
       STORAGEFORGE_FILES_PROXY_HOST: proxy
+      STORAGEFORGE_FILES_PROXY_SECRET_FILE: /var/lib/storageforge-files/proxy_auth
+      STORAGEFORGE_FILES_PROXY_INCLUDE_DIR: /proxy-auth
       STORAGEFORGE_FILES_INDEX_PIN: ${STORAGEFORGE_FILES_INDEX_PIN:-}
     volumes:
       - sf-files-data:/var/lib/storageforge-files
       - sf-files-tls:/tls
+      - sf-files-proxy-auth:/proxy-auth
       - sf-files-authelia:/authelia
       - sf-files-staging:/var/lib/storageforge-files-staging     # uploads while they are scanned, and the quarantine
       - sf-files-clamd:/run/clamd                                # the scanner's socket: the only way to the scanner
@@ -126,6 +129,7 @@ services:
       - "${STORAGEFORGE_FILES_BIND:-127.0.0.1}:${STORAGEFORGE_FILES_PORT:-8480}:8443"
     volumes:
       - sf-files-tls:/tls:ro
+      - sf-files-proxy-auth:/proxy-auth:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     depends_on:
@@ -144,5 +148,6 @@ volumes:
   sf-files-clamav:
   sf-files-clamd:
   sf-files-data:
+  sf-files-proxy-auth:
   sf-files-tls:
   sf-files-authelia:

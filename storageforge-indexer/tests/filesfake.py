@@ -4,11 +4,13 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from storageforge_common import keyfiles
 from storageforge_files import authn, index, store, transport
 from storageforge_files.library import Library
 from storageforge_files.verify import Verifier
 from storageforge_files.web import create_app
 
+PROOF = {'X-SF-Proxy-Auth': 'ab' * 32}
 GROUPS = {'viewer': 'files-viewers', 'editor': 'files-editors', 'admin': 'files-admins'}
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 
@@ -17,7 +19,7 @@ class Browser:
     def __init__(self, app, username=None, groups=(), remote='127.0.0.1'):
         self.client = app.test_client()
         self.client.environ_base.update({'wsgi.url_scheme': 'https', 'REMOTE_ADDR': remote})
-        self.identity = {'Remote-User': username, 'Remote-Groups': ','.join(groups)} if username else {}
+        self.identity = {**PROOF, 'Remote-User': username, 'Remote-Groups': ','.join(groups)} if username else {}
 
     def get(self, path, headers=None, **kw):
         return self.client.get(path, headers={**self.identity, **(headers or {})}, base_url='https://localhost', **kw)
@@ -42,7 +44,9 @@ class Files:
             for name in (inventory if inventory is not None else sorted(hosts or {})):
                 store.put_host(c, {'name': name, 'address': f'{name}.lan', 'host_keys': [KEY]}, 'test')
             store.set_rules(c, list(rules), 'test')
-        self.app = create_app(self.data, self.library, authn.trusted('127.0.0.1 ::1'))
+        keyfiles.write_private(self.tmp / 'proxy_auth', PROOF['X-SF-Proxy-Auth'].encode())
+        self.trusted = authn.trusted('127.0.0.1 ::1', secret_file=self.tmp / 'proxy_auth')
+        self.app = create_app(self.data, self.library, self.trusted)
         self.app.config['TESTING'] = True
 
     def conn(self):

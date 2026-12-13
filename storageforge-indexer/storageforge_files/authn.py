@@ -32,6 +32,8 @@ add_user = authelia.add_user
 set_password = authelia.set_password
 remove_user = authelia.remove_user
 TRUSTED_ENV = 'STORAGEFORGE_FILES_TRUSTED_PROXIES'
+SECRET_ENV = 'STORAGEFORGE_FILES_PROXY_SECRET_FILE'
+HOST_ENV = 'STORAGEFORGE_FILES_PROXY_HOST'
 COOKIE = 'files_session'
 TLS_IN_CONTAINER = '/tls'
 
@@ -62,40 +64,59 @@ def role_of(groups, groups_to_roles: dict[str, str]) -> str | None:
 
 
 class Trusted(upstream.NamedProxy):
-    """A named proxy disables implicit loopback trust. Fixed peers must be addresses or networks."""
+    """Files has its own peer list and proof, never the controller's settings."""
 
-    def __init__(self, spec: str | None = None):
-        host = os.environ.get('STORAGEFORGE_FILES_PROXY_HOST', '') if spec is None else ''
+    def __init__(self, spec: str | None = None, *, secret_file=None):
+        host = os.environ.get(HOST_ENV, '') if spec is None else ''
         if spec is None:
-            spec = os.environ.get(TRUSTED_ENV, '' if host else '127.0.0.1 ::1')
-        self.fixed = upstream.Trusted(spec, variable=TRUSTED_ENV)
+            spec = os.environ.get(TRUSTED_ENV, '')
+        self.secret = upstream.read_secret(os.environ.get(SECRET_ENV) if secret_file is None else secret_file, SECRET_ENV)
+        self.fixed = upstream.Trusted(spec, secret=self.secret, variable=TRUSTED_ENV)
+        self.nets, self.named = self.fixed.nets, bool(host)
         super().__init__(host)
+        try:
+            self.warnings = upstream.check_start(self.fixed, self.addrs, named=self.named)
+        except AccessError:
+            raise AccessError(f'refusing to trust loopback without {SECRET_ENV} (docs/files.md)') from None
 
     def __contains__(self, address):
-        return address in self.fixed or bool(self.proxy_host and self._is_proxy(address))
+        if self.secret is None and upstream.is_loopback(address):  # also after a DNS refresh
+            return False
+        return address in self.fixed or bool(self.named and self._is_proxy(address))
 
 
-def trusted(spec: str | None = None) -> Trusted:
-    return Trusted(spec)
+def trusted(spec: str | None = None, *, secret_file=None) -> Trusted:
+    return Trusted(spec, secret_file=secret_file)
 
 
-def identity(remote_addr: str, headers, trusted: Trusted, groups_to_roles: dict[str, str]) -> dict | None:
-    who = upstream.identity({'REMOTE_ADDR': remote_addr}, headers, trusted)
+def protect(app, trusted: Trusted) -> None:
+    if trusted.warnings:
+        if not (trusted.named or trusted.nets):
+            app.logger.warning('NOBODY CAN SIGN IN: set %s or %s and %s', HOST_ENV, TRUSTED_ENV, SECRET_ENV)
+        else:
+            app.logger.warning('Files trusts the proxy by address alone: set %s', SECRET_ENV)
+    app.wsgi_app = upstream.ProxyProof(app.wsgi_app, trusted)
+
+
+def identity(environ, headers, trusted: Trusted, groups_to_roles: dict[str, str]) -> dict | None:
+    if not (trusted.named or trusted.nets) and upstream.carries(headers):
+        raise AccessError(f'no proxy trusted: set {HOST_ENV} or {TRUSTED_ENV} and {SECRET_ENV}')
+    who = upstream.identity(environ, headers, trusted)
     if who is None:
         return None
     role = role_of(who['groups'], groups_to_roles)
     return dict(who, role=role, permissions=sorted(PERMISSIONS[role]) if role else [])
 
 
-def client_address(remote_addr: str, headers, trusted: Trusted) -> str:
+def client_address(environ, headers, trusted: Trusted) -> str:
     """The browser's address: the proxy's X-Forwarded-For (which it overwrites) when the request came through it."""
-    if remote_addr in trusted:
+    if upstream.from_trusted(environ, trusted):
         fwd = (headers.get('X-Forwarded-For') or '').split(',')[-1].strip()
         try:
             return str(ipaddress.ip_address(fwd))
         except ValueError:
             pass
-    return remote_addr
+    return upstream.peer(environ)
 
 
 # ── Authelia beside SF Files ────────────────────────────────────────
@@ -107,6 +128,14 @@ def _write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f'.{path.name}.{os.urandom(4).hex()}')
     keyfiles.write_private(tmp, data)
     os.replace(tmp, path)
+
+
+def init_proxy(secret_file: Path, include_dir: Path) -> None:
+    """Compose only: keep the key in Files data; publish just the nginx directive on a private volume."""
+    if not secret_file.exists():
+        keyfiles.write_private(secret_file, secrets.token_hex(32).encode())
+    secret = upstream.read_secret(str(secret_file), SECRET_ENV)
+    _write(include_dir / 'proxy_auth.conf', b'proxy_set_header X-SF-Proxy-Auth "' + secret + b'";\n')
 
 
 def config(domain: str, port: int, groups_to_roles: dict[str, str], display_name: str = '', tls_dir: str | None = TLS_IN_CONTAINER) -> dict:

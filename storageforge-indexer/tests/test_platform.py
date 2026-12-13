@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+import signin
 from signin import confirm, sign_in, sign_out
 
 try:
@@ -1618,7 +1619,7 @@ class ServerTests(DBCase):
         from storageforge_index import server
         web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=1)
         r = web.test_client().get('/api/me', base_url='https://storageforge.lan',
-                                  headers={'X-Forwarded-For': '10.0.0.7', 'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+                                  headers={'X-Forwarded-For': '10.0.0.7', **signin.headers_for('alice', ['admins'])})   # with the proxy's secret
         self.assertEqual(r.status_code, 200)
         cookie = r.headers['Set-Cookie']
         self.assertTrue(cookie.startswith('__Host-sf_session='), cookie)

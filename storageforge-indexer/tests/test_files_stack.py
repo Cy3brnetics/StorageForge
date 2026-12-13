@@ -34,6 +34,23 @@ class Stack(unittest.TestCase):
         with self.assertRaises(authn.AutheliaError):
             authn.config('files.example.net', 8480, {})
 
+    def test_proof_is_shared_only_with_nginx_and_overwrites_client_headers(self):
+        env = self.services['files']['environment']
+        self.assertEqual(env[authn.SECRET_ENV], '/var/lib/storageforge-files/proxy_auth')
+        self.assertEqual(env['STORAGEFORGE_FILES_PROXY_INCLUDE_DIR'], '/proxy-auth')
+        mounts = [(name, v) for name, svc in self.services.items() for v in svc['volumes'] if v.startswith('sf-files-proxy-auth:')]
+        self.assertCountEqual(mounts, [('files', 'sf-files-proxy-auth:/proxy-auth'), ('proxy', 'sf-files-proxy-auth:/proxy-auth:ro')])
+        nginx = (ROOT / 'docker/files/nginx.conf').read_text()
+        for route in ('= /api/upload', '/'):
+            block = nginx.split('location ' + route + ' {')[1].split('}')[0]
+            self.assertIn('include /proxy-auth/proxy_auth.conf;', block)
+            for h in authn.HEADERS:
+                self.assertIn(f'proxy_set_header {h} $authelia_', block)
+        for route in ('= /_authz', '/authelia'):
+            block = nginx.split('location ' + route + ' {')[1].split('}')[0]
+            for h in (*authn.HEADERS, 'X-SF-Proxy-Auth'):
+                self.assertIn(f'proxy_set_header {h} "";', block)
+
     def test_either_image_can_seed_the_socket_volume(self):
         dockerfile = (ROOT / 'Dockerfile').read_text()
         for stage, user in [('files', '10004:10004'), ('filesscan', '10005:10004')]:

@@ -9,7 +9,7 @@ from unittest import mock
 from storageforge_files import authn, paths, rules, store
 from storageforge_files.web import needs_of
 
-from filesfake import Files, allow, deny
+from filesfake import PROOF, Files, allow, deny
 
 T = 1_700_000_000
 
@@ -40,6 +40,50 @@ class Identity(unittest.TestCase):
         for header in authn.HEADERS:          # one header is enough
             c = self.f.browser(None, remote='192.0.2.66')
             self.assertEqual(c.get('/api/hosts', headers={header: 'x'}).status_code, 403, header)
+
+    def test_loopback_needs_an_explicit_peer_and_a_files_secret(self):
+        env = {'STORAGEFORGE_AUTH_TRUSTED': '127.0.0.1', 'STORAGEFORGE_AUTH_PROXY_SECRET_FILE': str(self.f.tmp / 'proxy_auth')}
+        with mock.patch.dict(os.environ, env, clear=True):
+            t = authn.trusted()
+            self.assertIsNone(t.secret)
+            for peer in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+                self.assertNotIn(peer, t)
+            for spec in ('127.0.0.1', '::1', '0.0.0.0/0'):
+                with self.assertRaisesRegex(authn.AccessError, authn.SECRET_ENV):
+                    authn.trusted(spec)
+            os.environ[authn.HOST_ENV] = 'proxy'
+            with mock.patch('storageforge_index.vault.resolve_ips') as lookup:
+                lookup.return_value = set()
+                t = authn.trusted()
+                lookup.return_value = {ipaddress.ip_address('127.0.0.1')}
+                t._refresh()
+                self.assertNotIn('127.0.0.1', t)
+                with self.assertRaisesRegex(authn.AccessError, authn.SECRET_ENV):
+                    authn.trusted()
+
+    def test_proof_is_required_and_removed_before_flask(self):
+        from flask import request
+        seen = []
+        self.f.app.before_request_funcs[None].insert(0, lambda: seen.append(request.headers.get('X-SF-Proxy-Auth')))
+        client = self.f.app.test_client()
+        identity = {'Remote-User': 'alice', 'Remote-Groups': 'files-admins'}
+        for extra in ({}, {'X-SF-Proxy-Auth': 'wrong'}, PROOF):
+            response = client.get('/api/whoami', headers={**identity, **extra})
+            self.assertEqual(response.status_code, 200 if extra == PROOF else 403)
+            self.assertNotIn(PROOF['X-SF-Proxy-Auth'].encode(), response.data)
+        self.assertEqual(seen, [None] * 3)
+
+    def test_named_proxy_needs_proof_too(self):
+        env = {authn.HOST_ENV: 'proxy', authn.SECRET_ENV: str(self.f.tmp / 'proxy_auth')}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch('storageforge_index.vault.resolve_ips') as lookup:
+            lookup.return_value = {ipaddress.ip_address('198.51.100.9')}
+            t = authn.trusted()
+        from storageforge_files.web import create_app
+        client = create_app(self.f.data, self.f.library, t).test_client()
+        client.environ_base['REMOTE_ADDR'] = '198.51.100.9'
+        headers = {'Remote-User': 'alice', 'Remote-Groups': 'files-viewers'}
+        self.assertEqual(client.get('/api/whoami', headers=headers).status_code, 403)
+        self.assertEqual(client.get('/api/whoami', headers={**headers, **PROOF}).status_code, 200)
 
     def test_the_trusted_proxy_variable_is_sf_files_own(self):
         with mock.patch.dict(os.environ, {'STORAGEFORGE_FILES_TRUSTED_PROXIES': '198.51.100.7', 'STORAGEFORGE_EDGE_TRUSTED_PROXIES': '192.0.2.66'}):

@@ -17,7 +17,6 @@ from pathlib import Path
 
 from storageforge_files import paths, scanner, staging
 from storageforge_files.web import create_app
-from storageforge_files import authn
 
 from filesfake import Browser, Files, allow
 
@@ -253,7 +252,7 @@ class UploadRoute(Base):
                        rules=[allow(ops=('read', 'write'))])
         self.addCleanup(self.f.close)
         self.stage = staging.Staging(self.tmp / 'stage')
-        self.app = create_app(self.f.data, self.f.library, authn.trusted('127.0.0.1 ::1'), staging=self.stage,
+        self.app = create_app(self.f.data, self.f.library, self.f.trusted, staging=self.stage,
                               scanner=scanner.Clamd(self.sock))
         self.ed = Browser(self.app, 'erin', ['files-editors'])
 
@@ -347,7 +346,7 @@ class SavesScanned(Base):
         self.f = Files(hosts={'nas': {'/srv': ('dir', 0, T, None), '/srv/a.bin': ('file', None, T, b'old')}}, rules=[allow(ops=('read', 'write'))])
         self.addCleanup(self.f.close)
         self.stage = staging.Staging(self.tmp / 'stage')
-        self.app = create_app(self.f.data, self.f.library, authn.trusted('127.0.0.1 ::1'), staging=self.stage, scanner=scanner.Clamd(self.sock))
+        self.app = create_app(self.f.data, self.f.library, self.f.trusted, staging=self.stage, scanner=scanner.Clamd(self.sock))
         self.ed = Browser(self.app, 'erin', ['files-editors'])
 
     def save(self, content: bytes, browser=None):

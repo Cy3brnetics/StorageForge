@@ -2534,15 +2534,61 @@ def _pg_of(url: str) -> dict:
             'database': 'authelia'}
 
 
-def _authelia_database(url: str) -> bool:
-    """The database Authelia keeps its second factors in, on the same PostgreSQL server as this one, made when it is not there.
-    True when made now."""
+def _authelia_database(url: str, password: str, database: str = 'authelia', role: str = 'authelia') -> list[str]:
+    """The database Authelia keeps its second factors in, on the same PostgreSQL server as this one, under a login of its own: role, with
+    password, owns database and everything in it, and is no superuser and can make nothing else. Before this, Authelia logged in as this
+    server's own role, which in the compose stack is the PostgreSQL superuser (POSTGRES_USER): a hole in Authelia would have been the
+    whole index, and the server. An installation from then is moved over here: the role is made, and the database and its tables are
+    given to it. Returns what was done; AutheliaError when this server's role may not make roles (a PostgreSQL that is not the stack's:
+    make the role yourself and use --no-create-database)."""
     import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+    from . import authelia
+    done = []
     with psycopg.connect(url, autocommit=True) as c:
-        if c.execute("SELECT 1 FROM pg_database WHERE datname = 'authelia'").fetchone():
-            return False
-        c.execute('CREATE DATABASE authelia')
-        return True
+        me = c.execute('SELECT current_user').fetchone()[0]
+        if me == role:
+            raise authelia.AutheliaError(f'this server logs in to PostgreSQL as {role}, the name the sign-in service\'s own login takes')
+        try:
+            if not c.execute('SELECT 1 FROM pg_roles WHERE rolname = %s', (role,)).fetchone():
+                c.execute(sql.SQL('CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD {}')
+                          .format(sql.Identifier(role), sql.Literal(password)))
+                done.append(f'made the PostgreSQL login {role}, for the sign-in service alone')
+            else:
+                c.execute(sql.SQL('ALTER ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION')
+                          .format(sql.Identifier(role)))
+                try:            # the password is sent again only when it no longer opens the login (a statement log would hold it)
+                    psycopg.connect(make_conninfo(url, user=role, password=password, connect_timeout=5)).close()
+                except psycopg.OperationalError:
+                    c.execute(sql.SQL('ALTER ROLE {} PASSWORD {}').format(sql.Identifier(role), sql.Literal(password)))
+                    done.append(f'set the password of the PostgreSQL login {role} to the one in the sign-in service\'s secrets')
+        except psycopg.errors.InsufficientPrivilege:
+            raise authelia.AutheliaError(f'{me} may not make PostgreSQL roles: make a login {role} that owns a database {database}, put its '
+                                         'password in the sign-in service\'s secrets/postgres_password, and run init with --no-create-database') from None
+        owner = c.execute('SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s', (database,)).fetchone()
+        if owner is None:
+            c.execute(sql.SQL('CREATE DATABASE {} OWNER {}').format(sql.Identifier(database), sql.Identifier(role)))
+            done.append(f'made the PostgreSQL database {database}, for the sign-in service\'s second factors')
+        elif owner[0] != role:
+            c.execute(sql.SQL('ALTER DATABASE {} OWNER TO {}').format(sql.Identifier(database), sql.Identifier(role)))
+            done.append(f'gave the PostgreSQL database {database} to {role} (it was {owner[0]}\'s)')
+        c.execute(sql.SQL('REVOKE ALL ON DATABASE {} FROM PUBLIC').format(sql.Identifier(database)))
+    # what Authelia made in it while it logged in as this server's role: its tables and sequences, given to its own login
+    with psycopg.connect(make_conninfo(url, dbname=database), autocommit=True) as c:
+        rows = c.execute("""SELECT n.nspname, cl.relname, cl.relkind FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace
+                            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%%'
+                              AND cl.relkind IN ('r', 'p', 'S', 'v', 'm') AND pg_get_userbyid(cl.relowner) <> %s
+                              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = cl.oid
+                                              AND d.deptype IN ('a', 'i'))   -- a serial's sequence goes with its table
+                            ORDER BY cl.relkind = 'S', n.nspname, cl.relname""", (role,)).fetchall()
+        kinds = {'r': 'TABLE', 'p': 'TABLE', 'S': 'SEQUENCE', 'v': 'VIEW', 'm': 'MATERIALIZED VIEW'}
+        for schema, name, kind in rows:
+            c.execute(sql.SQL('ALTER {} {}.{} OWNER TO {}').format(sql.SQL(kinds[kind]), sql.Identifier(schema), sql.Identifier(name),
+                                                                   sql.Identifier(role)))
+        if rows:
+            done.append(f'gave {len(rows)} tables and sequences in {database} to {role}')
+    return done
 
 
 def cmd_authelia(args) -> int:
@@ -2556,10 +2602,17 @@ def cmd_authelia(args) -> int:
         if a == 'init':
             storage = 'postgres' if db.dialect == 'postgres' else 'sqlite'
             pg = _pg_of(db.url) if storage == 'postgres' else None
-            if storage == 'postgres' and not args.no_create_database and _authelia_database(db.url):
-                print('made the PostgreSQL database authelia, for the sign-in service\'s second factors')
+            pg_password = None
+            if storage == 'postgres':
+                pg_password = authelia.postgres_password(where, os.environ.get('PGPASSWORD'))
+                if args.no_create_database:          # the database, and its login, are someone else's: as before, this server's login
+                    pg_password = os.environ.get('PGPASSWORD')
+                else:
+                    for line in _authelia_database(db.url, pg_password):
+                        print(line)
+                    pg['username'] = 'authelia'
             got = authelia.write(where, args.domain, args.port, identity.mapping(conn), branding.name(conn) or '', storage, pg,
-                                 pg_password=os.environ.get('PGPASSWORD') if storage == 'postgres' else None)
+                                 pg_password=pg_password)
             assets = authelia.write_assets(where, conn)
             for m in got['made']:
                 print(f'made {where / m}')
@@ -3767,7 +3820,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.set_defaults(fn=cmd_migrate)
 
     sv = sub.add_parser('serve', help='HTTP API and graph UI')
-    sv.add_argument('--listen', default=os.environ.get('STORAGEFORGE_LISTEN', '127.0.0.1'))
+    sv.add_argument('--listen', default=os.environ.get('STORAGEFORGE_LISTEN', '127.0.0.1'),
+                    help='an address, or unix:PATH for a Unix socket (0660) that only the proxy can open (docs/install.md, "Without Docker")')
     sv.add_argument('--port', type=int, default=int(os.environ.get('STORAGEFORGE_PORT', '8080')))
     sv.add_argument('--scan-interval', default=os.environ.get('STORAGEFORGE_SCAN_INTERVAL'),
                     metavar='AGE', help='rescan every host bound in the vault, e.g. 6h')

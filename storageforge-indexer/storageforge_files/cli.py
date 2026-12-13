@@ -80,6 +80,11 @@ class _Conn:
 def _init(args) -> int:
     data = _data(args)
     made = data.init()
+    include_dir = os.environ.get('STORAGEFORGE_FILES_PROXY_INCLUDE_DIR')
+    if include_dir:
+        if not os.environ.get(authn.SECRET_ENV):
+            raise authn.AccessError(f'set {authn.SECRET_ENV} for the proxy include')
+        authn.init_proxy(Path(os.environ[authn.SECRET_ENV]), Path(include_dir))
     if not data.ca_key_path.exists():
         sshcert.CA.generate(data.ca_key_path)
         made.append('ssh-ca.key')

@@ -177,9 +177,9 @@ that file is the only one to change. Its interface, which `web.py`, `cli.py` and
 | :--- | :--- |
 | `ROLES`, `PERMISSIONS`, `DEFAULT_GROUPS` | SF Files' roles (admin, editor, viewer), what each may do, the groups they come from |
 | `HEADERS`, `AccessError` | the identity headers the proxy sets; the refusal of a request carrying them wrongly |
-| `trusted(spec=None)` | the peers identity headers are believed from (`STORAGEFORGE_FILES_TRUSTED_PROXIES`, loopback by default) |
-| `identity(remote_addr, headers, trusted, groups_to_roles)` | `{username, groups, role, permissions, name, email}`, None without identity headers, `AccessError` from an untrusted peer or for malformed values |
-| `client_address(remote_addr, headers, trusted)` | the browser's address (the proxy's `X-Forwarded-For`, only from a trusted peer) |
+| `trusted(spec=None, *, secret_file=None)` | named and fixed peers and the Files proxy proof; no trust by default |
+| `identity(environ, headers, trusted, groups_to_roles)` | `{username, groups, role, permissions, name, email}`, None without identity headers, `AccessError` from an untrusted peer or for malformed values |
+| `client_address(environ, headers, trusted)` | the browser's address (the proxy's `X-Forwarded-For`, only from a trusted peer) |
 | `parse_mapping(text)`, `mapping(conn)` | the group to role mapping, given or kept (`role_groups`) |
 | `folder(data_dir)`, `write_config(where, domain, port, groups_to_roles, display_name, tls_dir)` | Authelia's configuration for the compose file: file users with argon2id, `default_policy: deny`, `two_factor` for the domain and mapped groups, the `files_session` cookie, TLS on the internal pair |
 | `list_users`, `add_user`, `set_password`, `remove_user`, `AutheliaError`, `MIN_PASSWORD` | the users file: the break-glass way in |
@@ -230,8 +230,9 @@ Exactly the edge controller's model (edge answer 18), with SF Files' own roles:
 | `admin` | `files-admins` | as editor, and the audit log, the settings, the hosts and the rules |
 
 The proxy overwrites `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` with Authelia's answer. SF Files believes them
-only from `STORAGEFORGE_FILES_TRUSTED_PROXIES` (loopback by default; the compose file names its proxy). Any of them from anywhere
-else gets the request refused, whatever route it is for. Every route is registered with what it needs, and a route registered
+only from `STORAGEFORGE_FILES_TRUSTED_PROXIES` or `STORAGEFORGE_FILES_PROXY_HOST` (neither by default), with the proof in
+`X-SF-Proxy-Auth` when `STORAGEFORGE_FILES_PROXY_SECRET_FILE` is set (required for loopback; always set by Compose).
+An untrusted peer or failed proof gets the request refused, whatever route it is for. Every route is registered with what it needs, and a route registered
 with nothing is refused (as the edge's `web.py`).
 
 ### Access rules (deny by default)
