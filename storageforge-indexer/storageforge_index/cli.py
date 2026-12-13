@@ -2717,14 +2717,15 @@ def cmd_authelia(args) -> int:
                         print(line)
                     pg['username'] = 'authelia'
             got = authelia.write(where, args.domain, args.port, identity.mapping(conn), branding.name(conn) or '', storage, pg,
-                                 pg_password=pg_password)
+                                 pg_password=pg_password, extra=args.also, tailnet=args.tailnet)
             assets = authelia.write_assets(where, conn)
             for m in got['made']:
                 print(f'made {where / m}')
-            print(f'the sign-in service is configured for {got["url"]} ({storage}); portal logo: {assets["logo"]}, icon: {assets["favicon"]}')
+            print(f'the sign-in service is configured for {", ".join(got["urls"])} ({storage}); portal logo: {assets["logo"]}, icon: {assets["favicon"]}')
             if not authelia.list_users(where):
                 print('nobody can sign in yet: storageforge-index authelia user add <name> --role admin   (or authelia migrate, for the accounts the web UI had)')
-            _audit_any(db, conn, 'authelia.init', domain=authelia.check_domain(args.domain), port=args.port, storage=storage, made=got['made'])
+            _audit_any(db, conn, 'authelia.init', domain=authelia.check_domain(args.domain), port=args.port, storage=storage, made=got['made'],
+                       names=[u.split('://', 1)[1] for u in got['urls']])
         elif a == 'user':
             u = args.user_cmd
             if u == 'list':
@@ -4001,6 +4002,10 @@ def build_parser() -> argparse.ArgumentParser:
     x = aus.add_parser('init', help='write its configuration and make its secrets and certificate (again: the secrets stay)')
     x.add_argument('--domain', required=True, help='the name browsers open the web UI by, with a dot in it (forge.home.arpa): the sign-in cookie is for it')
     x.add_argument('--port', type=int, default=int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or 8443), help='the published HTTPS port (default 8443)')
+    x.add_argument('--also', default=os.environ.get('STORAGEFORGE_AUTH_DOMAINS', ''), metavar='NAMES',
+                   help='more names people sign in by on the same port, separated by commas (default: $STORAGEFORGE_AUTH_DOMAINS)')
+    x.add_argument('--tailnet', default=os.environ.get('STORAGEFORGE_TS_DOMAIN', ''), metavar='NAME',
+                   help='the tailnet name the tailscale container serves the web UI at, on 443 (default: $STORAGEFORGE_TS_DOMAIN)')
     x.add_argument('--no-create-database', action='store_true', help='with PostgreSQL: the database authelia is made by someone else')
     auu = aus.add_parser('user', help='the people who can sign in').add_subparsers(dest='user_cmd', required=True)
     auu.add_parser('list', help='every person, their groups').add_argument('--json', action='store_true')

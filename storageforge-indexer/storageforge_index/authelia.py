@@ -5,8 +5,10 @@ and icon for its portal, and hands a fresh second factor to it when a route want
     <authelia>/                 $STORAGEFORGE_AUTHELIA_DIR (/app/authelia in the container), <data>/authelia by default; /config in the
                                 authelia container
         configuration.yml       written by `storageforge-index authelia init`, again on each init and when the group mapping changes (it
-                                holds no secret): file users, SQLite or PostgreSQL, default_policy: deny, two_factor for the domain, and
-                                only for the groups that map to a role (identity.py)
+                                holds no secret): file users, SQLite or PostgreSQL, default_policy: deny, two_factor for the sign-in
+                                names, and only for the groups that map to a role (identity.py). One session cookie per sign-in name
+                                (sites: STORAGEFORGE_AUTH_DOMAIN, STORAGEFORGE_AUTH_DOMAINS, the tailnet's STORAGEFORGE_TS_DOMAIN), each
+                                with its portal on that name, the same secrets and the same users
         users_database.yml      the users, argon2id hashes; `storageforge-index authelia user add|passwd|remove|list` edits it, and
                                 Authelia reads it again when it changes (watch: true)
         secrets/                jwt, session, storage_key (and postgres_password with PostgreSQL): random, 0600, made once
@@ -53,6 +55,8 @@ COOKIE = 'sf_auth'
 CONTAINER_DIR = '/config'
 CONTAINER_TLS = '/tls'
 PORT = 9091
+TAILNET_PORT = 443                     # tailscale serve answers the tailnet on 443 (docker/tailscale/entrypoint.sh)
+MAX_NAMES = 16
 ELEVATE_TIMEOUT = 10
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?')
 # hashes Authelia's file backend reads as they are: argon2id and SHA-512 crypt. Werkzeug's scrypt (what the web UI made) is not one
@@ -133,16 +137,64 @@ def check_domain(domain: str) -> str:
     return domain
 
 
+def split_names(text) -> list[str]:
+    """STORAGEFORGE_AUTH_DOMAINS as written: names separated by commas or spaces (or a list already)."""
+    if isinstance(text, (list, tuple)):
+        text = ','.join(str(t) for t in text)
+    return [n for n in re.split(r'[\s,]+', text or '') if n]
+
+
+def sites(domain: str, port: int, extra=(), tailnet: str = '') -> list[tuple[str, int]]:
+    """Every name people sign in by, each with the port its portal is on: the main name and the extra ones on the published port, the
+    tailnet's name on 443 (tailscale serve). Each is checked as the main one is (a name with a dot, no wildcard, no address); a name
+    given twice counts once; a name inside another (a.sf.home.lan beside sf.home.lan) is refused, as Authelia refuses two cookies that
+    share a scope."""
+    port = int(port)
+    out: list[tuple[str, int]] = [(check_domain(domain), port)]
+    for n in split_names(extra):
+        out.append((check_domain(n), port))
+    if (tailnet or '').strip():
+        out.append((check_domain(tailnet), TAILNET_PORT))
+    seen: dict[str, int] = {}
+    for name, p in out:
+        if name in seen:
+            if seen[name] != p:
+                raise AutheliaError(f'{name} is both a LAN sign-in name and the tailnet\'s: give it once')
+            continue
+        seen[name] = p
+    names = list(seen)
+    if len(names) > MAX_NAMES:
+        raise AutheliaError(f'at most {MAX_NAMES} sign-in names')
+    for a in names:
+        for b in names:
+            if a != b and a.endswith('.' + b):
+                raise AutheliaError(f'{a} is inside {b}: the sign-in cookie of {b} would be sent to {a} too. Give one of them')
+    return list(seen.items())
+
+
+def sites_from_env(env=None) -> list[tuple[str, int]]:
+    """The sign-in names of this installation, from its environment (docker-compose.yml): [] when it has no sign-in service
+    (STORAGEFORGE_AUTH_DOMAIN unset). Raises AutheliaError for a name that is not one."""
+    env = os.environ if env is None else env
+    domain = (env.get('STORAGEFORGE_AUTH_DOMAIN') or '').strip()
+    if not domain:
+        return []
+    return sites(domain, int(env.get('STORAGEFORGE_HTTPS_PORT') or 8443), env.get('STORAGEFORGE_AUTH_DOMAINS') or '',
+                 env.get('STORAGEFORGE_TS_DOMAIN') or '')
+
+
 def public_url(domain: str, port: int) -> str:
     return f'https://{domain}' + ('' if int(port) == 443 else f':{int(port)}')
 
 
 def config(domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,
-           tls: bool = True) -> dict:
-    """Authelia's configuration for the web UI at https://<domain>:<port>/, its portal at /authelia. groups: the Authelia groups that
-    map to a role (identity.mapping); only they get through, with two factors, and everything else is denied."""
-    domain = check_domain(domain)
-    url = public_url(domain, port)
+           tls: bool = True, extra=(), tailnet: str = '') -> dict:
+    """Authelia's configuration for the web UI at https://<domain>:<port>/ (and at each extra name on the same port, and the tailnet's
+    name on 443), its portal at /authelia on each. groups: the Authelia groups that map to a role (identity.mapping); only they get
+    through, with two factors, and everything else is denied. One session cookie per name, each with its own portal URL on that name:
+    Authelia picks the one whose domain the request's host is, and sends a browser to that one's portal."""
+    names = sites(domain, port, extra, tailnet)
+    domain = names[0][0]
     subject = [f'group:{g}' for g in sorted(set(groups))]
     if not subject:
         raise AutheliaError('no group maps to a role: nobody could sign in')
@@ -167,9 +219,10 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
             'password_reset': {'disable': True},          # there is no mail server: an admin sets a new password (authelia user passwd)
             'file': {'path': f'{CONTAINER_DIR}/users_database.yml', 'watch': True,
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', **ARGON2}}}},
-        'access_control': {'default_policy': 'deny', 'rules': [{'domain': domain, 'policy': 'two_factor', 'subject': subject}]},
+        'access_control': {'default_policy': 'deny', 'rules': [{'domain': [n for n, _ in names], 'policy': 'two_factor', 'subject': subject}]},
         'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict',
-                    'cookies': [{'domain': domain, 'authelia_url': f'{url}/authelia', 'default_redirection_url': f'{url}/'}]},
+                    'cookies': [{'domain': n, 'authelia_url': f'{public_url(n, p)}/authelia', 'default_redirection_url': f'{public_url(n, p)}/'}
+                                for n, p in names]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': store,
         'notifier': {'filesystem': {'filename': f'{CONTAINER_DIR}/notification.txt'}},
@@ -213,10 +266,12 @@ def internal_certificate(tls_dir: Path) -> bool:
 
 
 def write(where, domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,
-          tls_dir=None, pg_password: str | None = None) -> dict:
-    """configuration.yml (again), and what is missing: the secrets, an empty users file and the internal certificate. Returns what was made."""
+          tls_dir=None, pg_password: str | None = None, extra=(), tailnet: str = '') -> dict:
+    """configuration.yml (again), and what is missing: the secrets, an empty users file and the internal certificate. Returns what was
+    made, and the web UI's address on each sign-in name (urls; url is the first)."""
     where = Path(where)
-    cfg = config(domain, port, groups, display_name, storage, pg)          # checked before anything is written
+    cfg = config(domain, port, groups, display_name, storage, pg, extra=extra, tailnet=tailnet)   # checked before anything is written
+    names = sites(domain, port, extra, tailnet)
     where.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(where, 0o700)
     (where / 'secrets').mkdir(mode=0o700, exist_ok=True)
@@ -237,9 +292,12 @@ def write(where, domain: str, port: int, groups, display_name: str = '', storage
     body = ('# Written by storageforge-index authelia init: change its settings there, not here.\n'
             + yaml.safe_dump(cfg, sort_keys=False))
     _private(where / 'configuration.yml', body.encode())
-    _private(where / 'site.json', json.dumps({'domain': check_domain(domain), 'port': int(port), 'storage': storage,
+    tail = check_domain(tailnet) if (tailnet or '').strip() else ''
+    _private(where / 'site.json', json.dumps({'domain': names[0][0], 'port': int(port), 'storage': storage,
+                                              'extra': [n for n, _ in names[1:] if n != tail], 'tailnet': tail,
                                               **({'pg': pg} if storage == 'postgres' and pg else {})}).encode())
-    return {'made': made, 'url': public_url(check_domain(domain), port)}
+    urls = [public_url(n, p) for n, p in names]
+    return {'made': made, 'url': urls[0], 'urls': urls}
 
 
 def postgres_password(where, server_password: str | None) -> str:
@@ -260,7 +318,7 @@ def empty_users(where) -> None:
 
 
 def site(where) -> dict:
-    """What init was given: {domain, port, storage}, or {} before init."""
+    """What init was given: {domain, port, storage, extra, tailnet}, or {} before init."""
     try:
         return json.loads((Path(where) / 'site.json').read_text())
     except (OSError, ValueError):
@@ -272,7 +330,8 @@ def rewrite(where, groups, display_name: str = '') -> bool:
     s = site(where)
     if not s or not (Path(where) / 'configuration.yml').exists():
         return False
-    cfg = config(s['domain'], s['port'], groups, display_name, s.get('storage', 'sqlite'), s.get('pg'))
+    cfg = config(s['domain'], s['port'], groups, display_name, s.get('storage', 'sqlite'), s.get('pg'), extra=s.get('extra') or (),
+                 tailnet=s.get('tailnet') or '')
     _private(Path(where) / 'configuration.yml', ('# Written by storageforge-index authelia init: change its settings there, not here.\n'
                                                  + yaml.safe_dump(cfg, sort_keys=False)).encode())
     return True

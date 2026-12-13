@@ -109,11 +109,13 @@ elif [ -d "$IMPORT_DIR" ] && [ -n "$(ls -A "$IMPORT_DIR" 2>/dev/null)" ]; then
   storageforge-index ${db:+--db "$db"} vault import-dir "$IMPORT_DIR" >&2 || log "warning: some keys in $IMPORT_DIR were not imported"
 fi
 
-# 7. the sign-in service's configuration (authelia.py): written again at each start from STORAGEFORGE_AUTH_DOMAIN, so a changed name or
-# group mapping takes; its secrets, certificate and users stay. The authelia container starts once this one is healthy.
+# 7. the sign-in service's configuration (authelia.py): written again at each start from STORAGEFORGE_AUTH_DOMAIN, the extra names in
+# STORAGEFORGE_AUTH_DOMAINS and the tailnet's STORAGEFORGE_TS_DOMAIN, so a changed name or group mapping takes; its secrets, certificate
+# and users stay. The authelia container starts once this one is healthy.
 if [ "$cmd" = serve ] && [ -n "${STORAGEFORGE_AUTH_DOMAIN:-}" ]; then
-  storageforge-index ${db:+--db "$db"} authelia init --domain "$STORAGEFORGE_AUTH_DOMAIN" --port "${STORAGEFORGE_HTTPS_PORT:-8443}" >&2 \
-    || die "the sign-in service could not be configured for STORAGEFORGE_AUTH_DOMAIN=$STORAGEFORGE_AUTH_DOMAIN"
+  storageforge-index ${db:+--db "$db"} authelia init --domain "$STORAGEFORGE_AUTH_DOMAIN" --port "${STORAGEFORGE_HTTPS_PORT:-8443}" \
+      --also "${STORAGEFORGE_AUTH_DOMAINS:-}" --tailnet "${STORAGEFORGE_TS_DOMAIN:-}" >&2 \
+    || die "the sign-in service could not be configured for STORAGEFORGE_AUTH_DOMAIN=$STORAGEFORGE_AUTH_DOMAIN STORAGEFORGE_AUTH_DOMAINS=${STORAGEFORGE_AUTH_DOMAINS:-} STORAGEFORGE_TS_DOMAIN=${STORAGEFORGE_TS_DOMAIN:-}"
 fi
 
 log "ready: data=$DATA runtime=$RUNTIME ($fstype)"
