@@ -5,9 +5,9 @@
 #   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy
 #
 # It runs in the git clone the installation was started from (the folder with docker-compose.yml, or STORAGEFORGE_DIR). A
-# release is a tag on the clone's remote, in one of four channels, one for each maintained branch:
+# release is a tag on the clone's remote, in one of five channels, one for each maintained branch:
 #
-#   main vX.Y.Z (or vX.Y.Z.N)    mcp vX.Y.Z-mcp    proxy vX.Y.Z-proxy    mcp-proxy vX.Y.Z-mcp-proxy    (each with the same .N)
+#   main vX.Y.Z (or vX.Y.Z.N)    mcp vX.Y.Z-mcp    proxy vX.Y.Z-proxy    mcp-proxy vX.Y.Z-mcp-proxy    sf-files vX.Y.Z-sf-files    (each with the same .N)
 #
 # It follows one channel: STORAGEFORGE_UPDATE_CHANNEL, or when that is unset the branch the clone has checked out, or the channel
 # of the release tag it is detached at. Nothing else is ever installed: not a branch, not a tag with another name, not another channel's release, not a
@@ -33,8 +33,8 @@ remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
 compose=${STORAGEFORGE_COMPOSE:-docker compose}
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
-tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy))?$'
-channels='main mcp proxy mcp-proxy'
+tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
+channels='main mcp proxy mcp-proxy sf-files'
 
 say() { printf '%s\n' "storageforge-update: $*"; }
 die() { say "$*" >&2; exit 1; }
