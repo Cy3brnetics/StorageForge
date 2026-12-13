@@ -314,7 +314,11 @@ class Transport:
 
     def close(self):
         if self._ctl_dir:
-            subprocess.run(self._base() + ['-O', 'exit', self.target], capture_output=True, env=child_env())
+            # %C hashes the HostName: the master over another path is found only with the options it was opened with
+            argv = self._base() + (['-o', f'HostName={self.via}'] if self.via else []) + ['-O', 'exit', self.target]
+            if self.isolated:
+                argv[1:1] = ['-F', '/dev/null']
+            subprocess.run(argv, capture_output=True, env=child_env())
             shutil.rmtree(self._ctl_dir, ignore_errors=True)
             self._ctl_dir = None
 

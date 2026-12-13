@@ -238,9 +238,10 @@ def script(conn, t: dict, mode: str) -> tuple[str, object, dict | None]:
 
 
 @contextlib.contextmanager
-def session(db, conn, host: str):
+def session(db, conn, host: str, log=None):
     """Yields (send, binding): send(script) runs the script as root on the appliance, over SSH with the vault key bound to it for
-    deploy, and gives (exit code, output). The host key must be the one pinned when it was scanned. SessionError: no way there."""
+    deploy, and gives (exit code, output). The host key must be the one pinned when it was scanned. SessionError: no way there.
+    log: the run's output, for a move to another path."""
     from . import hostpaths
     from .remote import Transport, child_env
     from .runner import connect_address, ephemeral_agent, known_hosts_path
@@ -253,7 +254,7 @@ def session(db, conn, host: str):
             raise SessionError(f'no vault key is bound to {host} for deploy ({e}): bind one to root, or to an account that may run sudo '
                                'without a password, under Keys') from None
         with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
-            t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port or 22, what='deploy', audit=AuditLog(db, conn, v.audit_key),
+            t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port or 22, what='deploy', audit=AuditLog(db, conn, v.audit_key), log=log,
                                          user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
                                          subject_type='host', subject=host)
             command = 'bash -s' if b.user == 'root' else 'sudo -n bash -s'
@@ -303,7 +304,7 @@ def run(db, conn, plan: dict, t: dict, mode: str, actor: str, out: list) -> int:
         return 1
     seed = f'{pinned["name"]} v{pinned["version"]}' if pinned else 'the login account only'
     try:
-        with session(db, conn, host) as (send, b):
+        with session(db, conn, host, log=lambda m: out.append(m.strip() + '\n')) as (send, b):
             rc, got = send(text)
     except SessionError as e:
         _say(out, 'conflict', str(e))

@@ -9,11 +9,13 @@ the storage network always did: nothing is trusted on first use there.
 A path is tried only once it is verified: a scan at that address proved the same pinned host keys (db.upsert_host), or a test
 logged in there. Addresses the host's last network reading lists are offered as candidates until then.
 
-Order: the storage network when it answers now, then the operator's order, else LAN, Tailscale, other; within a kind the one that
-worked last first. A path that just failed sinks to the end for COOL seconds. A host with require_sfnet takes the storage network
-alone. open_transport tries them in order with a master connection that runs no command (Transport.open), and moves on only when
-the connection itself failed (refused, no route, timed out before logging in). A host key mismatch, a refused login or a refused
-key exchange stops it there; nothing that ran a command is ever tried again. Each move to another path is logged and audited.
+Order: the storage network when it answers now, then the operator's order (the host's own address may take a place in it), else
+LAN, Tailscale, other; within a kind the one that worked last first, the own address only breaking a tie. A path that just failed
+sinks to the end for COOL seconds. A host with require_sfnet takes the storage network alone, and an address that may be such a
+host but cannot be told apart from another is refused. open_transport tries them in order with a master connection that runs no
+command (Transport.open), and moves on only when the connection itself failed (refused, no route, timed out before logging in). A
+host key mismatch, a refused login or a refused key exchange stops it there; nothing that ran a command is ever tried again. Each
+move to another path is logged and audited.
 """
 from __future__ import annotations
 
@@ -106,16 +108,19 @@ def ordered(paths: list[Path], now: float | None = None) -> list[Path]:
     now = time.time() if now is None else now
 
     def key(p):
-        return (p.kind != 'sfnet', p.position is None, p.position or 0, RANK.get(p.kind, 9), not p.canonical, -(p.last_ok_at or 0), p.path_id or 0)
+        return (p.kind != 'sfnet', p.position is None, p.position or 0, RANK.get(p.kind, 9), -(p.last_ok_at or 0), not p.canonical, p.path_id or 0)
     first = sorted(paths, key=key)
     return [p for p in first if not p.cooling(now)] + [p for p in first if p.cooling(now)]
 
 
-def _host(conn, address: str) -> dict | None:
-    """The one host known by this name or address: its own address, or a path stored for it."""
-    rows = conn.dicts('SELECT host_id, hostname, ssh_host, ssh_port, require_sfnet FROM hosts WHERE ssh_host = :h OR lower(hostname) = lower(:h)',
-                      {'h': address})
-    return rows[0] if len(rows) == 1 else None
+def _hosts(conn, address: str, port: int) -> tuple[list[dict], list[dict]]:
+    """(the hosts known by this address or name at this port, matched as sfnetwork.route() does; every host the address is the own
+    address, name or a stored path of, on any port)."""
+    exact = conn.dicts("""SELECT host_id, hostname, ssh_host, ssh_port, require_sfnet FROM hosts
+                          WHERE (ssh_host = :h OR lower(hostname) = lower(:h)) AND coalesce(ssh_port, 22) = :p""", {'h': address, 'p': int(port or 22)})
+    loose = conn.dicts("""SELECT host_id, hostname, require_sfnet FROM hosts WHERE ssh_host = :h OR lower(hostname) = lower(:h)
+                          OR host_id IN (SELECT host_id FROM host_paths WHERE address = :h)""", {'h': address})
+    return exact, loose
 
 
 def _row(r: dict, canonical: bool = False) -> Path:
@@ -145,11 +150,16 @@ def _sfnet(conn, h: dict, port: int, probe: bool) -> str | None:
 
 
 def plan(conn, address: str, port: int, known_hosts: str | None = None, now: float | None = None) -> tuple[dict | None, list[Path]]:
-    """(the host, the paths to try in order). An address no single host is known by gets itself alone, as before."""
+    """(the host, the paths to try in order). An address and port no single host is known by gets itself alone, and Transport asks
+    PATH_OF as before; unless any host it may be (its own address, or a stored path, on any port) requires the storage network."""
     now = time.time() if now is None else now
-    h = _host(conn, address) if conn is not None else None
-    if h is None:
+    exact, loose = _hosts(conn, address, port) if conn is not None else ([], [])
+    if len(exact) != 1:
+        if locked := [r['hostname'] for r in loose if r['require_sfnet']]:
+            raise NoPath(f'{address}:{port} may be {", ".join(sorted(locked))}, reached over the storage network only: '
+                         'connect to it by the address and port it is known by')
         return None, [Path(*classify(address), address=address, port=port, canonical=True)]
+    h = exact[0]
     own = h['ssh_host'] or address
     rows = stored(conn, h['host_id'])
     state = {(r['address'], int(r['port'])): r for r in rows}
@@ -206,12 +216,15 @@ def open_transport(conn, cls=Transport, *, host: str, port: int = 22, what: str 
     still returned on that path, so the caller's command fails there as it always did and says why. The path used is t.path.
     audit: an AuditLog for the moves; log: the scan's or job's log."""
     h, paths = plan(conn, host, port, kw.get('known_hosts'))
-    if h is None or len(paths) == 1:
+    if h is None:                # no single host: PATH_OF decides, as it always did
+        t = cls(host=host, port=port, **kw)
+        t.path = paths[0]
+        return t
+    if len(paths) == 1:
         p = paths[0]
         t = cls(host=host, port=port, **_kwargs(p, port), **kw)
         t.path = p
-        if h is not None:
-            _note(conn, h['host_id'], p, last_used_at=int(time.time()), last_used_for=what)
+        _note(conn, h['host_id'], p, last_used_at=int(time.time()), last_used_for=what)
         return t
     tried = []
     for i, p in enumerate(paths):
@@ -338,6 +351,7 @@ def _valid(address: str, port) -> tuple[str, int]:
 def add(conn, name: str, address: str, port: int | None, actor: str) -> dict:
     """An operator's path: not tried until a test proves the host's pinned key there."""
     h = host_row(conn, name)
+    _unlocked(h)
     address, port = _valid(address, port or h['ssh_port'] or 22)
     if (address, port) == (h['ssh_host'], int(h['ssh_port'] or 22)):
         raise ValueError(f'{address} is the address {h["hostname"]} is known by')
@@ -348,6 +362,11 @@ def add(conn, name: str, address: str, port: int | None, actor: str) -> dict:
                          VALUES (:h, :a, :p, :k, :l, 'operator', 0, :by, :t) RETURNING path_id""",
                       {'h': h['host_id'], 'a': address, 'p': port, 'k': kind, 'l': label, 'by': actor, 't': int(time.time())})
     return {'host': h['hostname'], 'path_id': pid, 'address': address, 'port': port, 'kind': kind, 'label': label}
+
+
+def _unlocked(h: dict) -> None:
+    if h['require_sfnet']:
+        raise ValueError(f'{h["hostname"]} is reached over the storage network only: no other path is added or tested while that is set')
 
 
 def find(conn, name: str, which) -> dict:
@@ -370,10 +389,10 @@ def remove(conn, name: str, which) -> dict:
 
 
 def reorder(conn, name: str, order: list) -> dict:
-    """The operator's order of the stored paths, first first; those not named keep the default order after them. An empty list
-    goes back to the default."""
+    """The operator's order of the stored paths and the host's own address, first first; those not named keep the default order
+    after them. An empty list goes back to the default."""
     h = host_row(conn, name)
-    ids = [find(conn, name, w)['path_id'] for w in order]
+    ids = [_own_id(conn, h, w) or find(conn, name, w)['path_id'] for w in order]
     if len(set(ids)) != len(ids):
         raise ValueError('a path is named twice')
     with conn.tx():
@@ -381,6 +400,20 @@ def reorder(conn, name: str, order: list) -> dict:
         for n, i in enumerate(ids, 1):
             conn.execute('UPDATE host_paths SET position = :n WHERE path_id = :i', {'n': n, 'i': i})
     return {'host': h['hostname'], 'order': ids}
+
+
+def _own_id(conn, h: dict, which) -> int | None:
+    """The state row of the host's own address when which names it (address, address:port or its id), made on first use."""
+    own, port = h['ssh_host'], int(h['ssh_port'] or 22)
+    if not own:
+        return None
+    row = conn.scalar('SELECT path_id FROM host_paths WHERE host_id = :h AND address = :a AND port = :p', {'h': h['host_id'], 'a': own, 'p': port})
+    if str(which) not in (own, f'{own}:{port}') and (row is None or str(which) != str(row)):
+        return None
+    if row is None:
+        _note(conn, h['host_id'], Path(*classify(own), address=own, port=port, canonical=True), verified=1)
+        row = conn.scalar('SELECT path_id FROM host_paths WHERE host_id = :h AND address = :a AND port = :p', {'h': h['host_id'], 'a': own, 'p': port})
+    return row
 
 
 def set_require_sfnet(conn, name: str, on: bool) -> dict:
@@ -398,6 +431,7 @@ def test(db, conn, name: str, which, actor: str) -> dict:
     from .pqpolicy import host_named
     r = find(conn, name, which)
     h = host_row(conn, name)
+    _unlocked(h)
     own, port = h['ssh_host'], int(h['ssh_port'] or 22)
     if not own or not known_host_keys(own, port, str(known_hosts_path())):
         raise ValueError(f'{h["hostname"]} has no pinned host key yet: scan it at its own address first')

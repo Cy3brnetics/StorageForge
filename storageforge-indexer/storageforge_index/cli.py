@@ -1815,14 +1815,17 @@ def _rekey_host(args) -> int:
     from .runner import known_hosts_path
     from .vault import Vault, VaultError
     db, conn = open_db(args)
+    # its other paths go with the keys: so do the lines a direct scan at each of them left
+    paths = conn.all("""SELECT p.address, p.port FROM host_paths p JOIN hosts h ON h.host_id = p.host_id
+                        WHERE lower(h.hostname) = lower(:n) AND p.kind != 'sfnet'""", {'n': args.name})
     try:
         name, addr = Database.rekey_host(conn, args.name)
     except LookupError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
-    if addr:
-        for entry in (addr, f'[{addr}]:{args.port}'):
-            subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
+    entries = [e for a, p in ([(addr, args.port)] if addr else []) + [tuple(r) for r in paths] for e in (a, f'[{a}]:{p}')]
+    for entry in dict.fromkeys(entries):
+        subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
     try:
         with Vault(db, conn).unlock() as v:
             _audit(db, conn, v, 'host.rekey', host=name, address=addr)

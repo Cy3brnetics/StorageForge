@@ -2058,7 +2058,7 @@ def _scan_catchup_host(db, conn: Conn, host: str, now: int) -> int:
         try:
             with sshcerts.login_options(vault, address=addr, binding=b, purpose='scan', actor='system', audit_log=audit) as cert, \
                     runner.ephemeral_agent(runner._for_scans(vault.decrypt_key(b.key_id))) as sock:
-                t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='catch-up', audit=audit,
+                t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='catch-up', audit=audit, log=errlog.say,
                                              user=b.user, agent_sock=sock, extra_opts=cert, known_hosts=str(runner.known_hosts_path()), isolated=True)
                 t.signing = scansign.for_scan(conn, addr, b.port, str(runner.known_hosts_path()))
                 out = t.run(SCAN_CATCHUP_SH, timeout=25)

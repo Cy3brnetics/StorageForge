@@ -295,7 +295,7 @@ class Outside(test_agent.Base):
     def test_a_check_that_cannot_run_wipes_nothing(self):
         self.install()
 
-        def unreachable(*_a):
+        def unreachable(*_a, **_k):
             return 255, b'', b'ssh: connect to host 10.0.0.3 port 22: No route to host\n'
         from unittest import mock
         with mock.patch.object(sfagent, '_send', unreachable):

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import hostid
+from . import errlog, hostid
 from .remote import RemoteError, Transport
 from .runner import ephemeral_agent, known_hosts_path, runtime_dir
 from .vault import AuditLog, Vault, VaultError
@@ -58,7 +58,7 @@ def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: in
     conn: the index, so a scanned host is reached over its paths (hostpaths.py); without it, host alone."""
     from . import hostpaths
     with ephemeral_agent(v.decrypt_key(key_id, task), ttl=ttl) as sock:
-        t = hostpaths.open_transport(conn, Transport, host=host, port=port, what=task, audit=AuditLog(v.db, conn, v.audit_key) if conn is not None else None,
+        t = hostpaths.open_transport(conn, Transport, host=host, port=port, what=task, audit=AuditLog(v.db, conn, v.audit_key) if conn is not None else None, log=errlog.say,
                                      user=user, agent_sock=sock, known_hosts=str(known_hosts_path()),
                                      isolated=True, connect_timeout=10, strict=True, subject_type='host' if subject else None, subject=subject)
         try:

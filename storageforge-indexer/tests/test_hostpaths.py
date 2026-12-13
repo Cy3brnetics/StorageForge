@@ -75,6 +75,12 @@ class Order(unittest.TestCase):
         got = hostpaths.ordered([P('lan', 'a', last_ok_at=10), P('lan', 'b', last_ok_at=20)])
         self.assertEqual([p.address for p in got], ['b', 'a'])
 
+    def test_a_path_that_worked_last_comes_before_the_own_address_that_did_not(self):
+        got = hostpaths.ordered([P('lan', '10.0.0.10', canonical=True, last_ok_at=1000, cool_until=5600), P('lan', '10.0.0.20', last_ok_at=5000)], now=6000)
+        self.assertEqual([p.address for p in got], ['10.0.0.20', '10.0.0.10'])
+        tie = hostpaths.ordered([P('lan', '10.0.0.20'), P('lan', '10.0.0.10', canonical=True)])
+        self.assertEqual([p.address for p in tie], ['10.0.0.10', '10.0.0.20'], 'the own address breaks a tie')
+
     def test_a_path_that_just_failed_waits_at_the_end_for_its_cooling_time(self):
         now = 1000
         paths = [P('sfnet', 's', cool_until=now + hostpaths.COOL), P('lan', 'a'), P('tailscale', 't')]
@@ -227,10 +233,21 @@ class Walk(Base):
     def test_a_command_that_ran_is_never_tried_again(self):
         t = self.walk()
         self.assertEqual(([x.dialled for x in Fake.made], t.calls), (['10.0.0.5'], ['open']), 'one open, no command')
-        Fake.answers = {'10.0.0.5': REFUSED}
-        with self.assertRaises(AssertionError):
-            t.run('scan')                    # what the caller runs is its own: the helper is gone by then
-        self.assertEqual(len(Fake.made), 1)
+
+    def test_a_command_that_failed_to_connect_after_it_started_is_not_run_over_another_path(self):
+        opened, ran = [], []
+
+        def argv(t, script):
+            ran.append((t.via, script))     # ssh failing once the command started, as a dropped link does
+            return ['sh', '-c', f'echo "{REFUSED}" >&2; exit 255']
+        with mock.patch.object(remote.Transport, 'open', lambda t, timeout=None: opened.append(t.via)), \
+                mock.patch.object(remote.Transport, 'argv', argv), mock.patch.object(remote.Transport, 'close', lambda t: None):
+            t = hostpaths.open_transport(self.conn, remote.Transport, host='10.0.0.5', port=22, what='scan', user='scan', known_hosts='/dev/null')
+            self.assertIs(type(t), remote.Transport, 'what the caller gets runs each command once')
+            with self.assertRaises(RemoteError) as e:
+                t.run('scan')
+        self.assertEqual(hostpaths.failure_kind(e.exception), 'connect')
+        self.assertEqual((opened, ran), ([None], [(None, 'scan')]), 'one open, one run, nothing over 192.168.50.5 or Tailscale')
 
     def test_one_path_is_made_as_before_with_nothing_tried(self):
         self.conn.execute('DELETE FROM host_paths')
@@ -240,6 +257,38 @@ class Walk(Base):
     def test_an_address_no_host_is_known_by_is_itself_alone(self):
         t = hostpaths.open_transport(self.conn, Fake, host='10.9.9.9', port=22, user='x')
         self.assertEqual((t.host, t.via, t.calls), ('10.9.9.9', None, []))
+
+    def test_hosts_behind_one_address_are_told_apart_by_port(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = '203.0.113.5', ssh_port = 2201 WHERE host_id = :h", {'h': self.hid})
+        self.host('b', '203.0.113.5', port=2202)
+        hostpaths.set_require_sfnet(self.conn, 'nas', True)
+        with self.assertRaises(hostpaths.NoPath):
+            hostpaths.plan(self.conn, '203.0.113.5', 2201)
+        remote.PATH_OF = lambda host, port: '10.203.0.2' if port == 2201 else None
+        h, paths = hostpaths.plan(self.conn, '203.0.113.5', 2201)
+        self.assertEqual((h['hostname'], [(p.kind, p.address) for p in paths]), ('nas', [('sfnet', '10.203.0.2')]))
+        t = hostpaths.open_transport(self.conn, Fake, host='203.0.113.5', port=2201, user='x')
+        self.assertEqual(t.via, '10.203.0.2')
+        self.assertEqual(hostpaths.plan(self.conn, '203.0.113.5', 2202)[0]['hostname'], 'b')
+
+    def test_an_address_two_hosts_share_is_refused_when_either_requires_the_storage_network(self):
+        self.host('twin', '10.0.0.5')
+        h, paths = hostpaths.plan(self.conn, '10.0.0.5', 22)
+        self.assertEqual((h, len(paths)), (None, 1))
+        asked = []
+        remote.PATH_OF = lambda host, port: asked.append((host, port)) or None
+        t = hostpaths.open_transport(self.conn, Fake, host='10.0.0.5', port=22, user='x')
+        self.assertFalse(t.direct, 'PATH_OF decides, as before')
+        hostpaths.set_require_sfnet(self.conn, 'twin', True)
+        with self.assertRaises(hostpaths.NoPath):
+            hostpaths.open_transport(self.conn, Fake, host='10.0.0.5', port=22, user='x')
+
+    def test_a_stored_path_of_a_host_that_requires_the_storage_network_is_refused(self):
+        h, paths = hostpaths.plan(self.conn, '192.168.50.5', 22)
+        self.assertEqual((h, [p.address for p in paths]), (None, ['192.168.50.5']))
+        hostpaths.set_require_sfnet(self.conn, 'nas', True)
+        with self.assertRaises(hostpaths.NoPath):
+            hostpaths.open_transport(self.conn, Fake, host='192.168.50.5', port=22, user='x')
 
     def test_without_a_pinned_key_only_its_own_address(self):
         with mock.patch.object(hostpaths, 'known_host_keys', return_value=[]):
@@ -294,6 +343,48 @@ class OperatorChanges(Base):
             hostpaths.remove(self.conn, 'nas', '10.0.0.5')        # its own address: changed with hosts rekey
         hostpaths.remove(self.conn, 'nas', a['path_id'])
         self.assertNotIn('100.70.1.2', json.dumps(hostpaths.listing(self.conn, 'nas')))
+
+    def test_the_own_address_takes_a_place_in_the_order(self):
+        hid = self.host()
+        self.path(hid, '192.168.1.20', 'lan')
+        self.path(hid, '100.100.1.2', 'tailscale')
+        hostpaths.reorder(self.conn, 'nas', ['10.0.0.5:22', '192.168.1.20', '100.100.1.2'])
+        self.assertEqual([p['address'] for p in hostpaths.listing(self.conn, 'nas')['paths']], ['10.0.0.5', '192.168.1.20', '100.100.1.2'])
+        own = hostpaths.listing(self.conn, 'nas')['paths'][0]
+        self.assertEqual((own['own'], own['position']), (True, 1))
+        hostpaths.reorder(self.conn, 'nas', ['192.168.1.20', own['path_id'], '100.100.1.2'])
+        with mock.patch.object(hostpaths, 'known_host_keys', return_value=['SHA256:one']):
+            self.assertEqual([p.address for p in hostpaths.plan(self.conn, '10.0.0.5', 22)[1]], ['192.168.1.20', '10.0.0.5', '100.100.1.2'])
+        with self.assertRaises(ValueError):
+            hostpaths.remove(self.conn, 'nas', own['path_id'])
+        hostpaths.reorder(self.conn, 'nas', [])
+        self.assertEqual([p['address'] for p in hostpaths.listing(self.conn, 'nas')['paths']], ['10.0.0.5', '192.168.1.20', '100.100.1.2'])
+
+    def test_no_other_path_is_added_or_tested_for_a_host_that_requires_the_storage_network(self):
+        hid = self.host()
+        self.path(hid, '192.168.50.5', 'lan')
+        hostpaths.set_require_sfnet(self.conn, 'nas', True)
+        with self.assertRaisesRegex(ValueError, 'storage network only'):
+            hostpaths.add(self.conn, 'nas', '100.70.1.2', None, 'admin')
+        with mock.patch('storageforge_index.vault.Vault') as v, self.assertRaisesRegex(ValueError, 'storage network only'):
+            hostpaths.test(self.db, self.conn, 'nas', '192.168.50.5', 'admin')
+        v.assert_not_called()
+
+    def test_rekey_drops_the_known_hosts_lines_of_its_paths(self):
+        import contextlib
+        import io
+        from storageforge_index import cli
+        hid = self.host()
+        self.path(hid, '100.100.1.2', 'tailscale')
+        self.path(hid, '192.168.50.5', 'lan', port=2222)
+        kh = self.tmp / 'known_hosts'
+        key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEc3yDFXKQX4Hm2VJ1VK3oPkWw7kVQ1w4mdQQ8n+oYdX'
+        keep = f'10.9.9.9 {key}\n'
+        kh.write_text(f'10.0.0.5 {key}\n100.100.1.2 {key}\n[192.168.50.5]:2222 {key}\n' + keep)
+        with mock.patch('storageforge_index.runner.known_hosts_path', return_value=kh), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {'STORAGEFORGE_DATA_DIR': str(self.tmp)}):
+            self.assertEqual(cli.main(['--db', self.db.url, 'hosts', 'rekey', 'nas']), 0)
+        self.assertEqual(kh.read_text(), keep)
 
     def test_the_api_reads_and_changes_them_and_audits_each_change(self):
         from signin import sign_in
@@ -356,7 +447,7 @@ class EveryCaller(unittest.TestCase):
         'cli.py': 'scan --key / --local: the address, user and key file typed on the command line, outside the vault',
         'netdevice.py': 'network devices, which are not scanned hosts and have one address',
     }
-    MADE = re.compile(r'(?<![\w.])(\w*Transport)\(')
+    MADE = re.compile(r'(?<!\w)(\w*Transport)\(')
 
     def test_no_transport_to_a_host_is_made_around_the_helper(self):
         found = []
@@ -365,7 +456,7 @@ class EveryCaller(unittest.TestCase):
                 continue
             for n, line in enumerate(path.read_text().splitlines(), 1):
                 code = line.split('#')[0]
-                if code.lstrip().startswith('class ') or 'open_transport(' in code:
+                if code.lstrip().startswith('class '):
                     continue
                 if m := self.MADE.search(code):
                     found.append(f'{path.name}:{n}: {m.group(1)}(')
@@ -374,7 +465,19 @@ class EveryCaller(unittest.TestCase):
     def test_the_check_sees_one(self):
         self.assertTrue(self.MADE.search("        t = Transport(host=addr, user=b.user)"))
         self.assertTrue(self.MADE.search("t = DirectTransport(host=h)"))
+        self.assertTrue(self.MADE.search("t = remote.Transport(host=h)"), 'qualified too')
+        self.assertTrue(self.MADE.search("t = hostpaths.open_transport(conn, remote.Transport(host=h))"), 'and on a line that names the helper')
         self.assertFalse(self.MADE.search("t = hostpaths.open_transport(conn, Transport, host=addr)"))
+
+    def test_each_caller_says_where_a_move_is_logged(self):
+        for path in sorted(SRC.glob('*.py')):
+            text = path.read_text()
+            for m in re.finditer(r'hostpaths\.open_transport\(', text):
+                depth, i = 1, m.end()
+                while depth:
+                    depth += {'(': 1, ')': -1}.get(text[i], 0)
+                    i += 1
+                self.assertRegex(text[m.end():i], r'\blog=', f'{path.name}:{text[:m.start()].count(chr(10)) + 1}')
 
     def test_each_caller_names_the_helper(self):
         for name in ('runner.py', 'jobs.py', 'gitrepos.py', 'deploy.py', 'sfagent.py', 'steps_truenas.py', 'keyinstall.py'):
@@ -397,6 +500,24 @@ class EveryCaller(unittest.TestCase):
                          [(True, '10.0.0.5', None), (True, '100.70.1.2', 2222)])
         hostpaths.set_require_sfnet(conn, 'nas', True)
         self.assertEqual(console.routes(conn, 'nas'), [])
+
+
+@unittest.skipUnless(shutil.which('ssh'), 'needs ssh')
+class Close(unittest.TestCase):
+    def test_close_reaches_the_master_a_path_opened(self):
+        t = remote.Transport(host='10.0.0.5', user='scan', port=22, via='100.70.1.2', via_port=2222, direct=True, kex=[], isolated=True)
+        self.addCleanup(shutil.rmtree, t._ctl_dir, True)
+
+        def controlpath(argv):
+            got = subprocess.run(['ssh', '-G'] + argv[1:], capture_output=True, text=True, check=True).stdout
+            return [x for x in got.splitlines() if x.startswith('controlpath ')]
+        opened = t.argv('true')
+        opened = opened[:opened.index('--')] + [t.target]
+        with mock.patch.object(remote.subprocess, 'run') as run:
+            t.close()
+        closed = run.call_args[0][0]
+        self.assertEqual(closed[-3:-1], ['-O', 'exit'])
+        self.assertEqual(controlpath(closed[:-3] + closed[-1:]), controlpath(opened))
 
 
 @unittest.skipUnless(os.path.exists(SSHD) and shutil.which('ssh-keygen'), 'needs sshd and ssh-keygen')
@@ -467,6 +588,8 @@ class RealSsh(Base):
         pid = hostpaths.add(self.conn, 'nas', self.OTHER, self.port, 'admin')['path_id']
         with mock.patch('storageforge_index.pqpolicy.kex_args', return_value=[]):
             self.assertTrue(hostpaths.test(self.db, self.conn, 'nas', pid, 'admin')['ok'], 'a test proved the key there')
+            # its own address worked after the test did, so it is tried first
+            hostpaths._note(self.conn, self.hid, hostpaths.Path('lan', 'LAN', self.OWN, self.port, canonical=True), last_ok_at=int(time.time()) + 60)
             t, said = self.connect()
         self.assertEqual((t.via, said.strip() if isinstance(said, str) else said), (self.OTHER, 'carried'))
         self.assertEqual(len(self.kh.read_text().splitlines()), 1, 'nothing was added to known_hosts')

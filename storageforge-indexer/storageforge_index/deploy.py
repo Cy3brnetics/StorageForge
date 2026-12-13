@@ -829,7 +829,7 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
             req = request(_signer(v), name, RUNNER_UPDATE + script, machine=_machine(conn, name), nonce=nonce, pq=pq_signer, pq_public=pq_public)
             with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
                 t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='deploy', audit=AuditLog(db, conn, v.audit_key), actor=actor,
-                                             user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True,
+                                             log=lambda m: err.append((m.strip() + '\n').encode()), user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True,
                                              subject_type='host', subject=name)
                 p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, env=child_env())
