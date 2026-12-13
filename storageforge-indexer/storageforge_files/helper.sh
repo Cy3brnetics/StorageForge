@@ -194,6 +194,7 @@ case "$op" in
     [ "$size" -le "$MAX_READ" ] || die toolarge "a write is at most $MAX_READ bytes here"
     [ "$P" != / ] || die notfile 'not a regular file'
     allowed "$P"
+    case "$P/" in */.storageforge-trash/*) die denied 'the trash is kept by this helper alone' ;; esac
     dir=${P%/*}; [ -n "$dir" ] || dir=/
     name=${P##*/}
     no_symlinks "$dir"

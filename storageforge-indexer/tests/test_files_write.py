@@ -92,6 +92,14 @@ class HelperWrite(unittest.TestCase):
             self.assertEqual(caught.exception.kind, kind, path)
         self.assertFalse((self.tmp / 'outside.txt').exists())
 
+    def test_nothing_is_written_into_the_trash(self):
+        trash = self.root / '.storageforge-trash'
+        trash.mkdir(mode=0o700)
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(trash / 'planted', b'x', None)
+        self.assertEqual(caught.exception.kind, 'denied')
+        self.assertFalse((trash / 'planted').exists())
+
     def test_content_shorter_than_its_size_or_over_the_cap_changes_nothing(self):
         with self.assertRaises(transport.TransportError) as caught:
             self.write(self.file, b'abc', sha(b'first\n'), size=10)

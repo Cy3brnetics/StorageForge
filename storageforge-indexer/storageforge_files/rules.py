@@ -95,9 +95,18 @@ def role_allows(user: dict | None, op: str) -> bool:
     return bool(user and user.get('role') and op in ROLE_OPS.get(user['role'], ()))
 
 
+TRASH = b'.storageforge-trash'
+
+
+def in_trash(path: bytes) -> bool:
+    """A path in a host's trash (concepts rule 9): old versions of files kept under their own paths' rules, which no rule here reaches
+    (the security review of phase 2, M4). A view of the trash, when there is one, applies each file's original path's rules."""
+    return TRASH in path.split(b'/')
+
+
 def decide(rules: list[dict], user: dict | None, host: str, path: bytes, op: str) -> bool:
     """Whether user may do op on host:path. The role first, then the first matching rule; none matching is no."""
-    if not role_allows(user, op):
+    if not role_allows(user, op) or in_trash(path):
         return False
     for r in rules:
         if op in r['ops'] and _who(r, user) and _host(r, host) and any(paths.under(path, paths.of_index(p)) for p in r['paths']):
@@ -116,7 +125,7 @@ def visibility(rules: list[dict], user: dict | None, host: str, path: bytes) -> 
     """'read' when user may read path, 'way' when it is only a way down to something readable below it, None when neither."""
     if decide(rules, user, host, path, 'read'):
         return 'read'
-    if not role_allows(user, 'read') or _denied_explicitly(rules, user, host, path, 'read'):
+    if in_trash(path) or not role_allows(user, 'read') or _denied_explicitly(rules, user, host, path, 'read'):
         return None
     for r in rules:
         if r['action'] == 'allow' and 'read' in r['ops'] and _who(r, user) and _host(r, host):

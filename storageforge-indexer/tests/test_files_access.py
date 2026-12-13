@@ -121,6 +121,19 @@ class DenyByDefault(unittest.TestCase):
         self.assertFalse(rules.decide(rs, {'username': 'n', 'groups': [], 'role': None}, 'nas', b'/x', 'read'))
 
 
+class Trash(unittest.TestCase):
+    """The security review of phase 2, M4: the trash holds old versions of files under other paths' rules, so no rule reaches into it."""
+
+    def test_no_rule_opens_the_trash(self):
+        rs = [rules.validate(allow(ops=('read', 'write')))]
+        u = {'username': 'e', 'groups': [], 'role': 'admin'}
+        for p in (b'/srv/.storageforge-trash', b'/srv/.storageforge-trash/2026-12-12/srv/secret.txt', b'/.storageforge-trash/x'):
+            for op in ('read', 'write'):
+                self.assertFalse(rules.decide(rs, u, 'nas', p, op), (p, op))
+            self.assertIsNone(rules.visibility(rs, u, 'nas', p))
+        self.assertTrue(rules.decide(rs, u, 'nas', b'/srv/.storageforge-trashcan', 'read'))
+
+
 class Rules(unittest.TestCase):
     def test_a_rule_is_checked_before_it_is_kept(self):
         for bad in ({}, {'action': 'maybe', 'who': ['*'], 'hosts': ['*'], 'paths': ['/'], 'ops': ['read']},
