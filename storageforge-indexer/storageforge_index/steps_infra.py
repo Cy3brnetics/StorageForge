@@ -50,13 +50,14 @@ ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unles
 
 # ── what runs on the host ───────────────────────────────────────────
 # 2: named rollback units (sf-fw-rollback, sf-lock-rollback), pending markers undone at boot, the lock-* verbs and `version`.
+# 3: the guard-* and opfwd-* verbs of an access hub of operator devices.
 # A v1 program has no `version` verb: the reading reports it as 1 (inframeasure.py).
-FWRULES_VERSION = 2
+FWRULES_VERSION = 3
 FWRULES = r"""#!/usr/bin/env bash
 # storageforge-fwrules: written by StorageForge. Writes firewall rules a plan asked for, in whichever firewall this host runs.
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-FWRULES_VERSION=2
+FWRULES_VERSION=3
 DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
 SHARES=storageforge_shares
 RULES=storageforge_rules
@@ -367,6 +368,45 @@ edgeui_del() { rm -f "$DIR/edgeui.nft"; nft delete table inet "$EDGEUI" 2>/dev/n
 edgeui_same() { [[ -r $DIR/edgeui.nft ]] && cmp -s "$1" "$DIR/edgeui.nft" && nft list table inet "$EDGEUI" >/dev/null 2>&1; }
 edgeui_has() { [[ -r $DIR/edgeui.nft ]] || nft list table inet "$EDGEUI" >/dev/null 2>&1; }
 
+# ── operator devices on an access hub (sfnetdevices.py) ─────────────
+# What they may reach through the hub is the sfnet table's forward chain. When that table goes back to one from before them, or goes,
+# guard-set shuts the operator slice out on the interface, in and through, until a table that knows them is loaded: that load runs
+# guard-del. Boot loads the guard again. opfwd-on and opfwd-off turn forwarding on and back with the table, in a drop-in of their own.
+GUARD=storageforge_sfnet_guard
+OPFWD=${SF_SYSCTL_DIR:-/etc/sysctl.d}/90-storageforge-operators.conf
+guard_set() { # iface slice
+  [[ ${1:-} =~ ^[A-Za-z0-9_.@-]{1,15}$ && ${2:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "usage: guard-set IFACE CIDR" >&2; return 2; }
+  mkdir -p "$DIR"
+  { echo "table inet $GUARD {"
+    echo "  chain input {"
+    echo "    type filter hook input priority -150; policy accept;"
+    echo "    iifname \"$1\" ip saddr $2 counter drop comment \"sfnet-guard\""
+    echo "  }"
+    echo "  chain forward {"
+    echo "    type filter hook forward priority -150; policy accept;"
+    echo "    iifname \"$1\" ip saddr $2 counter drop comment \"sfnet-guard\""
+    echo "    oifname \"$1\" ip daddr $2 counter drop comment \"sfnet-guard\""
+    echo "  }"
+    echo "}"; } >"$DIR/guard.nft.new"
+  tbl_load "$GUARD" "$DIR/guard.nft.new" check || { rm -f "$DIR/guard.nft.new"; return 1; }
+  mv -f "$DIR/guard.nft.new" "$DIR/guard.nft"
+  tbl_load "$GUARD" "$DIR/guard.nft"
+}
+guard_del() { rm -f "$DIR/guard.nft"; nft delete table inet "$GUARD" 2>/dev/null || true; }
+guard_has() { [[ -r $DIR/guard.nft ]] || nft list table inet "$GUARD" >/dev/null 2>&1; }
+opfwd_on() { # the value before goes into the drop-in, for opfwd-off
+  local cur; cur=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || :)
+  mkdir -p "${OPFWD%/*}"
+  { [[ $cur == [01] ]] && printf "# before: %s\n" "$cur"; printf "net.ipv4.ip_forward = 1\n"; } >"$OPFWD.new" && mv -f "$OPFWD.new" "$OPFWD" || return 1
+  sysctl -q -w net.ipv4.ip_forward=1 >/dev/null
+}
+opfwd_off() { # back to the value before, unless another drop-in of ours (a hub of the hub topology) still forwards
+  local before; before=$(sed -n "s/^# before: \([01]\)$/\1/p" "$OPFWD" 2>/dev/null | head -n 1)
+  rm -f "$OPFWD"
+  if [[ -n $before ]] && ! grep -qs "ip_forward = 1$" "${OPFWD%/*}"/90-storageforge-*.conf; then sysctl -q -w "net.ipv4.ip_forward=$before" >/dev/null; fi
+  return 0
+}
+
 # ── management lockdown: admin ports only over the StorageForge network (spec: steps_lockdown.py) ──
 # The same three verbs as sfnet, always under the sf-lock-rollback unit, so a lockdown and an sfnet change share a window apart.
 # lock-off is for a console: it takes the table away, keeps it aside, logs it and leaves lockdown.local-off, which `state` reports.
@@ -500,6 +540,7 @@ case $cmd in
     if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi
     # and the default deny of the StorageForge network, which the interface comes up into
     if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
+    if [[ -r $DIR/guard.nft ]]; then tbl_load "$GUARD" "$DIR/guard.nft"; fi
     # and the forwards to an edge exit, and the guard of the page of the edge controller
     if [[ -r $DIR/edgednat.nft ]]; then edgednat_load "$DIR/edgednat.nft"; fi
     if [[ -r $DIR/edgeui.nft ]]; then edgeui_load "$DIR/edgeui.nft"; fi
@@ -525,6 +566,12 @@ case $cmd in
   edgeui-check) edgeui_load "$1" check ;;
   edgeui-set) edgeui_set "$@" ;;
   edgeui-del) edgeui_del ;;
+  guard-set) guard_set "$@" ;;
+  guard-del) guard_del ;;
+  guard-has) guard_has ;;
+  opfwd-has) [[ -s $OPFWD ]] ;;
+  opfwd-on) opfwd_on ;;
+  opfwd-off) opfwd_off ;;
   lock-check) tbl_load "$LOCK" "$1" check ;;
   lock-set) tbl_set "$LOCK" lockdown.nft "$@" ;;
   lock-back) tbl_back "$LOCK" lockdown.nft "$@" ;;
@@ -536,7 +583,7 @@ case $cmd in
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
   state) state ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|edgednat-has|edgednat-same|edgednat-check|edgednat-set|edgednat-back|edgednat-del|edgeui-has|edgeui-same|edgeui-check|edgeui-set|edgeui-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|edgednat-has|edgednat-same|edgednat-check|edgednat-set|edgednat-back|edgednat-del|edgeui-has|edgeui-same|edgeui-check|edgeui-set|edgeui-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
 esac
 """
 
@@ -624,6 +671,8 @@ fw_need_nft() { # a host with no firewall tool at all gets nftables, as a share 
 # arm MINUTES UNDO [UNIT]: journal how to undo this, and start the timer. The plan's next signed run stops the timer.
 # UNIT is sf-fw-rollback unless named (sf-lock-rollback: the lockdown's own, undone apart).
 fw_arm() { [[ -n $1 ]] || return 0; "$FW" note ${3:+"$3"} "$2"; "$FW" arm "$1" ${3:+"$3"}; }
+# note MINUTES UNDO [UNIT]: one more line of the way back, after fw_arm in the same step
+fw_note() { [[ -n $1 ]] || return 0; "$FW" note ${3:+"$3"} "$2"; }
 
 t_fw_rule() { local action=$1 proto=$2 port=$3 src=${4:--} iface=${5:--} hook=${6:-input} state=${7:-present} roll=${8:-} id
   fw_tool

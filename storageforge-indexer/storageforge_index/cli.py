@@ -1147,6 +1147,58 @@ def cmd_sfnet(args) -> int:
         conn.close()
 
 
+def cmd_operator_device(args) -> int:
+    """Operator devices on the storage network (sfnetdevices.py): enrol, list, a path's profile, revoke, and the plan."""
+    import getpass
+    from . import sfnet, sfnetdevices
+    from .vault import Vault, VaultError, actor_name
+    db, conn = open_db(args)
+    opener = lambda: Vault(db, conn).unlock()          # noqa: E731
+    cmd = args.opdev_cmd or 'list'
+    try:
+        if cmd == 'list':
+            got = sfnetdevices.listing(conn)
+            if getattr(args, 'json', False):
+                print(json.dumps(got, indent=2))
+                return 0
+            if not got['devices']:
+                print('no operator device')
+            for d in got['devices']:
+                paths = '' if d['revoked'] else '  '.join(f'{s.upper()}: {p["hub"]} {p["address"]} {"handshake " + time.strftime("%Y-%m-%d %H:%M", time.gmtime(p["handshake"])) if p["handshake"] else "no handshake"}'
+                                                         for s, p in d['paths'].items())
+                print('\t'.join((str(d['id']), d['name'], d['username'], 'revoked' if d['revoked'] else f'not in use: {d["suspended"]}' if d['suspended'] else 'in use', paths)))
+            return 0
+        if cmd == 'add':
+            d = sfnetdevices.enrol(conn, f'cli:{actor_name()}', args.name, args.user or getpass.getuser(), args.public_key, args.hub_a, args.hub_b, bool(args.make_key), opener)
+            _audit(db, conn, None, 'sfnet.device.enrol', 'ok', host=d['name'], id=d['id'], hub_a=d['hub_a'], hub_b=d['hub_b'], key_made_here=bool(d['key_made_here']))
+            print(f'device {d["id"]} {d["name"]}: path A {d["address_a"]} through {d["hub_a"]}, path B {d["address_b"]} through {d["hub_b"]}. '
+                  'Save the device plan (operator-device plan --rollback N), run it, then take each profile')
+            return 0
+        if cmd == 'revoke':
+            d = sfnetdevices.revoke(conn, args.id, f'cli:{actor_name()}')
+            _audit(db, conn, None, 'sfnet.device.revoke', 'ok', host=d['name'], id=d['id'])
+            print(f'device {d["id"]} {d["name"]} revoked: the next device plan takes it off its hubs')
+            return 0
+        if cmd == 'profile':
+            d = sfnetdevices.get(conn, args.id)
+            # the shell on the controller is its operator's: the profile is written for the person the device was enrolled for
+            out = sfnetdevices.profile(conn, d['id'], args.side, d['username'], opener)
+            _audit(db, conn, None, 'sfnet.device.profile', 'ok', host=str(d['id']), side=args.side, hub=out['hub'])
+            sys.stdout.write(out['config'])
+            return 0
+        if cmd == 'plan':
+            made = sfnetdevices.plan(conn, f'cli:{actor_name()}', args.rollback, opener)
+            _audit(db, conn, None, 'sfnet.device.plan', 'ok', host=str(made['plan_id'] or ''), tasks=made['tasks'])
+            print(f'saved plan {made["plan_id"]}: {made["tasks"]} steps' if made['plan_id'] else 'nothing to plan: every hub and member is as it should be')
+            return 0
+        return 2
+    except (sfnet.NetworkError, VaultError, LookupError, PermissionError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def _branding_body(args) -> dict:
     """site init's --display-name, --logo and --favicon as branding.save takes them. A file's type is read from its name: .svg or .png."""
     body = {}
@@ -3518,6 +3570,24 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--require-pq', action='store_true', help='require ML-DSA-87 verification from the first run')
     snd.set_defaults(dir_cmd='show')
     sn.set_defaults(fn=cmd_sfnet, sfnet_cmd='status')
+
+    od = sub.add_parser('operator-device', help='operator devices on the storage network: laptops and phones that reach the members\' administration ports through two access hubs')
+    ods = od.add_subparsers(dest='opdev_cmd')
+    ods.add_parser('list', help='each device, its two paths and the handshake each hub last read (the default)').add_argument('--json', action='store_true')
+    x = ods.add_parser('add', help='enrol a device: two addresses, two hubs, and its public key or one made here')
+    x.add_argument('name')
+    x.add_argument('--hub-b', required=True, help='the member path B goes through')
+    x.add_argument('--hub-a', help='the member path A goes through (default: the member the controller runs on)')
+    x.add_argument('--public-key', help="the device's WireGuard public key (wg pubkey prints it)")
+    x.add_argument('--make-key', action='store_true', help='make the key here instead: a recorded classical exception (unlocks the vault)')
+    x.add_argument('--user', help='whose device it is (default: this shell\'s user)')
+    x = ods.add_parser('profile', help="print a path's wg-quick profile, with its preshared key (unlocks the vault)")
+    x.add_argument('id', type=int)
+    x.add_argument('side', choices=['a', 'b'])
+    ods.add_parser('revoke', help='take a device off its hubs at the next device plan').add_argument('id', type=int)
+    ods.add_parser('plan', help="save the device plan: the network's steps and the hubs' rules, with a rollback timer (unlocks the vault)").add_argument(
+        '--rollback', type=int, required=True, help='minutes after which the rules undo themselves unless the run is confirmed (1 to 9999)')
+    od.set_defaults(fn=cmd_operator_device, opdev_cmd='list')
 
     st = sub.add_parser('site', help='which client this database belongs to')
     sts = st.add_subparsers(dest='site_cmd')

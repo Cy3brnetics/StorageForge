@@ -424,6 +424,7 @@
       - access rules
       - traffic view
       - path probe and relay matrix
+      - operator devices
     - wireguard
       - peer
       - interface
