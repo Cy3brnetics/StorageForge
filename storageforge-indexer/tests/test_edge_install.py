@@ -55,6 +55,24 @@ class Options(unittest.TestCase):
         self.assertIn('--domain NAME', self.run_install('--help').stdout)
         self.assertIn('git is missing', self.run_install('--edge', '--domain', 'edge.example.net').stderr, 'the options pass')
 
+    def test_a_public_bind_address_needs_edge_public_which_warns(self):
+        for bind in ('203.0.113.5', '0.0.0.0', '::', '2001:db8::5'):
+            out = self.run_install('--edge', '--domain', 'edge.example.net', '--bind', bind)
+            self.assertNotEqual(out.returncode, 0, bind)
+            self.assertIn('never on the internet by default', out.stderr, bind)
+            self.assertIn('--edge-public', out.stderr, bind)
+            self.assertNotIn('git is missing', out.stderr, bind)
+            out = self.run_install('--edge', '--domain', 'edge.example.net', '--bind', bind, '--edge-public')
+            self.assertIn('warning:', out.stderr, bind)
+            self.assertIn(f'published on {bind}', out.stderr, bind)
+            self.assertIn('git is missing', out.stderr, f'{bind}: the options pass')
+        for bind in ('192.168.1.10', '10.0.0.2', '172.20.1.1', '100.100.1.1', '169.254.3.4', '127.0.0.1', 'fd00::10', 'fe80::1', '::1'):
+            out = self.run_install('--edge', '--domain', 'edge.example.net', '--bind', bind)
+            self.assertIn('git is missing', out.stderr, f'{bind}: a private address passes')
+            self.assertNotIn('warning:', out.stderr, bind)
+        self.assertIn('--edge-public is for --edge', self.run_install('--edge-public').stderr)
+        self.assertIn('--edge-public', self.run_install('--help').stdout)
+
     @unittest.skipUnless(shutil.which('shellcheck'), 'shellcheck is not installed')
     def test_shellcheck_has_nothing_to_say(self):
         out = subprocess.run(['shellcheck', str(SCRIPT)], capture_output=True, text=True)

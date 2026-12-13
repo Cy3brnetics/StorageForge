@@ -86,7 +86,10 @@ Usage: install.sh [options]
                        the sign-in cookie is for it, so it has to be a name, not an address
   --bind ADDR          with --edge: publish its page on this address (default 127.0.0.1, this machine only; use the LAN
                        address for a browser elsewhere). --port sets its port (default 8470). Its nodes never use it: they
-                       reach it over the edge network, which its link joins by calling out to each exit
+                       reach it over the edge network, which its link joins by calling out to each exit. A public address
+                       (anything but a private, loopback, CGNAT, link-local or ULA one, and 0.0.0.0 or ::) is refused
+  --edge-public        with --edge --bind: allow a public address after all. The page is then on the internet, guarded only
+                       by its sign-in: it is never there by default (docs/edge-standalone.md)
   --interactive        ask, with your options as the answers already chosen (needs a terminal)
   --non-interactive    ask nothing, even in a terminal
   --plain              ask in plain numbered questions, not whiptail or dialog (good with a screen reader)
@@ -111,7 +114,7 @@ q() {
 
 main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
-    edge=0; bind=''; domain=''
+    edge=0; bind=''; domain=''; edge_public=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''
     interactive=''; plain=0; nopts=0
     while [ $# -gt 0 ]; do
@@ -139,6 +142,7 @@ main() {
             --edge) edge=1; shift ;;
             --bind) [ $# -ge 2 ] || die "--bind needs a value"; bind=$2; shift 2 ;;
             --domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
+            --edge-public) edge_public=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
@@ -154,11 +158,18 @@ main() {
         [ -z "$features$display_name$logo$site_name$admin_user$admin_email" ] || \
             die "--features, --display-name, --logo, --site-name, --admin-user and --admin-email are for the StorageForge stack: SF Edge's first admin is made after (the last steps say how)"
         [ -z "$domain" ] || domain_check "$domain" || exit 1
-        [ -z "$bind" ] || bind_check "$bind" || exit 1
+        if [ -n "$bind" ]; then
+            bind_check "$bind" || exit 1
+            if why=$(bind_public "$bind"); then
+                [ "$edge_public" -eq 1 ] || die "--bind $bind is $why: SF Edge's page is never on the internet by default. Give a LAN address, or add --edge-public if you mean it"
+                warn "--edge-public: SF Edge's page is published on $bind, $why, guarded only by its sign-in. Keep a firewall in front of it (docs/edge-standalone.md)"
+            fi
+        fi
         [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
     else
         [ -z "$bind" ] || die "--bind is for --edge; the StorageForge stack takes --localhost"
         [ -z "$domain" ] || die "--domain is for --edge"
+        [ "$edge_public" -eq 0 ] || die "--edge-public is for --edge --bind"
     fi
     [ -z "$logo" ] || logo_check "$logo" || exit 1
     [ -z "$admin_user" ] || name_check "$admin_user" || exit 1
@@ -923,8 +934,8 @@ step_edge() {
     while :; do
         ask_input 'Edge address' "The address of this machine SF Edge's page is published on. 127.0.0.1 is this machine only; for a browser elsewhere on your LAN, give this machine's LAN address${lan:+, such as $lan}. Its nodes never use it. A public address is refused: the page is never on the internet by default." "${bind:-127.0.0.1}"
         if ! err=$(bind_check "$ans" 2>&1); then tell 'Edge address' "${err#error: }"; continue; fi
-        if why=$(bind_public "$ans"); then
-            tell 'Edge address' "$ans is $why. SF Edge's page is never on the internet by default: give 127.0.0.1 or a LAN address of this machine."
+        if why=$(bind_public "$ans") && [ "$edge_public" -eq 0 ]; then
+            tell 'Edge address' "$ans is $why. SF Edge's page is never on the internet by default: give 127.0.0.1 or a LAN address of this machine. (Without questions, --edge --bind ADDR --edge-public publishes it there anyway.)"
             continue
         fi
         if [ "$ans" = 127.0.0.1 ] && [ -z "$bind" ]; then bind=''; else bind=$ans; fi
@@ -1040,6 +1051,7 @@ reproduce() {
     [ -z "$port" ] || printf ' --port %s' "$port"
     [ -z "$domain" ] || printf ' --domain %s' "$(q "$domain")"
     [ -z "$bind" ] || printf ' --bind %s' "$(q "$bind")"
+    [ "$edge_public" -eq 0 ] || printf ' --edge-public'
     [ -z "$display_name" ] || printf ' --display-name %s' "$(q "$display_name")"
     [ -z "$logo" ] || printf ' --logo %s' "$(q "$logo")"
     [ -z "$site_name" ] || printf ' --site-name %s' "$(q "$site_name")"

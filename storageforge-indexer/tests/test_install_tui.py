@@ -115,14 +115,18 @@ def drive(argv, env, steps, timeout=60):
                 continue
             if not read(0.2):
                 break
+        status = None
         while time.time() < end and read(0.5):
-            if os.waitpid(pid, os.WNOHANG)[0]:
+            done, st = os.waitpid(pid, os.WNOHANG)
+            if done:                    # reaped here: a second waitpid would find no child
+                status = st
                 while read(0.1):
                     pass
                 break
         else:
             os.kill(pid, signal.SIGKILL)
-        _, status = os.waitpid(pid, 0)
+        if status is None:
+            _, status = os.waitpid(pid, 0)
     finally:
         os.close(fd)
     if steps:
@@ -202,10 +206,39 @@ class Options(Base):
         big.write_bytes(b'\0' * 300000)
         self.assertIn('larger than 256 KiB', self.install('--logo', str(big)).stderr)
 
+    def test_the_edge_controller_takes_none_of_the_stacks_options_and_no_public_address(self):
+        for args, why in ((('--edge', '--admin-user', 'alice'), 'for the StorageForge stack'),
+                          (('--edge', '--features', 'moves'), 'for the StorageForge stack'),
+                          (('--edge', '--auto-update'), '--auto-update is for the StorageForge stack'),
+                          (('--edge', '--bind', '8.8.8.8'), 'never on the internet by default'),
+                          (('--edge', '--bind', '0.0.0.0'), 'every address of this machine'),
+                          (('--edge', '--bind', '2001:db8::1'), '--edge-public'),
+                          (('--edge-public',), '--edge-public is for --edge')):
+            got = self.install('--dir', str(self.dir), *args)
+            self.assertEqual(got.returncode, 1, args)
+            self.assertIn(why, got.stderr, args)
+        self.assertFalse(self.dir.exists())
+        self.assertEqual(self.calls(), [], 'not even docker was asked')
+
+    def test_which_addresses_are_public(self):
+        private = ('10.1.2.3', '127.0.0.1', '172.16.0.1', '172.31.255.1', '192.168.1.10', '100.64.0.1', '100.127.255.1', '169.254.1.1',
+                   '::1', 'fd12:3456::1', 'FC00::1', 'fe80::1', 'febf::1', '::ffff:192.168.1.2')
+        public = ('8.8.8.8', '172.15.0.1', '172.32.0.1', '100.63.0.1', '100.128.0.1', '192.0.2.10', '0.0.0.0', '::', '2001:db8::1', 'fc::1',
+                  'fec0::1', '::ffff:8.8.8.8')
+        script = functions() + 'for a in "$@"; do if bind_public "$a" >/dev/null; then echo public; else echo private; fi; done'
+        got = subprocess.run(['sh', '-c', script, 'sh', *private, *public], capture_output=True, text=True)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(dict(zip(private + public, got.stdout.split())), {**{a: 'private' for a in private}, **{a: 'public' for a in public}})
+        script = functions() + 'for a in "$@"; do if bind_check "$a" 2>/dev/null; then echo ok; else echo bad; fi; done'
+        got = subprocess.run(['sh', '-c', script, 'sh', '192.168.1.1', 'fe80::1', '1.2.3', '256.1.1.1', '01.2.3.4', 'lan', '1.2.3.4.'],
+                             capture_output=True, text=True)
+        self.assertEqual(got.stdout.split(), ['ok', 'ok', 'bad', 'bad', 'bad', 'bad', 'bad'])
+
     def test_help_names_every_option(self):
         text = self.install('--help').stdout
         for opt in ('--dir', '--branch', '--ref', '--postgres', '--localhost', '--port', '--no-start', '--auto-update', '--features',
-                    '--display-name', '--logo', '--site-name', '--admin-user', '--admin-email', '--interactive', '--non-interactive', '--plain'):
+                    '--display-name', '--logo', '--site-name', '--admin-user', '--admin-email', '--interactive', '--non-interactive', '--plain',
+                    '--edge', '--domain', '--bind', '--edge-public'):
             self.assertIn(opt, text)
         self.assertIn('STORAGEFORGE_ADMIN_PASSWORD', text)
 
@@ -352,6 +385,57 @@ class PlainQuestions(Base):
         self.assertIn('--auto-update --features backups,moves,schedule,planner,workloads,toolbox,network,hostlogs', shown)
         self.assertFalse(self.dir.exists())
         self.assertEqual(self.calls(), ['info', 'compose version', 'info --format {{.DockerRootDir}}'], 'only the checks of what it needs')
+
+    def test_the_edge_controller_alone_asks_its_domain_and_address_and_refuses_a_public_one(self):
+        # the proxy branch, with SF Edge's compose file
+        git(self.upstream, 'checkout', '-q', '-b', 'proxy')
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.edge.yml').write_text('services: {}\n')
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', 'edge')
+        git(self.upstream, 'checkout', '-q', 'main')
+        steps = [
+            (r'== Install location ==[\s\S]*Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''),
+            (r'== Branch ==[\s\S]*6\) Edge controller only \(standalone\)[\s\S]*Choose 1 to 6 \(Enter for 1\): ', '6'),
+            (r'== Edge domain ==[\s\S]*Answer \(Enter for [^)]*\): ', 'edge'),
+            (r'with a dot in it[\s\S]*== Edge domain ==[\s\S]*Answer \(Enter for [^)]*\): ', 'edge.example.net'),
+            (r'== Edge address ==[\s\S]*Answer \(Enter for 127\.0\.0\.1\): ', '8.8.8.8'),
+            (r'8\.8\.8\.8 is a public address[\s\S]*never on the internet[\s\S]*Answer \(Enter for 127\.0\.0\.1\): ', '0.0.0.0'),
+            (r'every address of this machine[\s\S]*Answer \(Enter for 127\.0\.0\.1\): ', '192.168.1.10'),
+            (r'== Port ==[\s\S]*Answer \(Enter for 8470\): ', ''),
+            (r'== Summary ==[\s\S]*Choose 1 to 3 \(Enter for 1\): ', ''),
+        ]
+        code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
+        self.assertEqual(code, 0, shown)
+        for asked in ('== Database ==', '== Network ==', '== Display name ==', '== First admin ==', '== Automatic updates ==', '== Features =='):
+            self.assertNotIn(asked, shown, 'the StorageForge stack\'s questions')
+        summary = shown[shown.index('== Summary =='):]
+        for text in ("Edition:        SF Edge's controller alone, the newest commit of proxy", 'Edge domain:    edge.example.net',
+                     'Edge page:      192.168.1.10, port 8470'):
+            self.assertIn(text, summary)
+        again = (f"curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir {self.dir} "
+                 "--edge --branch proxy --domain edge.example.net --bind 192.168.1.10\n")
+        self.assertIn(again, summary)
+        env = self.dotenv()
+        for line in ('STORAGEFORGE_EDGE_DOMAIN=edge.example.net', 'STORAGEFORGE_EDGE_BIND=192.168.1.10'):
+            self.assertIn(line, env)
+        self.assertFalse([line for line in env if line.startswith(('STORAGEFORGE_HTTPS_', 'STORAGEFORGE_FEATURES'))], env)
+        self.assertEqual(git(self.dir, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'proxy')
+        self.assertIn('compose -f docker-compose.edge.yml up -d --build', self.calls())
+        self.assertEqual(self.sf_calls(), [], 'nothing of the StorageForge stack')
+        self.assertIn("SF Edge's controller (proxy) is running", shown)
+
+        # run again: the installation is an edge controller, and its answers are the defaults
+        (self.tmp / 'calls').unlink()
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
+                 (r'== Branch ==[\s\S]*Choose 1 to 6 \(Enter for 6\): ', ''),
+                 (r'== Edge domain ==[\s\S]*Answer \(Enter for edge\.example\.net\): ', ''),
+                 (r'== Edge address ==[\s\S]*Answer \(Enter for 192\.168\.1\.10\): ', '127.0.0.1'),
+                 (r'== Port ==[\s\S]*Answer \(Enter for 8470\): ', ''),
+                 (r'== Summary ==[\s\S]*Choose 1 to 3', '')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
+        self.assertEqual(code, 0, shown)
+        self.assertIn('Edge page:      127.0.0.1, port 8470, this machine only', shown)
+        self.assertIn('STORAGEFORGE_EDGE_BIND=127.0.0.1', self.dotenv())
 
     def test_an_installation_already_there_is_offered_as_an_upgrade_with_its_settings(self):
         self.assertEqual(self.install('--dir', str(self.dir), '--postgres', '--port', '9000', '--branch', 'main', '--no-start').returncode, 0)
@@ -516,7 +600,7 @@ class Reproduce(unittest.TestCase):
     def reproduce(self, **values):
         base = {'dir': '/opt/storageforge', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'display_name': '',
                 'logo': '', 'site_name': '', 'admin_user': '', 'admin_email': '', 'auto': '0', 'features': '', 'start': '1',
-                'edge': '0', 'domain': '', 'bind': '', **values}
+                'edge': '0', 'domain': '', 'bind': '', 'edge_public': '0', **values}
         script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in base.items()) + '\nreproduce\n'
         got = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
         self.assertEqual(got.returncode, 0, got.stderr)
@@ -531,6 +615,14 @@ class Reproduce(unittest.TestCase):
             '--non-interactive', '--dir', '/srv/my lab', '--branch', 'proxy', '--postgres', '--localhost', '--port', '9443',
             '--display-name', "Bob's Lab", '--logo', '/home/b/logo.svg', '--admin-user', 'bob', '--admin-email', 'bob@example.org',
             '--auto-update', '--features', 'backups,moves,workloads,toolbox'])
+
+    def test_the_edge_controller_alone(self):
+        line = self.reproduce(edge='1', branch='proxy', domain='edge.example.net', bind='fd00::10', port='9470', start='0')
+        self.assertEqual(shlex.split(line.split(' | sh -s -- ', 1)[1]), [
+            '--non-interactive', '--dir', '/opt/storageforge', '--edge', '--branch', 'proxy', '--port', '9470', '--domain', 'edge.example.net',
+            '--bind', 'fd00::10', '--no-start'])
+        self.assertTrue(self.reproduce(edge='1', domain='edge.example.net', bind='203.0.113.5', edge_public='1').endswith(
+            '--edge --domain edge.example.net --bind 203.0.113.5 --edge-public'))
 
     def test_the_defaults_are_left_out(self):
         self.assertEqual(self.reproduce(), 'curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- '

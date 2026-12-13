@@ -42,9 +42,15 @@ does not do. Nothing has to be forwarded to this machine: it can sit at home beh
 | Option | Meaning |
 | :--- | :--- |
 | `--domain NAME` | the name it is reached by. Default: this machine's full host name, when it has a dot |
-| `--bind ADDR` | the address the page is published on. Default `127.0.0.1`, this machine only; give the LAN address for a browser elsewhere. Nodes do not use it |
+| `--bind ADDR` | the address the page is published on. Default `127.0.0.1`, this machine only; give the LAN address for a browser elsewhere. Nodes do not use it. A public address is refused: anything that is not private (RFC 1918), loopback, CGNAT (`100.64.0.0/10`), link-local or an IPv6 ULA, and `0.0.0.0` or `::`, which are every address of the machine |
+| `--edge-public` | with `--bind`: publish the page on a public address after all. The installer warns, and the page is then on the internet guarded only by its sign-in, so keep a firewall in front of it. Never the default |
 | `--port PORT` | the port. Default `8470` |
 | `--branch`, `--ref`, `--dir`, `--no-start` | as for the StorageForge install. `--edge` runs the `proxy` branch unless you name another |
+
+Run with no options in a terminal, the installer asks instead: choose "Edge controller only (standalone)" as the edition, and it asks
+for the domain, the address (a public one is refused there) and the port, then shows the command that installs the same way.
+`--postgres`, `--auto-update`, `--features`, `--display-name`, `--logo`, `--site-name`, `--admin-user` and `--admin-email` are the
+StorageForge stack's, and `--edge` refuses them.
 
 It writes `.env` beside the compose file (0600), builds the images, starts them, waits for the controller's health check, and
 prints the address, the certificate's SHA-256 fingerprint and the next steps. Running it again upgrades and keeps every setting,
