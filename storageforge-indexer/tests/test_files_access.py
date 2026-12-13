@@ -1,9 +1,12 @@
 """SF Files: who may do what. Authelia's identity only through the trusted proxy (as the edge controller), roles from groups, a
 route with nothing registered refused, and deny by default: no rule, nothing; the first matching rule decides; the role before any rule."""
+import ipaddress
+import os
 import re
 import unittest
+from unittest import mock
 
-from storageforge_files import authn, paths, rules
+from storageforge_files import authn, paths, rules, store
 from storageforge_files.web import needs_of
 
 from filesfake import Files, allow, deny
@@ -39,12 +42,44 @@ class Identity(unittest.TestCase):
             self.assertEqual(c.get('/api/hosts', headers={header: 'x'}).status_code, 403, header)
 
     def test_the_trusted_proxy_variable_is_sf_files_own(self):
-        import os
-        from unittest import mock
         with mock.patch.dict(os.environ, {'STORAGEFORGE_FILES_TRUSTED_PROXIES': '198.51.100.7', 'STORAGEFORGE_EDGE_TRUSTED_PROXIES': '192.0.2.66'}):
             t = authn.trusted()
         self.assertIn('198.51.100.7', t)
         self.assertNotIn('192.0.2.66', t)
+
+    def test_named_proxy_uses_no_implicit_loopback_or_controller_peers(self):
+        env = {'STORAGEFORGE_FILES_PROXY_HOST': 'proxy', 'STORAGEFORGE_AUTH_TRUSTED': '192.0.2.0/24'}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch('storageforge_index.vault.resolve_ips') as lookup:
+            lookup.return_value = {ipaddress.ip_address('198.51.100.9')}
+            t = authn.trusted()
+            self.assertIn('198.51.100.9', t)
+            for peer in ('127.0.0.1', '::1', '192.0.2.12'):
+                self.assertNotIn(peer, t)
+            lookup.assert_called_once_with('proxy', timeout=t.LOOKUP_SECS)
+            lookup.return_value = set()
+            t._refresh()
+            self.assertNotIn('198.51.100.9', t)
+        with self.assertRaisesRegex(authn.AccessError, 'STORAGEFORGE_FILES_TRUSTED_PROXIES'):
+            authn.trusted('proxy')
+        self.assertNotIn('127.0.0.1', authn.trusted(''))
+
+    def test_main_identity_validation_but_only_files_roles(self):
+        for user in ('alice@example.net', 'a' * 65):
+            self.assertEqual(self.f.browser(user, 'admin').get('/api/hosts').status_code, 403)
+        b = self.f.browser('Alice', groups=['admins', 'files-viewers', 'files-editors'])
+        self.assertEqual(b.get('/api/whoami').get_json()['role'], 'editor')
+        self.assertEqual(b.get('/api/settings').status_code, 403)
+        self.assertEqual(self.f.browser('a', groups=['admins']).get('/api/hosts').status_code, 403)
+        with self.assertRaises(authn.AccessError):
+            authn.parse_mapping('operators=operator')
+        with self.assertRaises(authn.SecondFactorPending):
+            authn.require_fresh_second_factor({'role': 'admin'}, 'overwrite', proof={'confirmed': True})
+
+    def test_a_broken_or_empty_saved_mapping_never_restores_the_default_admin(self):
+        with self.f.conn() as conn:
+            for raw in ('broken', '{}', '[]', '{"files-admins":"operator"}'):
+                store.set_setting(conn, 'role_groups', raw)
+                self.assertEqual(self.f.browser('a', 'admin').get('/api/settings').status_code, 403)
 
     def test_every_route_is_registered_with_what_it_needs_and_an_unregistered_one_is_refused(self):
         needs = needs_of(self.f.app)

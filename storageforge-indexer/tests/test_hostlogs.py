@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -559,7 +560,7 @@ class Entrances(unittest.TestCase):
     def client(self, role):
         users.create(self.conn, role, PW, role)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def test_web(self):

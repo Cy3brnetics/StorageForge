@@ -113,9 +113,9 @@ The rail on the right opens panels in the inspector: 11 of them in three groups.
 | `/security` | Security & Threat Center (**Security** in the header): combines [ransomware defense](ransomware-defense.md) posture, live threat detection, [ClamAV](scanning-and-search.md#clamav) malware detection and quarantine, WORM holds, retention, access control, firewall, fencing, playbooks, timeline and compliance |
 | `/workloads` | [Workloads](workloads-page.md) (**Workloads** in the header, between Security and Logs): every container and VM the scans read as a left-to-right tree of fleet, host, runtime and workload, pannable and zoomable, with a filter, fold state kept in the address, arrow-key navigation, and a side panel with what was read, its age, findings and the actions that apply. Guests seen only through a connection hang under their own branch and are read-only. Every action, and the **+ New** wizard, ends in a checked change plan. Built, not lab-tested |
 | `/logs` | Host Logs & Monitoring (**Logs** in the header): anomaly monitoring, time range selector, hourly level bar chart, searchable journal lines, CSV export, collection status, [alert rules](deployments.md#reporting-alerts-and-drift) and netconsole sources |
-| `/admin` | Administration & Vault (**Admin** in the header): SSH keys and host bindings, enclave, host agent, SSH certificate authority, vault secrets, platform API connections, the SSH key exchange policy and the [crypto inventory](security.md#crypto-inventory) (under Controller maintenance), accounts, invite links, roles, your password, tamper-evident audit chain verification and backups |
+| `/admin` | Administration & Vault (**Admin** in the header): SSH keys and host bindings, enclave, host agent, SSH certificate authority, vault secrets, platform API connections, the SSH key exchange policy and the [crypto inventory](security.md#crypto-inventory) (under Controller maintenance), the people who have used it, roles and the groups that give them, tamper-evident audit chain verification and backups |
 | `/search` | File search on a page of its own, with a host picker |
-| `/login`, `/enroll` | Sign-in, and the page an invite or reset link opens |
+| `/authelia/` | The sign-in service's portal, where people sign in and register a second factor; `/login` sends a browser there |
 
 The planner, `/manage` and `/search` show the same security chip as the main page, with the links between the pages and **Sign out**: in the planner's page header and rail, in `/manage`'s rail and in the search page's header.
 
@@ -151,9 +151,9 @@ The planner keeps its place the same way, `/planner#/devices?host=nas-02` (the o
 
 Compose's text, the steps staged on the map, change plans and the planner's designs are kept in this browser as you work, for your account only, so a reload does not lose them. A design edited in Topology, a task and a move plan are not kept anywhere until you save them: the page asks before it closes with one of them unsaved, and if your session ends first, the sign-in page says which work was kept and which could not be. **Load what it runs** in Compose asks before it replaces text you wrote.
 
-## Passwords for host commands
+## Confirming it is you before host commands
 
-Anything that runs a command on a host from the web UI (key install, scan access, deploy access, deploys, job runs and cutovers, restores) and changing your session length asks for your password again unless you typed it in the last 5 minutes. Read-only job actions (dry run, log, list snapshots) do not. The question is the same dialog on every page: on the planner and `/manage` it opens in place, and the change goes on once the password is right. A command to a host that has not been seen before first shows its SSH key to compare with the machine's own, and nothing is sent until you say they match.
+Anything that runs a command on a host from the web UI (key install, scan access, deploy access, deploys, job runs and cutovers, restores) asks you to [confirm it is you](security.md#re-confirmation), with a code from your authenticator app or your security key, unless you did in the last 5 minutes. Read-only job actions (dry run, log, list snapshots) do not. The question is the same dialog on every page: on the planner and `/manage` it opens in place, and the change goes on once the sign-in service takes the code or the key. A command to a host that has not been seen before first shows its SSH key to compare with the machine's own, and nothing is sent until you say they match.
 
 ## Preferences
 
@@ -183,7 +183,7 @@ Turn off the parts of the web UI nobody on this server uses. The switches are fo
 
 1. Tick or untick the switches. A feature that needs another follows it: untick Moves and Backup jobs goes off with it, tick Toolbox and Workloads comes on with it. The page says so as it happens.
 2. **Review the changes** lists what goes off and what comes back. Anything that still runs on the hosts by itself is listed too, and stops you until it is paused or switched off.
-3. **Confirm** saves it. It asks for your password again unless you typed it in the last 5 minutes. The page then loads again, and so does every other page you open after it.
+3. **Confirm** saves it. It asks you to [confirm it is you](security.md#re-confirmation) with a code from your authenticator app or your security key, unless you did in the last 5 minutes. The page then loads again, and so does every other page you open after it.
 
 | Feature | What it covers | Needs |
 | :--- | :--- | :--- |

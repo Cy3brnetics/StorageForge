@@ -149,7 +149,7 @@ StorageForge non apre mai una porta né allenta un firewall di propria iniziativ
 - **Elementi che aprono porte quando li si applica:** condivisioni, strumenti della Toolbox, reti private e tunnel. Applicare una condivisione apre anche la sua porta nel firewall dell'host: con ufw solo verso i client elencati, ma con firewalld, o senza indirizzi elencati, verso qualsiasi origine. S3, WebDAV e rclone serve ascoltano su tutte le interfacce, così come gli strumenti della Toolbox il cui compito è servire la rete (WireGuard, OpenVPN, Samba, NFS, Caddy, Traefik e pochi altri). La maggior parte degli altri strumenti ascolta sull'interfaccia di loopback. Un tunnel può pubblicare un servizio senza aprire alcuna porta, quindi una lettura del firewall non lo mostrerà.
 - **Le regole firewall e SSH** cambiano solo tramite un passo di un piano. Una regola di autorizzazione senza origine significa "da qualsiasi luogo". Su router e altri dispositivi di rete ogni modifica predispone prima un timer di rollback sul dispositivo stesso, che annulla la modifica se non viene confermata, anche se StorageForge non c'è più. Sugli host Linux quel timer è opzionale.
 - **L'agent** è disattivato su ogni host finché qualcuno non lo attiva. Non resta mai in ascolto: chiama in uscita il controller e aggiunge una regola firewall che gli permette di raggiungere solo il controller. Attraverso quella connessione il controller può inviare solo plugin approvati, mai comandi.
-- **Il controller** pubblica una sola porta, la 8443, solo HTTPS, su tutte le interfacce a meno di impostare `STORAGEFORGE_HTTPS_BIND=127.0.0.1`. Senza autenticarsi si possono raggiungere solo le pagine di accesso e di invito, un health check e gli endpoint dei report, ciascuno dei quali richiede un proprio token. I nodi remoti (porta 2222), il ricevitore dell'agent (7843) e netconsole sono componenti aggiuntivi separati, disattivati finché non li si avvia.
+- **Il controller** pubblica una sola porta, la 8443, solo HTTPS, su tutte le interfacce a meno di impostare `STORAGEFORGE_HTTPS_BIND=127.0.0.1`. Senza autenticarsi si può raggiungere solo il portale di accesso, un health check e gli endpoint dei report, ciascuno dei quali richiede un proprio token. I nodi remoti (porta 2222), il ricevitore dell'agent (7843) e netconsole sono componenti aggiuntivi separati, disattivati finché non li si avvia.
 
 L'unica cosa da tenere a mente: una volta che un host ha l'accesso di deploy, chi controlla StorageForge e possiede il permesso `hosts.command` può eseguire lì i propri comandi come root. Non è più dell'accesso SSH root che gli è stato concesso, ma rende il controller qualcosa che vale la pena proteggere. Il resto della protezione:
 
@@ -182,7 +182,7 @@ L'unica cosa da tenere a mente: una volta che un host ha l'accesso di deploy, ch
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-Clona il repository, passa all'ultima release, costruisce e avvia lo stack, attende che sia in salute e mostra i passi successivi. Non installa mai Docker al posto vostro. In un terminale chiede prima la posizione, il branch, il database, la rete, un nome visualizzato e un logo, il primo amministratore, gli aggiornamenti automatici e quali funzioni attivare, poi mostra il comando che installa allo stesso modo senza domande. Aggiungere `-s -- --branch mcp` (oppure `proxy`, `mcp-proxy`, `main`) dopo `sh` per eseguire un branch, `--postgres` per PostgreSQL, `--localhost` per tenere la web UI su questa macchina, `--auto-update` per installare da quel momento ogni nuova release firmata di quel branch, e `--help` per il resto. Rieseguirlo per aggiornare. Per leggerlo prima: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+Clona il repository, passa all'ultima release, costruisce e avvia lo stack, attende che sia in salute e mostra i passi successivi. Non installa mai Docker al posto vostro. In un terminale chiede prima la posizione, il branch, il database, la rete, un nome visualizzato e un logo, il nome con cui si accede e il primo amministratore, gli aggiornamenti automatici e quali funzioni attivare, poi mostra il comando che installa allo stesso modo senza domande. Aggiungere `-s -- --branch mcp` (oppure `proxy`, `mcp-proxy`, `main`) dopo `sh` per eseguire un branch, `--postgres` per PostgreSQL, `--localhost` per tenere la web UI su questa macchina, `--auth-domain NOME` per il nome con cui i browser la aprono (come `sf.home.lan`; il predefinito è il nome completo di questa macchina), `--auto-update` per installare da quel momento ogni nuova release firmata di quel branch, e `--help` per il resto. Rieseguirlo per aggiornare. Per leggerlo prima: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Oppure a mano, passo per passo:**
 
@@ -192,6 +192,7 @@ Clona il repository, passa all'ultima release, costruisce e avvia lo stack, atte
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
 git checkout v0.6.11
+echo STORAGEFORGE_AUTH_DOMAIN=storageforge.lan >> .env   # il nome con cui i browser la aprono (main e successivi)
 docker compose up -d --build
 ```
 
@@ -206,10 +207,10 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 **3. Creare il primo amministratore, poi accedere.**
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin
+docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
 ```
 
-Aprire `https://<this machine>:8443`. Il certificato è autofirmato: prima di accettarlo, confrontarne l'impronta con `docker compose logs init-secrets`.
+Aprire `https://storageforge.lan:8443` (il nome in `STORAGEFORGE_AUTH_DOMAIN`). Il certificato è autofirmato: prima di accettarlo, confrontarne l'impronta con `docker compose logs init-secrets`. Accedere al portale e registrare un secondo fattore; il codice monouso che conferma la propria identità si legge con `docker compose exec storageforge storageforge-index authelia codes`.
 
 **4. Scansionare un host.** Sull'host, creare un account `scan` senza password. Poi generare una chiave nel vault e inserirne la parte pubblica in `~scan/.ssh/authorized_keys` su quell'host, oppure usare **Keys → Install on a host**. Quindi:
 

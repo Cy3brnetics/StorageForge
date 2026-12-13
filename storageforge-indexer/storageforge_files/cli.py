@@ -383,7 +383,11 @@ def _authelia(args) -> int:
             print(f'a password is at least {authn.MIN_PASSWORD} characters', file=sys.stderr)
             return 1
         if args.sub == 'add':
-            group = {v: k for k, v in authn.DEFAULT_GROUPS.items()}[args.role]
+            with _Conn(data) as c:
+                groups = authn.mapping(c)
+            group = next((g for g in sorted(groups) if groups[g] == args.role), None)
+            if group is None:
+                raise authn.AccessError(f'no group maps to {args.role}')
             authn.add_user(where, args.name, pw, [group])
         else:
             authn.set_password(where, args.name, pw)

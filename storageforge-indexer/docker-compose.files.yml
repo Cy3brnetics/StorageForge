@@ -9,7 +9,7 @@
 #   proxy      nginx: the only published port, TLS (hybrid post-quantum key exchange first) on a self-signed certificate made at the
 #              first start. It asks Authelia about every request and passes on who the user is.
 #   authelia   the sign-in: its users file, a second factor, deny by default. Pinned by digest.
-#   files      SF Files. It believes who the user is only from the proxy (STORAGEFORGE_FILES_TRUSTED_PROXIES).
+#   files      SF Files. It believes who the user is only from the proxy (STORAGEFORGE_FILES_PROXY_HOST).
 # Every hop between them is TLS 1.3, on an internal certificate made at the first start that only they trust.
 #
 # Settings, in .env beside this file or the environment:
@@ -39,7 +39,7 @@ services:
       STORAGEFORGE_FILES_TLS_DIR: /tls
       STORAGEFORGE_FILES_AUTHELIA_DIR: /authelia
       STORAGEFORGE_FILES_INTERNAL: "1"
-      STORAGEFORGE_FILES_TRUSTED_PROXIES: proxy 127.0.0.1 ::1
+      STORAGEFORGE_FILES_PROXY_HOST: proxy
       STORAGEFORGE_FILES_INDEX_PIN: ${STORAGEFORGE_FILES_INDEX_PIN:-}
     volumes:
       - sf-files-data:/var/lib/storageforge-files
@@ -90,9 +90,14 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
+      X_AUTHELIA_CONFIG: /config/configuration.yml
       AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /config/secrets/jwt
       AUTHELIA_SESSION_SECRET_FILE: /config/secrets/session
       AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /config/secrets/storage_key
+    read_only: true
+    healthcheck: { disable: true }
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10004,gid=10004
     volumes:
       - sf-files-authelia:/config
       - sf-files-tls:/tls:ro

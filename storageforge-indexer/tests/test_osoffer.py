@@ -10,6 +10,7 @@ from pathlib import Path
 
 import dbfactory
 from storageforge_index import changes, desktop, osoffer, permissions, server, steps_osinstall, users
+from signin import sign_in
 
 PW = 'correct horse battery staple'
 KEY = 'ssh-ed25519 ' + 'A' * 68 + ' gabe@laptop'
@@ -187,7 +188,7 @@ class ThePlans(unittest.TestCase):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         self.assertEqual([h['host'] for h in viewer.get('/api/os-install/offer').get_json()['hosts']], ['nas', 'new'])
         self.conn.execute("INSERT INTO ssh_keys (key_uuid, name, key_type, public_key, fingerprint, dek_nonce, wrapped_dek, key_nonce, ciphertext, created_at) "
                           "VALUES ('u', 'laptop', 'ssh-ed25519', :k, 'SHA256:x', :b, :b, :b, :b, 1)", {'k': KEY, 'b': b'0'})

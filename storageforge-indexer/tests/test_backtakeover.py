@@ -28,6 +28,7 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests.test_backuptools import STAND_IN
 from storageforge_index import (backadopt, backfind, backtakeover, backuptools, deploy, jobs, jobscript, moves, scriptkit, server,
                                 snapjobs, users)
+from signin import sign_in
 
 GiB = 1 << 30
 
@@ -423,7 +424,7 @@ class Routes(unittest.TestCase):
 
     def client(self, who):
         c = self.app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_take_over_writes_a_plan_and_give_back_is_audited_without_a_value(self):

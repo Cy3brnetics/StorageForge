@@ -14,6 +14,7 @@ except ImportError:
 
 from storageforge_index import server, users
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 PW = 'correct horse battery staple'
 SHOTS = os.environ.get('SF_I18N_SHOTS')          # a folder: where the proof screenshots go when asked
@@ -53,10 +54,7 @@ class BrowserI18n(unittest.TestCase):
         errors = []
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         page.on('console', lambda m: errors.append(m.text) if 'Content Security Policy' in m.text else None)
-        page.goto(self.base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, self.base, 'admin')
         page.wait_for_url(self.base + '/**')
         page.wait_for_selector('#sf-lang')
         page.wait_for_selector('html[data-route-ready]', state='attached')

@@ -17,7 +17,7 @@ try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import alerts, authkeys, backup, changes, cli, moves, scheduler, shares, tasks, reset, site, users
+from storageforge_index import alerts, authelia, authkeys, backup, changes, cli, moves, scheduler, shares, tasks, reset, site
 from storageforge_index.db import Database
 from storageforge_index.remote import INVENTORY_SCRIPT
 from storageforge_index.vault import AuditLog, Vault, VaultError
@@ -153,6 +153,13 @@ class Sites(unittest.TestCase):
         (self.data / 'index.db.pre-restore-20260101-030000').write_bytes(b'older')
         old = site.read_file(self.path)['id']
 
+        sign_in = self.data / 'authelia'
+        sign_in.mkdir()
+        authelia.empty_users(sign_in)
+        authelia.add_user(sign_in, 'old-admin', 'an old client password', ['admins'])
+        (sign_in / 'db.sqlite3').write_bytes(b'old second factors')
+        (sign_in / 'configuration.yml').write_text('kept\n')
+
         r = self.run_reset()
 
         # the new site
@@ -168,8 +175,13 @@ class Sites(unittest.TestCase):
             self.assertEqual(AuditLog(fresh, conn, v.audit_key).verify()[0], True)
         self.assertEqual(site.name(conn), 'Client B')
         self.assertNotEqual(site.site_id(conn), old)
-        self.assertEqual(users.open_invite(conn, r['token'])['role'], 'admin')
+        self.assertIsNone(r['token'])
         conn.close()
+        # nobody of the old client signs in to the new one: the first admin is added to the sign-in service
+        self.assertEqual(authelia.list_users(sign_in), [])
+        self.assertFalse((sign_in / 'db.sqlite3').exists())
+        self.assertEqual((sign_in / 'configuration.yml').read_text(), 'kept\n')
+        self.assertEqual(sorted(r['sign_in']), ['db.sqlite3', 'users_database.yml'])
 
         # nothing of the old one in reach
         self.assertEqual(list(backups.iterdir()), [])
@@ -188,6 +200,7 @@ class Sites(unittest.TestCase):
         self.assertTrue((out / 'data' / 'index.db.pre-restore-20260101-030000').exists())
         left = json.loads((out / 'left-behind.json').read_text())
         self.assertEqual(left['keys_on_hosts'][0]['host'], 'nas-*')
+        self.assertIn('old-admin', (out / 'sign-in' / 'users_database.yml').read_text())
         kept = Database(str(next((out / 'database').glob('storageforge-full-*'))))
         conn = kept.connect()
         with Vault(kept, conn, OLD.encode()).unlock() as v:

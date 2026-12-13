@@ -1,6 +1,5 @@
 """What StorageForge's own web services share: a hash-chained audit, private key files, white-label, and TLS on their own
-certificates. Who is asking (Authelia through a trusted proxy) is not here: Authelia's support is being ported to main on its own
-(the owner's answer 14 of 2026-12-12), and SF Files keeps what it needs of it behind one adapter until then (storageforge_files.authn).
+certificates. SF Files uses the controller's Authelia support through storageforge_files.authn.
 
 Written from SF Edge's controller (storageforge_edge on the proxy branch), whose modules of the same names these were, with every name
 of the edge's own made a parameter. SF Files uses them on main; when main is next merged into proxy, the edge keeps its names as aliases

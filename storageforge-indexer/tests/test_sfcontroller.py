@@ -22,6 +22,7 @@ import wgworld
 from storageforge_index import alerts, changes, cli, server, sfcontroller, sfnet, sfnetwork, users, vault
 from test_sfnet import key
 from test_sfnet_rotation import store
+from signin import sign_in, confirm
 
 PW = 'correct horse battery staple 9'
 NAME = sfcontroller.NAME
@@ -174,10 +175,10 @@ class Controller(Base):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         for path in ('/api/sfnet/controller', '/api/sfnet/controller/apply'):
             self.assertEqual(viewer.post(path, json={}).status_code, 403, path)
-        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(confirm(admin).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/controller', json={}).status_code, 400, 'no network yet')
         admin.post('/api/sfnet', json={})
         self.assertEqual(admin.post('/api/sfnet/controller/apply', json={}).status_code, 400, 'not a member yet')

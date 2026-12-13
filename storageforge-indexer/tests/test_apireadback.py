@@ -8,6 +8,7 @@ privilege to propagate bit" in Backup Server and Datacenter Manager (their api-v
 other two. The privilege names are those the user management pages list (pve-docs/chapter-pveum.html, pbs docs user-management.html,
 pdm docs access-control.html)."""
 import time
+from signin import sign_in
 
 try:
     from test_apiconn import TOKEN, Base
@@ -117,8 +118,8 @@ class AgainstThePlatform(Base):
         users.create(self.conn, 'viewer', PW, 'viewer')
         app = server.create_app(server.App(self.db), 's' * 48)
         c, v = app.test_client(), app.test_client()
-        c.post('/api/login', json={'username': 'admin', 'password': PW})
-        v.post('/api/login', json={'username': 'viewer', 'password': PW})
+        sign_in(c, 'admin')
+        sign_in(v, 'viewer')
         self.assertEqual(v.post(f'/api/keys/platforms/{self.row["conn_id"]}/read', json={}).status_code, 403)
         r = c.post(f'/api/keys/platforms/{self.row["conn_id"]}/read', json={})
         self.assertEqual(r.status_code, 200, r.get_json())

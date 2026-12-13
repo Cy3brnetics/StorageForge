@@ -18,6 +18,7 @@ from pathlib import Path
 import dbfactory
 from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
+from signin import sign_in, confirm
 
 PW = 'correct horse battery staple 9'
 VAULT_SECRET = 'v' * 48
@@ -166,12 +167,12 @@ class Kept(unittest.TestCase):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         none = viewer.get('/api/sfnet').get_json()
         self.assertEqual((none['network'], none['members']), (None, []))
         for path, body in (('/api/sfnet', {}), ('/api/sfnet/members', {'host': 'nas'}), ('/api/sfnet/members/remove', {'host': 'nas'}), ('/api/sfnet/plan', {})):
             self.assertEqual(viewer.post(path, json=body).status_code, 403, path)
-        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(confirm(admin).status_code, 200)
         made = admin.post('/api/sfnet', json={'topology': 'hub'})
         self.assertEqual((made.status_code, made.get_json()['network']), (200, {'range': '10.203.0.0/20', 'port': 51903, 'topology': 'hub'}))
         self.assertEqual(admin.post('/api/sfnet', json={}).status_code, 400)

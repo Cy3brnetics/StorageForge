@@ -430,13 +430,23 @@ class BackupCommands(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         return out.getvalue()
 
+    def person(self, name):
+        """A row in users, as the web UI makes one at someone's first sign-in (the accounts are the sign-in service's)."""
+        from storageforge_index import users
+        from storageforge_index.db import Database
+        conn = Database(str(self.path)).connect()
+        try:
+            users.create(conn, name, PW, 'viewer')
+        finally:
+            conn.close()
+
     def test_a_backup_is_written_listed_and_restored(self):
         self.run_cli('migrate')
         self.run_cli('vault', 'init')
-        self.run_cli('user', 'add', 'kept', '--password-env', 'CLI_PW')
+        self.person('kept')
         made = self.run_cli('backup', 'create').split()[1]
         self.assertIn(Path(made).name, self.run_cli('backup', 'list'))
-        self.run_cli('user', 'add', 'after', '--password-env', 'CLI_PW')
+        self.person('after')
         self.assertIn('restored', self.run_cli('restore', made, '--yes'))
         names = self.run_cli('user', 'list')
         self.assertIn('kept', names)

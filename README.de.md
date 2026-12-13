@@ -151,7 +151,7 @@ StorageForge öffnet nie von sich aus einen Port und lockert nie selbstständig 
 - **Was beim Anwenden Ports öffnet:** Freigaben, Toolbox-Werkzeuge, private Netze und Tunnel. Beim Anwenden einer Freigabe wird auch ihr Port in der Host-Firewall geöffnet: mit ufw nur für die Clients, die Sie angeben, mit firewalld oder ohne angegebene Adressen dagegen für jede Quelle. S3, WebDAV und rclone serve lauschen auf allen Interfaces, ebenso Toolbox-Werkzeuge, deren Aufgabe es ist, dem Netz Dienste bereitzustellen (WireGuard, OpenVPN, Samba, NFS, Caddy, Traefik und einige andere). Die meisten anderen Werkzeuge lauschen auf Loopback. Ein Tunnel kann einen Dienst veröffentlichen, ohne einen Port zu öffnen – eine Auswertung der Firewall zeigt ihn dann nicht.
 - **Firewall- und SSH-Regeln** ändern sich nur durch einen Planschritt. Eine Allow-Regel ohne Quelle bedeutet „von überall“. Auf Routern und anderen Netzwerkgeräten setzt jede Änderung zuerst einen Rollback-Timer auf dem Gerät selbst, der die Änderung rückgängig macht, falls sie nicht bestätigt wird – selbst wenn StorageForge nicht mehr da ist. Auf Linux-Hosts ist dieser Timer optional.
 - **Der Agent** ist auf jedem Host aus, bis ihn jemand einschaltet. Er lauscht nie: Er baut selbst die Verbindung zum Controller auf und setzt eine Firewall-Regel, die ihn darauf beschränkt, nur den Controller zu erreichen. Über diese Verbindung kann der Controller nur Plugins schicken, die Sie freigegeben haben, niemals Befehle.
-- **Der Controller** veröffentlicht einen einzigen Port, 8443, nur HTTPS, auf allen Interfaces, sofern Sie nicht `STORAGEFORGE_HTTPS_BIND=127.0.0.1` setzen. Ohne Anmeldung erreicht man nur die Anmelde- und Einladungsseiten, einen Health-Check und Endpunkte für Berichte, die jeweils ein eigenes Token verlangen. Remote-Knoten (Port 2222), der Agent-Empfänger (7843) und netconsole sind separate Erweiterungen, die aus sind, bis Sie sie starten.
+- **Der Controller** veröffentlicht einen einzigen Port, 8443, nur HTTPS, auf allen Interfaces, sofern Sie nicht `STORAGEFORGE_HTTPS_BIND=127.0.0.1` setzen. Ohne Anmeldung erreicht man nur das Anmeldeportal, einen Health-Check und Endpunkte für Berichte, die jeweils ein eigenes Token verlangen. Remote-Knoten (Port 2222), der Agent-Empfänger (7843) und netconsole sind separate Erweiterungen, die aus sind, bis Sie sie starten.
 
 Das Eine, das Sie im Kopf behalten sollten: Sobald ein Host Deploy-Zugang hat, kann jeder, der StorageForge kontrolliert und die Berechtigung `hosts.command` besitzt, dort eigene Befehle als root ausführen. Das ist nicht mehr als der root-Zugang per SSH, den Sie ihm gegeben haben, macht den Controller aber schützenswert. Der übrige Schutz:
 
@@ -184,7 +184,7 @@ Das Eine, das Sie im Kopf behalten sollten: Sobald ein Host Deploy-Zugang hat, k
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-Das Skript klont das Repository, checkt das neueste Release aus, baut und startet den Stack, wartet, bis er gesund ist, und zeigt die nächsten Schritte an. Docker installiert es nie für Sie. Im Terminal fragt es zuerst nach Installationsort, Branch, Datenbank, Netzwerk, Anzeigename und Logo, dem ersten Admin, automatischen Updates und den Funktionen, die eingeschaltet sein sollen, und zeigt dann den Befehl, der ohne Fragen genauso installiert. Hängen Sie `-s -- --branch mcp` (oder `proxy`, `mcp-proxy`, `main`) hinter `sh` an, um einen Branch zu betreiben, `--postgres` für PostgreSQL, `--localhost`, damit die Web-Oberfläche auf dieser Maschine bleibt, `--auto-update`, um von da an jedes neue signierte Release dieses Branches zu installieren, und `--help` für den Rest. Führen Sie es erneut aus, um zu aktualisieren. Um es vorher zu lesen: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+Das Skript klont das Repository, checkt das neueste Release aus, baut und startet den Stack, wartet, bis er gesund ist, und zeigt die nächsten Schritte an. Docker installiert es nie für Sie. Im Terminal fragt es zuerst nach Installationsort, Branch, Datenbank, Netzwerk, Anzeigename und Logo, dem Namen für die Anmeldung und dem ersten Admin, automatischen Updates und den Funktionen, die eingeschaltet sein sollen, und zeigt dann den Befehl, der ohne Fragen genauso installiert. Hängen Sie `-s -- --branch mcp` (oder `proxy`, `mcp-proxy`, `main`) hinter `sh` an, um einen Branch zu betreiben, `--postgres` für PostgreSQL, `--localhost`, damit die Web-Oberfläche auf dieser Maschine bleibt, `--auth-domain NAME` für den Namen, unter dem Browser sie öffnen (etwa `sf.home.lan`; vorgegeben ist der volle Name dieser Maschine), `--auto-update`, um von da an jedes neue signierte Release dieses Branches zu installieren, und `--help` für den Rest. Führen Sie es erneut aus, um zu aktualisieren. Um es vorher zu lesen: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Oder von Hand, Schritt für Schritt:**
 
@@ -194,6 +194,7 @@ Das Skript klont das Repository, checkt das neueste Release aus, baut und starte
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
 git checkout v0.6.11
+echo STORAGEFORGE_AUTH_DOMAIN=storageforge.lan >> .env   # der Name, unter dem Browser sie öffnen (ab main)
 docker compose up -d --build
 ```
 
@@ -208,10 +209,10 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 **3. Den ersten Admin anlegen, dann anmelden.**
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin
+docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
 ```
 
-Öffnen Sie `https://<this machine>:8443` (`<this machine>` steht für den Namen oder die Adresse dieser Maschine). Das Zertifikat ist selbstsigniert: Vergleichen Sie seinen Fingerabdruck mit `docker compose logs init-secrets`, bevor Sie es akzeptieren.
+Öffnen Sie `https://storageforge.lan:8443` (der Name in `STORAGEFORGE_AUTH_DOMAIN`). Das Zertifikat ist selbstsigniert: Vergleichen Sie seinen Fingerabdruck mit `docker compose logs init-secrets`, bevor Sie es akzeptieren. Melden Sie sich am Portal an und registrieren Sie einen zweiten Faktor; den Einmalcode, der bestätigt, dass Sie es sind, zeigt `docker compose exec storageforge storageforge-index authelia codes`.
 
 **4. Einen Host scannen.** Legen Sie auf dem Host ein Konto `scan` ohne Passwort an. Erzeugen Sie dann einen Schlüssel im Vault und legen Sie dessen öffentlichen Teil dort in `~scan/.ssh/authorized_keys` ab, oder nutzen Sie **Keys → Install on a host**. Danach:
 

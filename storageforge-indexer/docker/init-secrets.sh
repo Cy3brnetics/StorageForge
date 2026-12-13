@@ -23,7 +23,8 @@ if [ ! -s secrets/tls_cert ] || [ ! -s secrets/tls_key ]; then
   # this machine's addresses, without Docker's own bridges (docker0, br-<id>, sf0, sf1...)
   addrs=$(ip -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth)/ && $2 !~ /^sf[0-9]+$/ { sub(/\/.*/, "", $4); print $4 }')
   [ -n "$addrs" ] || addrs=$(hostname -I 2>/dev/null) || addrs=""
-  for n in $addrs ${STORAGEFORGE_TLS_NAMES:-}; do
+  # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
+  for n in $addrs $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
     case $n in
       *:*) sans="$sans,IP:$n" ;;                     # IPv6
       *[!0-9.]*) sans="$sans,DNS:$n" ;;              # a name

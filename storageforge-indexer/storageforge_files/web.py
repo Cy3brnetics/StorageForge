@@ -1,4 +1,4 @@
-"""SF Files' page and API. Who is asking is Authelia's answer through the trusted proxy (authn.py, until main's own Authelia support).
+"""SF Files' page and API. Who is asking is Authelia's answer through the trusted proxy (authn.py).
 
 **Default deny.** Every route is registered with what it needs (app.extensions['sffiles_needs']): public (the page's own files and
 the brand), view, edit, audit or settings (a permission of the role). A route with nothing registered is refused, and so is every

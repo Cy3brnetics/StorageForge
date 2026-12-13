@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -252,7 +253,7 @@ class Export(unittest.TestCase):
         users.create(self.conn, 'root', 'a long enough password', 'admin')
         pid = changes.save_plan(self.conn, PLAN, 'root')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         r = c.get(f'/api/changes/{pid}/export/terraform')
         self.assertEqual(r.status_code, 200)
         self.assertIn('workloads-web-tier.tf', r.headers['Content-Disposition'])
@@ -304,7 +305,7 @@ class Export(unittest.TestCase):
         pid = changes.save_plan(self.conn, PLAN, 'root')
         other = changes.save_plan(self.conn, {**PLAN, 'name': 'web tier 2'}, 'root')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         dated = lambda t: re.sub(r', generated [^\n]*\.\n', ', generated DATE.\n', t, count=1)    # noqa: E731
         texts = [dated(c.get(f'/api/changes/{p}/export/{target}').get_data(as_text=True)) for p, target in ((pid, 'terraform'), (pid, 'terraform'), (other, 'terraform'), (pid, 'opentofu'))]
         self.assertEqual(texts[0], texts[1])

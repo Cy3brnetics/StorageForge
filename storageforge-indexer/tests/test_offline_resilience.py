@@ -35,6 +35,7 @@ from pathlib import Path
 from unittest import mock
 
 from werkzeug.serving import make_server
+from signin import sign_in
 
 try:
     import dbfactory
@@ -428,7 +429,7 @@ class OfflineAutonomyAndReconnectTests(unittest.TestCase):
 
         # Verify via the restarted StorageForge HTTP API (/api/deploy/jobs) that EVERY status caught up!
         client = sf2.app.test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': ADMIN_PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         got_jobs = {j['id']: j for j in client.get('/api/deploy/jobs').get_json()['jobs']}
 
         # 1) Offline mirror run was picked up (now 2 total runs, latest via='status', state='ok')

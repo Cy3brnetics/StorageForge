@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_files import cli, sshcert, store
+from storageforge_files import authn, cli, sshcert, store
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 
@@ -43,6 +43,19 @@ class Cli(unittest.TestCase):
         self.assertIn('group:files-viewers', conf)
         self.assertIn('default_policy: deny', conf)
         self.assertIn('Made by SF Files', conf)
+
+    def test_user_add_uses_the_files_mapping_and_keeps_the_users_file_private(self):
+        self.assertEqual(self.run_cli('init', '--domain', 'files.example.net')[0], 0)
+        with contextlib.closing(store.Data().connect()) as c:
+            store.set_setting(c, 'role_groups', '{"staff":"editor"}')
+        with mock.patch('sys.stdin', io.StringIO('a test password here\n' * 2)):
+            self.assertEqual(self.run_cli('authelia', 'user', 'add', 'alice', '--role', 'editor')[0], 0)
+            self.assertEqual(self.run_cli('authelia', 'user', 'add', 'bob', '--role', 'admin')[0], 2)
+        where = self.tmp / 'authelia'
+        self.assertEqual([(u['username'], u['groups']) for u in authn.list_users(where)], [('alice', ['staff'])])
+        (where / 'users_database.yml').chmod(0o644)
+        with self.assertRaisesRegex(ValueError, '0600'):
+            authn.list_users(where)
 
     def test_hosts_rules_and_the_audit(self):
         self.run_cli('init')

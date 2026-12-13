@@ -28,13 +28,19 @@ Scans read `authorized_keys` for root and accounts with UID 1000 and up. `hosts 
 
 ## Accounts and sign-in
 
-Local accounts only. Passwords need at least 12 characters, and repeated failures are limited.
+People sign in at the sign-in service's portal (Authelia, shipped in the stack), with a password and a second factor: a code from an authenticator app or a security key. There are no accounts to make in the web UI and no password to set there. The **Audit** tab lists the people who have used it, with the role their groups give them, and can turn one off here whatever the sign-in service says.
 
-![Sign-in page](../images/features/login.jpg)
+![Accounts](../images/features/panel-accounts.jpg)
 
-![Accounts and invite links](../images/features/panel-accounts.jpg)
+A session at the sign-in service lasts 8 hours, or 30 minutes without use. Open pages clear themselves when it ends. Commands on hosts, and anything else that once asked for the password again, ask for a fresh second factor taken in the last 5 minutes. The last enabled admin can't be removed. CLI: `user` (the people the web UI has seen) and `authelia user` (the accounts).
 
-A session lasts 30 minutes, and each user can raise their own to 8 hours from the header's **Session** menu. Open pages clear themselves when it ends. Commands on hosts need the password typed in the last 5 minutes. The last enabled admin can't be removed. CLI: `user`.
+## Sign-in service
+
+The proxy asks the sign-in service about every request before it reaches the app, and tells the app who it is and their groups. Whatever a browser sends in those headers is replaced, and the app believes them only from the proxy. A group gives a role (**Audit** tab, **Roles**, or `authelia groups`), and a person in no mapped group gets nothing. The portal shows the operator's logo, icon and name from the branding settings, and no product's. `authelia init` writes its configuration and secrets, `authelia user add` makes an account, and `authelia migrate` moves the accounts the web UI had. See [operations](../operations.md#the-sign-in-service).
+
+## Break-glass sign-in
+
+When the sign-in service is down or nobody can sign in, root on the machine makes a one-time code (`breakglass --minutes N`) and opens the web UI through a Unix socket that only an SSH forward reaches: `ssh -L 8442:<socket> root@host`. Nothing on a network can reach it. See [security](../security.md#break-glass).
 
 ## Roles
 
@@ -50,12 +56,6 @@ An account can do only what its role allows. Built-in roles can't be changed:
 ![Roles](../images/features/panel-roles.jpg)
 
 **New role** builds a custom one from the permission catalogue (`permissions.py`). High-risk permissions, which can lead to root on hosts, are marked. `hosts.command` is the one that lets someone write raw commands, and only `admin` has it by default. CLI: `role`.
-
-## Invite and reset links
-
-An admin creates a link for a role that expires in days. The person opens it and picks their own name and password. The token sits in the URL's `#fragment`, so it never reaches a proxy's logs. A link works once, and dies if its role comes to allow more. A reset link dies if the account changes, and a newer link cancels the last one.
-
-![The page an invite opens](../images/features/enroll.jpg)
 
 ## Audit log
 

@@ -20,7 +20,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import backup, site, users
+from . import authelia, backup, site
 from .alerts import get_setting, set_setting
 from .db import Conn, Database
 from .runner import data_dir
@@ -197,7 +197,7 @@ def _remove(paths) -> None:
 
 
 def _build(path: Path, new_name: str, secret: str, previous: str | None, actor: str) -> str:
-    """The new database, off to the side. Returns the token of the first admin's invite."""
+    """The new database, off to the side. Returns None: the first admin of the new site is added to the sign-in service (authelia.py)."""
     fresh = Database(str(path))
     conn = fresh.connect()
     try:
@@ -216,7 +216,7 @@ def _build_in(fresh: Database, conn: Conn, new_name: str, secret: str, previous:
     with v.unlock():
         AuditLog(fresh, conn, v.audit_key).append(actor, 'site.created', 'ok', None, None,
                                                   {'name': new_name, 'replaces': previous})
-    return users.create_invite(conn, 'admin', 'reset', hours=72, note='first admin')[1]
+    return None              # no first-admin link: the first admin is added to the sign-in service (_hand_over_sign_in)
 
 
 def _rebuild_pg(db: Database, conn: Conn, new_name: str, secret: str, previous: str | None, actor: str, part: Path, final: Path) -> str:
@@ -264,6 +264,29 @@ def _write_archive(db: Database, part: Path, secret: bytes, old_backups, kept_da
     (part / 'left-behind.json').write_text(json.dumps(left, indent=2) + '\n')
     (part / 'README.txt').write_text(README.format(name=old_name or 'an unnamed site', id=old_id,
                                                    when=now_text(), read=READ[db.dialect]))
+
+
+# the sign-in service's files that are the old site's people: who they are, their second factors (SQLite storage) and its outbox
+SIGN_IN_FILES = ('users_database.yml', 'db.sqlite3', 'notification.txt')
+
+
+def _hand_over_sign_in(archive: Path) -> list[str]:
+    """The old site's people leave with it: the sign-in service's users file (and, on SQLite storage, its second factors) go into the
+    archive's sign-in folder, and an empty users file takes their place, so nobody of the old client signs in to the new one. Its
+    configuration, secrets and certificate stay. Returns the files moved. On PostgreSQL storage the authelia database keeps the old
+    second factors, which nobody can use any more: no user of the new file has them."""
+    where = authelia.folder()
+    found = [where / n for n in SIGN_IN_FILES if (where / n).is_file()]
+    if not found:
+        return []
+    out = archive / 'sign-in'
+    out.mkdir(mode=0o700, exist_ok=True)
+    for f in found:
+        shutil.copy2(f, out / f.name)
+    for f in found:
+        f.unlink()
+    authelia.empty_users(where)
+    return [f.name for f in found]
 
 
 def _archive_name(root: Path, old_name: str | None) -> str:
@@ -355,11 +378,12 @@ def run(db: Database, new_name: str, archive_root: str | None, abandon_deployed:
             os.chmod(target, 0o600)
         if staged:
             _install_secret(Path(os.environ['STORAGEFORGE_VAULT_SECRET_FILE']), staged)
+        sign_in = _hand_over_sign_in(final)
         _remove([*old_backups, *kept_data])
         if (data_dir() / 'tmp').is_dir():
             _remove(list((data_dir() / 'tmp').iterdir()))
         return {'archive': str(final), 'token': token, 'secret_installed': installs, 'left': left,
-                'abandoned': len(blocking), 'name': new_name}
+                'abandoned': len(blocking), 'name': new_name, 'sign_in': sign_in}
     finally:
         if conn:
             conn.close()

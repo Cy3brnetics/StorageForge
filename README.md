@@ -146,7 +146,7 @@ StorageForge never opens a port or loosens a firewall by itself. Every opening c
 - **Things that open ports when you apply them:** shares, Toolbox tools, private networks and tunnels. Applying a share also opens its port in the host's firewall: with ufw only to the clients you list, but with firewalld, or with no addresses listed, to any source. S3, WebDAV and rclone serve listen on every interface, and so do Toolbox tools whose job is serving the network (WireGuard, OpenVPN, Samba, NFS, Caddy, Traefik and a few others). Most other tools listen on loopback. A tunnel can publish a service without opening any port, so a firewall reading won't show it.
 - **Firewall and SSH rules** change only through a plan step. An allow rule with no source means "from anywhere". On routers and other network devices every change first plants a rollback timer on the device itself, which undoes the change unless it is confirmed, even if StorageForge is gone. On Linux hosts that timer is optional.
 - **The agent** is off on every host until someone switches it on. It never listens: it dials out to the controller and adds a firewall rule that limits it to reaching the controller. Through that connection the controller can send only plugins you have approved, never commands.
-- **The controller** publishes one port, 8443, HTTPS only, on every interface unless you set `STORAGEFORGE_HTTPS_BIND=127.0.0.1`. Without signing in, someone can reach only the sign-in and invite pages, a health check and report endpoints that each need their own token. Remote nodes (port 2222), the agent receiver (7843) and netconsole are separate add-ons, off unless you start them.
+- **The controller** publishes one port, 8443, HTTPS only, on every interface unless you set `STORAGEFORGE_HTTPS_BIND=127.0.0.1`. Without signing in, someone can reach only the sign-in portal, a health check and report endpoints that each need their own token. Remote nodes (port 2222), the agent receiver (7843) and netconsole are separate add-ons, off unless you start them.
 
 The one thing to keep in mind: once a host has deploy access, whoever controls StorageForge and holds the `hosts.command` permission can run their own commands there as root. That is no more than the root SSH access you gave it, but it makes the controller worth protecting. The rest of the protection:
 
@@ -179,7 +179,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. In a terminal it first asks where to install, which branch, the database, the network, a display name and logo, the first admin, automatic updates and which features to turn on, then shows the command that installs the same way with no questions. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, `--auto-update` to install each new signed release of that branch from then on, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. In a terminal it first asks where to install, which branch, the database, the network, a display name and logo, the name people sign in at and the first admin, automatic updates and which features to turn on, then shows the command that installs the same way with no questions. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, `--auth-domain NAME` for the name browsers open it by (such as `sf.home.lan`; the default is this machine's full name), `--auto-update` to install each new signed release of that branch from then on, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Or by hand, step by step:**
 
@@ -189,6 +189,7 @@ It clones the repository, checks out the latest release, builds and starts the s
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
 git checkout v0.6.11
+echo STORAGEFORGE_AUTH_DOMAIN=storageforge.lan >> .env   # the name browsers open it by (main and later)
 docker compose up -d --build
 ```
 
@@ -203,10 +204,10 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 **3. Make the first admin, then sign in.**
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin
+docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
 ```
 
-Open `https://<this machine>:8443`. The certificate is self-signed: before you accept it, compare its fingerprint with `docker compose logs init-secrets`.
+Open `https://storageforge.lan:8443` (the name in `STORAGEFORGE_AUTH_DOMAIN`). The certificate is self-signed: before you accept it, compare its fingerprint with `docker compose logs init-secrets`. Sign in at the portal and register a second factor; the one-time code that confirms it is you is in `docker compose exec storageforge storageforge-index authelia codes`.
 
 **4. Scan a host.** On the host, make an account `scan` with no password. Then generate a key in the vault and put its public half in `~scan/.ssh/authorized_keys` there, or use **Keys → Install on a host**. Then:
 

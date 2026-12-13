@@ -56,7 +56,9 @@ address; where SF Edge is installed (the `proxy` branch), it can be an edge reso
 
 **Sign-in and roles.** Authelia's groups give the role: `files-viewers` (browse, search, view, download), `files-editors` (the same
 for now; writing comes later), `files-admins` (and the audit log, what verifies found, and the settings). Identity headers are believed
-only from `STORAGEFORGE_FILES_TRUSTED_PROXIES`; the same headers from anywhere else get the request refused.
+only from `STORAGEFORGE_FILES_PROXY_HOST` (`proxy` in compose) and explicitly trusted addresses or networks in
+`STORAGEFORGE_FILES_TRUSTED_PROXIES`. Move a proxy name out of that list into `STORAGEFORGE_FILES_PROXY_HOST`.
+Loopback is the default only when neither variable is set. The same headers from anywhere else get the request refused.
 
 **Access rules: nothing until you allow it.** The first rule that matches decides; none matching is no.
 

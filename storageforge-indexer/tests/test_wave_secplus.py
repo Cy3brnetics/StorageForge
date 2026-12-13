@@ -107,17 +107,16 @@ class OwnSecurityKeys(T.Base):
         self.assertIsNone(permissions.required('POST', '/api/security/webauthn/register/begin'))
         self.assertEqual(permissions.required('POST', '/api/security/webauthn'), 'security.manage', 'only the named routes are the account\'s own')
 
-    def test_an_operator_signs_in_with_the_key_it_enrolled(self):
+    def test_a_key_here_is_for_step_ups_and_signing_in_is_the_sign_in_services(self):
+        """Signing in with a key moved to the sign-in service (its portal registers keys of its own); a key enrolled here confirms
+        what it always did (the vault, the brake), and cannot open a session."""
         self.as_role('opal', 'operator')
         token = Token()
         self.enroll(token)
-        c = self.web.test_client()
-        begin = c.post('/api/login/webauthn/begin', json={'username': 'opal'})
-        self.assertEqual(begin.status_code, 200)
-        r = c.post('/api/login/webauthn/finish', json=token.signed_in(begin.get_json()['challenge']))
-        self.assertEqual((r.status_code, r.get_json().get('username')), (200, 'opal'), r.get_json())
-        self.assertEqual(c.get('/api/me').get_json()['role'], 'operator')
-        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'web.login.webauthn' AND outcome = 'ok'"), 1)
+        self.assertEqual(self.touch(token).status_code, 200)
+        anon = self.web.test_client()
+        self.assertEqual(anon.post('/api/login/webauthn/begin', json={'username': 'opal'}).status_code, 404)
+        self.assertEqual(anon.get('/api/me').status_code, 401)
 
 
 class EventFields(unittest.TestCase):

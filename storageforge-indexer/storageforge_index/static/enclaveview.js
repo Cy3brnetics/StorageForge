@@ -27,20 +27,20 @@ function enclaveStepUp(d) {
   if (d.state !== 'unlocked' || !d.stepup) return null;
   const su = d.stepup;
   const line = su.required
-    ? `Step-up is on: making or changing a key takes a password or a security key that the enclave checks itself. ${su.people} account${su.people === 1 ? ' is' : 's are'} enrolled.`
+    ? `Step-up is on: making or changing a key takes a step-up passphrase or a security key that the enclave checks itself. ${su.people} account${su.people === 1 ? ' is' : 's are'} enrolled.`
     : 'Step-up is off: nobody has enrolled, so the enclave makes and changes keys on the web app\'s word.';
   const mine = su.enrolled
-    ? `Your password is enrolled${su.security_keys ? `, with ${su.security_keys} security key${su.security_keys === 1 ? '' : 's'}` : ''}.${su.stale_keys ? ' Your security keys changed since: enroll again to give the enclave the ones you have now.' : ''}`
+    ? `Your step-up passphrase is enrolled${su.security_keys ? `, with ${su.security_keys} security key${su.security_keys === 1 ? '' : 's'}` : ''}.${su.stale_keys ? ' Your security keys changed since: enroll again to give the enclave the ones you have now.' : ''}`
     : 'You are not enrolled.';
   const kids = [sfNode('p', { class: 'muted small' }, `${line} ${mine}`)];
   if (can('keys.manage')) {
-    const b = sfNode('button', { type: 'button', class: 'btn ghost sm' }, su.enrolled ? 'Enroll again' : 'Enroll your password with the enclave');
+    const b = sfNode('button', { type: 'button', class: 'btn ghost sm' }, su.enrolled ? 'Enroll again' : 'Enroll a step-up passphrase with the enclave');
     sfOnClick(b, async () => {
       const first = !su.required;
       const f = await formDialog({ title: 'Enroll with the key enclave', confirm: 'Enroll',
-        body: 'The enclave keeps a hash of your account password, and the public keys of your security keys, sealed under the vault\'s key. From then on it checks you itself before it makes or changes a key.'
+        body: 'The enclave keeps a hash of a step-up passphrase of your own (not your sign-in password: the server never sees that), and the public keys of your security keys, sealed under the vault\'s key. From then on it checks you itself before it makes or changes a key.'
           + (first ? '' : '\n\nSomeone is enrolled already, so this takes a step-up of yours, or the vault secret if you have none yet.'),
-        fields: [{ name: 'password', label: 'Your account password', type: 'password', required: true },
+        fields: [{ name: 'password', label: 'Your step-up passphrase (12 characters or more)', type: 'password', required: true },
           ...(first || su.enrolled ? [] : [{ name: 'secret', label: 'The vault secret (only if you have no step-up yet)', type: 'password' }])] });
       if (!f) return;
       try { await postJSON('/api/enclave/stepup/enroll', { password: f.password, ...(f.secret ? { secret: f.secret } : {}) }); notify('Enrolled with the key enclave.'); }
@@ -77,8 +77,8 @@ function enclaveUnlockForm(d) {
   const secret = sfNode('input', { type: 'password', autocomplete: 'off', required: true, minlength: 32, 'aria-label': 'Vault secret', placeholder: 'the vault secret',
     'data-1p-ignore': '', 'data-lpignore': 'true', 'data-bwignore': 'true' });
   const go = sfNode('button', { type: 'submit', class: 'btn pri' }, 'Unlock');
-  // after a lock-down, an enclave with step-up on lifts it only for a person it checks: the account password or a security key goes with the secret
-  const pw = d.state === 'lockdown' ? sfNode('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Your account password', placeholder: 'your account password, if you enrolled' }) : null;
+  // after a lock-down, an enclave with step-up on lifts it only for a person it checks: the step-up passphrase or a security key goes with the secret
+  const pw = d.state === 'lockdown' ? sfNode('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Your step-up passphrase', placeholder: 'your step-up passphrase, if you enrolled' }) : null;
   const fidoBtn = d.state === 'lockdown' && (d.stepup || {}).security_keys > 0 && navigator.credentials
     ? sfNode('button', { type: 'button', class: 'btn' }, 'Unlock with security key') : null;
   const form = sfNode('form', { class: 'row' }, secret, pw, go, fidoBtn);

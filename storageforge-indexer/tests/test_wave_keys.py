@@ -18,6 +18,7 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import deploy, secretstore, server, users, vault
+from signin import sign_in
 
 NODE = shutil.which('node')
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
@@ -176,7 +177,7 @@ class PageCase(unittest.TestCase):
     def client(self, role='admin'):
         users.create(self.conn, role, PW, role)
         c = self.app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def page(self, client, script: str, files=(), timeout=30):
@@ -591,7 +592,7 @@ class SendSecret(FakeHosts, PageCase):
         users.create(self.conn, 'keykeeper', PW, 'admin')
         self.conn.execute("UPDATE users SET role = 'operator' WHERE username = 'keykeeper'")          # deploys, but not keys.manage
         op = self.app.test_client()
-        self.assertEqual(op.post('/api/login', json={'username': 'keykeeper', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(op, 'keykeeper').status_code, 200)
         self.assertEqual(op.post('/api/keys/secrets/app/send', json={'host': 'web'}).status_code, 403)
 
     def test_the_page_sends_it_with_the_host_its_policy_names(self):

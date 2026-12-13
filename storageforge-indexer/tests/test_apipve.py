@@ -11,6 +11,7 @@ names and types the viewer gives:
 The SSH side of the comparison is the scan's own parser (runtimes/guests.parse_proxmox) on lines in the form the scan script prints."""
 import time
 from unittest.mock import patch
+from signin import sign_in
 
 try:
     from test_apiconn import TOKEN, Base
@@ -177,7 +178,7 @@ class Read(Base):
         apiread.read(self.db, self.conn, self.row)
         users.create(self.conn, 'admin', PW, 'admin')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        c.post('/api/login', json={'username': 'admin', 'password': PW})
+        sign_in(c, 'admin')
         g = c.get('/api/map').get_json()
         nodes = {n['id']: n for n in g['nodes']}
         web = nodes['api:cluster:guest::100']

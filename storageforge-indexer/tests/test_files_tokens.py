@@ -67,6 +67,15 @@ class Routes(unittest.TestCase):
         self.web = server.create_app(server.App(self.db), 's' * 48)
         self.client = self.web.test_client()
 
+    def test_an_admin_cannot_issue_or_revoke_without_a_fresh_factor(self):
+        from signin import sign_in
+        sign_in(self.client, 'admin1', fresh=False)
+        for method, suffix in [('POST', ''), ('DELETE', '/' + filesindex.check(self.conn, self.token)['id'])]:
+            r = self.client.open('/api/files-index/tokens' + suffix, method=method, json={'name': 'extra', 'hosts': ['*'], 'paths': ['/']})
+            self.assertEqual(r.status_code, 403)
+            self.assertTrue(r.get_json()['reauth'])
+        self.assertIsNotNone(filesindex.check(self.conn, self.token))
+
     def test_search_and_duplicates_share_the_expensive_slots(self):
         from storageforge_index import server
         self.assertTrue({'/api/files-index/v1/search', '/api/files-index/v1/duplicates'} <= server.EXPENSIVE_ROUTES)

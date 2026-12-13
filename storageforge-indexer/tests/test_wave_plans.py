@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -263,7 +264,7 @@ class DestructiveConfirmOnSave(unittest.TestCase):
         from storageforge_index import server, users
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         params, target = FOUR['zfs-rollback']
         r = client.post('/api/changes', json=self.plan('zfs-rollback', params, 'new'))
         self.assertEqual(r.status_code, 400)
@@ -372,7 +373,7 @@ class CloneBase(test_clone.Db):
         from storageforge_index import server, users
         users.create(self.conn, 'alice', 'a long enough password')
         self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(self.client, 'alice')
         hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'web-01'")
         inv = test_clone.loads(self.conn.scalar('SELECT inventory_json FROM hosts WHERE host_id = :h', {'h': hid}))
         inv['services'] = {'init': 'systemd', 'enabled': [{'unit': 'borgmatic.timer', 'preset': 'enabled'}, {'unit': 'nginx.service', 'preset': 'enabled'}]}
@@ -503,7 +504,7 @@ class StepTitles(unittest.TestCase):
         self.db.migrate(self.conn)
         users.create(self.conn, 'alice', 'a long enough password')
         self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(self.client, 'alice')
 
     def test_every_step_type_has_its_own_title_from_the_server(self):
         for kind, spec in changes.TYPES.items():

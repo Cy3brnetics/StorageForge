@@ -5,6 +5,9 @@ from pathlib import Path
 
 import yaml
 
+from storageforge_files import authn
+from storageforge_index import authelia
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -12,6 +15,24 @@ class Stack(unittest.TestCase):
     def setUp(self):
         self.compose = yaml.safe_load((ROOT / 'docker-compose.files.yml').read_text())
         self.services = self.compose['services']
+
+    def test_sign_in_has_its_own_cookie_groups_and_internal_certificate(self):
+        env = self.services['files']['environment']
+        self.assertEqual(env['STORAGEFORGE_FILES_PROXY_HOST'], 'proxy')
+        self.assertNotIn('STORAGEFORGE_FILES_TRUSTED_PROXIES', env)
+        service = self.services['authelia']
+        self.assertTrue(service['read_only'] and service['healthcheck']['disable'])
+        self.assertEqual(service['environment'], dict(authelia.env_for_container(), X_AUTHELIA_CONFIG='/config/configuration.yml'))
+        cfg = authn.config('files.example.net', 8480, authn.DEFAULT_GROUPS)
+        self.assertTrue(cfg['server']['disable_healthcheck'])
+        self.assertEqual(cfg['server']['tls']['certificate'], '/tls/internal.crt')
+        self.assertEqual(cfg['session']['same_site'], 'strict')
+        self.assertNotEqual(cfg['session']['name'], authelia.COOKIE)
+        self.assertEqual(cfg['access_control'], {'default_policy': 'deny', 'rules': [
+            {'domain': 'files.example.net', 'policy': 'two_factor',
+             'subject': ['group:files-admins', 'group:files-editors', 'group:files-viewers']}]})
+        with self.assertRaises(authn.AutheliaError):
+            authn.config('files.example.net', 8480, {})
 
     def test_the_scanner_is_a_container_of_its_own_with_another_user_and_none_of_the_apps_volumes(self):
         self.assertIn('scanner', self.services)
