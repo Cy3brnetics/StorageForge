@@ -12,10 +12,11 @@
 # and timer (storageforge-update) that install each new signed release of the installation's branch.
 #
 # Run with no options in a terminal (also through `curl … | sh`, which reads the answers from /dev/tty), it asks: where to
-# install, which branch, the database, the network, a display name and logo, the sign-in name and the first admin, automatic updates and which
-# features to turn on. It shows a summary and the command that installs the same way without questions, and changes nothing
-# until you confirm. It uses whiptail or dialog when one is installed, and plain numbered questions otherwise (or with --plain,
-# which also suits a screen reader). Give any option, or --non-interactive, and it asks nothing, as before.
+# install, which branch, the database, the network, whether to join a tailnet, a display name and logo, the sign-in name and the
+# first admin, automatic updates and which features to turn on. It shows a summary and the command that installs the same way
+# without questions, and changes nothing until you confirm. It uses whiptail or dialog when one is installed, and plain numbered
+# questions otherwise (or with --plain, which also suits a screen reader). Give any option, or --non-interactive, and it asks
+# nothing, as before. An answers file (--answers FILE: KEY=VALUE lines, read as text, never run) gives every answer at once.
 #
 # Licensed under the Apache License, version 2.0. Read it before you run it: curl -fsSL <url> -o install.sh && less install.sh
 set -eu
@@ -76,12 +77,22 @@ Usage: install.sh [options]
   --admin-user NAME    make the first admin with this name; the password is read from $STORAGEFORGE_ADMIN_PASSWORD
                        (12 characters or more), or asked for when the installer asks questions
   --admin-email EMAIL  the first admin's email, for the sign-in service when this version has one
+  --tailscale-authkey-file FILE
+                       join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
+                       key in $STORAGEFORGE_TS_AUTHKEY. It is copied to DIR/secrets/ts-authkey (0600), never into .env
+  --tailscale-hostname NAME
+                       the name on the tailnet (default storageforge): https://NAME.<tailnet>.ts.net
+  --no-tailscale       do not join a tailnet, and do not ask. An installation that joined one stays on it
+  --answers FILE       take the answers from FILE, KEY=VALUE lines (also $STORAGEFORGE_INSTALL_ANSWERS). In a terminal
+                       it asks with them as the answers already chosen; with --non-interactive it installs straight
+                       through. Options given as well win over the file. docs/install.md, "An answers file"
   --interactive        ask, with your options as the answers already chosen (needs a terminal)
   --non-interactive    ask nothing, even in a terminal
   --plain              ask in plain numbered questions, not whiptail or dialog (good with a screen reader)
   -h, --help           show this help
 
-With no options, in a terminal, it asks for each of these and shows the command that installs the same way.
+With no options, in a terminal, it asks for each of these and shows the command that installs the same way, and can write
+the answers to a file for --answers. Passwords and keys are never in either.
 Run it again at any time to upgrade to the newest release, or the newest commit of the branch.
 EOF
 }
@@ -101,12 +112,21 @@ q() {
 main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''
-    interactive=''; plain=0; nopts=0
+    ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
+    interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
+    # The answers file first, so that the options given as well win over it
+    prev=''
+    for a in "$@"; do
+        [ "$prev" != --answers ] || answers=$a
+        prev=$a
+    done
+    [ -z "$answers" ] || read_answers "$answers"
     while [ $# -gt 0 ]; do
         case $1 in
             --interactive) interactive=1; shift; continue ;;
             --non-interactive) interactive=0; shift; continue ;;
             --plain) plain=1; shift; continue ;;
+            --answers) [ $# -ge 2 ] || die "--answers needs a value"; shift 2; continue ;;
         esac
         nopts=$((nopts + 1))
         case $1 in
@@ -125,6 +145,9 @@ main() {
             --site-name) [ $# -ge 2 ] || die "--site-name needs a value"; site_name=$2; shift 2 ;;
             --admin-user) [ $# -ge 2 ] || die "--admin-user needs a value"; admin_user=$2; shift 2 ;;
             --admin-email) [ $# -ge 2 ] || die "--admin-email needs a value"; admin_email=$2; shift 2 ;;
+            --tailscale-authkey-file) [ $# -ge 2 ] || die "--tailscale-authkey-file needs a value"; ts_keyfile=$2; ts_key=''; shift 2 ;;
+            --tailscale-hostname) [ $# -ge 2 ] || die "--tailscale-hostname needs a value"; ts_host=$2; shift 2 ;;
+            --no-tailscale) ts=no; ts_key=''; ts_keyfile=''; ts_host=''; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
@@ -137,7 +160,23 @@ main() {
     [ -z "$admin_user" ] || name_check "$admin_user" || exit 1
     [ -z "$admin_email" ] || email_check "$admin_email" || exit 1
     case ${#display_name} in 6[5-9]|[7-9][0-9]|[1-9][0-9][0-9]*) die "--display-name is at most 64 characters" ;; esac
-    admin_pw=${STORAGEFORGE_ADMIN_PASSWORD:-}
+    [ -z "${STORAGEFORGE_ADMIN_PASSWORD:-}" ] || admin_pw=$STORAGEFORGE_ADMIN_PASSWORD
+    # Tailscale: a key file named, else the key in the environment. Neither stays in the environment: docker compose would hand
+    # STORAGEFORGE_TS_AUTHKEY to the container over the file, and no child needs the admin's password from it
+    [ -z "$ts_host" ] || ts_host_check "$ts_host" || exit 1
+    if [ -n "$ts_keyfile" ]; then
+        [ "$ts" != no ] || die "give --no-tailscale or a Tailscale key, not both"
+        secret_read "$ts_keyfile" 'the Tailscale key file' || die "$aerr"
+        ts_key=$secret; secret=''
+    elif [ -z "$ts_key" ] && [ -n "${STORAGEFORGE_TS_AUTHKEY:-}" ] && [ "$ts" != no ]; then
+        ts_key=$STORAGEFORGE_TS_AUTHKEY
+    fi
+    if [ -n "$ts_key" ]; then
+        ts_key_check "$ts_key" || exit 1
+        ts='join'
+    fi
+    [ "$ts" != no ] || [ -z "$ts_host" ] || die "give --no-tailscale or --tailscale-hostname, not both"
+    unset STORAGEFORGE_TS_AUTHKEY STORAGEFORGE_ADMIN_PASSWORD
 
     [ "$(uname -s)" = Linux ] || die "StorageForge runs on Linux. This is $(uname -s)."
     if [ -z "$dir" ]; then
@@ -148,7 +187,8 @@ main() {
     # With no options, in a terminal: ask. Options mean a script, which runs as it always has.
     if [ -z "$interactive" ]; then
         interactive=0
-        [ "$nopts" -eq 0 ] && [ -t 1 ] && tty_ok && interactive=1
+        # an answers file is answers already chosen, like --interactive, when there is a terminal to confirm them on
+        { [ "$nopts" -eq 0 ] || [ -n "$answers" ]; } && [ -t 1 ] && tty_ok && interactive=1
     fi
     if [ "$interactive" -eq 1 ]; then
         tty_ok || die "--interactive needs a terminal to ask in; give the options instead (install.sh --help)"
@@ -178,6 +218,9 @@ main() {
         esac
         [ -z "$loc_low" ] || warn "$loc_low"
         [ -n "$admin_user" ] && [ -z "$admin_pw" ] && warn "--admin-user without STORAGEFORGE_ADMIN_PASSWORD: make the admin yourself after (the last steps say how)"
+        if [ "$ts_yes" -eq 1 ] && [ "$ts" != join ] && ! ts_joined "$dir/storageforge-indexer/.env"; then
+            die "tailscale=yes needs the key: tailscale_authkey_file=FILE in the answers, --tailscale-authkey-file FILE or STORAGEFORGE_TS_AUTHKEY"
+        fi
         [ -z "$admin_pw" ] || password_check "$admin_pw" || exit 1
     fi
 
@@ -233,6 +276,21 @@ main() {
     # the features that are on until an admin changes them in the web UI (features.py reads it while nothing is saved)
     [ -z "$features" ] || set_env STORAGEFORGE_FEATURES "$(features_csv "$features")"
 
+    # ── the tailnet ──────────────────────────────────────────────────────────────────────────────────────────────────────
+    # The stack's tailscale container joins with the key in the file STORAGEFORGE_TS_AUTHKEY_FILE names, and keeps the node in its
+    # volume: an installation that joined before stays joined with no key, and is not asked again
+    ts_ready=0; grep -q '^  tailscale:' "$app/docker-compose.yml" 2>/dev/null && ts_ready=1
+    if [ "$ts" = join ]; then
+        [ "$ts_ready" -eq 1 ] || \
+            die "$target has no Tailscale container (docker-compose.yml, service tailscale): use a newer release or --no-tailscale. Nothing was started."
+        ts_write_key
+        set_env STORAGEFORGE_TS_AUTHKEY_FILE "$keyfile"
+        set_env STORAGEFORGE_TS_HOSTNAME "${ts_host:-storageforge}"
+    elif [ -n "$ts_host" ]; then
+        set_env STORAGEFORGE_TS_HOSTNAME "$ts_host"
+    fi
+    { [ "$ts" = '' ] && ts_joined "$env"; } && ts=kept
+
     # ── the sign-in name ─────────────────────────────────────────────────────────────────────────────────────────────────
     # A version that signs in at the sign-in service (Authelia) does not start without STORAGEFORGE_AUTH_DOMAIN: the name given, or
     # the one .env has, or this machine's full name when it has a dot. It goes into the certificate's names too.
@@ -275,6 +333,9 @@ main() {
         [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && docker compose logs"
         sleep 5
     done
+
+    ts_url=''
+    { [ "$ts" = join ] || [ "$ts" = kept ]; } && [ "$ts_ready" -eq 1 ] && ts_wait
 
     addr=$(hostname -I 2>/dev/null | awk '{print $1}')
     [ "$localhost" -eq 1 ] && addr=127.0.0.1
@@ -322,10 +383,22 @@ main() {
     fi
     first_run
     [ "$moved_in" -eq 0 ] || move_accounts
+    tailnet_step=''
+    if [ -n "$ts_url" ]; then
+        tailnet_step="
+
+   On your tailnet it is also at $ts_url (a certificate browsers trust)."
+        [ "$needs_auth" -eq 0 ] || tailnet_step="$tailnet_step
+   The sign-in service signs in at $auth_domain only: sign in by that name (docs/install.md, Tailscale)."
+    elif [ "$ts" = join ] || [ "$ts" = kept ]; then
+        tailnet_step="
+
+   It is not on your tailnet yet. The reason is in: cd $app && ${sudo_prefix}docker compose logs tailscale"
+    fi
 
     cat <<EOF
 
-StorageForge $target is running in $app
+StorageForge $target is running in $app. From here to the first working connection:
 
 1. Copy the vault secret somewhere that is not this machine, such as a password manager.
    Without it the vault's SSH keys can't be read, and backups never hold it:
@@ -337,12 +410,18 @@ $admin_step
 $open_step
    The certificate is self-signed. Before you accept it, compare its fingerprint with:
 
-     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint
+     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step
 
-Next: scan your first host (docs/install.md, section 3). To upgrade later, run this installer again.$auto_note
+4. Add your first host: put a key on it (Keys, Install on a host), then scan it (Scans). Add a host on your tailnet
+   by its Tailscale (100.x) address: tailnet names are not looked up inside the stack. docs/install.md, section 3.
+$(next_steps)
+To upgrade later, run this installer again.$auto_note
 StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8). Keep it on your LAN, not on the internet.
 EOF
 }
+
+# next_steps: what a branch adds to the last steps, after the first host (nothing on main)
+next_steps() { :; }
 
 # --auto-update: docker/update/storageforge-update as a systemd service and hourly timer, for this folder and channel. It installs
 # only a newer release tag of the channel, signed by a key in docker/update/release_signers (docs/operations.md, "Updates").
@@ -451,6 +530,44 @@ domain_check() {
 # default_domain: this machine's full name, when it is one domain_check takes; else nothing
 default_domain() {
     domain_check "$(hostname -f 2>/dev/null || true)" 2>/dev/null || true
+}
+# secret_read FILE WHAT: the first line of FILE in $secret, when it is a file of yours or root's that no one else may read or
+# write; else why not in $aerr. Read with the shell's own read, so the secret is on no command line
+secret_read() {
+    secret=''; aerr=''
+    if [ ! -f "$1" ] || [ ! -r "$1" ]; then aerr="cannot read $2 $1"; return 1; fi
+    # shellcheck disable=SC2012  # ls -n is the portable way to read a file's mode and owner
+    set -- "$1" "$2" "$(ls -ln -- "$1" 2>/dev/null)"
+    case $3 in
+        -??-------*) ;;
+        *) aerr="$2 $1 may be read or written by others: chmod 600 it"; return 1 ;;
+    esac
+    owner=$(printf '%s\n' "$3" | awk '{print $3}')
+    [ "$owner" = "$(id -u)" ] || [ "$owner" = 0 ] || { aerr="$2 $1 is not yours or root's"; return 1; }
+    IFS= read -r secret < "$1" || :
+    secret=${secret%"$(printf '\r')"}
+    [ -n "$secret" ] || { aerr="$2 $1 is empty"; return 1; }
+}
+# ts_key_check KEY: a Tailscale auth key's shape (the key itself is never in the message)
+ts_key_check() {
+    case $1 in
+        tskey-auth-?*) case ${1#tskey-auth-} in *[!A-Za-z0-9-]*) ;; *) return 0 ;; esac ;;
+    esac
+    printf 'error: that is not a Tailscale auth key, which starts with tskey-auth- (Tailscale admin console, Settings, Keys)\n' >&2
+    return 1
+}
+# ts_host_check NAME: a name on the tailnet, as docker/tailscale/entrypoint.sh takes it
+ts_host_check() {
+    case $1 in
+        ''|-*|*-|*[!A-Za-z0-9-]*) ;;
+        *) [ ${#1} -gt 63 ] || return 0 ;;
+    esac
+    printf 'error: a tailnet name is letters, digits and hyphens, at most 63, not starting or ending with a hyphen: %s\n' "$1" >&2
+    return 1
+}
+# ts_joined ENV: true when an installation's .env gives the tailscale container a key or a name, so it joined (or was told to)
+ts_joined() {
+    [ -n "$(env_get STORAGEFORGE_TS_AUTHKEY_FILE "$1")$(env_get STORAGEFORGE_TS_AUTHKEY "$1")$(env_get STORAGEFORGE_TS_HOSTNAME "$1")" ]
 }
 # env_get KEY FILE: the last value of KEY in an .env file, or nothing
 env_get() {
@@ -608,10 +725,167 @@ brand_site() {
     sfx site init "$@" >/dev/null || warn "the name and logo could not be set: set them in Preferences → Name and logo"
 }
 
+# ── the tailnet ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# ts_write_key: the key into DIR/secrets/ts-authkey (0600, in a folder of 0700), named in $keyfile. The tailscale container reads it
+# as root with every capability dropped, so only through the file's own mode: it has to be root's, which sudo makes it when this
+# runs as someone else (ts_ready=0, and the last steps say what to do, when it cannot)
+ts_write_key() {
+    keyfile=$dir/secrets/ts-authkey
+    mkdir -p "$dir/secrets"
+    chmod 700 "$dir/secrets"
+    rm -f "$keyfile"
+    ( umask 077 && printf '%s\n' "$ts_key" > "$keyfile" )
+    ts_key=''
+    chmod 600 "$keyfile"
+    [ "$(id -u)" -ne 0 ] || return 0
+    say "Giving $keyfile to root, as the Tailscale container reads it as root (sudo)"
+    command -v sudo >/dev/null 2>&1 && sudo chown 0:0 "$keyfile" && return 0
+    ts_ready=0
+    warn "the Tailscale container cannot read $keyfile while it is yours: sudo chown root:root $keyfile, then cd $app && docker compose up -d"
+}
+
+# ts_wait: until the tailscale container has joined and serves the web UI (two minutes at most), then its address there in $ts_url
+ts_wait() {
+    tsx="$DOCKER compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock"    # the socket of docker/tailscale/entrypoint.sh
+    say "Waiting for StorageForge to join your tailnet"
+    i=0; st=''; served=''
+    while :; do
+        st=$($tsx status --json --peers=false 2>/dev/null || true)
+        case $st in
+            *'"BackendState": "Running"'*|*'"BackendState":"Running"'*)
+                served=$($tsx serve status --json 2>/dev/null || true)
+                case $served in *'"Web"'*) break ;; esac ;;
+        esac
+        i=$((i + 1))
+        if [ "$i" -gt 24 ]; then
+            case $st in
+                *Running*) warn "StorageForge is on your tailnet, but the web UI is not served there: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then: cd $app && docker compose restart tailscale" ;;
+                *) warn "StorageForge did not join your tailnet within 2 minutes. The reason is in: cd $app && docker compose logs tailscale" ;;
+            esac
+            return 0
+        fi
+        sleep 5
+    done
+    name=$(printf '%s\n' "$st" | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -n 1)
+    name=${name%.}
+    [ -z "$name" ] || ts_url="https://$name"
+}
+
+# ── the answers file (--answers) ─────────────────────────────────────────────────────────────────────────────────────────
+
+# read_answers FILE: its KEY=VALUE lines as the answers. Read as text, never run: blank lines and lines starting with # are
+# skipped, a value may be put in quotes, and an unknown key, a key given twice or a value its option would refuse stops it, with
+# the line. No password or key is taken in it, only a file of yours that holds one (mode 0600)
+read_answers() {
+    [ -f "$1" ] && [ -r "$1" ] || die "cannot read the answers file $1"
+    n=0; seen=' '
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%"$(printf '\r')"}
+        line=${line#"${line%%[! 	]*}"}
+        case $line in ''|'#'*) continue ;; esac
+        case $line in [a-z_]*=*) ;; *) die "$1, line $n: not KEY=VALUE" ;; esac
+        k=${line%%=*}; v=${line#*=}
+        case $k in *[!a-z_]*) die "$1, line $n: not KEY=VALUE" ;; esac
+        case $v in \"*\"|\'*\') v=${v#?}; v=${v%?} ;; esac          # "a value" or 'a value': the quotes are not part of it
+        case $seen in *" $k "*) die "$1, line $n: $k is given twice" ;; esac
+        seen="$seen$k "
+        answer "$k" "$v" || die "$1, line $n: $aerr"
+    done < "$1"
+}
+
+# answer KEY VALUE: one answer, checked as its option is (why not in $aerr)
+answer() {
+    k=$1 v=$2 aerr=''
+    case $k in
+        *_file) ;;
+        *) case $v in tskey-*) aerr="$k looks like a Tailscale key, which is never put in the answers file: give tailscale_authkey_file=FILE"; return 1 ;; esac ;;
+    esac
+    case $k in
+        dir)
+            # shellcheck disable=SC2088  # a ~ in the file, which no shell has expanded
+            case $v in /*) dir=$v ;; "~/"*) dir=$HOME/${v#"~/"} ;; *) aerr="dir is a full path, such as /opt/storageforge"; return 1 ;; esac ;;
+        branch) case $v in release) branch='' ;; main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;;
+                    *) aerr="branch is release, main, mcp, proxy, mcp-proxy or sf-files, not $v"; return 1 ;; esac ;;
+        ref) case $v in ''|-*|*[!A-Za-z0-9._/-]*) aerr="ref is a tag or a commit, not $v"; return 1 ;; esac; ref=$v ;;
+        postgres) yes_no "$v" || return 1; postgres=$yn ;;
+        localhost) yes_no "$v" || return 1; localhost=$yn ;;
+        auto_update) yes_no "$v" || return 1; auto=$yn ;;
+        port)
+            case $v in ''|*[!0-9]*) aerr="port is a number from 1 to 65535, not $v"; return 1 ;; esac
+            if [ "$v" -lt 1 ] || [ "$v" -gt 65535 ]; then aerr="port is a number from 1 to 65535, not $v"; return 1; fi
+            port=$v ;;
+        auth_domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; auth_domain=$got ;;
+        display_name) [ ${#v} -le 64 ] || { aerr='display_name is at most 64 characters'; return 1; }; display_name=$v ;;
+        site_name) site_name=$v ;;
+        logo) got=$(logo_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; logo=$v ;;
+        admin_user) got=$(name_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; admin_user=$v ;;
+        admin_email) got=$(email_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; admin_email=$v ;;
+        admin_password_file)
+            secret_read "$v" "the admin's password file" || return 1
+            got=$(password_check "$secret" 2>&1) || { secret=''; aerr=${got#error: }; return 1; }
+            admin_pw=$secret; secret='' ;;
+        features) got=$(features_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; features=$got ;;
+        tailscale) yes_no "$v" || return 1; if [ "$yn" -eq 1 ]; then ts_yes=1; else ts=no; fi ;;
+        tailscale_hostname) got=$(ts_host_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; ts_host=$v ;;
+        tailscale_authkey_file)
+            secret_read "$v" 'the Tailscale key file' || return 1
+            got=$(ts_key_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
+            secret=''; ts_keyfile=$v ;;
+        edge|domain|bind|edge_public) aerr="$k is for SF Edge's controller alone, which the proxy branch's installer sets up"; return 1 ;;
+        *password*|*authkey*|*secret*|*token*)
+            aerr="$k: a password or key is never put in the answers file. Give admin_password_file= or tailscale_authkey_file=, a file of yours with mode 0600, or STORAGEFORGE_ADMIN_PASSWORD and STORAGEFORGE_TS_AUTHKEY"
+            return 1 ;;
+        *) aerr="unknown key $k"; return 1 ;;
+    esac
+}
+# yes_no VALUE: 1 or 0 in $yn
+yes_no() {
+    case $1 in
+        yes|true|on|1) yn=1 ;;
+        no|false|off|0) yn=0 ;;
+        *) aerr="$k is yes or no, not $1"; return 1 ;;
+    esac
+}
+
+# write_answers FILE: the answers as an answers file for --answers, with no password or key in it
+write_answers() {
+    word() { if [ "$1" -eq 1 ]; then echo yes; else echo no; fi; }
+    ( umask 077
+      {
+        printf '%s\n' '# install.sh --answers FILE (docs/install.md, "An answers file"). No password or key is in it: give those as files of' \
+            '# yours with mode 0600 (admin_password_file=, tailscale_authkey_file=), or in STORAGEFORGE_ADMIN_PASSWORD and STORAGEFORGE_TS_AUTHKEY.'
+        printf 'dir=%s\n' "$dir"
+        if [ -n "$ref" ]; then printf 'ref=%s\n' "$ref"; else printf 'branch=%s\n' "${branch:-release}"; fi
+        printf 'postgres=%s\nlocalhost=%s\n' "$(word "$postgres")" "$(word "$localhost")"
+        [ -z "$port" ] || printf 'port=%s\n' "$port"
+        [ -z "$auth_domain" ] || printf 'auth_domain=%s\n' "$auth_domain"
+        [ -z "$display_name" ] || printf 'display_name=%s\n' "$display_name"
+        [ -z "$logo" ] || printf 'logo=%s\n' "$logo"
+        [ -z "$site_name" ] || printf 'site_name=%s\n' "$site_name"
+        if [ -n "$admin_user" ]; then
+            printf 'admin_user=%s\n' "$admin_user"
+            [ -z "$admin_email" ] || printf 'admin_email=%s\n' "$admin_email"
+            printf '#admin_password_file=/root/storageforge-admin-password\n'
+        fi
+        [ -z "$features" ] || printf 'features=%s\n' "$(features_csv "$features")"
+        printf 'auto_update=%s\n' "$(word "$auto")"
+        case $ts in
+            join)
+                printf 'tailscale=yes\n'
+                [ -z "$ts_host" ] || printf 'tailscale_hostname=%s\n' "$ts_host"
+                if [ -n "$ts_keyfile" ]; then printf 'tailscale_authkey_file=%s\n' "$ts_keyfile"
+                else printf '#tailscale_authkey_file=/root/ts-authkey\n'; fi ;;
+            no) printf 'tailscale=no\n' ;;
+        esac
+      } > "$1" )
+}
+
 # ── the questions ────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Each step is a function step_NAME, asked in the order of WIZARD_STEPS. A branch with more to ask (the proxy branch's --edge)
 # adds its step to the list and a function, and nothing else changes.
-WIZARD_STEPS='location edition database network brand signin updates features'
+WIZARD_STEPS='location edition database network tailscale brand signin updates features'
 
 tty_ok() { ( : <"$TTY" ) 2>/dev/null && ( : >"$TTY" ) 2>/dev/null; }
 
@@ -723,7 +997,7 @@ ask_input() {
     [ "$ans" != - ] || [ "${4:-}" != optional ] || ans=''
 }
 
-# ask_secret TITLE TEXT: typed without being shown, in $ans
+# ask_secret TITLE TEXT [WHAT]: typed without being shown, in $ans (WHAT names it in the plain question: Password by default)
 ask_secret() {
     if [ "$UI" != plain ]; then
         tui --title "$1" --passwordbox "$2" 12 78 || cancelled
@@ -732,7 +1006,7 @@ ask_secret() {
     out '' "== $1 ==" "$2"
     trap 'stty echo <"$TTY" 2>/dev/null; exit 130' INT TERM
     stty -echo <"$TTY" 2>/dev/null || true     # before the question, so that nothing typed is shown
-    printf 'Password (not shown as you type): ' >"$TTY"
+    printf '%s (not shown as you type): ' "${3:-Password}" >"$TTY"
     read -r ans <"$TTY" || ans=''
     stty echo <"$TTY" 2>/dev/null || true
     trap - INT TERM
@@ -805,6 +1079,7 @@ prefill() {
     v=$(grep '^STORAGEFORGE_FEATURES=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || features=$(features_check "$v" 2>/dev/null || true)
     v=$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true)
     case $v in main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;; esac
+    { [ "$ts" = '' ] && ts_joined "$e"; } && ts=kept
     return 0
 }
 
@@ -843,6 +1118,34 @@ step_network() {
         all 'Every address of this machine: open it from your LAN' \
         localhost 'This machine only (127.0.0.1): a reverse proxy in front'
     if [ "$ans" = localhost ]; then localhost=1; else localhost=0; fi
+}
+
+# Tailscale: the stack's tailscale container joins the tailnet with an auth key, which goes into a file, never into .env. An
+# installation that joined keeps its node in a volume, so it is not asked again (--tailscale-authkey-file joins it anew)
+step_tailscale() {
+    if [ "$ts" = kept ]; then
+        [ -z "$upgrade_dir" ] || return 0
+        ts=''                                          # another folder was picked: a new installation
+    fi
+    def=no; { [ "$ts" = join ] || [ "$ts_yes" -eq 1 ]; } && def='join'
+    ask_menu 'Tailscale' 'Put StorageForge on your tailnet too: the web UI at https://NAME.<your tailnet>.ts.net, and hosts reached by their Tailscale address. It needs an auth key (Tailscale admin console, Settings, Keys) and MagicDNS and HTTPS certificates turned on there. The key is used once: the node is kept.' "$def" \
+        no 'No: the LAN only (add it later: docs/install.md, Tailscale)' \
+        join 'Join my tailnet with an auth key'
+    if [ "$ans" != join ]; then ts=no; ts_key=''; ts_keyfile=''; ts_host=''; return 0; fi
+    ts='join'
+    while [ -z "$ts_key" ] && [ -z "$ts_keyfile" ]; do
+        ask_secret 'Tailscale key' 'The auth key, tskey-auth-... It is never shown, and goes into a file only root may read, not into .env.' Key
+        if err=$(ts_key_check "$ans" 2>&1); then ts_key=$ans; else tell 'Tailscale key' "${err#error: }"; fi
+        ans=''
+    done
+    while :; do
+        ask_input 'Tailnet name' 'The name StorageForge takes on your tailnet: letters, digits and hyphens.' "${ts_host:-storageforge}"
+        if err=$(ts_host_check "$ans" 2>&1); then
+            if [ "$ans" = storageforge ] && [ -z "$ts_host" ]; then ts_host=''; else ts_host=$ans; fi
+            return 0
+        fi
+        tell 'Tailnet name' "${err#error: }"
+    done
 }
 
 step_brand() {
@@ -928,6 +1231,10 @@ reproduce() {
     [ -z "$admin_email" ] || printf ' --admin-email %s' "$(q "$admin_email")"
     [ "$auto" -eq 0 ] || printf ' --auto-update'
     [ -z "$features" ] || printf ' --features %s' "$(features_csv "$features")"
+    if [ "$ts" = join ]; then
+        [ -z "$ts_keyfile" ] || printf ' --tailscale-authkey-file %s' "$(q "$ts_keyfile")"
+        [ -z "$ts_host" ] || printf ' --tailscale-hostname %s' "$(q "$ts_host")"
+    fi
     [ "$start" -eq 1 ] || printf ' --no-start'
     printf '\n'
 }
@@ -948,14 +1255,22 @@ summary() {
     [ -z "$upgrade_dir" ] || admin='the accounts there are kept'
     [ -z "$admin_email" ] || admin="$admin ($admin_email)"
     what=Install; [ -z "$upgrade_dir" ] || what=Upgrade
+    tsn=no
+    case $ts in
+        join) tsn="joins your tailnet as ${ts_host:-storageforge}" ;;
+        kept) tsn='kept: it joined before' ;;
+    esac
     pwnote=''
     [ -z "$admin_user" ] || pwnote="
 (with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
+    [ "$ts" != join ] || [ -n "$ts_keyfile" ] || pwnote="$pwnote
+(with the Tailscale key in STORAGEFORGE_TS_AUTHKEY or --tailscale-authkey-file FILE: it is never shown here)"
     cat <<EOF
 $what into:     $dir
 Edition:        $edition
 Database:       $db
 Web UI:         port ${port:-8443}, $reach
+Tailscale:      $tsn
 Sign-in name:   ${auth_domain:-none}
 Display name:   ${display_name:-none}${logo:+, logo $logo}
 First admin:    $admin
@@ -993,8 +1308,26 @@ wizard() {
             quit) cancelled ;;
         esac
     done
+    step_answers
     [ "$UI" = plain ] || clear >"$TTY" 2>/dev/null || true
     printf '%s\n' "To install this way again without questions:" "  $(reproduce)"
+    [ -z "$answers_out" ] || printf '%s\n' "Or with the answers written to $answers_out:" \
+        "  curl -fsSL $INSTALL_URL | sh -s -- --answers $(q "$answers_out") --non-interactive"
+}
+
+# step_answers: the answers written to a file, for --answers, when one is named
+step_answers() {
+    while :; do
+        ask_input 'Answers file' 'To install this way again, here or on another machine, the answers can be written to a file for --answers (no password or key goes in it). A file to write them to. Optional.' '' optional
+        [ -n "$ans" ] || return 0
+        # shellcheck disable=SC2088  # a ~ typed in the answer
+        case $ans in "~/"*) ans=$HOME/${ans#"~/"} ;; /*) ;; *) ans=$(pwd)/$ans ;; esac
+        if [ -e "$ans" ]; then tell 'Answers file' "$ans exists already: name another file."; continue; fi
+        if [ ! -d "$(dirname "$ans")" ] || [ ! -w "$(dirname "$ans")" ]; then tell 'Answers file' "cannot write to $(dirname "$ans")"; continue; fi
+        write_answers "$ans"
+        answers_out=$ans
+        return 0
+    done
 }
 
 main "$@"
