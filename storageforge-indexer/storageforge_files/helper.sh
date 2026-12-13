@@ -53,6 +53,11 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   # symlink or a folder of someone else's planted on the way is refused, never followed. The copy is a new file (O_EXCL) made in the
   # last of them, from the fd already open, not from a name.
   local rel here comp base
+  # a subshell keeps no EXIT trap of its parent's: a half-made copy is removed by its own
+  trap 'if [ -n "${partial:-}" ]; then rm -f -- "$partial"; fi' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
   cd -P -- "$ROOT" 2>/dev/null && [ "$(pwd -P)" = "$ROOT" ] || die io 'the root cannot be opened'
   rel=".storageforge-trash/$(date +%F)$P"
   here=${ROOT%/}
@@ -76,11 +81,13 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   done
   base=${rel##*/}
   [ ! -e "$base" ] && [ ! -L "$base" ] || base="$base.$(date +%H%M%S).$$"
+  partial=$base
   set -o noclobber
-  { exec 6> "$base"; } 2>/dev/null || die io 'the old file could not be kept'
+  { exec 6> "$base"; } 2>/dev/null || { partial=; die io 'the old file could not be kept'; }
   set +o noclobber
   [ -f /proc/self/fd/6 ] && [ "$(stat -L -c '%h %s' /proc/self/fd/6)" = "1 0" ] || die io 'the trash copy is not the one made'
   cat /proc/self/fd/3 >&6 || die io 'the old file could not be kept'
+  partial=
   touch -r /proc/self/fd/3 /proc/self/fd/6 2>/dev/null || true
   printf '%s' "$here/$base"
 }
@@ -88,6 +95,16 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
 unwatch() {   # the open's watchdog stopped, and its sleep with it
   if [ -n "${watchdog:-}" ]; then kill -TERM -- "-$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; watchdog=; fi
 }
+
+cleanup() {   # every way out: the watchdog stopped, and a temporary or a half-made trash copy removed (tmp and partial are names in
+  unwatch      # the folder this helper stands in)
+  if [ -n "${tmp:-}" ]; then rm -f -- "$tmp"; fi
+  if [ -n "${partial:-}" ]; then rm -f -- "$partial"; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 open3() {   # the regular file P opened as fd 3, and checked once it is open: not moved, not a FIFO, not a hard link of another owner
   # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
@@ -99,7 +116,6 @@ open3() {   # the regular file P opened as fd 3, and checked once it is open: no
   ( sleep "$OPEN_WAIT"; kill -ALRM $$ ) </dev/null >/dev/null 2>&1 &
   watchdog=$!
   set +m
-  trap unwatch EXIT
   exec 3< "$P" || die denied 'the file cannot be opened'
   unwatch
   [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
@@ -257,11 +273,11 @@ case "$op" in
     fi
     # the temporary file: made new (noclobber: O_EXCL for a name that is not there), then checked through the fd we hold, which is
     # what everything after uses: a name swapped for a symlink or a device meanwhile is never followed
-    tmp=.sff-write.$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    name_tmp=.sff-write.$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    tmp=$name_tmp                       # cleanup removes it from here on, whatever ends this helper
     set -o noclobber
-    { exec 4> "$tmp"; } 2>/dev/null || die io 'no temporary file in that folder'
+    { exec 4> "$tmp"; } 2>/dev/null || { tmp=; die io 'no temporary file in that folder'; }
     set +o noclobber
-    trap 'rm -f -- "$tmp"' EXIT
     [ -f /proc/self/fd/4 ] && [ "$(readlink /proc/self/fd/4)" = "${dir%/}/$tmp" ] \
       && [ "$(stat -L -c '%u %h %s' /proc/self/fd/4)" = "$(id -u) 1 0" ] || die io 'the temporary file is not the one made'
     room_for . "$size"
@@ -286,7 +302,7 @@ case "$op" in
     fi
     sync /proc/self/fd/4 || die io 'the content could not be flushed'
     mv -f -T -- "$tmp" "$name" || die io 'the file could not be replaced'
-    trap - EXIT
+    tmp=
     [ "$(stat -c %i -- "$name")" = "$(stat -L -c %i /proc/self/fd/4)" ] || die io 'the file was swapped while it was saved'
     sync . 2>/dev/null || true
     printf 'OK write %s %s %s\n' "$size" "$new" "$(printf '%s' "$backup" | base64 -w0)"

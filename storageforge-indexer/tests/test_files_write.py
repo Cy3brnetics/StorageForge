@@ -142,6 +142,23 @@ class HelperWrite(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b'first\n')
         self.assertEqual([p.name for p in (self.root / 'sub').iterdir() if p.name.startswith('.sff-')], [])
 
+    def test_a_save_ended_by_a_signal_leaves_no_temporary_file(self):
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            proc = subprocess.Popen(['bash', str(self.helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc.stdin.write(transport.write_request(os.fsencode(self.file), 100, sha(b'first\n')) + b'part of it')
+            proc.stdin.flush()
+            for _ in range(200):
+                if [p for p in (self.root / 'sub').iterdir() if p.name.startswith('.sff-')]:
+                    break
+                time.sleep(0.02)
+            proc.send_signal(sig)
+            proc.stdin.close()
+            proc.stdin = None
+            proc.communicate(timeout=30)
+            self.assertEqual([p.name for p in (self.root / 'sub').iterdir() if p.name.startswith('.sff-')], [], sig)
+            self.assertEqual(self.file.read_bytes(), b'first\n')
+
     def test_a_file_swapped_for_a_fifo_before_the_hash_does_not_hang_it(self):
         slow = self.tmp / 'slow'
         text = self.helper.read_text()
