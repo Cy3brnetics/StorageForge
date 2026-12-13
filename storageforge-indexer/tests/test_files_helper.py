@@ -135,6 +135,16 @@ class HelperBash(_Tree):
             self.fail('the helper hung on a FIFO')
         self.assertFalse(out.startswith(b'OK'), out)
 
+    def test_open_cancellation_does_not_depend_on_watchdog_receiving_term(self):
+        # Model TERM being lost during watchdog startup. An already-open file must
+        # not be killed by an alarm while the helper waits for its child to exit.
+        watched = self.tmp / 'watched'
+        watched.write_text(self.helper.read_text().replace('OPEN_WAIT=10', 'OPEN_WAIT=1'))
+        r = subprocess.run(['bash', '-c', 'trap "" TERM; exec bash "$1"', 'watch-test', str(watched)],
+                           input=transport.request('read', os.fsencode(self.root / 'a.txt'), 3, 4),
+                           capture_output=True, timeout=10)
+        self.assertEqual((r.returncode, r.stdout), (0, b'OK read 10\n3456'), r.stderr)
+
     def test_the_open_watchdog_leaves_no_sleeper_behind(self):
         unique = '13.57913'
         h = self.tmp / 'watched'
