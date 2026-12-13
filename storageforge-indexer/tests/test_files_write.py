@@ -98,6 +98,19 @@ class HelperWrite(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b'first\n')
         self.assertEqual(list((self.root / '.storageforge-trash').iterdir()), [])
 
+    def test_trash_flush_failure_preserves_original(self):
+        original = self.helper.read_text()
+        for arg in ('/proc/self/fd/6', '.'):
+            with self.subTest(arg=arg):
+                hook = ('sync() { if [[ -f /proc/self/fd/6 && $1 == ' + arg + ' ]]; then return 1; fi; '
+                        'command sync "$@"; }\n')
+                self.helper.write_text(hook + original)
+                with self.assertRaises(transport.TransportError) as caught:
+                    self.write(self.file, b'second\n', sha(b'first\n'))
+                self.assertEqual(caught.exception.kind, 'io')
+                self.assertEqual(self.file.read_bytes(), b'first\n')
+                self.assertFalse(list((self.root / '.storageforge-trash').rglob(self.file.name)))
+
     def test_old_days_of_the_trash_are_pruned_and_a_full_disk_refuses_the_save(self):
         self.write(self.file, b'second\n', sha(b'first\n'))
         trash = self.root / '.storageforge-trash'

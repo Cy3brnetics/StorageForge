@@ -65,7 +65,11 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   for comp in "${parts[@]}"; do
     [ -n "$comp" ] || continue
     if [ -L "$comp" ]; then die denied 'a symlink in the trash'; fi
-    if [ ! -e "$comp" ]; then mkdir -m 0700 -- "$comp" 2>/dev/null || die io 'no trash folder'; fi
+    if [ ! -e "$comp" ]; then
+      mkdir -m 0700 -- "$comp" 2>/dev/null || die io 'no trash folder'
+    fi
+    # Include every parent entry, even after a previous failed save.
+    sync . || die io 'the trash path could not be flushed'
     [ -d "$comp" ] && [ ! -L "$comp" ] && [ -O "$comp" ] && [ "$(stat -c %a -- "$comp")" = 700 ] \
       || die denied 'a trash folder that is not root'"'"'s own, 0700'
     cd -P -- "$comp" 2>/dev/null || die io 'the trash cannot be opened'
@@ -90,8 +94,9 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   set +o noclobber
   [ -f /proc/self/fd/6 ] && [ "$(stat -L -c '%h %s' /proc/self/fd/6)" = "1 0" ] || die io 'the trash copy is not the one made'
   cat /proc/self/fd/3 >&6 || die io 'the old file could not be kept'
-  partial=
   touch -r /proc/self/fd/3 /proc/self/fd/6 2>/dev/null || true
+  sync /proc/self/fd/6 && sync . || die io 'the backup could not be flushed'
+  partial=
   printf '%s' "$here/$base"
 }
 
