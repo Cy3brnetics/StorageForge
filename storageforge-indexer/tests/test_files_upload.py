@@ -179,6 +179,29 @@ class ParallelQuota(Base):
             pass
 
 
+class QuarantineCounts(Base):
+    def test_quarantined_files_count_toward_the_limits_and_a_file_is_capped_at_the_scanners_limit(self):
+        st = staging.Staging(self.tmp / 'stage', file_most=100, user_most=15, total_most=25)
+        part = st.receive('alice', io.BytesIO(b'x' * 10), 10)
+        st.quarantine_part(part, 'alice', {'state': 'flagged', 'why': 'x', 'signatures': ''}, {})
+        with self.assertRaises(staging.StagingError):
+            st.receive('alice', io.BytesIO(b'y' * 10), 10)                # 10 quarantined + 10: over her 15
+        part = st.receive('bob', io.BytesIO(b'z' * 10), 10)
+        st.quarantine_part(part, 'bob', {'state': 'flagged', 'why': 'x', 'signatures': ''}, {})
+        with self.assertRaises(staging.StagingError):
+            st.receive('carol', io.BytesIO(b'w' * 10), 10)                # 20 quarantined + 10: over 25 in all
+        self.assertLessEqual(staging.FILE_MOST, staging.SCAN_MOST)
+        self.assertEqual(staging.SCAN_MOST, 2000 << 20)
+
+    def test_what_the_sweep_removes_is_told_so_it_can_be_audited(self):
+        st = staging.Staging(self.tmp / 'stage')
+        part = st.receive('alice', io.BytesIO(b'x'), 1)
+        qid = st.quarantine_part(part, 'alice', {'state': 'flagged', 'why': 'x', 'signatures': ''}, {})
+        removed = []
+        st.sweep(time.time() + staging.QUARANTINE_KEEP + 60, on_remove=removed.append)
+        self.assertEqual([(r['kind'], r['id'], r['user']) for r in removed], [('quarantine', qid, 'alice')])
+
+
 class UploadRoute(Base):
     def setUp(self):
         super().setUp()

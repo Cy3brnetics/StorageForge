@@ -645,7 +645,8 @@ name, or why it was unscannable), size, SHA-256, source (URL's scheme and host, 
 one (after a fresh second factor; copied to its target as a clean file would be, audited with who and why) or **delete** it; a
 person may only see and dismiss their own. Kept 30 days, then deleted (proposal), audited.
 
-**Staging space.** Limits by proposal: one file at most 20 GiB; 10 GiB staged per person at once; 100 GiB for the whole staging
+**Staging space.** Limits by proposal: one file at most what the scanner scans, 2000 MiB (the security review of phase 2: a file
+clamd could not scan is a file no scan can pass; it was 20 GiB); quarantined files count toward these limits too; 10 GiB staged per person at once; 100 GiB for the whole staging
 volume (and never past 90% of its filesystem); a job over a limit waits or fails with the reason. Cleanup: a clean file is deleted
 as soon as its copy is checked on the host; a failed or cancelled job's parts after 24 h; a sweep at start and every hour removes
 what no job owns.

@@ -126,13 +126,17 @@ def build(data: store.Data, index=None, transport_=None):
     from .scanner import Clamd
     from .staging import Staging
     staging = Staging(os.environ.get('STORAGEFORGE_FILES_STAGING') or data.folder / 'staging')
-    staging.sweep()
+    def audited(item):
+        with _Conn(data) as c:
+            store.audit(c, data.audit_key(), 'storageforge-files', f'{item["kind"]}.expire', 'ok', item['id'],
+                        {k: v for k, v in item.items() if k != 'kind' and v is not None})
+    staging.sweep(on_remove=audited)
 
     def sweep_hourly():
         while True:
             time.sleep(3600)
             try:
-                staging.sweep()
+                staging.sweep(on_remove=audited)
             except OSError:
                 pass
     threading.Thread(target=sweep_hourly, daemon=True, name='staging-sweep').start()

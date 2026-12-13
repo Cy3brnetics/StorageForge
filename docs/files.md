@@ -37,9 +37,9 @@ endings and byte order mark the file came with; a file someone else changed mean
 in a `scanner` container of its own under another user, holding nothing of SF Files', reached only through a socket), and copied to its host through the same guarded write path only when the scan
 says it is clean. Anything flagged, or that cannot be scanned (the scanner down, signatures older than 7 days, an encrypted archive,
 a file over the scanner's limits), goes to quarantine and never reaches a host; the person who uploaded it and admins see it with
-its verdict (`/api/quarantine`), and may delete it; releasing one waits for the second factor. Limits: 20 GiB a file
-(`STORAGEFORGE_FILES_UPLOAD_MOST`), 10 GiB staged per person, 100 GiB in all, never past 90 % of the staging disk; parts no upload
-owns are removed after a day, quarantined files after 30 days. The scanner container needs 2 GiB of memory for clamd's signatures,
+its verdict (`/api/quarantine`), and may delete it; releasing one waits for the second factor. Limits: 2000 MiB a file, the scanner's own limit
+(`STORAGEFORGE_FILES_SCAN_MOST_MB` sets both), 10 GiB staged and quarantined per person, 100 GiB in all, never past 90 % of the staging
+disk; parts no upload owns are removed after a day, quarantined files after 30 days, each removal in the audit log. The scanner container needs 2 GiB of memory for clamd's signatures,
 and outbound HTTPS to ClamAV's mirror (`STORAGEFORGE_FILES_CLAMAV_MIRROR` names another) on a network of its own. There is no terminal, by the owner's decision, and Office documents are only
 files (download and hex).
 

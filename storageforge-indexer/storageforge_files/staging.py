@@ -5,9 +5,10 @@ against the limits while it comes, hashed, and scanned (scanner.py). Clean: it i
 and deleted here. Flagged or unscannable: it moves to <staging>/quarantine/<id>/file with verdict.json beside it, and never reaches a
 host. Nothing in a part or the quarantine is ever served from here.
 
-Limits (the design's defaults, each an environment variable): one file at most FILE_MOST (20 GiB, STORAGEFORGE_FILES_UPLOAD_MOST),
-a person's staged files at most USER_MOST together (10 GiB), all staged files at most TOTAL_MOST (100 GiB), and never past FS_MOST
-(90 %) of the staging filesystem. A part no upload owns any more is removed after PART_KEEP (24 h), a quarantined file after
+Limits (the design's defaults, each an environment variable): one file at most FILE_MOST, which is never more than what the scanner
+itself scans (SCAN_MOST, 2000 MiB, STORAGEFORGE_FILES_SCAN_MOST_MB, the scanner container's StreamMaxLength); a person's staged and
+quarantined files at most USER_MOST together (10 GiB), all of them at most TOTAL_MOST (100 GiB), and never past FS_MOST (90 %) of
+the staging filesystem. sweep() tells on_remove what it deletes, for the audit. A part no upload owns any more is removed after PART_KEEP (24 h), a quarantined file after
 QUARANTINE_KEEP (30 days), by sweep() at start and every hour.
 """
 from __future__ import annotations
@@ -23,7 +24,8 @@ import time
 from pathlib import Path
 
 GiB = 1 << 30
-FILE_MOST = int(os.environ.get('STORAGEFORGE_FILES_UPLOAD_MOST') or 20 * GiB)
+SCAN_MOST = int(os.environ.get('STORAGEFORGE_FILES_SCAN_MOST_MB') or 2000) << 20
+FILE_MOST = min(int(os.environ.get('STORAGEFORGE_FILES_UPLOAD_MOST') or SCAN_MOST), SCAN_MOST)
 USER_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_PER_USER') or 10 * GiB)
 TOTAL_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_MOST') or 100 * GiB)
 FS_MOST = 0.90
@@ -53,9 +55,10 @@ class Staging:
     def _reserve(self, pid: str, user: str, more: int):
         """Check the limits and reserve more bytes for part pid, in one step under the lock: two uploads at once cannot both pass a
         check the other is about to use up."""
+        held = self._quarantine_sizes()
         with self._lock:
-            mine = sum(n for u, n in self._owner.values() if u == user)
-            total = sum(n for _, n in self._owner.values())
+            mine = sum(n for u, n in self._owner.values() if u == user) + held.get(user, 0)
+            total = sum(n for _, n in self._owner.values()) + sum(held.values())
             if mine + more > self.user_most:
                 raise StagingError(507, f'you have {self.user_most} bytes staged at most at once')
             if total + more > self.total_most:
@@ -115,6 +118,12 @@ class Staging:
             self._owner.pop(qid, None)
         return qid
 
+    def _quarantine_sizes(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for meta in self.quarantined():
+            out[meta.get('user', '')] = out.get(meta.get('user', ''), 0) + int(meta.get('size') or 0)
+        return out
+
     def quarantined(self, user: str | None = None) -> list[dict]:
         """What is in quarantine, newest first; only user's when a user is given (an admin sees all)."""
         out = []
@@ -139,7 +148,7 @@ class Staging:
         return meta
 
     # ── cleanup ─────────────────────────────────────────────────────
-    def sweep(self, now: float | None = None) -> dict:
+    def sweep(self, now: float | None = None, on_remove=None) -> dict:
         now = now or time.time()
         gone = {'parts': 0, 'quarantine': 0}
         with self._lock:
@@ -148,12 +157,17 @@ class Staging:
             if p.name.removesuffix('.part') not in live and now - p.stat().st_mtime > PART_KEEP:
                 p.unlink(missing_ok=True)
                 gone['parts'] += 1
+                if on_remove:
+                    on_remove({'kind': 'part', 'id': p.name.removesuffix('.part'), 'user': None})
         for q in self.quarantine.iterdir():
             try:
-                at = json.loads((q / 'verdict.json').read_text()).get('at', 0)
+                meta = json.loads((q / 'verdict.json').read_text())
             except (OSError, ValueError):
-                at = q.stat().st_mtime
-            if now - at > QUARANTINE_KEEP:
+                meta = {'at': q.stat().st_mtime}
+            if now - meta.get('at', 0) > QUARANTINE_KEEP:
                 shutil.rmtree(q, ignore_errors=True)
                 gone['quarantine'] += 1
+                if on_remove:
+                    on_remove({'kind': 'quarantine', 'id': q.name, 'user': meta.get('user'), 'sha256': meta.get('sha256'),
+                               'verdict': (meta.get('verdict') or {}).get('state')})
         return gone
