@@ -1107,6 +1107,27 @@ def cmd_sfnet(args) -> int:
             return 1
         finally:
             conn.close()
+    if args.sfnet_cmd == 'paths':
+        db, conn = open_db(args)
+        try:
+            got = sfnetwork.paths(conn)
+            if getattr(args, 'json', False):
+                print(json.dumps(got, indent=2, sort_keys=True))
+                return 0
+            if got['network'] is None:
+                print('there is no StorageForge network yet')
+                return 0
+            print(f'path probe {"on" if got["measure"] else "off"}; measured only: nothing is relayed')
+            for r in got['matrix']:
+                print('\t'.join((f'{r["a"]} - {r["b"]}', r['state'], f'{r["rtt_ms"]} ms' if r['rtt_ms'] is not None else '-', f'by {r["by"]}', 'old' if r['stale'] else '')))
+            for p in got['pairs']:
+                via = [p['primary'], *p['backups']] if p['mode'] == 'relay' else p['candidates']
+                print('\t'.join((f'{p["a"]} - {p["b"]}', f'direct {p["direct"]}', f'would be {p["mode"]}', ', '.join(via) or '-', p['why'])))
+            for x in got['problems']:
+                print(f'problem: {x}')
+            return 0
+        finally:
+            conn.close()
     db, conn = open_db(args)
     try:
         st = sfnetwork.status(conn)
@@ -3430,6 +3451,7 @@ def build_parser() -> argparse.ArgumentParser:
     sns = sn.add_subparsers(dest='sfnet_cmd')
     sns.add_parser('status', help='the members and what the readings confirm (the default); exit 1 if a member shows a key that is not on record')
     sns.add_parser('link', help='print the link program, which makes the interface of a controller that is not in Docker (docs/infrastructure-map.md)')
+    sns.add_parser('paths', help='relay paths, measured only: what each member\'s path probe saw, and which relay each pair would take').add_argument('--json', action='store_true')
     snd = sns.add_parser('directory', help='sign, inspect, or print the roaming pull script for the SFNet directory')
     snds = snd.add_subparsers(dest='dir_cmd')
     x = snds.add_parser('sign', help='sign the SFNet directory with the deploy signing key and its ML-DSA-87 twin')

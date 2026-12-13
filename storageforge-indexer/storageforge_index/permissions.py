@@ -207,6 +207,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('PUT', 'DELETE'), r'/api/access-rules/lists/[^/]+', 'security.manage'),
     (('PUT',), r'/api/access-rules/rules/[^/]+', 'security.manage'),    # a plan loads them, with its rollback timer
     (READ, r'/api/sfnet/(traffic|rules/preview)', 'security.view'),
+    (READ, r'/api/ring', 'security.view'),                     # relay paths, measured: which member reaches which
+    (('POST',), r'/api/ring/(measure|member)', 'security.manage'),   # the path probe on or off, a member's relay role and domain
     (('POST',), r'/api/sfnet/rules/plan', 'plans.edit'),           # saves a plan that loads the default deny on each member; runs nothing
     (READ, r'/api/sfnet(/directory)?', 'hosts.view'),
     (('POST',), r'/api/sfnet(/directory)?', 'security.manage'),
