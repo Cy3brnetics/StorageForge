@@ -165,3 +165,40 @@ class EditingInNode(unittest.TestCase):
         self.assertEqual((got['backspace'], got['prevented'], got['ctrlZ']), ('a日', True, 'a日本'))
         self.assertEqual((got['pasted'], got['saveCommand'], got['cut']), ('a日本pasted', True, ['a日本pasted', '']))
 
+
+
+ROUNDTRIP = r'''
+const { decode } = await import(process.argv[1] + '/buffer.js');
+const { Editor, editable } = await import(process.argv[1] + '/editor.js');
+const hex = u => Buffer.from(u).toString('hex');
+const cases = {
+  utf8BomBadByte: [0xef, 0xbb, 0xbf, 0x61, 0xff, 0x62], utf16OddLength: [0xff, 0xfe, 0x61, 0x00, 0x62],
+  utf16LoneSurrogate: [0xff, 0xfe, 0x00, 0xd8, 0x61, 0x00], doubleUtf8Bom: [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x61],
+  latin1C1: [0x61, 0x80, 0x9f, 0xe9], utf8: [0x63, 0x61, 0x66, 0xc3, 0xa9], utf16le: [0xff, 0xfe, 0x61, 0x00, 0x3d, 0xd8, 0x00, 0xde],
+};
+const out = {};
+for (const [name, bytes] of Object.entries(cases)) {
+  const d = decode(new Uint8Array(bytes));
+  const ok = editable(new Uint8Array(bytes));
+  let same = null;
+  if (d.text !== null) { try { same = hex(new Editor(d.text).encode(d.encoding, d.bom)) === hex(bytes); } catch (e) { same = false; } }
+  out[name] = { encoding: d.encoding, editable: ok, same };
+}
+console.log(JSON.stringify(out));
+'''
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class EncodingRoundTrip(unittest.TestCase):
+    """The security review of phase 2, M3: a file opens for editing only when saving it untouched gives back its own bytes."""
+
+    def test_a_file_is_editable_only_when_it_comes_back_byte_for_byte(self):
+        r = subprocess.run(['node', '--input-type=module', '-e', ROUNDTRIP, str(EDITOR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        for name in ('utf8BomBadByte', 'utf16OddLength', 'utf16LoneSurrogate'):
+            self.assertFalse(got[name]['editable'], name)
+        for name in ('doubleUtf8Bom', 'latin1C1', 'utf8', 'utf16le'):
+            self.assertTrue(got[name]['editable'], name)
+            self.assertTrue(got[name]['same'], name)
+        self.assertEqual(got['latin1C1']['encoding'], 'latin-1')

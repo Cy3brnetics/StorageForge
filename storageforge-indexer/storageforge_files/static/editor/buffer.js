@@ -5,16 +5,20 @@
 // the same methods). No dependency.
 
 export function decode(bytes) {
-  // the text, the encoding it was read as, and whether it had a byte order mark: so a save can write it back the same way
+  // the text, the encoding it was read as, and whether it had a byte order mark: so a save can write it back the same way. Every
+  // decoder is fatal and keeps a second BOM as text: bytes a decoder would replace or drop would be lost on save. A file with a BOM
+  // that does not decode as its BOM says is not text here (text: null: the page shows it as hex). Without a BOM: UTF-8, else ISO-8859-1,
+  // one character for each byte, so every byte comes back as it was.
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  if (u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) return { text: new TextDecoder('utf-8').decode(u8.subarray(3)), encoding: 'utf-8', bom: true };
-  if (u8[0] === 0xff && u8[1] === 0xfe) return { text: new TextDecoder('utf-16le').decode(u8.subarray(2)), encoding: 'utf-16le', bom: true };
-  if (u8[0] === 0xfe && u8[1] === 0xff) return { text: new TextDecoder('utf-16be').decode(u8.subarray(2)), encoding: 'utf-16be', bom: true };
-  try {
-    return { text: new TextDecoder('utf-8', { fatal: true }).decode(u8), encoding: 'utf-8', bom: false };
-  } catch (e) {
-    return { text: new TextDecoder('windows-1252').decode(u8), encoding: 'latin-1', bom: false };
-  }
+  const strict = (label, part) => { try { return new TextDecoder(label, { fatal: true, ignoreBOM: true }).decode(part); } catch (e) { return null; } };
+  if (u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) return { text: strict('utf-8', u8.subarray(3)), encoding: 'utf-8', bom: true };
+  if (u8[0] === 0xff && u8[1] === 0xfe) return { text: strict('utf-16le', u8.subarray(2)), encoding: 'utf-16le', bom: true };
+  if (u8[0] === 0xfe && u8[1] === 0xff) return { text: strict('utf-16be', u8.subarray(2)), encoding: 'utf-16be', bom: true };
+  const utf8 = strict('utf-8', u8);
+  if (utf8 !== null) return { text: utf8, encoding: 'utf-8', bom: false };
+  let latin = '';
+  for (let i = 0; i < u8.length; i += 0x8000) latin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+  return { text: latin, encoding: 'latin-1', bom: false };
 }
 
 export function detectEol(text) {

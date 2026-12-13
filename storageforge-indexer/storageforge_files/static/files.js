@@ -6,7 +6,7 @@ import { PieceTable, decode, detectEol, detectIndent } from './editor/buffer.js'
 import { Highlighter, languageOf } from './editor/highlight.js';
 import { TextView } from './editor/view.js';
 import { HexView } from './editor/hex.js';
-import { Editor, lineDiff } from './editor/editor.js';
+import { Editor, editable, lineDiff } from './editor/editor.js';
 import { EditView } from './editor/editview.js';
 
 const $ = id => document.getElementById(id);
@@ -230,14 +230,22 @@ async function openFile(host, p, name) {
   else if (view === 'text' && st.size <= st.text_max) {
     const r = await fetch(`/api/bytes?${new URLSearchParams({ host, p, offset: 0, length: st.text_max })}`, { credentials: 'same-origin' });
     if (!r.ok) { $('viewer-info').textContent = `✕ ${(await r.json().catch(() => ({}))).error || r.status}`; return; }
-    const { text, encoding, bom } = decode(await r.arrayBuffer());
+    const raw = new Uint8Array(await r.arrayBuffer());
+    const { text, encoding, bom } = decode(raw);
+    if (text === null) {
+      $('viewer-info').textContent += `: its byte order mark says ${encoding}, and it is not: shown as hex`;
+      new HexView(body, raw.length, async (o, n) => raw.slice(o, o + n).buffer, { announce: say, label: name }).el.focus();
+      return;
+    }
     const buf = new PieceTable(text);
     const lang = languageOf(name, buf.getLine(0));
     const ind = detectIndent(text);
     $('viewer-info').textContent += `; ${encoding}${bom ? ' with BOM' : ''}, ${detectEol(text)}, ${ind.kind === 'tabs' ? 'tabs' : ind.size + ' spaces'}, ${lang}, ${buf.lineCount} lines`;
     new TextView(body, buf, new Highlighter(lang), { announce: say, label: name }).el.focus();
     const loaded = r.headers.get('X-File-SHA256');
-    if ((state.role === 'editor' || state.role === 'admin') && loaded) {
+    if ((state.role === 'editor' || state.role === 'admin') && loaded && !editable(raw)) {
+      $('viewer-info').textContent += '; not editable here: saving it would change bytes nobody touched';
+    } else if ((state.role === 'editor' || state.role === 'admin') && loaded) {
       const btn = document.createElement('button');
       btn.type = 'button'; btn.textContent = 'Edit';
       btn.addEventListener('click', () => { btn.remove(); startEditing(body, { host, p, name, text, encoding, bom, eol: detectEol(text), lang, loaded, indent: ind }); });
@@ -298,13 +306,15 @@ function reviewAndSave(editor, f, tell) {
   const h = document.createElement('h2'); h.id = 'save-title'; h.textContent = `Save ${f.name} on ${f.host}?`;
   const pre = document.createElement('pre'); pre.className = 'diff';
   const ops = lineDiff(editor.original, editor.text);
+  const how = document.createElement('p'); how.className = 'note';
+  how.textContent = `Saved as ${f.encoding}${f.bom ? ' with a byte order mark' : ''}, ${f.eol === 'mixed' ? 'mixed line endings kept where they are, new lines LF' : f.eol + ' line endings'}, as the file came.`;
   if (!ops.length) pre.textContent = 'Nothing changed.';
   for (const o of ops) { const s = document.createElement('span'); s.className = o.kind === '+' ? 'add' : o.kind === '-' ? 'del' : '';
     s.textContent = `${o.kind} ${o.text}\n`; pre.append(s); }
   const note = document.createElement('p'); note.className = 'note'; note.setAttribute('role', 'status');
   const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = 'Save';
   const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
-  d.append(h, pre, note, ok, cancel);
+  d.append(h, how, pre, note, ok, cancel);
   document.body.append(d);
   d.showModal();
   cancel.addEventListener('click', () => { d.close(); d.remove(); });

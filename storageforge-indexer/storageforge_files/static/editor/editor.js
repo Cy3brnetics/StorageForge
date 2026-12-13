@@ -2,7 +2,7 @@
 // editing on the piece table, cursors and selections (any number of them), grouped undo and redo, find and replace with regular
 // expressions, and the text a save writes back, in the encoding, line endings and BOM the file came with. No DOM here: the view
 // (view.js) and the input model (input.js) drive it, and the tests run it in Node.
-import { PieceTable } from './buffer.js';
+import { PieceTable, decode } from './buffer.js';
 
 const WORD = /[\p{L}\p{N}_]/u;
 const GROUP_MS = 800;              // typing within this of the last keystroke joins the same undo step
@@ -261,6 +261,19 @@ export class Editor {
 
 function clamp(n, max) { return Math.max(0, Math.min(max, n | 0)); }
 function surrogate(two) { return two.length === 2 && /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(two); }
+
+// Whether a file may be edited: only when saving it untouched gives back its own bytes (the security review of phase 2, M3), so an
+// edit never changes a byte nobody touched.
+export function editable(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const d = decode(u8);
+  if (d.text === null) return false;
+  let back;
+  try { back = new Editor(d.text).encode(d.encoding, d.bom); } catch (e) { return false; }
+  if (back.length !== u8.length) return false;
+  for (let i = 0; i < u8.length; i++) if (back[i] !== u8[i]) return false;
+  return true;
+}
 
 // ── the diff a save shows first ───────────────────────────────────────
 export function lineDiff(before, after, context = 3) {
