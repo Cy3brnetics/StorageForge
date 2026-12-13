@@ -4,6 +4,9 @@ and per node, the alerts, and the notifier that sends them.
 **Alerts**, worked out again every minute by the controller's own loop (tick, run by `serve`) and on each look at the page:
 
     cert-expiring   an exit's certificate for a domain ends within cert_days (14); one still self-signed after a day, too
+    cert-failed     an exit's last try to issue or renew a certificate failed (HTTP-01 or DNS-01), with the reason it gave
+    dns-sync        a domain's records could not be written where its DNS lives (edgedns.alerts); dns-drift: they were
+                    changed there by someone else, and wait for a person to choose (never overwritten silently)
     node-silent     an exit or a site has not pulled for silent_minutes (10)
     node-public-url a node fetched its configuration at the controller's URL, not over the edge network, while the controller is on
                     it (in the last twice silent_minutes)
@@ -54,6 +57,7 @@ LIMITS = {'cert_days': (1, 60), 'silent_minutes': (2, 1440), 'handshake_seconds'
           'waf_spike_factor': (1, 1000), 'device_unseen_days': (1, 365)}
 RENOTIFY = 86400
 TICK = 60
+DNS_EVERY = 900
 PRUNE_EVERY = 3600
 SECRETS = ('smtp_password', 'webhook_token')
 LEVELS = ('crit', 'warn', 'note')
@@ -352,6 +356,13 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                               f'{n["kind"].capitalize()} {n["name"]} has not asked for its configuration for over {th["silent_minutes"]} '
                               f'minutes (last: {seen}). It keeps serving what it has, but changes do not reach it.'))
         for c in n['certs']:
+            if c.get('failed'):
+                how = 'its DNS record (the domain\'s DNS)' if c.get('dns') else 'port 80 on the exit'
+                out.append(_alert('cert-failed', f'{n["name"]}/{c.get("domain")}', 'warn',
+                                  f'Certificate for {c.get("domain")} could not be issued',
+                                  f'Exit {n["name"]} last tried to issue or renew the certificate for {c.get("domain")} on '
+                                  f'{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(c.get("failed_at") or 0)))} and failed: '
+                                  f'{str(c["failed"])[:300]}. It tries again; until then it serves what it has. Check {how}.'))
             end = c.get('not_after')
             if type(end) is not int:
                 continue
@@ -456,6 +467,9 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                 key = accessrules.rule_key(rules[f['rule'] - 1])
                 out.append(_alert('no-login-wide', f'{name}/{key}', 'warn', f'Rule {f["rule"]} of {name} skips the sign-in widely',
                                   f'{f["text"]}: {edgeexits.rule_text(rules[f["rule"] - 1])}'))
+    from . import edgedns
+    for kind, subject, level, title, text in edgedns.alerts(conn):
+        out.append(_alert(kind, subject, level, title, text))
     return out
 
 
@@ -507,7 +521,9 @@ def _title_of(kind: str, subject: str) -> str:
             'no-login-wide': f'Rule {subject} changed', 'device-unseen': f'Device {subject} was seen again or revoked',
             'device-egress': f'Exit {subject}: its remote devices send only what they should again',
             'node-public-url': f'{subject} calls the controller over the edge network only',
-            'mgmt-public': 'The controller\'s page is no longer published on the internet'}.get(kind, f'{kind} {subject}')
+            'mgmt-public': 'The controller\'s page is no longer published on the internet',
+            'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
+            'cert-failed': f'Certificate {subject} was issued'}.get(kind, f'{kind} {subject}')
 
 
 def listing(conn, limit: int = 200) -> list[dict]:
@@ -519,7 +535,8 @@ def listing(conn, limit: int = 200) -> list[dict]:
 
 # ── the loop ────────────────────────────────────────────────────────
 def tick(ctl, now: int | None = None, send=None) -> dict:
-    """What `serve` runs every minute: the retention (once an hour) and the alerts."""
+    """What `serve` runs every minute: the retention (once an hour), the domains' records checked and written where they live
+    (every DNS_EVERY: drift found, a failed write tried again; edgedns.settle), and the alerts."""
     now = int(now if now is not None else time.time())
     out = {}
     with ctl.connect() as conn:
@@ -528,5 +545,16 @@ def tick(ctl, now: int | None = None, send=None) -> dict:
             with store.tx(conn):
                 out['pruned'] = edgevisitors.prune(conn, now)
                 store.set_setting(conn, 'last_prune', str(now))
+        if now - int(store.get_setting(conn, 'last_dns') or 0) >= DNS_EVERY:
+            from . import edgedns, publish
+            store.set_setting(conn, 'last_dns', str(now))
+            if edgedns.domains(conn):
+                try:
+                    dns = edgedns.settle(ctl, conn)
+                    out['dns'] = dns
+                    if dns.get('republish'):
+                        publish.publish(ctl, conn, 'controller')
+                except Exception as e:      # noqa: BLE001 -- recorded on the domain by settle; the loop goes on
+                    out['dns_error'] = str(e)[:200]
         out['alerts'] = sync(ctl, conn, now, send)
     return out

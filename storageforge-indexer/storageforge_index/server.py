@@ -212,6 +212,7 @@ from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rot
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
+from . import features, routes_features
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -430,24 +431,30 @@ class App:
                 errlog.trace()
             time.sleep(58)
 
-        def security_pass():
-            done = security.tick(self.db)
-            done['infra'] = inframeasure.tick(self.db)
+        _repeat(self.security_pass, lambda: time.sleep(60), first=startup_catchup)
+
+    def security_pass(self):
+        """One pass of the controller's 60-second loop: each part's background work, unless its feature is turned off."""
+        done = security.tick(self.db)
+        done['infra'] = inframeasure.tick(self.db)
+        # a feature turned off in Admin → Features runs nothing here until it is on again (features.py)
+        if features.on_db(self.db, 'network'):
             done['devices'] = netdevice.tick(self.db)
             from . import netdash
             netdash.tick(self.db)           # the dashboard's history: one sample every five minutes (no wake)
             done['netscan'] = netscan.tick(self.db)
+        from . import agentconsole, apiread, backupjobs
+        if features.on_db(self.db, 'agent'):
             done['agents'] = agentguard.tick(self.db)      # wipe and stop: each agent checked from outside, over SSH
-            from . import agentconsole, apiread, backupjobs
             done['agent_console'] = agentconsole.sweep(self.db)
-            done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
-            from . import tlspeers
-            tlspeers.tick(self.db)          # what the controller's own TLS clients met, and a daily check of each endpoint (no wake)
+        done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
+        from . import tlspeers
+        tlspeers.tick(self.db)          # what the controller's own TLS clients met, and a daily check of each endpoint (no wake)
+        if features.on_db(self.db, 'backups'):
             done['backups'] = backupjobs.tick(self.db)      # backup jobs whose key is released at each run: nothing on their host starts them
-            done['jobs'] = jobs.catchup(self.db, startup=False)
-            if any(done.values()):
-                self.alerts_wake.set()
-        _repeat(security_pass, lambda: time.sleep(60), first=startup_catchup)
+        done['jobs'] = jobs.catchup(self.db, startup=False)
+        if any(done.values()):
+            self.alerts_wake.set()
 
     @staticmethod
     def canonical(conn, host: str) -> str:
@@ -927,6 +934,20 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=f'your account ({current_user.role}) may not do this'), 403
         return None
 
+    @web.before_request
+    def feature_allows():
+        """A feature turned off in Admin → Features (features.py): its API answers 409 and its pages 404. After role_allows, so a role
+        that may not use a route still gets its 403: this only ever refuses more. Someone not signed in, and not a job with a bearer
+        token, gets what the route says to them (401), not word of what is turned off."""
+        if not (current_user.is_authenticated or request.headers.get('Authorization')):
+            return None
+        name = features.route_feature(request.path) if request.path.startswith('/api/') else features.page_feature(request.path)
+        if not name or features.on(conn(), name):
+            return None
+        if request.path.startswith('/api/'):
+            return jsonify(error=f'{name} is turned off on this server (Admin, Features)', feature=name, turned_off=True), 409
+        return abort(404)
+
     def need(permission: str):
         """For what a route's path cannot say, such as a deploy's mode."""
         if permission not in current_user.permissions:
@@ -1006,7 +1027,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     # pages: only /login without a session; the app and planner pages and their scripts need one
     def page(name):
-        return branding.page(STATIC, name, conn())      # the operator's name, logo and icon written in (white label); no-store
+        resp = branding.page(STATIC, name, conn())      # the operator's name, logo and icon written in (white label); no-store
+        off = features.off(conn()) if current_user.is_authenticated else ()     # the sign-in page says nothing of it
+        if off:                                         # what is turned off, for the page to hide from its first paint (features.py)
+            resp.set_data(resp.get_data(as_text=True).replace('<html lang="en">', f'<html lang="en" data-off="{" ".join(sorted(off))}">', 1))
+        return resp
 
     def safe_next(value: str | None) -> str:
         # a path on this site only: "//evil" or "/\\evil" would leave it
@@ -1090,8 +1115,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         need = PAGE_NEED.get(name, 'hosts.view')
         if need in current_user.permissions:
             return page(name)
+        off = features.off(conn())
         for perm, href in PAGE_ORDER:
-            if perm in current_user.permissions:
+            if perm in current_user.permissions and features.page_feature(href) not in off:
                 return redirect(href)
         return redirect('/search')
 
@@ -1125,7 +1151,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "adminview.js", "adminpage.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
+    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -1322,7 +1348,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         login_at = session.get('login_at', 0)
         return dict(site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions), session_minutes=current_user.session_minutes,
                     session_ends=login_at + current_user.session_minutes * 60, min_minutes=users.SESSION_MINUTES,
-                    max_minutes=users.MAX_SESSION_MINUTES, tls=tls_seen())
+                    max_minutes=users.MAX_SESSION_MINUTES, tls=tls_seen(), features_off=sorted(features.off(conn())))
 
     @web.get('/api/me')
     @login_required
@@ -1990,6 +2016,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
     routes_branding.register(web, ctx)     # the operator's own name, logo and favicon (white label), and the licences About shows
+    routes_features.register(web, ctx)     # the feature switches of Admin → Features
 
     # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
     rotation_runs: dict[tuple, dict] = {}

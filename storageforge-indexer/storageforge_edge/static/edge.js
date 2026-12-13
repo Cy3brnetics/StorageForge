@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -181,6 +181,12 @@ async function applyWith(confirmation) {
     }
     if (done.shown_once.device) showDevice(done.shown_once.device);
     if (done.shown_once.kit) showKit(done.shown_once.kit);
+    if (done.shown_once.dns_key) {
+      $('#shownvalue').textContent = done.shown_once.dns_key.key;
+      say($('#shownhelp'), `The key ${done.shown_once.dns_key.name}: give it as the API key (X-API-Key) with the address ${pdnsUrl()}. Only its hash is kept.`, true);
+      $('#shownhelp').className = 'muted small';
+      $('#shown').hidden = false;
+    }
     if (done.plan.kind === 'brand-change') await loadBrand();
     await loadPlans(false);
   } catch (err) {
@@ -271,6 +277,14 @@ $('#tokenform').addEventListener('submit', (ev) => {
 
 loaders.resources = async () => {
   const data = await api('GET', '/api/resources');
+  try {
+    const doms = await api('GET', '/api/domains');
+    const sel = $('#resourceform').elements.zone;
+    const was = sel.value;
+    sel.replaceChildren(el('option', { value: '' }, 'none'),
+      ...doms.domains.filter((d) => d.kind === 'internal').map((d) => el('option', { value: d.name }, d.name)));
+    sel.value = was;
+  } catch (_) { /* the list of domains is a convenience here */ }
   fill($('#resources'), data.resources.map((r) => {
     const http = r.protocol === 'http' || r.protocol === 'https';
     const acts = el('span', { class: 'row' });
@@ -304,6 +318,7 @@ $('#resourceform').addEventListener('submit', (ev) => {
   if (f.domain.value.trim()) params.domain = f.domain.value.trim();
   if (f.audience.value !== 'public') params.audience = f.audience.value;
   if (f.port.value.trim()) params.port = Number(f.port.value);
+  if (f.zone.value) params.zone = f.zone.value;
   plan('resource-add', params);
 });
 
@@ -515,6 +530,274 @@ $('#targetform').addEventListener('submit', (ev) => {
   plan('target-add', params);
 });
 
+// ── domains: where their DNS lives, their records, and the keys of the PowerDNS-compatible API ──
+let domainData = null;
+let zoneOpen = null;
+let recordDraft = { set: [], remove: [], pin: [] };
+const HOSTED = { exits: 'the exits (nameservers)', provider: 'provider', manual: 'by hand', internal: 'private networks only' };
+const pdnsUrl = () => `${location.origin}/api/v1`;
+
+function fieldInputs(box, names, secret, prefix) {
+  box.replaceChildren(...names.map((n) => el('label', { class: 'field' }, n.replace(/_/g, ' '),
+    el('input', { name: `${prefix}${n}`, autocomplete: 'off', ...(secret ? { type: 'password' } : {}) }))));
+}
+
+function domainFormShape() {
+  const f = $('#domainform').elements;
+  const internal = f.kind.value === 'internal';
+  const hosting = internal ? 'internal' : f.hosting.value;
+  for (const node of document.querySelectorAll('#domainform [data-for]')) {
+    const want = node.dataset.for;
+    node.hidden = !(want === 'external' ? !internal : want === 'internal' ? internal : want === hosting);
+  }
+  if (!domainData) return;
+  const prov = domainData.providers.find((x) => x.kind === f.provider.value);
+  if (prov && $('#provfields').dataset.kind !== prov.kind) {
+    $('#provfields').dataset.kind = prov.kind;
+    $('#provfields').replaceChildren();
+    const opts = el('div', { class: 'stack' }); const secs = el('div', { class: 'stack' });
+    fieldInputs(opts, prov.options, false, 'opt_');
+    fieldInputs(secs, prov.secrets, true, 'sec_');
+    $('#provfields').append(opts, secs, el('p', { class: 'muted small' }, prov.tested === 'real'
+      ? 'Tested against the real server software.' : 'Tested against a stand-in of its API, not the provider itself.'));
+  }
+  const lan = domainData.lan.find((x) => x.kind === f.lan.value);
+  if ((lan ? lan.kind : '') !== ($('#lanfields').dataset.kind || '')) {
+    $('#lanfields').dataset.kind = lan ? lan.kind : '';
+    $('#lanfields').replaceChildren();
+    if (lan) {
+      const box = el('div', { class: 'stack' });
+      fieldInputs(box, ['url', ...lan.options], false, 'lan_');
+      const sec = el('div', { class: 'stack' });
+      fieldInputs(sec, lan.secrets, true, 'lansec_');
+      $('#lanfields').append(box, sec);
+    }
+  }
+}
+
+function collect(prefix) {
+  const out = {};
+  for (const i of document.querySelectorAll(`#domainform input[name^="${prefix}"]`)) if (i.value.trim()) out[i.name.slice(prefix.length)] = i.value.trim();
+  return out;
+}
+
+function domainParams(f, adding) {
+  const p = { name: f.name.value.trim() };
+  if (adding) p.kind = f.kind.value;
+  const internal = f.kind.value === 'internal';
+  if (adding && !internal) p.hosting = f.hosting.value;
+  if (f.wildcard.checked) p.wildcard = true;
+  if (!internal && f.hosting.value === 'provider') {
+    p.provider = f.provider.value;
+    p.options = collect('opt_');
+    p.secret = collect('sec_');
+  }
+  if (!internal && f.hosting.value === 'exits') {
+    p.exits = splitList(f.exits.value);
+    if (f.sec_name.value.trim()) p.secondary = { name: f.sec_name.value.trim(), address: f.sec_address.value.trim() };
+    if (f.dnssec.checked) p.dnssec = true;
+  }
+  if (internal && f.lan.value) p.lan = { kind: f.lan.value, ...collect('lan_'), secret: collect('lansec_') };
+  return p;
+}
+
+$('#domainform').addEventListener('change', domainFormShape);
+$('#domainform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  plan('domain-add', domainParams(ev.target.elements, true));
+});
+
+function certText(d) {
+  const bits = [];
+  if (d.wildcard) bits.push(`*.${d.name} (DNS-01)`);
+  if (d.kind === 'internal') bits.push(d.parent ? `names here, proved in ${d.parent}` : 'self-signed (no external domain above it)');
+  return bits.join('; ') || 'per resource (HTTP-01)';
+}
+
+function stateText(d) {
+  if (d.sync_error) return el('span', { class: 'bad' }, `not written: ${d.sync_error}`);
+  if (d.drift.length) return el('span', { class: 'bad' }, `${d.drift.length} changed there`);
+  if (d.hosting === 'manual') return 'kept here';
+  return d.synced_at ? `written ${when(d.synced_at)}` : 'not written yet';
+}
+
+loaders.domains = async () => {
+  domainData = await api('GET', '/api/domains');
+  const f = $('#domainform').elements;
+  if (!f.provider.options.length) {
+    f.provider.replaceChildren(...domainData.providers.map((x) => el('option', { value: x.kind }, x.label + (x.tested === 'real' ? '' : ' (tested against a stand-in)'))));
+    f.lan.append(...domainData.lan.map((x) => el('option', { value: x.kind }, x.label)));
+    $('#recordform').elements.type.replaceChildren(...domainData.types.map((t) => el('option', {}, t)));
+  }
+  domainFormShape();
+  $('#pdnsurl').textContent = pdnsUrl();
+  const waiting = domainData.domains.filter((d) => d.drift.length || d.sync_error).length;
+  $('#dnsbadge').hidden = !waiting;
+  $('#dnsbadge').textContent = String(waiting);
+  fill($('#domains'), domainData.domains.map((d) => {
+    const acts = el('span', { class: 'row' });
+    acts.append(el('button', { class: 'btn sm', onclick: () => openZone(d.name) }, 'Records…'));
+    if (may('settings')) {
+      acts.append(el('button', { class: 'btn sm', onclick: () => changeDomain(d) }, 'Change…'));
+      acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('domain-remove', { name: d.name }) }, 'Remove…'));
+    }
+    const where = d.hosting === 'provider' ? `${d.provider_label}${d.tested === 'real' ? '' : ' (tested against a stand-in)'}` : HOSTED[d.hosting];
+    return [d.name, d.kind, where, d.nameservers.join(', ') || (d.hosting === 'provider' ? 'the provider\'s' : ''),
+      certText(d), d.resources.join(', ') || 'none', stateText(d), acts];
+  }));
+  const zsel = $('#dnskeyform').elements.zone;
+  const was = zsel.value;
+  zsel.replaceChildren(...domainData.domains.map((d) => el('option', { value: d.name }, d.name)));
+  if (was) zsel.value = was;
+  fill($('#dnskeys'), domainData.keys.map((k) => [k.name, k.scopes.join('; '), `${when(k.created_at)} by ${k.created_by}`, when(k.last_used), String(k.uses),
+    may('settings') ? el('button', { class: 'btn sm danger', onclick: () => plan('dnskey-revoke', { name: k.name }) }, 'Revoke…') : '']));
+  if (zoneOpen && domainData.domains.some((d) => d.name === zoneOpen)) await openZone(zoneOpen, false);
+  else $('#zone').hidden = true;
+};
+
+function changeDomain(d) {
+  const p = { name: d.name };
+  const wc = confirm(`A wildcard certificate for *.${d.name}? OK for yes, Cancel for no.`);
+  if (wc !== d.wildcard) p.wildcard = wc;
+  if (d.hosting === 'exits') {
+    const ex = prompt('The exits that are its nameservers, in order (ns1, ns2…)', d.exits.join(', '));
+    if (ex === null) return;
+    if (ex.trim() !== d.exits.join(', ')) p.exits = splitList(ex);
+    const sec = prompt('An external secondary, as name address (empty: none)', d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '');
+    if (sec === null) return;
+    const [sn, sa] = splitList(sec);
+    const had = d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '';
+    if (sec.trim() !== had) p.secondary = sn ? { name: sn, address: sa || '' } : null;
+    const signed = confirm(`Sign ${d.name} with DNSSEC (ECDSA P-256)? OK for yes, Cancel for no.`);
+    if (signed !== d.dnssec) p.dnssec = signed;
+  }
+  if (d.hosting === 'provider' && confirm(`Give ${d.name} a new provider token? (the one kept is never shown)`)) {
+    const prov = domainData.providers.find((x) => x.kind === d.provider);
+    const secret = {};
+    for (const k of prov.secrets) { const v = prompt(`${k.replace(/_/g, ' ')}`); if (v === null) return; secret[k] = v.trim(); }
+    p.secret = secret;
+  }
+  plan('domain-change', p);
+}
+
+async function openZone(name, scroll = true) {
+  const z = await api('GET', `/api/domains/${encodeURIComponent(name)}`);
+  const d = domainData.domains.find((x) => x.name === name);
+  if (zoneOpen !== name) recordDraft = { set: [], remove: [], pin: [] };
+  zoneOpen = name;
+  $('#zone').hidden = false;
+  $('#zonetitle').textContent = `Records of ${name}`;
+  const facts = $('#zonefacts');
+  facts.replaceChildren();
+  const fact = (k, v) => facts.append(el('dt', {}, k), el('dd', {}, v));
+  fact('Where its DNS lives', d.hosting === 'provider' ? d.provider_label : HOSTED[d.hosting]);
+  if (d.hosting === 'exits') {
+    fact('Nameservers, at the registrar', d.nameservers.join(', '));
+    for (const g of d.glue) fact(`Glue for ${g.name}`, g.address ? `${g.address} (exit ${g.exit})` : `exit ${g.exit} has no public address yet`);
+    if (d.secondary) fact('External secondary', `${d.secondary.name} at ${d.secondary.address}: let it transfer the zone from the exits`);
+    if (d.dnssec) fact('DS records, at the registrar', d.ds.length ? d.ds.join('\n') : 'made with the first write');
+  }
+  if (d.hosting === 'manual') fact('Its DNS', 'export the zone file below and load it where the domain\'s DNS lives');
+  for (const w of d.warnings) fact('Warning', w);
+  const drift = $('#zonedrift');
+  drift.hidden = !z.drift.length;
+  const vals = (rr) => (rr ? `${rr.ttl} ${rr.values.join(', ')}` : 'not there');
+  fill($('#driftrows'), z.drift.map((x) => [`${x.name} ${x.type}`, vals(x.want), vals(x.have)]));
+  $('#zonefindings').replaceChildren(...z.findings.map((x) => el('li', { class: x.level === 'crit' ? 'bad' : 'warn' }, x.text)));
+  fill($('#records'), z.records.map((r) => {
+    const acts = el('span', { class: 'row' });
+    if (may('change')) {
+      const protectedRr = r.managed === 'ns' || String(r.managed || '').startsWith('glue:');
+      acts.append(el('button', { class: 'btn sm', onclick: () => editRecord(r) }, r.managed ? 'Override…' : 'Edit…'));
+      if (r.managed) acts.append(el('button', { class: 'btn sm', onclick: () => draft('pin', { name: r.name, type: r.type, pinned: !r.pinned }) }, r.pinned ? 'Unpin' : 'Pin'));
+      if (!protectedRr) acts.append(el('button', { class: 'btn sm danger', onclick: () => draft('remove', { name: r.name, type: r.type }) }, 'Remove'));
+    }
+    return [r.name, r.type, String(r.ttl), r.values.join('\n'), r.managed ? `${labelOf(r.managed)}${r.pinned ? ' (pinned)' : ''}` : 'you', acts];
+  }));
+  $('#zoneexport').href = `/api/domains/${encodeURIComponent(name)}/export`;
+  $('#zoneexport').setAttribute('download', `${name}.zone`);
+  showDraft();
+  if (scroll) $('#zone').scrollIntoView({ block: 'start' });
+}
+
+function labelOf(m) {
+  if (m === 'ns') return 'the controller: its nameservers';
+  const [kind, who] = [m.split(':')[0], m.split(':').slice(1).join(':')];
+  return { resource: `the controller: resource ${who}`, glue: `the controller: glue for exit ${who}`, key: `API key ${who}`,
+    acme: `certificates of exit ${who}` }[kind] || m;
+}
+
+function editRecord(r) {
+  const f = $('#recordform').elements;
+  f.name.value = r.name; f.type.value = r.type; f.ttl.value = String(r.ttl); f.values.value = r.values.join('\n');
+  $('#recordformtitle').textContent = r.managed ? `Override ${r.name} ${r.type}: it becomes yours and the controller leaves it` : `Change ${r.name} ${r.type}`;
+  f.values.focus();
+}
+
+function draft(what, item) {
+  const same = (x) => x.name === item.name && x.type === item.type;
+  for (const k of ['set', 'remove', 'pin']) recordDraft[k] = recordDraft[k].filter((x) => !same(x));
+  recordDraft[what].push(item);
+  showDraft();
+}
+
+function showDraft() {
+  const items = [...recordDraft.set.map((r) => ['set', `${r.name} ${r.type} ${r.ttl || ''} ${r.values.join(', ')}`, r]),
+    ...recordDraft.remove.map((r) => ['remove', `${r.name} ${r.type}`, r]),
+    ...recordDraft.pin.map((r) => [r.pinned ? 'pin' : 'unpin', `${r.name} ${r.type}`, r])];
+  $('#recorddraft').replaceChildren(...items.map(([what, text, r]) => el('li', {}, `${what}: ${text} `,
+    el('button', { class: 'btn sm ghost', type: 'button', onclick: () => {
+      for (const k of ['set', 'remove', 'pin']) recordDraft[k] = recordDraft[k].filter((x) => x !== r);
+      showDraft();
+    } }, 'Drop'))));
+  $('#recordplan').disabled = !items.length;
+}
+
+$('#recordform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const rr = { name: f.name.value.trim(), type: f.type.value, values: f.values.value.split('\n').map((v) => v.trim()).filter(Boolean) };
+  if (f.ttl.value.trim()) rr.ttl = Number(f.ttl.value);
+  draft('set', rr);
+  ev.target.reset();
+  $('#recordformtitle').textContent = 'Add or change a record';
+});
+$('#recordplan').addEventListener('click', () => plan('records-set', { zone: zoneOpen, ...recordDraft }));
+$('#recorddrop').addEventListener('click', () => { recordDraft = { set: [], remove: [], pin: [] }; showDraft(); });
+$('#zoneclose').addEventListener('click', () => { zoneOpen = null; $('#zone').hidden = true; });
+$('#driftover').addEventListener('click', () => plan('dns-sync', { name: zoneOpen, resolve: 'overwrite' }));
+$('#driftadopt').addEventListener('click', () => plan('dns-sync', { name: zoneOpen, resolve: 'adopt' }));
+
+function importShape() {
+  const src = $('#importform').elements.source.value;
+  for (const node of document.querySelectorAll('#importform [data-from]')) node.hidden = node.dataset.from !== src;
+}
+$('#importform').addEventListener('change', async (ev) => {
+  importShape();
+  if (ev.target.name === 'file' && ev.target.files.length) $('#importform').elements.text.value = await ev.target.files[0].text();
+});
+$('#importform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const p = { zone: zoneOpen, source: f.source.value, replace: f.replace.checked };
+  if (p.source === 'zonefile') p.text = f.text.value;
+  if (p.source === 'axfr') {
+    p.server = f.server.value.trim();
+    if (f.port.value.trim()) p.port = Number(f.port.value);
+    if (f.tsig_name.value.trim()) { p.tsig_name = f.tsig_name.value.trim(); p.tsig_secret = f.tsig_secret.value.trim(); }
+  }
+  f.tsig_secret.value = '';
+  plan('zone-import', p);
+});
+importShape();
+
+$('#dnskeyform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('dnskey-add', { name: f.name.value.trim(), scopes: [{ zone: f.zone.value, names: splitList(f.names.value).length ? splitList(f.names.value) : ['*'],
+    types: splitList(f.types.value).map((t) => t.toUpperCase()) }] });
+});
+
 loaders.network = async () => {
   const n = await api('GET', '/api/net');
   const dl = $('#netinfo');
@@ -546,7 +829,8 @@ function kitRow(box, kind) {
       kitField('Name', 'name', 'exit1', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }), kitField('Public address', 'address', '203.0.113.7'),
       kitField('Standby of', 'standby_of', '(none)'), kitField('Devices\' port (udp)', 'devices_port', '(none)', { inputmode: 'numeric' }),
       kitField('Proxmox VE: public interface', 'iface', 'vmbr0 (only for a guest)'), kitField('its public address', 'public', '203.0.113.7'),
-      kitField('the guest\'s address', 'guest', '10.10.10.20'), rm)
+      kitField('the guest\'s address', 'guest', '10.10.10.20'),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', name: 'dns' }), 'a nameserver of a domain (Domains): publishes 53, udp and tcp'), rm)
     : el('fieldset', { class: 'card row wrap', 'data-kind': 'site' }, el('legend', {}, 'Site'),
       kitField('Name', 'name', 'home', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }),
       kitField('Allows', 'allow', '192.168.1.10:443, 192.168.1.20:53/udp'), rm);
@@ -561,6 +845,7 @@ function kitAnswers() {
   const exits = [...document.querySelectorAll('#kitexits fieldset')].map((r) => {
     const e = { name: val(r, 'name'), address: val(r, 'address'), standby_of: val(r, 'standby_of'), devices_port: val(r, 'devices_port') };
     if (val(r, 'iface') || val(r, 'guest')) e.proxmox = { iface: val(r, 'iface'), public: val(r, 'public'), guest: val(r, 'guest') };
+    if ($('[name="dns"]', r).checked) e.dns = true;
     return e;
   });
   const sites = [...document.querySelectorAll('#kitsites fieldset')].map((r) => ({ name: val(r, 'name'), allow: splitList(val(r, 'allow')) }));

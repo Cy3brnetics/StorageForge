@@ -1,6 +1,6 @@
-"""The edge deploy wizard in a real browser (the SF Edge design, phase 7): Infrastructure, Edge, Set up… walks the five steps,
+"""The edge deploy wizard in a real browser (the SF Edge design, phase 7): Infrastructure, Edge, Set up… walks the six steps,
 Placement (its page on 127.0.0.1 there, not the internet; this controller's host), Exits (a host that cannot be one is greyed with
-why), Sites, First resource and Review, and saves the plans in the order to apply them; nothing is run.
+why), Sites, Domains (an exit as a domain's nameserver), First resource and Review, and saves the plans in the order to apply them; nothing is run.
 The page names no product."""
 import re
 import threading
@@ -77,7 +77,17 @@ class Wizard(Base):
         self.assertIn('Docker install runs first', dlg.inner_text())
         page.fill('dialog.ewdlg input[placeholder="192.168.1.10:443"]', '192.168.1.10:443')
         page.click('dialog.ewdlg button:has-text("Next")')
-        # 4 First resource
+        # 4 Domains: one whose nameserver is exit1; a provider's is added on the edge controller's page, its token never in a plan here
+        self.assertIn('never passes through a plan here', dlg.inner_text())
+        page.click('dialog.ewdlg button:has-text("Add a domain")')
+        page.fill('dialog.ewdlg input[placeholder="example.org"]', 'example.org')
+        page.click('dialog.ewdlg button:has-text("Next")')
+        self.assertIn('nameservers', page.inner_text('#ewmsg'))
+        page.check('dialog.ewdlg input[aria-label="Nameserver exit1"]')
+        self.assertIn('as ns1.example.org', dlg.inner_text())
+        self.assertIn('registries ask for two', dlg.inner_text())
+        page.click('dialog.ewdlg button:has-text("Next")')
+        # 5 First resource
         page.check('dialog.ewdlg label:has-text("Publish a first resource") input')
         page.fill('dialog.ewdlg input[placeholder="files"]', 'files')
         page.fill('dialog.ewdlg input[placeholder="files.example.org"]', 'files.example.org')
@@ -86,8 +96,9 @@ class Wizard(Base):
         page.fill('dialog.ewdlg input[placeholder="443"]', '443')
         page.select_option('dialog.ewdlg select[aria-label="Rule"]', 'public')
         page.click('dialog.ewdlg button:has-text("Next")')
-        # 5 Review, then one saved plan
+        # 6 Review, then one saved plan
         self.assertIn('exit1, https://edge.example.net:8470', dlg.inner_text())
+        self.assertIn('example.org (external): nameservers ns1.example.org (exit1)', dlg.inner_text())
         page.click('dialog.ewdlg button:has-text("Save the plan")')
         page.wait_for_selector('#ewsaved :text("Saved 4 plans")')
         # in the order to apply them: the edge controller, this controller's tunnel to it, the rest, and the follow-up
@@ -105,4 +116,8 @@ class Wizard(Base):
         types = [t['type'] for t in changes.get_plan(self.conn, pid)['tasks']]
         self.assertIn('edge-site', types)
         self.assertEqual(types[-1], 'edge-configure')
+        conf = changes.get_plan(self.conn, pid)['tasks'][-1]['params']
+        self.assertEqual(conf['domains'], 'example.org:external:exits:exit1')
+        exit_task = next(t for t in changes.get_plan(self.conn, first)['tasks'] if t['type'] == 'edge-exit')
+        self.assertEqual(exit_task['params']['dns'], 'yes', 'the nameserver exit publishes 53')
         self.assertEqual(errors, [])

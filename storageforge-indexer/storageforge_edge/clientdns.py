@@ -2,13 +2,16 @@
 
     <resource>.edge.internal   answered here, A, with the exit's client address (where its nginx serves the private resources);
                                another type gets an empty answer, a name under edge.internal the exit does not serve gets NXDOMAIN
+    a name in an internal domain   (home.example.com: edgedns.py, the exit's internal.json) answered here from that domain's records,
+                               authoritatively (dnspython builds the answer); a name it does not have gets NXDOMAIN, never the
+                               internet's answer
     any other name             passed to the exit's own resolver (/etc/resolv.conf) and its answer passed back as it came
 
 Why other names are passed on: the WireGuard apps send every DNS question to the tunnel's DNS server when one is set, so a phone
 whose tunnel names this one asks it for everything. The exit forwards only those questions: no other traffic of a device leaves
 it (its firewall drops and logs the rest). Only the client network's addresses are answered; nothing here is cached or logged.
 
-It is Python's standard library only: the exit's image needs no resolver package, and it answers nothing but A for its own names.
+edge.internal is Python's standard library only; the internal domains' answers are dnspython's, from the records the controller sent.
 """
 from __future__ import annotations
 
@@ -96,6 +99,64 @@ def answer(q: Question, names: dict[str, str]) -> bytes:
     return struct.pack('!6H', q.ident, flags, 1, count, 0, 0) + q.raw_question + records
 
 
+def zone_of(name: str, zones: dict) -> str | None:
+    best = None
+    for z in zones:
+        if (name == z or name.endswith('.' + z)) and (best is None or len(z) > len(best)):
+            best = z
+    return best
+
+
+def answer_zone(packet: bytes, zone: str, rrsets: list[dict]) -> bytes | None:
+    """The authoritative reply for a name in an internal domain: its rrset of the type asked, a CNAME followed inside the zone, NODATA
+    for a name with other types, NXDOMAIN for a name it does not have."""
+    import dns.flags
+    import dns.message
+    import dns.name
+    import dns.rcode
+    import dns.rdataclass
+    import dns.rdatatype
+    import dns.rrset
+    try:
+        query = dns.message.from_wire(packet)
+    except Exception:                                       # noqa: BLE001 - dnspython raises many kinds for a bad packet
+        return None
+    resp = dns.message.make_response(query)
+    resp.flags |= dns.flags.AA | dns.flags.RA
+    q = query.question[0]
+    by = {}
+    for rr in rrsets:
+        by.setdefault(_abs(rr['name'], zone), {})[rr['type']] = rr
+    name = q.name.to_text().lower()
+    want = dns.rdatatype.to_text(q.rdtype)
+    seen = 0
+    while seen < 8:
+        seen += 1
+        here = by.get(name)
+        if here is None:
+            if seen == 1:
+                resp.set_rcode(dns.rcode.NXDOMAIN)
+            break
+        if want in here or want == 'ANY':
+            for t, rr in here.items():
+                if want in (t, 'ANY'):
+                    resp.answer.append(dns.rrset.from_text_list(name, rr['ttl'], 'IN', t, rr['values']))
+            break
+        if 'CNAME' in here:
+            rr = here['CNAME']
+            resp.answer.append(dns.rrset.from_text_list(name, rr['ttl'], 'IN', 'CNAME', rr['values']))
+            name = rr['values'][0].lower()
+            if not (name.rstrip('.') == zone or name.rstrip('.').endswith('.' + zone)):
+                break
+            continue
+        break
+    return resp.to_wire()
+
+
+def _abs(name: str, zone: str) -> str:
+    return (zone + '.') if name == '@' else f'{name}.{zone}.'
+
+
 def failure(q: Question, rcode: int) -> bytes:
     flags = 0x8000 | (q.flags & 0x0100) | 0x0080 | rcode
     return struct.pack('!6H', q.ident, flags, 1, 0, 0, 0) + q.raw_question
@@ -127,6 +188,7 @@ class Resolver:
     def __init__(self, servers: list[str] | None = None):
         self.servers = servers
         self.names: dict[str, str] = {}
+        self.zones: dict[str, list[dict]] = {}          # the internal domains' records (exitdns.parse_internal)
         self.address: str | None = None
         self.range = None
         self.socks: list[socket.socket] = []
@@ -189,6 +251,9 @@ class Resolver:
             return None
         if ours(q.name):
             return answer(q, self.names)
+        z = zone_of(q.name, self.zones)
+        if z is not None:
+            return answer_zone(packet, z, self.zones[z]) or failure(q, SERVFAIL)
         if not self.slots.acquire(blocking=False):
             return failure(q, SERVFAIL)
         try:
@@ -206,8 +271,8 @@ class Resolver:
             if not self.allowed(src[0]):
                 continue
             q = parse(packet)
-            if q is not None and ours(q.name):
-                self._send(s, answer(q, self.names), src)
+            if q is not None and (ours(q.name) or zone_of(q.name, self.zones)):
+                self._send(s, self.reply(packet), src)
             else:
                 threading.Thread(target=lambda p=packet, a=src: self._send(s, self.reply(p), a), daemon=True).start()
 

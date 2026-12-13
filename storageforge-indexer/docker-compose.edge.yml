@@ -17,6 +17,10 @@
 #              nothing for its nodes. Every node enrols and pulls over the edge network, at the link's address there, which passes
 #              the bytes on to edge:8471 (TLS end to end); and the page's port (8443) for the exits that offer the page to
 #              remote devices, passed on to proxy:8443. It joins with a token the controller writes to the link volume
+#   dns        the hidden primary (docs/edge-dns.md): PowerDNS Authoritative, in the link's network namespace, never public. It holds
+#              the domains whose DNS the exits serve, and the internal domains; the exits' nameservers transfer zones from it over the
+#              edge network, with TSIG. Its API is on 127.0.0.1 only, behind the link's TLS (link:8082) for the controller. The
+#              upstream image pinned by digest: Wolfi does not package PowerDNS Authoritative, a recorded supply-chain exception
 # Every hop between them is TLS 1.3 too, on an internal certificate made at the first start that only they trust.
 #
 # Settings, in .env beside this file or the environment:
@@ -26,6 +30,8 @@
 #   STORAGEFORGE_EDGE_PORT        the port (default 8470)
 #   STORAGEFORGE_EDGE_TLS_NAMES   other names and addresses the self-signed certificate is made for (space-separated)
 #   STORAGEFORGE_EDGE_MGMT_PUBLIC 1 only when you publish the page on a public address on purpose: it is then a standing finding
+#   STORAGEFORGE_EDGE_DNS_BIND    the address the hidden primary answers the LAN on, port 53 (default 127.0.0.1: this machine only).
+#                                 Set this machine's LAN address to let the LAN's resolver forward an internal domain to it
 # Its page is never published on the internet by itself. Away from the LAN, reach it from a remote device of yours, through an exit,
 # as edge-admin.edge.internal:8443 (turn it on with the admin-page-set plan; docs/edge-devices.md). Its nodes'
 # API is never published or forwarded at all: they reach it over the edge network only. Needs WireGuard in this machine's kernel
@@ -55,11 +61,13 @@ services:
       STORAGEFORGE_EDGE_LINK_TOKEN_FILE: /link/token          # the link's one-time token, while it has not joined
       STORAGEFORGE_EDGE_PUBLISHED: ${STORAGEFORGE_EDGE_BIND:-127.0.0.1}:${STORAGEFORGE_EDGE_PORT:-8470}   # where the page is published
       STORAGEFORGE_EDGE_MGMT_PUBLIC: ${STORAGEFORGE_EDGE_MGMT_PUBLIC:-}  # 1: you chose to publish it on the internet (a standing finding)
+      STORAGEFORGE_EDGE_DNS_DIR: /dns                         # the hidden primary's configuration and database (dnsprimary.py)
     volumes:
       - sf-edge-data:/var/lib/storageforge-edge
       - sf-edge-tls:/tls
       - sf-edge-authelia:/authelia
       - sf-edge-link:/link
+      - sf-edge-dns:/dns
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     deploy:
@@ -138,6 +146,10 @@ services:
       STORAGEFORGE_EDGE_LINK_UPSTREAM: edge:8471             # where it passes the nodes' connections on to
       STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM: proxy:8443       # and the page, from the exits that offer it to remote devices
       STORAGEFORGE_EDGE_TOKEN_FILE: /link/token
+      STORAGEFORGE_EDGE_LINK_DNS: "1"                        # the hidden primary runs in this namespace: its ports and its API's TLS
+    ports:                 # the hidden primary for the LAN (internal domains, answered to private networks only); never the internet
+      - "${STORAGEFORGE_EDGE_DNS_BIND:-127.0.0.1}:53:5300/udp"
+      - "${STORAGEFORGE_EDGE_DNS_BIND:-127.0.0.1}:53:5300/tcp"
     volumes:
       - sf-edge-link:/link:ro
       - sf-edge-link-state:/var/lib/storageforge-edge-site   # its keys: they never leave this volume
@@ -152,6 +164,32 @@ services:
         limits: { cpus: "0.5", memory: 128m, pids: 64 }
     logging: *logging
 
+  dns:
+    image: docker.io/powerdns/pdns-auth-50:5.0.10@sha256:cdfeac364469d41adc908e20c605a544e97ed9bf1401735705671fc9456a29c7
+    restart: unless-stopped
+    network_mode: service:link     # on the edge network at the controller's address, behind the link's firewall; nothing published
+    user: "10003:10003"            # the dns volume's owner, as the edge container: the controller writes its configuration
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "-c"]
+    # its database made once from the image's own schema; then the server, in the foreground, with the controller's configuration
+    command:
+      - test -s /dns/db/pdns.sqlite3 || sqlite3 /dns/db/pdns.sqlite3 < /usr/local/share/doc/pdns/schema.sqlite3.sql;
+        exec /usr/local/sbin/pdns_server --config-dir=/dns/conf --guardian=no --daemon=no --disable-syslog --write-pid=no --socket-dir=/tmp
+    volumes:
+      - sf-edge-dns:/dns
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    depends_on:
+      edge: { condition: service_healthy }     # its first start writes the configuration this reads
+      link: { condition: service_started }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m, pids: 64 }
+    logging: *logging
+
 volumes:
   sf-edge-data:
   sf-edge-tls:
@@ -159,3 +197,4 @@ volumes:
   sf-edge-link:
   sf-edge-link-state:
   sf-edge-link-root:
+  sf-edge-dns:

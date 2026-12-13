@@ -139,6 +139,47 @@ def _monitor_rows(conn) -> list[dict]:
     return out
 
 
+def _dns_rows(conn) -> list[dict]:
+    """Domains and their DNS (edgedns.py): DNSSEC, zone transfers to the exits, the providers' APIs, the hidden primary's API behind
+    the link, and the keys for the PowerDNS-compatible API (pdnsapi.py)."""
+    from . import link
+    rows = conn.execute('SELECT name, hosting, provider, dnssec FROM edge_domains').fetchall()
+    signed = [r['name'] for r in rows if r['dnssec']]
+    exits = [r['name'] for r in rows if r['hosting'] == 'exits']
+    providers = sorted({r['provider'] for r in rows if r['hosting'] == 'provider' and r['provider']})
+    keys = conn.execute('SELECT count(*) FROM edge_dns_keys').fetchone()[0]
+    first = link.GROUPS.split(':')[0]
+    out = [row('dns-dnssec', 'Domains', 'DNSSEC signatures of domains served by the exits', 'ECDSA P-256 (algorithm 13)',
+               'classical-exception' if signed else 'pq',
+               (f'Recorded exception: DNSSEC has no post-quantum algorithm a resolver validates. Signed: {", ".join(signed)}. Without '
+                'it a resolver cannot tell a forged answer; with it the signature is classical.') if signed else
+               'No domain is signed. DNSSEC, when turned on for a domain, is classical (ECDSA P-256), a recorded exception: no '
+               'post-quantum algorithm is one a resolver validates.'),
+           row('dns-tsig', 'Domains', 'Zone transfers and NOTIFY between the hidden primary and the exits', 'TSIG HMAC-SHA256, inside the '
+               'edge network\'s WireGuard (X25519 + a preshared key)', 'classical-exception',
+               f'Each exit has its own 256-bit TSIG key, sealed to it with X25519 + ML-KEM-1024. HMAC is symmetric, which a quantum '
+               f'computer does not break; recorded as an exception because DNS defines no post-quantum transfer protection. The primary signs its NOTIFY with '
+               f'the same key, and the exit takes none without it. Domains on exits: {", ".join(exits) or "none"}.'),
+           row('dns-primary-api', 'Domains', 'The controller to the hidden primary\'s API', f'TLS 1.3, {first} first; a self-signed '
+               'ECDSA P-256 certificate, pinned', 'hybrid',
+               'The link (nginx) offers the hybrid groups first; the controller pins the certificate the link\'s volume holds. The '
+               'primary\'s own API listens on 127.0.0.1 only.'),
+           row('dns-keys', 'Domains', 'Keys for the PowerDNS-compatible API (Proxmox, ACME clients)', 'random 256-bit keys, kept as '
+               'SHA-256; over the page\'s TLS (tls-api)', 'pq',
+               f'{keys} key(s). Each is scoped to zones, names and types; reached on private networks only.')]
+    if providers:
+        out.append(row('dns-provider-tls', 'Domains', f'DNS providers\' APIs ({", ".join(providers)})', 'TLS 1.2 and 1.3, '
+                       'X25519MLKEM768 offered first (OpenSSL 3.5), the server\'s certificate checked', 'classical-exception',
+                       'Recorded exception: the provider\'s server chooses the group, and most answer only classical ones today. The '
+                       'token is sealed here (X25519 + ML-KEM-1024) and sent only to the provider. OVH\'s request signature is SHA-1 '
+                       'of the secret and the request (its API defines no other); RFC 2136 updates are signed with TSIG HMAC.'))
+    else:
+        out.append(row('dns-provider-tls', 'Domains', 'DNS providers\' APIs', 'none in use', 'pq',
+                       'Once a domain\'s DNS lives at a provider, this row says how its API is reached: TLS with the hybrid group '
+                       'offered first, recorded as an exception because the provider\'s server chooses.'))
+    return out
+
+
 def inventory(ctl, conn) -> dict:
     out = []
     nodes = conn.execute('SELECT kind, count(*) FROM edge_nodes GROUP BY kind').fetchall()
@@ -189,6 +230,7 @@ def inventory(ctl, conn) -> dict:
     out += _exit_rows(conn)
     out += _device_rows(conn)
     out += _monitor_rows(conn)
+    out += _dns_rows(conn)
 
     last = _json_setting(conn, 'last_backup')
     if not last:
@@ -228,12 +270,16 @@ ACCOUNTED = {
     'storageforge_edge/plans.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
-    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
+    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
     'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target', 'exit-signin'), 'ecdh': 'exit-tls',
                                            'nist-curve': ('exit-tls', 'exit-to-target')},
     'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
     'storageforge_edge/edgedevices.py': {'x25519': ('wireguard-device-keys', 'device-key-made-here', 'device-psk')},
     'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate', 'webauthn': 'signin-webauthn'},
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
+    'storageforge_edge/dnsproviders.py': {'x25519': 'dns-provider-tls', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
+    'storageforge_edge/edgedns.py': {'x25519': ('dns-tsig', 'dns-provider-tls'), 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
+    'storageforge_edge/static/edge.html': {'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},  # the Domains form's DNSSEC box says what it signs with
+    'storageforge_edge/link.py': {'x25519': 'dns-primary-api', 'nist-curve': 'dns-primary-api'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

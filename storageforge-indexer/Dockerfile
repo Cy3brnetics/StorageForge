@@ -322,7 +322,7 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle age openssl \
  && echo 'sfedge:x:10003:10003::/var/lib/storageforge-edge:/sbin/nologin' >> /etc/passwd \
  && echo 'sfedge:!::0:::::' >> /etc/shadow \
  && install -d -o 10003 -g 10003 -m 0700 /var/lib/storageforge-edge /tls /authelia \
- && install -d -o 10003 -g 10003 -m 0750 /link \
+ && install -d -o 10003 -g 10003 -m 0750 /link /dns \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -384,7 +384,7 @@ RUN cd /src \
  && make clean \
  && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/run/storageforge-edge-site/nginx.conf \
                 --pid-path=/run/storageforge-edge-site/nginx.pid --lock-path=/run/storageforge-edge-site/nginx.lock \
-                --error-log-path=stderr --user=nobody --group=nobody --without-http --without-pcre --with-stream \
+                --error-log-path=stderr --user=nobody --group=nobody --without-http --without-pcre --with-stream --with-stream_ssl_module \
                 --without-stream_geo_module --without-stream_map_module --without-stream_split_clients_module \
                 --without-stream_return_module --without-stream_set_module --without-stream_limit_conn_module \
                 --without-stream_upstream_hash_module --without-stream_upstream_least_conn_module \
@@ -488,13 +488,16 @@ LABEL org.opencontainers.image.title="Edge exit" \
       org.opencontainers.image.description="Reverse proxy and WAF: serves published resources, deny by default, and forwards only over its tunnel" \
       org.opencontainers.image.version="${VERSION}"
 RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
-        modsecurity modsecurity-config owasp-modsecurity-crs-4 libmaxminddb acme.sh openssl curl \
+        modsecurity modsecurity-config owasp-modsecurity-crs-4 libmaxminddb acme.sh openssl curl nsd \
         so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
  && install -d -m 0700 /var/lib/storageforge-edge-exit /etc/storageforge-edge /run/storageforge-edge-exit \
  && install -d -m 0755 /var/log/storageforge-edge-exit \
  && echo 'signin:x:10005:' >> /etc/group \
  && echo 'signin:x:10005:10005::/nonexistent:/sbin/nologin' >> /etc/passwd \
  && echo 'signin:!::0:::::' >> /etc/shadow \
+ && echo 'nsd-exit:x:10006:' >> /etc/group \
+ && echo 'nsd-exit:x:10006:10006::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'nsd-exit:!::0:::::' >> /etc/shadow \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -511,6 +514,7 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
     STORAGEFORGE_EDGE_EXIT_NGINX_USER="nobody nobody"
 RUN ["/usr/bin/nginx", "-V"]
 RUN ["/usr/sbin/nft", "--version"]
+RUN ["/usr/sbin/nsd", "-v"]
 RUN ["/usr/bin/wg", "--version"]
 RUN ["/usr/bin/authelia", "--version"]
 RUN ["/opt/venv/bin/storageforge-edge-exit", "selftest"]

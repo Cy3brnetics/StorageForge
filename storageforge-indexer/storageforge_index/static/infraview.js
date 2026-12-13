@@ -25,10 +25,13 @@ function infTable(heads, rows) {
   return wrap;
 }
 
+const INF_FEATURE = { workloads: 'workloads', sfnet: 'sfnet', toolbox: 'toolbox' };      // views of a feature that can be turned off (Admin → Features)
 async function loadInfra() {
   const box = $('#infrabox');
   const nav = document.createElement('div'); nav.className = 'seg sm'; nav.setAttribute('role', 'group');
+  if (!sfFeatureOn(INF_FEATURE[INF.view])) INF.view = 'containers';
   for (const [id, label] of INF_VIEWS) {
+    if (!sfFeatureOn(INF_FEATURE[id])) continue;
     if (id === 'containers' && !can('services.view')) continue;
     if ((id === 'exposure' || id === 'firewall') && !can('security.view')) continue;
     if (id === 'network' && !can('map.view')) continue;
@@ -454,7 +457,7 @@ async function infNetwork(content) {
       addrs.length ? text('span', addrs.join(', '), 'mono small') : text('span', 'no address', 'muted small'));
   })) : null;
   const kids = [el('div', { class: 'row wrap', style: 'justify-content:space-between' }, text('p', `Read ${infWhen(network.read_at)}.`, 'muted small'),
-    can('devices.view') ? el('a', { class: 'btn ghost sm', href: '/manage#/compose' }, 'Open Network Manager →') : null), kpis];
+    can('devices.view') && sfFeatureOn('network') ? el('a', { class: 'btn ghost sm', href: '/manage#/compose' }, 'Open Network Manager →') : null), kpis];
   if (network.unreadable.length) kids.push(text('p', `Could not read: ${network.unreadable.join(', ')}. That does not mean there are none.`, 'st-warn'));
   if (portCards) kids.push(text('h4', 'Ports & Bridges'), portCards);
   kids.push(text('h4', 'Interfaces'), infTable(['Name', 'Kind', 'State', 'Addresses', 'MTU', 'Part of'], ifaces.map((i) => [
@@ -489,7 +492,7 @@ async function infFirewall(content) {
   const qIn = el('input', { type: 'search', value: INF.fwFind, placeholder: 'Filter rules by chain, action, port, IP…', 'aria-label': 'Filter firewall rules', autocomplete: 'off',
     oninput: () => { INF.fwFind = qIn.value; drawRules(); } });
   const bar = el('div', { class: 'pve-toolbar' }, qIn,
-    can('devices.view') ? el('a', { class: 'btn ghost sm', href: '/manage#/compose' }, 'Edit in Network Manager →') : null);
+    can('devices.view') && sfFeatureOn('network') ? el('a', { class: 'btn ghost sm', href: '/manage#/compose' }, 'Edit in Network Manager →') : null);
   const kpis = el('div', { class: 'pve-kpis' },
     el('div', { class: `pve-kpi ${firewall.readable ? 'ok' : 'warn'}` }, text('span', 'Backends', 'pve-kpi-lbl'), el('b', {}, firewall.backends.join(', ') || 'none'), text('small', firewall.readable ? 'Readable' : 'Restricted read')),
     el('div', { class: 'pve-kpi' }, text('span', 'Default Policies', 'pve-kpi-lbl'), el('b', {}, String(Object.keys(firewall.policies).length)), text('small', polText)),

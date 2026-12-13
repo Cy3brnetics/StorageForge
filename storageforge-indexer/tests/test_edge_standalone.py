@@ -74,6 +74,23 @@ class Kit(unittest.TestCase):
             for name, text in files.items():
                 self.assertEqual(PRODUCT.findall(prose(text)), [], f'{host} {name}')
 
+    def test_a_nameserver_exit_publishes_53_and_its_proxmox_host_forwards_it(self):
+        answers = json.loads(json.dumps(ANSWERS))
+        answers['exits'][0]['dns'] = True
+        made = self.make(answers)
+        self.assertIn('nameserver', made['changes'][0]['after'])
+        self.assertIn('53 (udp and tcp)', made['changes'][0]['after']['forwards on the Proxmox VE host'])
+        with self.e.ctl.connect() as c:
+            kit = plans.apply(self.e.ctl, c, made['id'], 'authelia:alice', ALL)['shown_once']['kit']
+        self.assertIn('53:5300/udp', kit['exit exit1']['compose.yml'])
+        self.assertIn('53:5300/tcp', kit['exit exit1']['compose.yml'])
+        self.assertNotIn('5300', kit['exit exit2']['compose.yml'], 'only the exit marked a nameserver')
+        nft = kit['exit exit1']['nftables.nft']
+        self.assertRegex(nft, r'udp dport 53\b')
+        self.assertRegex(nft, r'tcp dport 53\b')
+        for never in composefiles.NEVER:
+            self.assertNotRegex(nft, rf'dport (\{{[^}}]*\b{never}\b|{never}\b)')
+
     def test_wrong_answers_are_refused_with_a_reason(self):
         for bad in ({'url': 'http://edge.example.net', 'exits': [{'name': 'x'}]},
                     {**ANSWERS, 'exits': [{'name': 'exit1'}, {'name': 'exit1'}]},

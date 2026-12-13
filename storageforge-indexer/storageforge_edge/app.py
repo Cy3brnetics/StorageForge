@@ -7,6 +7,8 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     POST /api/v1/bundle    a node fetches its newest bundle, by a signed request
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
     POST /api/v1/logs      a node sends a batch of its log lines and its status, by a signed request (logship.py)
+    POST /api/v1/acme-dns  an exit's DNS-01 proof for a certificate it gets over DNS-01, by a signed request (edgedns.acme_txt)
+    /api/v1/servers/...    the PowerDNS-compatible API, with a scoped key, from private networks only (pdnsapi.py)
     POST /api/v1/admin/adopt   a main controller redeems a one-time admin token and has its key pinned (admin.py)
     POST /api/v1/admin     a main controller's signed request: status, a backup, or a plan of the few kinds a deploy needs (admin.py)
 
@@ -26,7 +28,7 @@ from werkzeug.exceptions import HTTPException
 
 from storageforge_index import __version__
 
-from . import access, admin, bundles, tls, web
+from . import access, admin, bundles, edgedns, pdnsapi, tls, web
 from .controller import Controller, Refused
 
 MAX_BODY = 1024 * 1024
@@ -110,6 +112,20 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None, no
     def logs():
         with controller.connect() as conn:
             return jsonify(controller.take_logs(conn, body(), via=via))
+
+    @node_route('/api/v1/acme-dns', ('POST',))
+    def acme_dns():
+        with controller.connect() as conn:
+            req, node = controller.check_request(conn, body(), 'acme-dns', via=via)
+            a = req['acme-dns']
+            if node['kind'] != 'exit' or not isinstance(a, dict) or set(a) != {'op', 'name', 'value'}:
+                raise Refused(400, 'an ACME proof is from an exit, with exactly op, name and value')
+            try:
+                return jsonify(edgedns.acme_txt(controller, conn, node['name'], a['op'], a['name'], a['value']))
+            except edgedns.DnsError as exc:
+                raise Refused(exc.status, str(exc)) from None
+
+    pdnsapi.install(app, controller, limiter, trusted)
 
     if nodes_only:
         @app.before_request

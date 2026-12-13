@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, keys, logship, node as edgenode, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, keys, logship, node as edgenode, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -207,8 +207,12 @@ def firewall(files: dict, state: Path) -> str:
     page = cfg.get('controller_page')
     page = (str(page[0]), int(page[1])) if isinstance(page, list) and len(page) == 2 else None
     other = [a for a in controller_addresses(state) if a != net]
+    try:
+        dns = exitdns.firewall_part(exitdns.parse(files.get(exitdns.FILE)))
+    except exitdns.DnsConfError:
+        dns = None
     cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + ([page] if page else []) + other,
-           'controller_net': net, 'api_only': net[1] if net and not other else None}
+           'controller_net': net, 'api_only': net[1] if net and not other else None, 'dns': dns}
     return cn.nft_ruleset(cfg)
 
 
@@ -224,7 +228,8 @@ def ensure_placeholders(files: dict, state: Path) -> list[str]:
         domain = cn._domain(d['domain'])
         folder = certs_dir(state) / domain
         if not (folder / 'fullchain.pem').exists() or not (folder / 'key.pem').exists():
-            tls.make_self_signed(folder, [domain], cert_name='fullchain.pem', key_name='key.pem')
+            names = [n for n in d.get('names') or [] if isinstance(n, str) and cn._domain(n.removeprefix('*.'))] or [domain]
+            tls.make_self_signed(folder, names, cert_name='fullchain.pem', key_name='key.pem')
             _write(folder / 'placeholder', 'self-signed until the authority issues one\n', 0o600)
             made.append(domain)
     return made
@@ -775,6 +780,65 @@ def issue(state: Path, domain: str, cfg: dict, force: bool = False) -> tuple[boo
     return True, f'a certificate for {domain} is in place; {said}'
 
 
+DNS_HOOK = 'dns_sfedge'                # acme.sh's DNS API name for the hook below: no product name in it
+
+
+def dns_hook(state: Path) -> Path:
+    """acme.sh's DNS hook (dnsapi/dns_sfedge.sh in its home): it asks the controller, over the edge network with a signed request, to
+    write or take away the proof's TXT record. The DNS hosts' tokens stay on the controller; the exit never holds one."""
+    home = state / 'acme' / 'dnsapi'
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = home / f'{DNS_HOOK}.sh'
+    _write(path, '#!/usr/bin/env sh\n# the proof of a certificate over DNS-01, written by the controller (edgedns.acme_txt)\n'
+                 f'{DNS_HOOK}_add() {{ storageforge-edge-exit acme-dns add "$1" "$2"; }}\n'
+                 f'{DNS_HOOK}_rm() {{ storageforge-edge-exit acme-dns rm "$1" "$2"; }}\n', 0o700)
+    return path
+
+
+def issue_dns(state: Path, d: dict, cfg: dict, force: bool = False) -> tuple[bool, str]:
+    """A certificate for d's names from the ACME authority, proved over DNS-01: the controller writes each TXT record (the hook),
+    for wildcards and for names on internal domains alike."""
+    acme = _tool('acme.sh')
+    if not acme:
+        return False, 'acme.sh is not here'
+    folder_name = cn._domain(d['domain'])
+    names = [n for n in d.get('names') or [] if cn._domain(n.removeprefix('*.'))]
+    if not names:
+        return False, f'{folder_name}: no names to prove'
+    dns_hook(state)
+    common = acme_args(state, cfg)
+    argv = [acme, '--issue', '--dns', DNS_HOOK, '--dnssleep', os.environ.get('STORAGEFORGE_EDGE_EXIT_DNS_SLEEP', '20'), '--keylength', 'ec-384',
+            *[w for n in names for w in ('-d', n)], *common]
+    if cfg.get('email'):
+        argv += ['--accountemail', cfg['email']]
+    if force:
+        argv.append('--force')
+    code, out = _call(argv, timeout=900)
+    if code not in (0, 2):
+        return False, f'the authority did not issue a certificate for {", ".join(names)} over DNS-01 (acme.sh {code}):\n{out[-800:]}'
+    folder = certs_dir(state) / folder_name
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    code, out = _call([acme, '--install-cert', '-d', names[0], '--ecc', '--key-file', str(folder / 'key.pem'),
+                       '--fullchain-file', str(folder / 'fullchain.pem'), *common], timeout=60)
+    if code != 0:
+        return False, f'the certificate for {", ".join(names)} could not be put in place (acme.sh {code}):\n{out[-800:]}'
+    (folder / 'placeholder').unlink(missing_ok=True)
+    ok, said = nginx_reload()
+    return True, f'a certificate for {", ".join(names)} (DNS-01) is in place; {said}'
+
+
+def acme_dns(state: Path, op: str, fqdn: str, value: str, transport=None) -> tuple[bool, str]:
+    """The hook's call: the controller writes (add) or takes away (rm) the TXT record of a proof."""
+    n = edgenode.Node(state)
+    transport = transport or n.transport()
+    status, answer = transport('/api/v1/acme-dns', n.signed('acme-dns', **{'acme-dns': {'op': op, 'name': fqdn, 'value': value}}))
+    if status != 200:
+        return False, f'the controller did not take the proof ({status}): {(answer or {}).get("error", "")}'
+    if answer.get('error'):
+        return False, f'the record was kept, but its DNS host has not taken it yet: {answer["error"]}'
+    return True, f'{op} {fqdn}: done'
+
+
 def certs_once(state: Path, now: float | None = None, force: list[str] | None = None) -> list[str]:
     """Each domain of the set in use that has no certificate from the authority, or one ending within 30 days, tried once (a failure
     waits an hour, six on a standby). Returns what was said."""
@@ -796,6 +860,11 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
         last = st.get(domain) or {}
         wait = RETRY_AFTER * (6 if role == 'standby' else 1)
         if not last.get('ok', True) and now - last.get('at', 0) < wait and domain not in (force or []):
+            continue
+        if d.get('dns'):
+            ok, text = issue_dns(state, d, cfg, force=not info.get('placeholder') and info['state'] != 'none')
+            st[domain] = {'ok': ok, 'at': int(now), 'why': text.splitlines()[0][:300]}
+            said.append(text.splitlines()[0])
             continue
         here, why = points_here(domain, meta.get('endpoint'))
         if not here:
@@ -1040,10 +1109,18 @@ def ship_status(state: Path, now: float | None = None) -> dict:
     except (edgenode.NodeError, OSError, ValueError):
         applied = None
     return {**fw, 'bans': [{'address': k, **v} for k, v in sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:200]],
-            'bans_total': len(bans), 'certs': [cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []],
+            'bans_total': len(bans), 'certs': [_with_attempt(cert_info(state, d['domain']), _cert_state(state).get(d['domain']))
+                                               for d in _json(files, 'certs.json', {}).get('domains') or []],
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
             'at': int(now)}
+
+
+def _with_attempt(info: dict, last: dict | None) -> dict:
+    """A certificate's state with its last failed try, for the controller's cert-failed alert."""
+    if last and not last.get('ok', True):
+        info = {**info, 'failed': str(last.get('why') or '')[:300], 'failed_at': int(last.get('at') or 0)}
+    return info
 
 
 # ── logs: 14 days ───────────────────────────────────────────────────
@@ -1214,6 +1291,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
         signin.stop()
+        secondary.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -1223,6 +1301,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     transport = n.transport()
     shipper = logship.Shipper(state, logs_dir(), lambda: ship_status(state))
     dns = clientdns.Resolver()
+    secondary = exitdns.Secondary(state, run_dir(), out)
     while True:
         try:
             result = n.pull_once(transport)
@@ -1245,6 +1324,15 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                 print(f'edge exit: {said}', file=out)
         except (edgedevices.DeviceError, OSError, ValueError) as exc:
             print(f'edge exit: the devices\' DNS: {exc}', file=out)
+        try:
+            files = current_set(state, Path(n.state['root'])) or {}
+            dns.zones = exitdns.parse_internal(files.get('internal.json'))
+            sealer = seal.load(state / 'seal.key') if (state / 'seal.key').exists() else None
+            said = secondary.sync(files, sealer, n.name)
+            if said:
+                print(f'edge exit: {said}', file=out)
+        except (exitdns.DnsConfError, seal.SealError, OSError, ValueError) as exc:
+            print(f'edge exit: DNS: {exc}', file=out)
         upkeep()
         try:
             shipped = shipper.once(n, transport)
@@ -1383,6 +1471,10 @@ def main(argv=None) -> int:
     ce.add_parser('issue', help='ask the authority for a certificate now').add_argument('domain')
     ce.add_parser('list', help='each domain\'s certificate')
     sub.add_parser('route', help='whether a resource is served here').add_argument('name')
+    ad = sub.add_parser('acme-dns', help='acme.sh\'s DNS hook: the controller writes or removes a proof\'s TXT record')
+    ad.add_argument('op', choices=('add', 'rm'))
+    ad.add_argument('name')
+    ad.add_argument('value')
     sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
     sub.add_parser('selftest', help='compile a sample and check it with this nginx')
     sub.add_parser('status', help='the node, the firewall\'s counters and the certificates')
@@ -1418,6 +1510,10 @@ def main(argv=None) -> int:
             return 0 if ok else 1
         if args.cmd == 'login':
             return signin_cmd(state, args)
+        if args.cmd == 'acme-dns':
+            ok, said = acme_dns(state, args.op, args.name, args.value)
+            print(said)
+            return 0 if ok else 1
         if args.cmd == 'pull-once':
             n = edgenode.Node(state)
             result = n.pull_once(n.transport())

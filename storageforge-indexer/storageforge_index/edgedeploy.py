@@ -11,7 +11,12 @@ in the order the deploy needs them:
     3. each other exit's host: Docker when it has none, then its exit; a Proxmox VE host's forwards to its exit's guest
     4. in this controller: a one-time token per site (each waits for an exit to have joined: a site enrols through one), then each
        site's host: Docker when it has none, then its connector
-    5. in this controller: the first resource and its rule, once the exits have joined
+    5. in this controller: the domains (edge-dns) and the first resource and its rule, once the exits have joined
+
+The domains step: each domain is external (the exits are its nameservers, or its DNS is kept by hand) or internal (private networks
+only). An exit that is a domain's nameserver publishes 53 (udp and tcp), and a Proxmox VE host forwards 53 to it as well (never 22,
+8006 or the controller's ports). A domain whose DNS is at a provider is added on the edge controller's page instead: its token is
+typed there and sealed, and never passes through a plan here.
 
 Every token enrols over the edge network (storageforge_edge/bootstrap.py): the controller calls each exit at its public address (or,
 for an exit on the controller's own host behind a Proxmox VE host, at its guest address), and each site joins through an exit. No
@@ -425,7 +430,58 @@ def check(conn, a: dict) -> dict:
              'protocol': r.get('protocol') if r.get('protocol') in ('http', 'https') else 'https'}
     if not ctl['adopted'] and not any('new' in e for e in exits):          # a new guest first: the way in is planned with it
         _admin_path(conn, ctl, [e for e in real if e['host'] == ctl['host']], port)
-    return {'placement': placement, 'controller': ctl, 'wg_port': port, 'exits': exits, 'sites': sites, 'resource': r}
+    doms = _check_domains(a.get('domains'), real)
+    return {'placement': placement, 'controller': ctl, 'wg_port': port, 'exits': exits, 'sites': sites, 'resource': r, 'domains': doms}
+
+
+DOMAIN_HOSTINGS = ('exits', 'manual')
+
+
+def _check_domains(v, real: list[dict]) -> list[dict]:
+    """The domains step: [{name, kind, hosting, exits, wildcard}], checked. A provider's domain is added on the edge controller's
+    page, where its token is sealed: never here."""
+    if v in (None, ''):
+        return []
+    if not isinstance(v, list) or len(v) > 16:
+        raise DeployError('the domains are a list of at most 16')
+    names = {e['name'] for e in real}
+    out, seen = [], set()
+    for d in v:
+        if not isinstance(d, dict):
+            raise DeployError('a domain is {name, kind, hosting, exits}')
+        name = str(d.get('name') or '').lower().strip().rstrip('.')
+        if not DOMAIN.fullmatch(name) and not (d.get('kind') == 'internal' and re.fullmatch(r'([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}', name)):
+            raise DeployError(f'{name or "a domain"} is not a domain name, such as example.org')
+        if name in seen:
+            raise DeployError(f'{name} is there twice')
+        if name == 'edge.internal' or name.endswith('.edge.internal'):
+            raise DeployError('edge.internal is the remote devices\' own name space')
+        seen.add(name)
+        kind = d.get('kind') or 'external'
+        if kind not in ('external', 'internal'):
+            raise DeployError(f'{name}: a domain is external (on the internet) or internal (private networks only)')
+        if d.get('hosting') == 'provider' or d.get('secret') or d.get('token'):
+            raise DeployError(f'{name}: a domain at a DNS provider is added on the edge controller\'s page, where its token is sealed')
+        hosting = 'internal' if kind == 'internal' else (d.get('hosting') or 'manual')
+        if kind == 'external' and hosting not in DOMAIN_HOSTINGS:
+            raise DeployError(f'{name}: its DNS is on the exits or kept by hand (manual)')
+        exits = [str(x) for x in d.get('exits') or []] if hosting == 'exits' else []
+        if hosting == 'exits':
+            if not exits or len(exits) > 8 or len(set(exits)) != len(exits) or any(x not in names for x in exits):
+                raise DeployError(f'{name}: its nameservers are one to eight of the exits here, each once')
+            if not all(next(e for e in real if e['name'] == x).get('address') for x in exits):
+                raise DeployError(f'{name}: a nameserver needs a public address (its glue)')
+        out.append({'name': name, 'kind': kind, 'hosting': hosting, 'exits': exits, 'wildcard': bool(d.get('wildcard'))})
+    return out
+
+
+def domains_text(doms: list[dict]) -> str:
+    """The domains as the edge-configure step carries them: name:kind:hosting:exit,exit:wildcard, space-separated."""
+    return ' '.join(f'{d["name"]}:{d["kind"]}:{d["hosting"]}:{",".join(d["exits"])}:{"1" if d["wildcard"] else ""}'.rstrip(':') for d in doms)
+
+
+def nameserver_exits(doms: list[dict]) -> set[str]:
+    return {x for d in doms if d['hosting'] == 'exits' for x in d['exits']}
 
 
 # ── the tasks ────────────────────────────────────────────────────────
@@ -473,10 +529,12 @@ def plan_tasks(conn, answers: dict) -> dict:
     late = [n for n in here if n['kind'] == 'site']          # a site on the controller's host: in the followup
     others = [n for n in nodes if n not in here]
 
+    ns_exits = nameserver_exits(a['domains'])
+
     def node_task(n):
         if n['kind'] == 'exit':
             return _task('edge-exit', n['host'], secret=f'edge-token-{n["name"]}', url=node_url, image=exit_image, wg_port=str(wg),
-                         devices_port=str(n['devices_port'] or ''), state='present')
+                         devices_port=str(n['devices_port'] or ''), state='present', dns='yes' if n['name'] in ns_exits else 'no')
         return _task('edge-site', n['host'], secret=f'edge-token-{n["name"]}', url=node_url, image=site_image, state='present')
 
     def enrol_task(n):
@@ -519,7 +577,7 @@ def plan_tasks(conn, answers: dict) -> dict:
         if e.get('pve'):
             ports = [str(wg)] + ([str(e['devices_port'])] if e.get('devices_port') else [])
             tasks.append(_task('edge-dnat', e['pve'], state='present', iface=e['iface'], public=e['public'], exit=e['guest'], wg_ports=' '.join(ports),
-                               rollback=ROLLBACK))
+                               rollback=ROLLBACK, dns='yes' if e.get('name') in ns_exits else 'no'))
     tasks += [enrol_task(n) for n in o_sites]
     for n in o_sites:
         if n['host'] not in seen and n.get('needs_docker'):
@@ -528,8 +586,8 @@ def plan_tasks(conn, answers: dict) -> dict:
         tasks.append(node_task(n))
     r = a['resource'] or {}
     endpoints = ' '.join(f'{e["name"]}={e["address"]}' for e in a['exits'] if e.get('address'))
-    if endpoints or r:
-        tasks.append(_task('edge-configure', 'edge:controller', endpoints=endpoints, resource=r.get('name'), domain=r.get('domain'),
+    if endpoints or r or a['domains']:
+        tasks.append(_task('edge-configure', 'edge:controller', endpoints=endpoints, domains=domains_text(a['domains']), resource=r.get('name'), domain=r.get('domain'),
                            protocol=r.get('protocol') or 'https', exit=r.get('exit'), standby=r.get('standby'), site=r.get('site'), address=r.get('address'),
                            port=str(r.get('port') or ''), rule=r.get('rule') or 'none', sources=r.get('sources') or '', wait='300'))
     followup = []
@@ -570,6 +628,18 @@ def plan_tasks(conn, answers: dict) -> dict:
     if not ctl['adopted']:
         notes.append('Nothing is forwarded to the edge controller, wherever it runs: it calls out to each exit. Each exit\'s WireGuard port has to '
                      'reach the exit from the controller\'s host, as from the sites.')
+    for d in a['domains']:
+        if d['hosting'] == 'exits':
+            glue = ', '.join(f'ns{i}.{d["name"]} = {next((e.get("address") for e in a["exits"] if e.get("name") == x), "?")}'
+                             for i, x in enumerate(d['exits'], 1))
+            notes.append(f'{d["name"]}: at its registrar, set its nameservers to ' + ', '.join(f'ns{i}.{d["name"]}' for i in range(1, len(d['exits']) + 1))
+                         + f' with glue {glue}. The edge controller keeps every record; its page shows them, and the DS records if '
+                         'DNSSEC is turned on there.' + (' One nameserver only: registries ask for two (a second exit, or an external '
+                                                         'secondary on the edge controller\'s page).' if len(d['exits']) < 2 else ''))
+        elif d['hosting'] == 'manual':
+            notes.append(f'{d["name"]}: its DNS stays where it is; the edge controller keeps its records and exports them as a zone file.')
+        else:
+            notes.append(f'{d["name"]}: internal, answered on private networks only (remote devices by their exit, the LAN by the edge controller).')
     if late:
         notes.append(f'Site {", ".join(n["name"] for n in late)} runs on the edge controller\'s host: it is set up by the second plan, once an exit '
                      'has joined (a site enrols through one).')

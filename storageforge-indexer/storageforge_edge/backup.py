@@ -3,7 +3,9 @@
     inside, a tar.gz:  manifest.json  {"format": "storageforge-edge-backup", "version": 1, "controller": <fingerprint>,
                                        "created_at": ..., "storageforge": <version>, "files": {name: sha256}}
                        edge.db        a consistent copy (SQLite's online backup), taken while the controller runs
-                       signing.key  audit.key
+                       signing.key  audit.key  dns.seal (the seal key DNS hosts' tokens are sealed to, edgedns.py)
+                       dns/           db/pdns.sqlite3 (a consistent copy: the hidden primary's zones and its DNSSEC keys, so the DS
+                                      records at the registrar stay true after a restore)
                        tls/           tls.crt  tls.key  internal.crt  internal.key   (from the TLS folder, tls.tls_dir)
                        authelia/      configuration.yml  users_database.yml  secrets/{jwt,session,storage_key}
                                       db.sqlite3 (a consistent copy: the users' TOTP and WebAuthn registrations)  assets/*
@@ -52,11 +54,12 @@ from storageforge_index import __version__
 from . import authelia, keys, store, tls
 
 FORMAT, VERSION = 'storageforge-edge-backup', 1
-FILES = ('signing.key', 'audit.key')                                            # beside edge.db
+FILES = ('signing.key', 'audit.key', 'dns.seal')                                # beside edge.db
 TLS_FILES = ('tls.crt', 'tls.key', 'internal.crt', 'internal.key')                # tls/ in the archive
 AUTHELIA_FILES = ('configuration.yml', 'users_database.yml', 'secrets/jwt', 'secrets/session', 'secrets/storage_key',
                   'db.sqlite3', 'assets/logo.png', 'assets/favicon.ico')         # authelia/ in the archive
-MEMBERS = ('edge.db', *FILES, *(f'tls/{n}' for n in TLS_FILES), *(f'authelia/{n}' for n in AUTHELIA_FILES))
+DNS_FILES = ('db/pdns.sqlite3',)                                                # dns/ in the archive (dnsprimary.folder)
+MEMBERS = ('edge.db', *FILES, *(f'tls/{n}' for n in TLS_FILES), *(f'authelia/{n}' for n in AUTHELIA_FILES), *(f'dns/{n}' for n in DNS_FILES))
 AGE_HEADER = b'age-encryption.org/v1'
 SCRYPT_LABEL = b'age-encryption.org/v1/scrypt'
 WORK_FACTOR = 18               # age's default: scrypt N = 2^18, 256 MiB
@@ -216,6 +219,9 @@ def _where(data: Path, name: str) -> Path:
         return tls.tls_dir(data) / name[4:]
     if name.startswith('authelia/'):
         return authelia.folder(data) / name[9:]
+    if name.startswith('dns/'):
+        from . import dnsprimary
+        return dnsprimary.folder(data) / name[4:]
     return data / name
 
 

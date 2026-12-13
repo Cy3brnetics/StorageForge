@@ -55,8 +55,11 @@ TOKEN_HOURS = 24
 _TEXT = re.compile(r'sfa1\.([A-Za-z0-9_-]{43})\.([0-9a-f]{64})')
 PURPOSES = ('status', 'backup', 'plan')
 PLAN_KINDS = ('token-new', 'site-add', 'site-allow', 'exit-endpoint', 'resource-add', 'resource-exit', 'target-add', 'rules-set',
-              'node-remove', 'site-retire')
+              'node-remove', 'site-retire', 'domain-add')
 PERMISSIONS = ('view', 'change')
+# a deploy's domains (the wizard's domains step): on the exits, kept by hand, or internal. Never a provider's or a LAN server's, whose
+# secrets are typed on this page and sealed here: they never pass through the main controller's plans
+DOMAIN_PARAMS = {'name', 'kind', 'hosting', 'exits', 'wildcard'}
 MIN_PASSPHRASE = 32
 MAX_BACKUP = 256 * 1024 * 1024
 
@@ -318,9 +321,14 @@ def plan(ctl, conn, who: str, args: dict, now: int | None = None) -> dict:
     kind, params = args.get('kind'), args.get('params')
     if set(args) != {'kind', 'params'} or kind not in PLAN_KINDS or not isinstance(params, dict):
         raise AdminError(400, f'a plan asks for exactly kind (one of {", ".join(PLAN_KINDS)}) and params')
+    perms = PERMISSIONS
+    if kind == 'domain-add':
+        if not set(params) <= DOMAIN_PARAMS or params.get('hosting') not in (None, 'exits', 'manual', 'internal'):
+            raise AdminError(400, 'a deploy adds a domain on the exits, kept by hand or internal: one at a provider is added on this page')
+        perms = (*PERMISSIONS, 'settings')
     try:
-        made = plans.make(ctl, conn, kind, params, who, PERMISSIONS, now)
-        done = plans.apply(ctl, conn, made['id'], who, PERMISSIONS, now, reconfirm='admin-client')
+        made = plans.make(ctl, conn, kind, params, who, perms, now)
+        done = plans.apply(ctl, conn, made['id'], who, perms, now, reconfirm='admin-client')
     except plans.PlanError as exc:
         raise AdminError(exc.status, str(exc)) from None
     return {'plan': {k: done['plan'].get(k) for k in ('id', 'kind', 'state', 'summary', 'result')},

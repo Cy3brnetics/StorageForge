@@ -75,7 +75,7 @@ class Roles(unittest.TestCase):
     def test_every_route_is_registered_with_what_it_needs(self):
         needs = needs_of(self.e.app)
         for endpoint, url, _ in urls(self.e.app):
-            self.assertIn(needs.get(endpoint), ('public', 'node', *sorted(set().union(*access.PERMISSIONS.values()))), f'{endpoint} {url}')
+            self.assertIn(needs.get(endpoint), ('public', 'node', 'key', *sorted(set().union(*access.PERMISSIONS.values()))), f'{endpoint} {url}')
 
     def test_a_route_nobody_registered_is_refused(self):
         self.e.app.add_url_rule('/api/forgotten', 'forgotten', lambda: 'should never be seen')
@@ -91,7 +91,7 @@ class Roles(unittest.TestCase):
             allowed = access.PERMISSIONS[role] if role else frozenset()
             for endpoint, url, methods in urls(self.e.app):
                 need = needs[endpoint]
-                if need in ('public', 'node'):
+                if need in ('public', 'node', 'key'):
                     continue
                 for method in methods:
                     resp = b.get(url) if method == 'GET' else b.post(url, {})

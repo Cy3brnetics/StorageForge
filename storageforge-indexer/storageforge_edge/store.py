@@ -343,6 +343,60 @@ MIGRATIONS: list[str] = [
     DROP TABLE edge_tokens;
     ALTER TABLE edge_tokens_new RENAME TO edge_tokens;
     """,
+    # 10: domains, their records, the scoped DNS API keys and the exits' transfer keys (edgedns.py)
+    """
+    CREATE TABLE edge_domains (
+        name TEXT PRIMARY KEY,                   -- the zone: example.com, home.example.com, 168.192.in-addr.arpa
+        kind TEXT NOT NULL CHECK (kind IN ('external', 'internal')),
+        hosting TEXT NOT NULL CHECK (hosting IN ('exits', 'provider', 'manual', 'internal')),
+        provider TEXT,                           -- dnsproviders.KINDS, for hosting provider
+        options_json TEXT NOT NULL DEFAULT '{}', -- the provider's options: never a secret
+        secret_json TEXT,                        -- the provider's secret, sealed to the controller's dns.seal; never shown again
+        exits_json TEXT NOT NULL DEFAULT '[]',   -- hosting exits: the exits that are its nameservers, ns1, ns2, ... in this order
+        secondary_json TEXT,                     -- an external secondary: {name, address}
+        dnssec INTEGER NOT NULL DEFAULT 0,
+        ds_json TEXT,                            -- the DS records to give the registrar, once signed
+        wildcard INTEGER NOT NULL DEFAULT 0,     -- a wildcard certificate (DNS-01) for its names one label down
+        lan_json TEXT,                           -- internal: where its records are pushed on the LAN (lanpush.py), secret sealed
+        pushed_json TEXT,                        -- the rrsets as last pushed to where it is hosted: what drift is measured from
+        drift_json TEXT,                         -- rrsets changed there by someone else since: never overwritten unasked
+        sync_error TEXT,
+        synced_at INTEGER,
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_at INTEGER
+    );
+    CREATE TABLE edge_records (
+        zone TEXT NOT NULL REFERENCES edge_domains (name) ON DELETE CASCADE,
+        name TEXT NOT NULL,                      -- relative to the zone, '@' for its own name
+        type TEXT NOT NULL,
+        ttl INTEGER NOT NULL,
+        values_json TEXT NOT NULL,
+        managed TEXT,                            -- NULL: a person's; resource:<name>, ns, glue:<exit>, acme:<exit>, key:<api key>
+        pinned INTEGER NOT NULL DEFAULT 0,       -- a managed record the controller leaves as it is
+        updated_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL,
+        PRIMARY KEY (zone, name, type)
+    );
+    CREATE TABLE edge_dns_keys (
+        name TEXT PRIMARY KEY,
+        key_hash TEXT NOT NULL UNIQUE,           -- SHA-256 of the key, in hex; the key itself is shown once and never kept
+        scopes_json TEXT NOT NULL,               -- [{zone, names: [patterns], types: [...]}]
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        last_used INTEGER,
+        uses INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE edge_dns_tsig (
+        exit TEXT PRIMARY KEY,                   -- an exit that is a nameserver: the key its secondary transfers zones with
+        name TEXT NOT NULL,
+        secret_json TEXT NOT NULL,               -- sealed to the controller's dns.seal
+        exit_json TEXT NOT NULL,                 -- the same secret sealed to the exit's seal key
+        exit_seal TEXT NOT NULL,                 -- that seal key's fingerprint: a new one (the exit enrolled again) makes a new secret
+        created_at INTEGER NOT NULL
+    );
+    ALTER TABLE edge_resources ADD COLUMN zone TEXT;   -- a private resource's internal domain: <name>.<zone> beside <name>.edge.internal
+    """,
 ]
 
 

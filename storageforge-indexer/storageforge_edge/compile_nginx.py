@@ -369,6 +369,9 @@ def check_resource(res: dict) -> dict:
     for x in res.get('exclusions') or []:
         if type(x) is not int or not 1 <= x <= 999999:
             raise CompileError(f'{res["name"]}: a WAF exclusion is a rule id')
+    # the certificate's folder (a domain's wildcard one, edgedns.WILDCARD), and the names in internal domains with theirs
+    out['cert'] = _domain(res.get('cert') or res['domain']) if res['protocol'] in HTTP_PROTOCOLS else None
+    out['private_names'] = [[_domain(n), _domain(c)] for n, c in (res.get('private_names') or [])]
     kind = accessrules.kind_of(f'edge:{res["name"]}', res['protocol'])
     out['rules'] = accessrules.validate_rules(res.get('rules') or [], kind, None)
     for t in res.get('targets') or []:
@@ -464,7 +467,7 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
 
     if public:
         out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
-                f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
+                f'    ssl_certificate @CERTS@/{res["cert"]}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{res["cert"]}/key.pem;',
                 f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
                 f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
         signin = bool(res.get('signin')) and login
@@ -492,12 +495,13 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
         if login:
             loc.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in\'s cookie is not for {PRIVATE_SUFFIX}: device and user tell devices apart')
         loc += [f'        if (${stem}_verdict != allow) {{ return 403; }}', *proxy_lines('off'), '    }']
-        for port, tls in ((443, True), (80, False)):
-            out += ['server {', f'    listen {addr}:{port}{" ssl" if tls else ""};', *(['    http2 on;'] if tls else []), f'    server_name {pname};']
-            if tls:
-                out += [f'    ssl_certificate @CERTS@/{pname}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{pname}/key.pem;']
-            out += [f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
-                    f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/private.conf;', *loc, '}']
+        for sname, cert in ((pname, pname), *res['private_names']):    # <name>.edge.internal, and its name in an internal domain
+            for port, tls in ((443, True), (80, False)):
+                out += ['server {', f'    listen {addr}:{port}{" ssl" if tls else ""};', *(['    http2 on;'] if tls else []), f'    server_name {sname};']
+                if tls:
+                    out += [f'    ssl_certificate @CERTS@/{cert}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{cert}/key.pem;']
+                out += [f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
+                        f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/private.conf;', *loc, '}']
     return '\n'.join(out) + '\n'
 
 
@@ -860,7 +864,9 @@ def nft_ruleset(cfg: dict) -> str:
     cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)],
           controller_net: (address, port) | None, relay: [site address], api_only: port | None,
           banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit,
-          clients: {iface, address, range, port, tcp: [port], udp: [port]} or None}
+          clients: {iface, address, range, port, tcp: [port], udp: [port]} or None,
+          dns: {port, primary: (address, port)} or None: the exit is a nameserver (exitdns.py): its port from anyone (53 outside), NOTIFY
+          in from the hidden primary on the edge interface, and zone transfers out to it there}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
     if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
@@ -889,8 +895,15 @@ def nft_ruleset(cfg: dict) -> str:
     if g is not None:
         for fam, els in ((4, g[0]), (6, g[1])):
             L.append(f'\tset allowed_v{fam} {{ type ipv{fam}_addr; flags interval; auto-merge;' + (f' elements = {{ {", ".join(els)} }}' if els else '') + ' }')
+    dns = cfg.get('dns')
+    if dns:
+        d_port = int(dns['port'])
+        d_addr, d_pport = str(ipaddress.ip_address(dns['primary'][0])), int(dns['primary'][1])
+        d_fam = 'ip6' if ':' in d_addr else 'ip'
     L += ['\tchain input {', '\t\ttype filter hook input priority filter; policy drop;', '\t\tiif "lo" accept',
           '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
+          *([f'\t\tiifname "{iface}" {d_fam} saddr {d_addr} udp dport {d_port} counter accept comment "NOTIFY from the hidden primary"']
+            if dns else []),
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
           *([f'\t\tiifname != "{c_if}" ip saddr {c_range} counter name "dropped_in" drop comment "the client network comes in on its interface only"',
              f'\t\tiifname "{c_if}" ip daddr {c_addr} tcp dport {{ {", ".join(map(str, c_tcp))} }} counter accept comment "remote devices: the proxy and its DNS"',
@@ -911,6 +924,9 @@ def nft_ruleset(cfg: dict) -> str:
         else:
             L.append(f'\t\tip saddr @allowed_v4 {proto} dport {port} counter accept')
             L.append(f'\t\tip6 saddr @allowed_v6 {proto} dport {port} counter accept')
+    if dns:
+        for proto in ('udp', 'tcp'):
+            L.append(f'\t\t{proto} dport {d_port} counter accept comment "the nameserver (53 outside)"')
     wg = cfg.get('wg_port')
     if wg:
         L.append(f'\t\tudp dport {int(wg)} counter accept comment "the edge network\'s WireGuard"')
@@ -931,6 +947,9 @@ def nft_ruleset(cfg: dict) -> str:
     for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('controller') or [])):
         fam = 'ip6' if ':' in addr else 'ip'
         L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "the edge controller"')
+    if dns:
+        for proto in ('tcp', 'udp'):
+            L.append(f'\t\toifname "{iface}" {d_fam} daddr {d_addr} {proto} dport {d_pport} counter accept comment "zone transfers from the hidden primary"')
     L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn', *drops.update_lines('out', f'oifname "{iface}" '),
           f'\t\toifname "{iface}" counter name "dropped_out" drop', '\t}',
           *(['\tchain prerouting {', '\t\ttype filter hook prerouting priority raw; policy accept;',

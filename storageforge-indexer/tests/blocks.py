@@ -18,6 +18,7 @@ HEAVY = {
     'test_browser_drafts.BrowserDrafts',
     'test_browser_enclave.BrowserEnclave',
     'test_browser_logs.BrowserLogs',
+    'test_browser_features.BrowserFeatures',
     'test_browser_logs_monitor.BrowserLogsMonitor',
     'test_browser_i18n.BrowserI18n',
     'test_browser_datacenter.BrowserDatacenter',
@@ -36,7 +37,10 @@ HEAVY = {
     'test_browser_toolbox.BrowserToolbox',
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
-    'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's five steps, to one saved plan
+    'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's six steps, to one saved plan
+    'test_edge_domains_browser.DomainsPage',  # the edge controller's Domains page: a domain, the zone editor, drift, a key, the export
+    'test_edge_dns_live.HiddenPrimary',  # a real PowerDNS hidden primary and the exit's NSD: TSIG transfer, signed NOTIFY, refusals (docker)
+    'test_edge_dns_live.AcmeDnsPdns',  # acme.sh dns_pdns through a scoped key against Pebble and the real primary (docker)
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker

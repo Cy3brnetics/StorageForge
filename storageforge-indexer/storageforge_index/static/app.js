@@ -367,7 +367,7 @@ canvas._menu = (ev) => {
     n.kind === 'Symlink' && own ? { label: 'Ignore this link', run: () => fmIgnore(n.host, n.label) } : null,
     '-',
     n.kind === 'Host' && !n.props.external ? { label: 'Scan now', run: () => queueScan(n.label) } : null,
-    n.kind === 'Host' && !n.props.external ? { label: 'Open in planner', run: () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; } } : null,
+    n.kind === 'Host' && !n.props.external && sfFeatureOn('planner') ? { label: 'Open in planner', run: () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; } } : null,
     n.kind === 'MountPoint' && own ? { label: 'Browse folders', run: () => browseFolders(n.host, n.label, n.label) } : null,
     n.kind === 'MountPoint' && own ? { label: 'Largest files', run: () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB', sort: 'size', desc: '1' }) } : null,
     n.kind === 'MountPoint' && own ? { label: 'Move from here…', run: () => moveFrom(n.host, n.label) } : null,
@@ -422,7 +422,7 @@ function renderDetails(n) {
   actions.append(button(`Focus ${S.hops} hops`, () => setFocus(n.id), 'btn'), button('Center', () => select(n.id, true), 'btn ghost'));
   if (n.kind === 'Host' && !n.props.external) actions.append(button('Scan now', () => queueScan(n.label), 'btn pri'));
   if (n.kind === 'Host' && !n.props.external && can('hostlogs.view') && typeof hlLinkEl === 'function') actions.append(hlLinkEl(n.label));
-  if (n.kind === 'Host' && !n.props.external) actions.append(button('Open in planner', () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; }, 'btn'));
+  if (n.kind === 'Host' && !n.props.external && sfFeatureOn('planner')) actions.append(button('Open in planner', () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; }, 'btn'));
   if (n.kind === 'MountPoint' && n.host) actions.append(button('Largest files', () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB', sort: 'size', desc: '1' }), 'btn'));
   if (['MountPoint', 'Filesystem', 'StoragePool'].includes(n.kind) && n.host && typeof hlDeviceLinkEl === 'function') {     // the host's lines that name it: a mount by the device it is mounted from
     const from = n.kind === 'MountPoint' ? ((S.adj.get(n.id) || []).find(({ other }) => other.kind === 'Filesystem')?.other.props.source || '') : '';
@@ -501,7 +501,7 @@ function renderSummary() {
         el('div', { class: 'row wrap small' }, text('b', `${t.hosts} hosts · ${t.subnets} subnets · ${t.nodes} nodes`),
           t.exposed ? text('span', `${t.exposed} internet-exposed`, 'st-warn') : text('span', '0 exposed', 'st-ok'),
           t.placeholders ? text('span', `${t.placeholders} placeholders`, 'muted') : ''),
-        button('Open Fleet Map', () => { location.href = '/manage#/map'; }, 'btn ghost sm'));
+        sfFeatureOn('network') ? button('Open Fleet Map', () => { location.href = '/manage#/map'; }, 'btn ghost sm') : '');
     }).catch(() => { tile.hidden = true; });
   } else {
     tile.hidden = true;
@@ -699,7 +699,10 @@ document.querySelectorAll('#deploy-subnav button').forEach((b) => b.addEventList
 document.querySelectorAll('#scans-subnav button').forEach((b) => b.addEventListener('click', () => scansSub(b.dataset.sub)));
 document.querySelectorAll('#rebuild-subnav button').forEach((b) => b.addEventListener('click', () => rebuildSub(b.dataset.sub)));
 
+// panels and pages of a feature that can be turned off (Admin → Features): one turned off opens Details instead
+const TAB_FEATURE = { moves: 'moves', schedule: 'schedule', toolbox: 'toolbox', hostlogs: 'hostlogs' };
 function showTab(name) {
+  if (!sfFeatureOn(TAB_FEATURE[name])) name = 'details';
   if (name === 'security') { location.href = `/security${S.host ? `#/overview?host=${encodeURIComponent(S.host)}` : ''}`; return; }
   if (name === 'malware') { location.href = `/security${S.host ? `#/malware?host=${encodeURIComponent(S.host)}` : '#/malware'}`; return; }
   if (name === 'hostlogs') { location.href = `/logs${S.host ? `#?lhost=${encodeURIComponent(S.host)}` : ''}`; return; }
@@ -1105,7 +1108,7 @@ const TAB_NEEDS = {
 };
 function applyPermissions(me) {          // only hides what would answer 403: the server decides
   ME = me;
-  document.querySelectorAll('.tabs button[data-tab]').forEach((b) => { const need = TAB_NEEDS[b.dataset.tab]; b.hidden = !!need && !can(need); });
+  document.querySelectorAll('.tabs button[data-tab]').forEach((b) => { const need = TAB_NEEDS[b.dataset.tab]; b.hidden = (!!need && !can(need)) || !sfFeatureOn(b.dataset.feature); });
   document.querySelectorAll('.tabs .rgroup').forEach((g) => {
     let n = g.nextElementSibling, any = false;
     while (n && !n.classList.contains('rgroup')) { any = any || !n.hidden; n = n.nextElementSibling; }
@@ -1114,7 +1117,7 @@ function applyPermissions(me) {          // only hides what would answer 403: th
   railHint();                              // fewer tabs for this account: the rail may now fit
   $('#searchform').hidden = !can('search.files');
   if ($('#scans-sub-access')) $('#scans-sub-access').hidden = !can('keys.view');
-  if ($('#deploy-sub-schedule')) $('#deploy-sub-schedule').hidden = !can('plans.view');
+  if ($('#deploy-sub-schedule')) $('#deploy-sub-schedule').hidden = !can('plans.view') || !sfFeatureOn('schedule');
   if ($('#rebuild-sub-os2')) $('#rebuild-sub-os2').hidden = !can('plans.view');
   if ($('#rebuild-sub-desk')) $('#rebuild-sub-desk').hidden = !can('plans.view');
 }
@@ -1256,10 +1259,10 @@ sfPaletteSource(() => {
   const panels = [...document.querySelectorAll('.tabs button[data-tab]')].filter((b) => !b.hidden && (!TAB_NEEDS[b.dataset.tab] || can(TAB_NEEDS[b.dataset.tab])))
     .map((b) => ({ label: `Go to ${b.querySelector('.lbl').textContent}`, hint: `Panel, ${b.previousElementSibling?.classList.contains('rgroup') ? b.previousElementSibling.textContent : 'rail'}`, run: routeGo(T.mode, b.dataset.tab) }));
   const subpanels = [
-    ...(can('plans.view') && can('deploy.view') ? [{ label: 'Go to Schedule', hint: 'Panel, Deploy', run: () => showTab('schedule') }] : []),
+    ...(can('plans.view') && can('deploy.view') && sfFeatureOn('schedule') ? [{ label: 'Go to Schedule', hint: 'Panel, Deploy', run: () => showTab('schedule') }] : []),
     ...(can('keys.view') ? [{ label: 'Go to Blocked folders', hint: 'Panel, Scans', run: () => showTab('access') }] : []),
     ...(can('workloads.view') ? [{ label: 'Go to Containers', hint: 'Panel, Infra', run: () => showTab('docker') }] : []),
-    ...(can('workloads.view') ? [{ label: 'Go to Toolbox', hint: 'Panel, Infra', run: () => showTab('toolbox') }] : []),
+    ...(can('workloads.view') && sfFeatureOn('toolbox') ? [{ label: 'Go to Toolbox', hint: 'Panel, Infra', run: () => showTab('toolbox') }] : []),
   ];
   return [...views, ...panels, ...subpanels];
 });
