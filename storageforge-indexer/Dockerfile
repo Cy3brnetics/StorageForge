@@ -324,7 +324,7 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcry
  && echo 'sffiles:x:10004:' >> /etc/group \
  && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
  && echo 'sffiles:!::0:::::' >> /etc/shadow \
- && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /tls /authelia \
+ && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /tls /authelia /proxy-auth \
  && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
@@ -367,7 +367,8 @@ RUN apk add --no-cache openssl \
  && echo 'nginx:x:101:' >> /etc/group \
  && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
 COPY docker/files/nginx.conf /check/nginx.conf
-RUN install -d /tls \
+RUN install -d /tls /proxy-auth \
+ && printf 'proxy_set_header X-SF-Proxy-Auth "proxy-check";\n' > /proxy-auth/proxy_auth.conf \
  && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=check \
         -keyout /tls/tls.key -out /tls/tls.crt 2>/dev/null \
  && cp /tls/tls.crt /tls/internal.crt \
@@ -380,7 +381,7 @@ RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
  && echo 'sffiles:x:10004:10004::/nonexistent:/sbin/nologin' >> /etc/passwd \
  && echo 'sffiles:!::0:::::' >> /etc/shadow \
  && install -d -m 0755 /etc/nginx /var/lib/nginx \
- && install -d -o 10004 -g 10004 -m 0700 /tls \
+ && install -d -o 10004 -g 10004 -m 0700 /tls /proxy-auth \
  && rm -rf /var/cache/apk /etc/apk/cache \
  && cp /bin/busybox /tmp/busybox \
  && apk del --no-cache wolfi-base apk-tools busybox \

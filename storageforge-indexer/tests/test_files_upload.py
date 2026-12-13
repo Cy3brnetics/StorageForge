@@ -17,7 +17,6 @@ from pathlib import Path
 
 from storageforge_files import paths, scanner, staging
 from storageforge_files.web import create_app
-from storageforge_files import authn
 
 from filesfake import Browser, Files, allow
 

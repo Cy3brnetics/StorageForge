@@ -101,8 +101,12 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
   printf '%s' "$here/$base"
 }
 
-unwatch() {   # the open's watchdog stopped, and its sleep with it
-  if [ -n "${watchdog:-}" ]; then kill -TERM -- "-$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; watchdog=; fi
+unwatch() {
+  if [ -n "${watchdog:-}" ]; then
+    exec {watch_fd}>&-   # EOF cancels the timer even if it has not started reading yet
+    wait "$watchdog" 2>/dev/null
+    watchdog=
+  fi
 }
 
 stage='' tmp=''
@@ -121,14 +125,15 @@ trap 'exit 143' TERM
 
 open3() {   # the regular file P opened as fd 3, and checked once it is open: not moved, not a FIFO, not a hard link of another owner
   # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
-  # A watchdog ends this helper with SIGALRM if the open has not returned in OPEN_WAIT seconds. It is a subshell of its own, its
-  # output away from the session's pipe; killed once the open returns, it never signals anything else.
-  # The watchdog is a process group of its own (set -m), stopped whole, its sleep with it, so no sleeper outlives this helper; and it
-  # is stopped on every way out of the helper (unwatch, in the EXIT trap too), so it never signals an id no longer this helper's.
-  set -m
-  ( sleep "$OPEN_WAIT"; kill -ALRM $$ ) </dev/null >/dev/null 2>&1 &
-  watchdog=$!
-  set +m
+  # A signal sent just after fork can be lost while bash sets up the child. Instead the child waits on a private pipe:
+  # EOF means the open finished or the helper exited; only a timeout sends SIGALRM. No external sleep or process group.
+  coproc OPEN_TIMER {
+    local status=0
+    IFS= read -r -t "$OPEN_WAIT" || status=$?
+    if (( status > 128 )); then kill -ALRM "$$"; fi
+  }
+  watchdog=$OPEN_TIMER_PID
+  watch_fd=${OPEN_TIMER[1]}
   exec 3< "$P" || die denied 'the file cannot be opened'
   unwatch
   [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'

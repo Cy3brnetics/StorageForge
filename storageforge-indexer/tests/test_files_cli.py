@@ -29,6 +29,22 @@ class Cli(unittest.TestCase):
             rc = cli.main(list(argv))
         return rc, out.getvalue(), err.getvalue()
 
+    def test_compose_init_keeps_the_proxy_key_and_rewrites_the_private_include(self):
+        key = self.tmp / 'data' / 'proxy_auth'
+        include = self.tmp / 'proxy_auth.conf'
+        with mock.patch.dict(os.environ, {authn.SECRET_ENV: str(key), 'STORAGEFORGE_FILES_PROXY_INCLUDE_DIR': str(self.tmp)}):
+            self.assertEqual(self.run_cli('init')[0], 0)
+            secret = key.read_bytes()
+            include.write_bytes(b'stale')
+            rc, out, err = self.run_cli('init')
+            self.assertEqual(rc, 0)
+            self.assertTrue(secret == key.read_bytes() and secret.decode() not in out + err)
+            self.assertTrue(include.read_bytes() == b'proxy_set_header X-SF-Proxy-Auth "' + secret + b'";\n')
+            for path in (key, include):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            key.chmod(0o644)
+            self.assertEqual(self.run_cli('init')[0], 2)
+
     def test_init_twice_keeps_every_key(self):
         self.assertEqual(self.run_cli('init', '--domain', 'files.example.net')[0], 0)
         data = store.Data()

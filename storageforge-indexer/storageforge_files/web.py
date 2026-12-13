@@ -77,6 +77,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
     app = Flask('storageforge_files', static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024)
     trusted = trusted or authn.trusted()
+    authn.protect(app, trusted)
     needs: dict[str, str] = app.extensions.setdefault('sffiles_needs', {})
     audit_key = data.audit_key()
 
@@ -561,7 +562,6 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                               'url': store.get_setting(c, 'index_url')},
                        ca=store.get_setting(c, 'ca_public'))
 
-    app.wsgi_app = authn.upstream.ProxyProof(app.wsgi_app, trusted)    # X-SF-Proxy-Auth out of the request before anything sees it
     return app
 
 

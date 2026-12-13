@@ -7,7 +7,6 @@ import ipaddress
 import json
 import os
 import secrets
-import sys
 from pathlib import Path
 
 import yaml
@@ -34,6 +33,7 @@ set_password = authelia.set_password
 remove_user = authelia.remove_user
 TRUSTED_ENV = 'STORAGEFORGE_FILES_TRUSTED_PROXIES'
 SECRET_ENV = 'STORAGEFORGE_FILES_PROXY_SECRET_FILE'
+HOST_ENV = 'STORAGEFORGE_FILES_PROXY_HOST'
 COOKIE = 'files_session'
 TLS_IN_CONTAINER = '/tls'
 
@@ -64,50 +64,43 @@ def role_of(groups, groups_to_roles: dict[str, str]) -> str | None:
 
 
 class Trusted(upstream.NamedProxy):
-    """Who identity headers are believed from: the named proxy (STORAGEFORGE_FILES_PROXY_HOST) or fixed addresses and networks
-    (STORAGEFORGE_FILES_TRUSTED_PROXIES), and nothing by default. With STORAGEFORGE_FILES_PROXY_SECRET_FILE the proxy must also send
-    that secret as X-SF-Proxy-Auth. Loopback is never trusted without it: any program on the machine could claim to be anyone
-    (main's identity.py, the 0.6.13 fix)."""
+    """Files has its own peer list and proof, never the controller's settings."""
 
-    def __init__(self, spec: str | None = None, secret_file: str | None = None):
-        host = os.environ.get('STORAGEFORGE_FILES_PROXY_HOST', '') if spec is None else ''
+    def __init__(self, spec: str | None = None, *, secret_file=None):
+        host = os.environ.get(HOST_ENV, '') if spec is None else ''
         if spec is None:
             spec = os.environ.get(TRUSTED_ENV, '')
-        self.secret = upstream.read_secret(os.environ.get(SECRET_ENV, '') if secret_file is None else secret_file, variable=SECRET_ENV)
+        self.secret = upstream.read_secret(os.environ.get(SECRET_ENV) if secret_file is None else secret_file, SECRET_ENV)
         self.fixed = upstream.Trusted(spec, secret=self.secret, variable=TRUSTED_ENV)
         self.nets, self.named = self.fixed.nets, bool(host)
         super().__init__(host)
         try:
-            warnings = upstream.check_start(self.fixed, self.addrs, named=bool(host))
-        except AccessError as exc:                         # loopback with no secret
-            raise AccessError(_own_names(str(exc))) from None
-        for why in warnings:
-            print(f'warning: {_own_names(why)}', file=sys.stderr)
+            self.warnings = upstream.check_start(self.fixed, self.addrs, named=self.named)
+        except AccessError:
+            raise AccessError(f'refusing to trust loopback without {SECRET_ENV} (docs/files.md)') from None
 
     def __contains__(self, address):
-        return address in self.fixed or bool(self.proxy_host and self._is_proxy(address)
-                                             and (self.secret is not None or not upstream.is_loopback(address)))
+        if self.secret is None and upstream.is_loopback(address):  # also after a DNS refresh
+            return False
+        return address in self.fixed or bool(self.named and self._is_proxy(address))
 
 
-def _own_names(text: str) -> str:
-    """main's messages, with SF Files' own variables in place of the web UI's."""
-    for theirs, ours in (('STORAGEFORGE_PROXY_HOST', 'STORAGEFORGE_FILES_PROXY_HOST'), ('STORAGEFORGE_AUTH_TRUSTED', TRUSTED_ENV),
-                         ('STORAGEFORGE_AUTH_PROXY_SECRET_FILE', SECRET_ENV), (' (the proxy\'s name, with STORAGEFORGE_PROXY_HOPS=1)', ''),
-                         ('storageforge-index serve --listen unix:/run/storageforge-web/web.sock', 'a proxy that sends the secret'),
-                         ('; or serve --listen unix:PATH', '')):
-        text = text.replace(theirs, ours)
-    return text
+def trusted(spec: str | None = None, *, secret_file=None) -> Trusted:
+    return Trusted(spec, secret_file=secret_file)
 
 
-def trusted(spec: str | None = None) -> Trusted:
-    return Trusted(spec)
+def protect(app, trusted: Trusted) -> None:
+    if trusted.warnings:
+        if not (trusted.named or trusted.nets):
+            app.logger.warning('NOBODY CAN SIGN IN: set %s or %s and %s', HOST_ENV, TRUSTED_ENV, SECRET_ENV)
+        else:
+            app.logger.warning('Files trusts the proxy by address alone: set %s', SECRET_ENV)
+    app.wsgi_app = upstream.ProxyProof(app.wsgi_app, trusted)
 
 
 def identity(environ, headers, trusted: Trusted, groups_to_roles: dict[str, str]) -> dict | None:
-    """environ: the request's WSGI environ, which carries the peer and upstream.PROOF (set by upstream.ProxyProof); a plain address
-    is taken as the peer of a request with no proof."""
-    if isinstance(environ, str):
-        environ = {'REMOTE_ADDR': environ}
+    if not (trusted.named or trusted.nets) and upstream.carries(headers):
+        raise AccessError(f'no proxy trusted: set {HOST_ENV} or {TRUSTED_ENV} and {SECRET_ENV}')
     who = upstream.identity(environ, headers, trusted)
     if who is None:
         return None
@@ -115,15 +108,15 @@ def identity(environ, headers, trusted: Trusted, groups_to_roles: dict[str, str]
     return dict(who, role=role, permissions=sorted(PERMISSIONS[role]) if role else [])
 
 
-def client_address(remote_addr: str, headers, trusted: Trusted) -> str:
+def client_address(environ, headers, trusted: Trusted) -> str:
     """The browser's address: the proxy's X-Forwarded-For (which it overwrites) when the request came through it."""
-    if remote_addr in trusted:
+    if upstream.from_trusted(environ, trusted):
         fwd = (headers.get('X-Forwarded-For') or '').split(',')[-1].strip()
         try:
             return str(ipaddress.ip_address(fwd))
         except ValueError:
             pass
-    return remote_addr
+    return upstream.peer(environ)
 
 
 # ── Authelia beside SF Files ────────────────────────────────────────
@@ -135,6 +128,14 @@ def _write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f'.{path.name}.{os.urandom(4).hex()}')
     keyfiles.write_private(tmp, data)
     os.replace(tmp, path)
+
+
+def init_proxy(secret_file: Path, include_dir: Path) -> None:
+    """Compose only: keep the key in Files data; publish just the nginx directive on a private volume."""
+    if not secret_file.exists():
+        keyfiles.write_private(secret_file, secrets.token_hex(32).encode())
+    secret = upstream.read_secret(str(secret_file), SECRET_ENV)
+    _write(include_dir / 'proxy_auth.conf', b'proxy_set_header X-SF-Proxy-Auth "' + secret + b'";\n')
 
 
 def config(domain: str, port: int, groups_to_roles: dict[str, str], display_name: str = '', tls_dir: str | None = TLS_IN_CONTAINER) -> dict:

@@ -1,5 +1,7 @@
 # SF Files
 
+[Development status and next steps](sf-files-handoff.md) · Development branch: `sf-files`.
+
 **Implemented in source, not lab-tested.** SF Files combines the phase 1 explorer with parts of phase 2: a multi-host workspace, text editing,
 guarded saves, and APIs for scanned uploads and quarantine. The repository includes automated tests with local and simulated
 hosts. They do not establish that the complete Compose stack, sign-in, scanner and managed hosts work together in a lab.
@@ -99,9 +101,20 @@ Sign-in does not provide the fresh proof required for a forced overwrite or quar
 - `files-editors`: viewer capabilities plus editing, saving, uploading and managing their own quarantine.
 - `files-admins`: editor capabilities plus everyone's quarantine, audit log, verification discrepancies and settings access.
 
-SF Files accepts identity headers only from `STORAGEFORGE_FILES_PROXY_HOST` (`proxy` in compose) and explicitly trusted addresses or networks in
-`STORAGEFORGE_FILES_TRUSTED_PROXIES`. Move a proxy name out of that list into `STORAGEFORGE_FILES_PROXY_HOST`.
-Loopback is the default only when neither variable is set. The same headers from anywhere else get the request refused.
+**No proxy is trusted by default, not even loopback.** Compose trusts the `proxy` service by name and requires a separate
+Files secret on every request carrying identity headers. At startup `storageforge-files init` creates `proxy_auth` once in
+`sf-files-data` and writes a private include to `sf-files-proxy-auth`, mounted read-only by nginx, not by Authelia or the scanner.
+Rebuild and recreate both Files and its proxy when upgrading. On both the normal and streaming upload routes nginx overwrites
+`X-SF-Proxy-Auth` and the `Remote-*` identity headers; it clears them on both hops to Authelia. The app removes the proof before
+Flask sees the request. Missing or incorrect proof or an untrusted peer with identity headers gets HTTP 403.
+
+For a separate proxy, set `STORAGEFORGE_FILES_PROXY_HOST` to its name or `STORAGEFORGE_FILES_TRUSTED_PROXIES` to its
+space-separated addresses or networks. Set `STORAGEFORGE_FILES_PROXY_SECRET_FILE` to a file owned by the Files account
+(mode 0600 or 0400, at least 32 random bytes encoded as hex or base64). Have the proxy overwrite `X-SF-Proxy-Auth` with that
+value, never a browser-supplied value, and overwrite all four `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email`
+headers from Authelia. Protect the proxy configuration too. Restart both services after rotating the key. Without the secret,
+Files refuses to start with a trusted loopback address or network covering one, rejects later DNS changes to loopback, and warns
+if relying on a non-loopback address alone. The controller's proxy settings, roles and scoped index tokens do not grant a Files sign-in.
 
 **Access rules: deny by default, even for admins.** The first matching rule decides each operation. Unless a Compose command is shown, run the remaining
 `storageforge-files` commands inside the `files` container (or prefix them with `docker compose -f docker-compose.files.yml exec files`).

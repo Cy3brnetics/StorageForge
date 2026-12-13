@@ -59,6 +59,18 @@ class HelperWrite(unittest.TestCase):
         again = self.write(self.file, b'third\n', sha(b'second\n'))                                            # a second save that day
         self.assertNotEqual(again['backup'], got['backup'])
 
+    def test_replacement_survives_lost_watchdog_term_and_preserves_payload(self):
+        # The watchdog must not consume stdin, or signal the helper after the
+        # old file opens and before it stages the replacement.
+        self.helper.write_text(self.helper.read_text().replace('OPEN_WAIT=10', 'OPEN_WAIT=1'))
+        data = b'new content\n'
+        req = transport.write_request(os.fsencode(self.file), len(data), sha(b'first\n'))
+        r = subprocess.run(['bash', '-c', 'trap "" TERM; exec bash "$1"', 'watch-test', str(self.helper)],
+                           input=req + data, capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(r.stdout.startswith(b'OK write '), r.stdout)
+        self.assertEqual(self.file.read_bytes(), data)
+
     def test_unsafe_or_unreadable_metadata_refuses_before_backup(self):
         # Simulate kernel inspection results, never create a privileged file.
         original = self.helper.read_text()
