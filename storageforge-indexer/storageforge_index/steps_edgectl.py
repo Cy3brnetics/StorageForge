@@ -548,6 +548,42 @@ def _domains(p: dict) -> list[dict]:
     return out
 
 
+EXIT_ROLES = ('active', 'standby', 'drain')
+
+
+def resource_exits(p: dict) -> list[dict]:
+    """The first resource's exits, [{exit, role}] in order: the exits field (name:role, space-separated; a name alone is active), or a
+    plan saved before it: its exit (active) and standby."""
+    out, seen = [], set()
+    words = str(p.get('exits') or '').split()
+    if words:
+        for w in words:
+            name, _, role = w.partition(':')
+            role = role or 'active'
+            if NAME.fullmatch(name) and role in EXIT_ROLES and name not in seen:
+                seen.add(name)
+                out.append({'exit': name, 'role': role})
+        return out
+    for name, role in ((p.get('exit'), 'active'), (p.get('standby'), 'standby')):
+        if name and name not in seen:
+            seen.add(name)
+            out.append({'exit': name, 'role': role})
+    return out
+
+
+def exits_text(exits: list[dict]) -> str:
+    return ' '.join(f'{e["exit"]}:{e["role"]}' for e in exits)
+
+
+def _served_text(exits: list[dict]) -> str:
+    if not exits:
+        return 'no exit'
+    by = {}
+    for e in exits:
+        by.setdefault(e['role'], []).append(e['exit'])
+    return '; '.join(f'{role} {", ".join(by[role])}' for role in EXIT_ROLES if by.get(role))
+
+
 def _check_configure(conn, c, h, p, say):
     eps = _endpoints(p)
     for name, addr in eps:
@@ -556,8 +592,7 @@ def _check_configure(conn, c, h, p, say):
         say('note', f'adds {d["kind"]} domain {d["name"]}' + (f', its nameservers exits {", ".join(d["exits"])}' if d.get('exits') else
                                                            ', its DNS kept by hand' if d['hosting'] == 'manual' else ''))
     if p.get('resource'):
-        say('note', f'adds resource {p["resource"]} ({p.get("domain")}) served from exit {p.get("exit")}'
-                    + (f', standby {p["standby"]}' if p.get('standby') else '')
+        say('note', f'adds resource {p["resource"]} ({p.get("domain")}) served from exits: {_served_text(resource_exits(p))}'
                     + (f', forwarding to {p.get("address")}:{p.get("port")} on site {p.get("site")}' if p.get('site') else ''))
         if p.get('rule') == 'public':
             say('warn', f'{p.get("domain")} is open to everyone on the internet, behind the WAF: narrow its rule on the edge controller\'s page when it should not be')
@@ -569,7 +604,7 @@ def _check_configure(conn, c, h, p, say):
 def run_configure(db, conn, plan: dict, t: dict, mode: str, actor: str, out: list) -> int:
     p = t['params']
     out.append('\nSet up the edge controller\'s exits and first resource\n')
-    exits = [n for n, _ in _endpoints(p)] + [x for x in (p.get('exit'), p.get('standby')) if x]
+    exits = [n for n, _ in _endpoints(p)] + [e['exit'] for e in resource_exits(p)]
     try:
         st = _status(db, conn)
         if mode != 'apply':
@@ -595,8 +630,10 @@ def run_configure(db, conn, plan: dict, t: dict, mode: str, actor: str, out: lis
             if p['resource'] not in have:
                 params = {'name': p['resource'], 'domain': p.get('domain'), 'protocol': p.get('protocol') or 'https'}
                 _done(out, db, conn, 'resource-add', params, f'resource {p["resource"]} for {p.get("domain")}')
-            _done(out, db, conn, 'resource-exit', {'name': p['resource'], 'exit': p.get('exit'), 'standby': p.get('standby') or None},
-                  f'{p["resource"]} is served from {p.get("exit")}')
+            rex = resource_exits(p)
+            if rex:
+                _done(out, db, conn, 'resource-exit', {'name': p['resource'], 'exits': rex},
+                      f'{p["resource"]} is served from exits: {_served_text(rex)}')
             if p.get('site'):
                 _done(out, db, conn, 'target-add', {'resource': p['resource'], 'site': p['site'], 'address': p.get('address'), 'port': int(p.get('port') or 0)},
                       f'{p["resource"]} forwards to {p.get("address")}:{p.get("port")} on site {p["site"]}')
@@ -728,14 +765,17 @@ changes.register('edge-configure', {'group': 'Network', 'label': 'Set up edge ex
     F('resource', 'name', 'First resource (optional)', placeholder='files'),
     F('domain', 'text', 'Its domain', placeholder='files.example.org'),
     F('protocol', 'choice', 'Protocol', options=['https', 'http'], default='https'),
-    F('exit', 'name', 'Its exit', placeholder='exit1'), F('standby', 'name', 'Its standby exit', placeholder='exit2'),
+    F('exits', 'text', 'Its exits (name:active|standby|drain, space-separated; active by default)', placeholder='exit1:active exit2:active',
+      added=True),
+    F('exit', 'name', 'Its exit (plans saved before several exits)', placeholder='exit1'),
+    F('standby', 'name', 'Its standby exit (plans saved before several exits)', placeholder='exit2'),
     F('site', 'name', 'Its site', placeholder='home'), F('address', 'ipv4', 'Target address', placeholder='192.168.1.10'),
     F('port', 'number', 'Target port', placeholder='443'),
     F('rule', 'edgerule', 'Access rule (none, public or addresses)', default='none'),
     F('sources', 'text', 'Addresses it allows (with addresses)', placeholder='198.51.100.0/24'),
     F('wait', 'number', 'Seconds to wait for the exits to join', default=str(WAIT))],
     'help': 'Runs in this controller, after the exits started: their public addresses and the optional first resource, as plans on the edge controller.'},
-    ('endpoints', 'domains', 'resource', 'domain', 'protocol', 'exit', 'standby', 'site', 'address', 'port', 'rule', 'sources', 'wait'),
+    ('endpoints', 'domains', 'resource', 'domain', 'protocol', 'exits', 'exit', 'standby', 'site', 'address', 'port', 'rule', 'sources', 'wait'),
     lambda p: 'Set up the edge exits' + (f' and resource {p["resource"]}' if p.get('resource') else ''), _check_configure, _no_ansible)
 changes.CONTROLLER['edge-configure'] = run_configure
 changes.register('edge-backup', {'group': 'Network', 'label': 'Keep a backup of the edge controller (not lab-tested)', 'fields': [],

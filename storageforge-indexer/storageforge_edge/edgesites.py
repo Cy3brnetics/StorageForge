@@ -111,7 +111,8 @@ def proto_of(resource_protocol: str) -> str:
 
 
 def targets(conn, site: str | None = None, resource: str | None = None) -> list[dict]:
-    q = ('SELECT t.resource, t.site, t.address, t.port, t.listen_port, t.weight, t.backup, r.protocol, r.exit_host, r.standby_host '
+    q = ('SELECT t.resource, t.site, t.address, t.port, t.listen_port, t.weight, t.backup, r.protocol, '
+         "(SELECT group_concat(x.exit, ' ') FROM (SELECT exit FROM edge_resource_exits WHERE resource = t.resource ORDER BY position) x) "
          'FROM edge_targets t JOIN edge_resources r ON r.name = t.resource WHERE 1 = 1')
     args: list = []
     if site:
@@ -122,7 +123,7 @@ def targets(conn, site: str | None = None, resource: str | None = None) -> list[
         args.append(resource)
     rows = conn.execute(q + ' ORDER BY t.resource, t.site, t.address, t.port', args).fetchall()
     return [{'resource': r[0], 'site': r[1], 'address': r[2], 'port': r[3], 'listen_port': r[4], 'weight': r[5], 'backup': bool(r[6]),
-             'proto': proto_of(r[7]), 'exits': [e for e in (r[8], r[9]) if e]} for r in rows]
+             'proto': proto_of(r[7]), 'exits': (r[8] or '').split()} for r in rows]
 
 
 def only_here(conn, site: str) -> list[str]:

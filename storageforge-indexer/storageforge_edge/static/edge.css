@@ -149,3 +149,8 @@ span.bad, .findings .bad { color: var(--c-bad); }
 #zone details { border-top: 1px solid var(--c-line); padding-top: var(--c-s2); }
 #zone summary { cursor: pointer; color: var(--c-muted); font-size: var(--c-t3); }
 textarea { font-family: var(--c-mono); }
+
+/* Exits: health in colour, a resource per line */
+span.good { color: var(--c-ok); }
+ul.plain { list-style: none; margin: 0; padding: 0; }
+#exitpick select { min-width: 9em; }

@@ -131,7 +131,8 @@ class Plan(Base):
         # no node is given the controller's URL: they enrol and pull over the edge network
         self.assertEqual({t['params']['url'] for t in made['tasks'] if t['type'] in ('edge-exit', 'edge-site')}, {''})
         conf = made['tasks'][-1]['params']
-        self.assertEqual((conf['resource'], conf['exit'], conf['standby'], conf['rule']), ('files', 'exit1', 'exit2', 'public'))
+        self.assertEqual((conf['resource'], conf['exits'], conf['rule']), ('files', 'exit1:active exit2:standby', 'public'),
+                         'answers saved before several exits: the standby of the first exit is its standby')
         self.assertIn(f'exit1={PUBLIC}', conf['endpoints'])
         self.assertEqual([(t['type'], t['host']) for t in made['followup']],
                          [('edge-cert', 'exit1'), ('edge-route', 'exit1'), ('edge-cert', 'exit2'), ('edge-route', 'exit2')])
@@ -204,12 +205,29 @@ class Plan(Base):
         self.assertEqual((vm['tasks'][0]['type'], vm['tasks'][0]['params']['image']), ('pve-vm', 'debian13'))
         changes.normalize({'name': 'x', 'tasks': made['tasks'] + vm['tasks']})
 
+    def test_a_resource_on_several_exits_each_with_its_role(self):
+        both = self.answers(exits=[{'host': 'exit1'}, {'host': 'exit2'}],
+                            resource={'name': 'files', 'domain': 'files.example.org', 'site': 'nas', 'address': '192.168.1.10', 'port': 443,
+                                      'rule': 'public', 'exits': [{'exit': 'exit2', 'role': 'active'}, {'exit': 'exit1', 'role': 'active'}]})
+        made = ed.plan_tasks(self.conn, both)
+        conf = next(t['params'] for t in made['tasks'] if t['type'] == 'edge-configure')
+        self.assertEqual(conf['exits'], 'exit2:active exit1:active')
+        self.assertEqual({(t['type'], t['host']) for t in made['followup']},
+                         {('edge-cert', 'exit1'), ('edge-route', 'exit1'), ('edge-cert', 'exit2'), ('edge-route', 'exit2')})
+        plain = self.answers(exits=[{'host': 'exit1'}, {'host': 'exit2'}])
+        conf = next(t['params'] for t in ed.plan_tasks(self.conn, plain)['tasks'] if t['type'] == 'edge-configure')
+        self.assertEqual(conf['exits'], 'exit1:active exit2:active', 'none picked: every exit here, active')
+
     def test_answers_that_cannot_be_planned_say_why(self):
         for bad, why in (({'exits': [{'host': 'nas'}]}, 'no public IPv4'),
                          ({'exits': [{'host': 'web'}]}, 'tcp/443 is in use'),
                          ({'controller': {'host': 'exit1', 'domain': 'not a name'}}, 'domain'),
                          ({'resource': {'name': 'files', 'domain': 'files.example.org', 'site': 'nas', 'address': '192.168.1.11', 'port': 443}}, 'allow list'),
                          ({'exits': [{'host': 'exit1', 'standby_of': 'nowhere'}]}, 'standby'),
+                         ({'resource': {'name': 'files', 'domain': 'files.example.org', 'exits': [{'exit': 'exit9'}]}}, 'exits here'),
+                         ({'resource': {'name': 'files', 'domain': 'files.example.org', 'exits': [{'exit': 'exit1', 'role': 'standby'}]}}, 'active exit'),
+                         ({'resource': {'name': 'files', 'domain': 'files.example.org', 'exits': [{'exit': 'exit1', 'role': 'spare'}]}}, 'active, standby or drain'),
+                         ({'resource': {'name': 'files', 'domain': 'files.example.org', 'exits': []}}, 'active exit'),
                          ({'controller': {'host': 'ghost', 'domain': 'edge.example.net'}}, 'not a scanned host')):
             with self.assertRaises(ed.DeployError, msg=bad) as cm:
                 ed.plan_tasks(self.conn, self.answers(**bad))
@@ -432,6 +450,21 @@ class InTheController(Base):
         rc, out = self.step('edge-configure', params)
         self.assertEqual(rc, 0, out)
         self.assertIn('(already)', out)
+
+    def test_the_first_resource_on_several_exits(self):
+        self.e.join('exit1')
+        self.e.join('exit2')
+        params = {'endpoints': f'exit1={PUBLIC}', 'resource': 'files', 'domain': 'files.example.org', 'protocol': 'https',
+                  'exits': 'exit1:active exit2:standby', 'rule': 'none', 'wait': '1'}
+        rc, out = self.step('edge-configure', params)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('served from exits: active exit1; standby exit2', out)
+        res = {r['name']: r for r in ec.refresh(self.db, self.conn)['resources']}
+        self.assertEqual(res['files']['exits'], [{'exit': 'exit1', 'role': 'active'}, {'exit': 'exit2', 'role': 'standby'}])
+        self.assertEqual(steps_edgectl.resource_exits({'exits': 'exit1 exit2:drain bad:role exit1:standby'}),
+                         [{'exit': 'exit1', 'role': 'active'}, {'exit': 'exit2', 'role': 'drain'}])
+        self.assertEqual(steps_edgectl.resource_exits({'exit': 'exit1', 'standby': 'exit2'}),
+                         [{'exit': 'exit1', 'role': 'active'}, {'exit': 'exit2', 'role': 'standby'}], 'a plan saved before several exits')
 
     def test_exits_that_do_not_join_stop_the_plan(self):
         rc, out = self.step('edge-configure', {'endpoints': f'exit1={PUBLIC}', 'resource': '', 'wait': '0'})

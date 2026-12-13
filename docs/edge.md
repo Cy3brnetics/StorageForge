@@ -35,14 +35,15 @@ step at a time:
    host StorageForge itself runs on, so the wizard can tell whether it reaches that address.
 2. **Exits**: only hosts that can be one are selectable; the others are greyed with the reason (not scanned, its network not read,
    no public IPv4, 80/tcp, 443/tcp or the edge network's port in use, an unsupported distribution, an appliance, no way to install
-   Docker). Each exit can be the standby of another and can
-   take remote devices on a port of its own. A Proxmox VE host with one public address offers two ways in: an existing guest behind
+   Docker). Each exit can take remote devices on a port of its own; a resource can be on several exits, each with a role
+   (step 4). A Proxmox VE host with one public address offers two ways in: an existing guest behind
    it, or a new Debian 13 LXC container or VM made by the plan; the step shows the forwards it will add on the Proxmox host.
 3. **Sites**: each with its allow list (`address:port`, `/udp` for UDP). A host with no container runtime gets the Toolbox's Docker
    install in the same plan.
    A site on the edge controller's own host is set up by the second plan, once an exit has joined: a site enrols through one.
-4. **The first resource**, optional: its name, domain, exit, a target on a site, and a first rule (none, open to everyone, or from
-   some addresses). With no rule it serves nobody.
+4. **The first resource**, optional: its name, domain, its exits with a role each (active, standby, drain or not on it; every exit
+   active by default: it is in DNS at each healthy one), a target on a site, and a first rule (none, open to everyone, or from some
+   addresses). With no rule it serves nobody. See [several exits](edge-exit.md#several-exits).
 5. **Review**: what the plan will do, then **Save the plan**.
 
 The answers become ordinary plans, checked against the index like any plan and installing nothing until it is
@@ -159,6 +160,14 @@ Everything the edge owns is hybrid or post-quantum where a standard allows it: T
 Ed25519 on every signature, ML-KEM-1024 sealing for preshared keys and the sign-in's users file. WireGuard itself, a certificate from
 a public authority, alerts over SMTP and webhooks, the devices' keys and the upstream images pinned by digest are classical, each a
 recorded, visible exception in the crypto inventory with what would change it.
+
+## Several exits
+
+A resource can be on several exits at once, all active: its DNS records hold every healthy active exit's address, else its healthy
+standbys, and are never left empty; health is judged from the exits' pulls and their probes of each other, with hysteresis, and moves
+the records at once, audited and alerted, without a plan ([the exit](edge-exit.md#several-exits),
+[domains](edge-dns.md#records-that-follow-the-exits)). The exits peer with each other on the edge network, so a remote device on any
+exit reaches every private resource it is allowed ([remote devices](edge-devices.md#private-resources)). Built, not lab-tested.
 
 ## Not lab-tested
 

@@ -380,6 +380,8 @@ class Controller:
             counted = edgevisitors.ingest(conn, node['name'], batch, now)
             if node.get('kind') == 'exit':
                 edgedevices.take_status(conn, node['name'], batch.get('status') or {})
+                from . import exithealth
+                exithealth.take_probes(conn, node['name'], batch.get('status') or {}, now)
             conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',
                          (batch['seq'], now, status, node['name']))
         return {'ok': True, **counted}

@@ -48,7 +48,7 @@ async function edgeView(content) {
     : text('p', 'No node has joined yet.', 'muted small'));
   if (v.resources.length) {
     kids.push(el('b', {}, 'Resources'));
-    kids.push(infTable(['Resource', 'Domain', 'Exit', 'Who', 'WAF'], v.resources.map((r) => [r.name, r.domain, r.exit || 'none',
+    kids.push(infTable(['Resource', 'Domain', 'Exit', 'Who', 'WAF'], v.resources.map((r) => [r.name, r.domain, ewExitsText(r),
       r.public && !r.sign_in ? text('span', 'everyone', 'st-failed') : r.sign_in ? 'after a sign-in' : r.serves ? 'some addresses' : 'nobody yet', r.waf])));
   }
   const b = v.last_backup;
@@ -119,8 +119,10 @@ async function openEdgeWizard(mode = 'setup') {
     placement: 'exit', controller: { host: '', domain: '', port: 8470, bind: '', public_ok: false, main_host: '' }, exits: [], sites: [], domains: [], resource: null };
   // the page's address is the host's LAN address (or 127.0.0.1) unless a person types one: never every address by default
   EW.a.controller = { bind: '', public_ok: false, main_host: '', ...(EW.a.controller || {}) };
-  EW.a.exits = (EW.a.exits || []).filter((e) => e.host).map((e) => ({ host: e.host, standby_of: e.standby_of || '', devices_port: e.devices_port || '',
+  const standbyOf = Object.fromEntries((EW.a.exits || []).filter((e) => e.host && e.standby_of).map((e) => [ewNode(e.host), e.standby_of]));
+  EW.a.exits = (EW.a.exits || []).filter((e) => e.host).map((e) => ({ host: e.host, devices_port: e.devices_port || '',
     via: e.pve ? { pve: e.pve, iface: e.iface, public: e.public, guest: e.guest } : null }));
+  if (EW.a.resource) EW.a.resource = { ...EW.a.resource, roles: ewRoles(EW.a.resource, standbyOf) };
   EW.a.sites = (EW.a.sites || []).map((s) => ({ host: s.host, allow: (s.allow || []).join(', ') }));
   EW.a.domains = (EW.a.domains || []).map((d) => ({ name: d.name, kind: d.kind, hosting: d.hosting === 'internal' ? 'manual' : d.hosting,
     exits: d.exits || [], wildcard: !!d.wildcard }));
@@ -163,6 +165,20 @@ function ewCheck() {
 
 function ewAdopted() { return ((EW.cand.state || {}).connection || {}).how === 'adopted'; }
 
+const EW_ROLES = [['active', 'active: in DNS while healthy'], ['standby', 'standby: in DNS only when no active exit is healthy'],
+  ['drain', 'drain: kept configured, out of DNS'], ['', 'not on this exit']];
+function ewNode(host) { return String(host || '').split('.')[0].toLowerCase(); }
+// a resource's exits as {node: role}: as saved ([{exit, role}]), or from answers saved before several exits (its exit, and a standby of it)
+function ewRoles(r, standbyOf = {}) {
+  if (r.roles && typeof r.roles === 'object' && !Array.isArray(r.roles)) return { ...r.roles };
+  if (Array.isArray(r.exits)) return Object.fromEntries(r.exits.map((x) => [x.exit, x.role || 'active']));
+  if (r.exit) return { [r.exit]: 'active', ...Object.fromEntries(Object.entries(standbyOf).filter(([, of]) => of === r.exit).slice(0, 1).map(([n]) => [n, 'standby'])) };
+  return {};
+}
+function ewExitsText(r) {
+  const xs = (r.exits || []).map((x) => (x.role === 'active' ? x.exit : `${x.exit} (${x.role})`));
+  return xs.join(', ') || r.exit || 'none';
+}
 function ewField(label, input) { return el('label', { class: 'field' }, `${label} `, input); }
 function ewInput(obj, key, attrs = {}) {
   const i = el('input', { value: obj[key] ?? '', ...attrs });
@@ -232,7 +248,7 @@ function ewExits(body) {
     cb.checked = !!chosen;
     cb.disabled = !h.ok && !(chosen && chosen.via);
     cb.addEventListener('change', () => {
-      if (cb.checked) a.exits.push({ host: h.host, standby_of: '', devices_port: '', via: null }); else a.exits = a.exits.filter((e) => e.host !== h.host);
+      if (cb.checked) a.exits.push({ host: h.host, devices_port: '', via: null }); else a.exits = a.exits.filter((e) => e.host !== h.host);
       ewRender();
     });
     const why = el('p', { id: `ewwhy-${h.host}`, class: 'small' }, h.why.join('; '));
@@ -241,9 +257,7 @@ function ewExits(body) {
         h.needs_docker && h.ok ? text('span', 'Docker is installed first', 'small') : ''), why);
     why.hidden = !h.why.length;
     if (chosen) {
-      const others = a.exits.filter((e) => e.host !== h.host).map((e) => [e.host.split('.')[0].toLowerCase(), e.host]);
       row.append(el('div', { class: 'row wrap' },
-        ewField('Standby of', ewSelect(chosen, 'standby_of', [['', '(none)'], ...others], 'Standby of')),
         ewField('Remote devices\' port (udp, optional)', ewInput(chosen, 'devices_port', { type: 'number', placeholder: '51821' }))));
     }
     list.append(row);
@@ -257,7 +271,7 @@ function ewExits(body) {
       const add = button('Use this guest as an exit', () => {
         if (!pick.guest_host) return;
         a.exits = a.exits.filter((e) => e.host !== pick.guest_host);
-        a.exits.push({ host: pick.guest_host, standby_of: '', devices_port: '', via: { pve: p.host, iface: pick.iface, public: pick.public, guest: '' } });
+        a.exits.push({ host: pick.guest_host, devices_port: '', via: { pve: p.host, iface: pick.iface, public: pick.public, guest: '' } });
         ewRender();
       }, 'btn sm');
       const make = button('Make a new Debian 13 guest for it', () => {
@@ -339,14 +353,20 @@ function ewResource(body) {
   const a = EW.a;
   const on = el('input', { type: 'checkbox' });
   on.checked = !!a.resource;
-  on.addEventListener('change', () => { a.resource = on.checked ? { name: '', domain: '', exit: '', site: '', address: '', port: '', rule: 'none', sources: '' } : null; ewRender(); });
+  on.addEventListener('change', () => { a.resource = on.checked ? { name: '', domain: '', roles: {}, site: '', address: '', port: '', rule: 'none', sources: '' } : null; ewRender(); });
   body.append(el('label', { class: 'row' }, on, 'Publish a first resource now (optional)'));
   if (!a.resource) { body.append(text('p', 'Resources can be added later on the edge controller\'s page.', 'muted small')); return; }
   const r = a.resource;
-  const exits = a.exits.filter((e) => e.host).map((e) => [e.host.split('.')[0].toLowerCase(), e.host]);
   const sites = a.sites.map((s) => [s.host.split('.')[0].toLowerCase(), s.host]);
-  body.append(el('div', { class: 'row wrap' }, ewField('Name', ewInput(r, 'name', { placeholder: 'files' })), ewField('Domain', ewInput(r, 'domain', { placeholder: 'files.example.org' })),
-    ewField('Exit', ewSelect(r, 'exit', [['', 'the first exit'], ...exits], 'Exit'))),
+  r.roles = ewRoles(r);
+  const exitRows = a.exits.filter((e) => e.host).map((e) => {
+    const n = ewNode(e.host);
+    if (!(n in r.roles)) r.roles[n] = 'active';
+    return ewField(`${n} (${e.host})`, ewSelect(r.roles, n, EW_ROLES, `Role on exit ${n}`));
+  });
+  body.append(el('div', { class: 'row wrap' }, ewField('Name', ewInput(r, 'name', { placeholder: 'files' })), ewField('Domain', ewInput(r, 'domain', { placeholder: 'files.example.org' }))),
+  el('fieldset', { class: 'stack' }, el('legend', {}, 'Its exits'), ...(exitRows.length ? exitRows : [text('p', 'Pick an exit first.', 'muted small')]),
+    text('p', 'Every exit it is on gets its configuration, certificate, WAF and access rules. Its DNS records hold the healthy active exits, else the healthy standbys, and are never left empty. An exit in a guest made by this plan is added to it later, on the edge controller\'s page.', 'muted small')),
   el('div', { class: 'row wrap' }, ewField('Site', ewSelect(r, 'site', [['', '(none yet)'], ...sites], 'Site')), ewField('Address', ewInput(r, 'address', { placeholder: '192.168.1.10' })),
     ewField('Port', ewInput(r, 'port', { type: 'number', placeholder: '443' }))),
   el('div', { class: 'row wrap' }, ewField('Who may reach it', ewSelect(r, 'rule', [['none', 'nobody yet (add a rule later)'], ['public', 'everyone (behind the WAF)'], ['addresses', 'these addresses']], 'Rule')),
@@ -358,21 +378,28 @@ function ewAnswers() {
   const a = EW.a;
   return {
     placement: a.placement, controller: { ...a.controller, port: Number(a.controller.port) || 8470 },
-    exits: a.exits.map((e) => ({ host: e.host || undefined, standby_of: e.standby_of || undefined, devices_port: e.devices_port || undefined, via: e.via || undefined })),
+    exits: a.exits.map((e) => ({ host: e.host || undefined, devices_port: e.devices_port || undefined, via: e.via || undefined })),
     sites: a.sites.map((s) => ({ host: s.host, allow: String(s.allow || '').split(/[\s,]+/).filter(Boolean) })),
     domains: a.domains.map((d) => ({ name: d.name.trim().toLowerCase(), kind: d.kind, hosting: d.kind === 'internal' ? 'internal' : d.hosting,
       exits: d.kind === 'external' && d.hosting === 'exits' ? d.exits : [], wildcard: d.wildcard })),
-    resource: a.resource ? { ...a.resource, port: Number(a.resource.port) || undefined, sources: String(a.resource.sources || '').split(/[\s,]+/).filter(Boolean) } : null,
+    resource: a.resource ? { ...ewResourceAnswer(a), port: Number(a.resource.port) || undefined, sources: String(a.resource.sources || '').split(/[\s,]+/).filter(Boolean) } : null,
   };
+}
+
+function ewResourceAnswer(a) {
+  const { roles, exit, ...rest } = a.resource;
+  const here = a.exits.filter((e) => e.host).map((e) => ewNode(e.host));
+  const exits = here.filter((n) => (roles || {})[n] !== '').map((n) => ({ exit: n, role: (roles || {})[n] || 'active' }));
+  return { ...rest, exits };
 }
 
 function ewReview(body) {
   const a = EW.a;
   const rows = [['Edge controller', ewAdopted() ? `${EW.cand.state.connection.url} (adopted: left as it is)` : `${a.controller.host}, https://${a.controller.domain}:${a.controller.port} (${a.placement})`],
-    ...a.exits.map((e) => ['Exit', e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}${e.standby_of ? `, standby of ${e.standby_of}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`]),
+    ...a.exits.map((e) => ['Exit', e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`]),
     ...a.sites.map((s) => ['Site', `${s.host}: allows ${s.allow || 'nothing yet'}`]),
     ...a.domains.map((d) => ['Domain', `${d.name} (${d.kind})${d.kind === 'internal' ? '' : d.hosting === 'exits' ? `: nameservers ${d.exits.map((x, i) => `ns${i + 1}.${d.name} (${x})`).join(', ')}` : ': its DNS kept by hand'}`]),
-    ...(a.resource ? [['First resource', `${a.resource.name} at ${a.resource.domain}, rule: ${a.resource.rule}`]] : [])];
+    ...(a.resource ? [['First resource', `${a.resource.name} at ${a.resource.domain}, rule: ${a.resource.rule}; exits: ${ewResourceAnswer(a).exits.map((x) => `${x.exit} (${x.role})`).join(', ') || 'none'}`]] : [])];
   body.append(infTable(['Part', 'What'], rows),
     text('p', 'This saves the change plans (one, or up to four when this controller reaches the edge controller over the edge network): the edge controller\'s container, Docker where it is missing, a one-time token per node from the edge controller into the vault, each exit and site container, the Proxmox VE forwards, and the exits\' addresses, domains and first resource. It is checked against the index like any plan, and nothing is installed until you apply it from Changes.', 'muted small'));
   const out = el('div', { id: 'ewsaved' });
