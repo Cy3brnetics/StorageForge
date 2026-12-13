@@ -70,7 +70,7 @@ function sfrRuleRows(may, redraw) {
 /* What the network needs for itself, shown first and never editable: they come before every rule here. */
 function sfrOwn() {
   return sfNode('details', { id: 'sfr-own' }, sfNode('summary', {}, t('sfr.own.h')),
-    sfNode('ul', { class: 'list' }, ['established', 'ssh', 'agent', 'icmp'].map((k) => sfNode('li', {}, t(`sfr.own.${k}`)))),
+    sfNode('ul', { class: 'list' }, ['established', 'ssh', 'agent', 'echo', 'icmp'].map((k) => sfNode('li', {}, t(`sfr.own.${k}`)))),
     sfNode('p', { class: 'muted small' }, t('sfr.own.after')));
 }
 
@@ -204,7 +204,8 @@ async function sfrRules(content) {
 async function sfrTraffic(content) {
   const d = await getJSON('/api/sfnet/traffic');
   const when = (ts) => (ts ? timeEl(ts) : sfNode('span', { class: 'muted' }, t('sfr.never')));
-  const ruleName = (f) => (f.self ? t(`sfr.own.short.${f.self}`) : f.default ? t('sfr.default_deny') : f.gone ? t('sfr.gone') : t('sfr.rule_n', { n: f.rule }));
+  const ruleName = (f) => (f.self ? t(`sfr.own.short.${f.self}`) : f.edge ? t(`sfr.edge.${f.edge}`) : f.default ? t('sfr.default_deny') : f.gone ? t('sfr.gone')
+    : t('sfr.rule_n', { n: f.rule }));
   const talk = d.talk.length
     ? infTable([t('sfr.col.from'), t('sfr.col.to'), t('sfr.col.packets'), t('sfr.col.bytes'), t('sfr.col.last')],
       d.talk.map((x) => [x.from, x.to, String(x.packets), fmtBytes(x.bytes), when(x.last_hit)]))

@@ -330,6 +330,8 @@ nm_change() { local iface=$1 roll=$2 con undo=() set=() u
 }
 
 # ── systemd-networkd ────────────────────────────────────────────────
+# the copy a removal puts back when it is undone: not in /run, which a reboot empties before boot-late of storageforge-fwrules runs
+NW_UNDO=/var/lib/storageforge/undo
 nd_unit() { networkctl status "$1" 2>/dev/null | sed -n "s/^ *Network File: //p" | head -n 1; }
 # nd_dropin IFACE NAME TEXT ROLLBACK: a drop-in beside the file that manages IFACE, reloaded and reconfigured; the timer undoes it
 nd_dropin() { local iface=$1 name=$2 text=$3 roll=$4 unit dir
@@ -342,7 +344,7 @@ nd_dropin() { local iface=$1 name=$2 text=$3 roll=$4 unit dir
 }
 nd_drop_off() { local iface=$1 f=$2 roll=$3
   fw_tool
-  cp -a "$f" "/run/sf-undo-${f##*/}-$STAMP"; fw_arm "$roll" "mv -f /run/sf-undo-${f##*/}-$STAMP $f; networkctl reload; networkctl reconfigure $iface"
+  mkdir -p "$NW_UNDO"; cp -a "$f" "$NW_UNDO/sf-undo-${f##*/}-$STAMP"; fw_arm "$roll" "mv -f $NW_UNDO/sf-undo-${f##*/}-$STAMP $f; networkctl reload; networkctl reconfigure $iface"
   rm -f "$f"; durable "${f%/*}"; networkctl reload || true; try networkctl reconfigure "$iface"
 }
 nd_dhcp() { local unit f; unit=$(nd_unit "$1"); [[ -n $unit && -e $unit ]] || return 0   # the DHCP= that wins: the last of the file and its drop-ins
@@ -415,7 +417,7 @@ t_net_address() { local iface=$1 addr=$2 state=${3:-present} roll=$4 b live=0 ta
         netplan) np_remove "$f" "$roll" || return 0 ;;
         nm) nm_change "$iface" "$roll" "+$k.addresses" "$addr" -- "-$k.addresses" "$addr" || return 0 ;;
         networkd) nd_drop_off "$iface" "$(nd_ours "$iface" "$f")" "$roll" || return 0 ;;
-        ifupdown) fw_tool; cp -a "$IF_D/$f" "/run/sf-undo-$f-$STAMP"; fw_arm "$roll" "mv -f /run/sf-undo-$f-$STAMP $IF_D/$f; ip addr add $addr dev $iface"; rm -f "$IF_D/$f" ;;
+        ifupdown) fw_tool; mkdir -p "$NW_UNDO"; cp -a "$IF_D/$f" "$NW_UNDO/sf-undo-$f-$STAMP"; fw_arm "$roll" "mv -f $NW_UNDO/sf-undo-$f-$STAMP $IF_D/$f; ip addr add $addr dev $iface"; rm -f "$IF_D/$f" ;;
       esac
     fi
     ip -o addr show dev "$iface" 2>/dev/null | grep -qF " $addr " && ip addr del "$addr" dev "$iface"
@@ -479,7 +481,7 @@ t_net_route() { local dst=$1 via=$2 dev=$3 metric=$4 state=${5:-present} roll=$6
       netplan) np_write "$f" "$(np_head "$dev"; printf "      routes:\n        - to: \"%s\"\n          via: \"%s\"\n" "$to" "$via"; [[ -n $metric ]] && printf "          metric: %s\n" "$metric")" "$roll" || return 0 ;;
       nm) nm_change "$dev" "$roll" "-$k.routes" "$dst $via${metric:+ $metric}" -- "+$k.routes" "$dst $via${metric:+ $metric}" || return 0 ;;
       networkd) nd_dropin "$dev" "$f" "$(printf "[Route]\nDestination=%s\nGateway=%s" "$dst" "$via"; [[ -n $metric ]] && printf "\nMetric=%s" "$metric")" "$roll" || return 0 ;;
-      ifupdown) fw_tool; fw_arm "$roll" "grep -vx -- \"$dev $dst $via${metric:+ $metric}\" $IF_ROUTES >$IF_ROUTES.new; mv -f $IF_ROUTES.new $IF_ROUTES; ip route del $dst via $via dev $dev"
+      ifupdown) fw_tool; fw_arm "$roll" "grep -vx -- \"$dev $dst $via${metric:+ $metric}\" $IF_ROUTES >$IF_ROUTES.new || true; mv -f $IF_ROUTES.new $IF_ROUTES; ip route del $dst via $via dev $dev"
                 if_route_hook; printf "%s\n" "$dev $dst $via${metric:+ $metric}" >>"$IF_ROUTES"; durable "$IF_ROUTES" ;;
     esac
   fi
@@ -522,7 +524,7 @@ t_net_dhcp() { local iface=$1 family=${2:-ipv4} state=${3:-on} roll=$4 b want4= 
                 if_file "$f" "$(printf "auto %s\n" "$iface"; [[ -n $want4 ]] && printf "iface %s inet dhcp\n" "$iface"; [[ -n $want6 ]] && printf "iface %s inet6 auto\n" "$iface")" "$roll" "ifdown $iface; ifup $iface" || return 0
                 try ifup "$iface" || return 0
               else
-                fw_tool; cp -a "$IF_D/$f" "/run/sf-undo-$f-$STAMP"; fw_arm "$roll" "mv -f /run/sf-undo-$f-$STAMP $IF_D/$f; ifup $iface"
+                fw_tool; mkdir -p "$NW_UNDO"; cp -a "$IF_D/$f" "$NW_UNDO/sf-undo-$f-$STAMP"; fw_arm "$roll" "mv -f $NW_UNDO/sf-undo-$f-$STAMP $IF_D/$f; ifup $iface"
                 ifdown "$iface" 2>/dev/null || true; rm -f "$IF_D/$f"
               fi ;;
   esac
@@ -606,7 +608,7 @@ nw_put() { local kind=$1 f=$2 words=$3 roll=$4 said=$5 key=${2##*/}
   nw_plain "$words" || return 0
   if [[ -r $f && $(<"$f") == "$words" ]] && "$NW" live "$kind" "$([[ $kind == set ]] && basename "$(dirname "$f")" || echo "$key")"; then ok "$said is in place"; return 0; fi
   act "$said" || return 0
-  fw_arm "$roll" "rm -f $f; rmdir $(dirname "$f") 2>/dev/null; $NW load"
+  fw_arm "$roll" "rm -f $f; rmdir $(dirname "$f") 2>/dev/null || true; $NW load"
   mkdir -p "$(dirname "$f")"; printf "%s\n" "$words" >"$f"
   if "$NW" load; then durable "$f"; ok "$said is in place"
   else rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null; conflict "the firewall refused $said, so it is taken out again"; fi
