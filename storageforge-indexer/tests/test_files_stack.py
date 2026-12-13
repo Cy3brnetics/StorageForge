@@ -34,6 +34,14 @@ class Stack(unittest.TestCase):
         with self.assertRaises(authn.AutheliaError):
             authn.config('files.example.net', 8480, {})
 
+    def test_either_image_can_seed_the_socket_volume(self):
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        for stage, user in [('files', '10004:10004'), ('filesscan', '10005:10004')]:
+            image = dockerfile.split(f'AS {stage}\n', 1)[1].split('\nFROM ', 1)[0]
+            self.assertIn('install -d -o 10005 -g 10004 -m 0750 /run/clamd', image)
+            self.assertIn(f'USER {user}', image)
+        self.assertEqual(self.services['scanner']['user'], '10005:10004')
+
     def test_the_scanner_is_a_container_of_its_own_with_another_user_and_none_of_the_apps_volumes(self):
         self.assertIn('scanner', self.services)
         scan, app = self.services['scanner'], self.services['files']

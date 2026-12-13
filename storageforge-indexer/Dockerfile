@@ -322,7 +322,7 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcry
  && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
  && echo 'sffiles:!::0:::::' >> /etc/shadow \
  && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /tls /authelia \
- && install -d -o 10004 -g 10004 -m 0755 /run/clamd \
+ && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -345,16 +345,16 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-entrypoint
 # file: SF Files streams each upload to clamd over a Unix socket in a volume only the two share. GPL-2.0, run as separate programs.
 FROM ${BASE_IMAGE} AS filesscan
 RUN apk add --no-cache tini clamav ca-certificates-bundle \
- && echo 'sfscan:x:10005:' >> /etc/group \
- && echo 'sfscan:x:10005:10005::/var/lib/clamav:/sbin/nologin' >> /etc/passwd \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sfscan:x:10005:10004::/var/lib/clamav:/sbin/nologin' >> /etc/passwd \
  && echo 'sfscan:!::0:::::' >> /etc/shadow \
- && install -d -o 10005 -g 10005 -m 0700 /var/lib/clamav \
+ && install -d -o 10005 -g 10004 -m 0700 /var/lib/clamav \
  && install -d -o 10005 -g 10004 -m 0750 /run/clamd \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --chmod=0755 docker/files/scanner.sh /usr/local/bin/storageforge-files-scanner
 RUN clamd --version && freshclam --version
-USER 10005:10005
+USER 10005:10004
 VOLUME ["/var/lib/clamav"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-scanner"]
 
