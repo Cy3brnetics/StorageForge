@@ -558,7 +558,12 @@ Every editor saves through one path:
 - **Conflict check:** the file's SHA-256 at load is a precondition of the save, checked by the helper on the host in the same run as
   the write, so a change made in between is never overwritten silently; a mismatch opens the diff view.
 - **A backup copy** to the host's one trash (concepts rule 9: `.storageforge-trash/<date>/<the whole path>`).
-- **An atomic write:** a temporary file in the same folder and one rename, keeping owner, group and mode.
+- **An atomic write:** a temporary file in the same folder and one rename, keeping owner, group and mode. Built so a person who can
+  write in that folder cannot turn root's save against another file (the security review of phase 2): the helper stands in the
+  folder (`cd -P`, checked) and uses names relative to it; the temporary file is made exclusively and everything after works on the
+  fd that made it (owner, mode, flush); the renamed file must be that same inode; a root-owned folder others may write in is refused
+  unless it is sticky. **One save at a time per folder:** an `flock` on the folder from the hash check to the rename, so two saves
+  through SF Files can no longer both pass the check (done; a change made on the host by other means is what the hash check is for).
 - **The audit:** who (Authelia user), host, path, operation, old and new digest and size, outcome. Never content.
 - **Files StorageForge manages** (`agentfiles.managed_paths`, deployed scripts, `smb.conf`, `/etc/exports`, fstab, units it wrote,
   `/etc/storageforge*`, `/var/lib/storageforge*`): a warning that the edit is drift and the next deploy may put it back; proposal:
