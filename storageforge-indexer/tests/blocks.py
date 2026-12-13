@@ -49,6 +49,7 @@ HEAVY = {
     'test_edge_authelia.AutheliaChecksIt',  # the pinned Authelia image, pulled when missing, validating the configuration init wrote
     'test_edge_exit_image.RulesInNginx',  # the exit's image serving compiled rules to clients at addresses of their own (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
     'test_edge_worker_image.WorkerBehindNginx',  # a worker in the edge functions' image behind the exit's nginx: the WAF first, fail open and closed (skips without both images)
+    'test_edge_doh_image.EncryptedDns',   # the devices' DoH and DoT in the exit's image: a token answers, none or a wrong one and outside the client network do not (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
     'test_edge_exit_image.AutheliaTakes',  # the pinned Authelia image validating the access_control an exit is given
     'test_edge_login.AutheliaValidates',  # a real authelia binary validating the configuration an exit renders (skips without STORAGEFORGE_TEST_AUTHELIA_BIN)
     'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01

@@ -528,6 +528,32 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX edge_worker_logs_resource ON edge_worker_logs (resource, id);
     """,
+    # 13: encrypted DNS for remote devices (devicedns.py): each device's token, as SHA-256 only (it goes with the device's row when
+    # it is revoked), and what the exits count: per device and day, and the names asked only where an exit's log_names is on
+    """
+    ALTER TABLE edge_devices ADD COLUMN dns_token TEXT;
+    ALTER TABLE edge_devices ADD COLUMN dns_token_at INTEGER;
+    CREATE TABLE edge_dns_counts (
+        exit TEXT NOT NULL,
+        device TEXT NOT NULL,                    -- '-' for questions no device's token or address was found for (refused)
+        day INTEGER NOT NULL,
+        queries INTEGER NOT NULL DEFAULT 0,
+        nxdomain INTEGER NOT NULL DEFAULT 0,
+        refused INTEGER NOT NULL DEFAULT 0,
+        servfail INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (exit, device, day)
+    );
+    CREATE TABLE edge_dns_names (
+        id INTEGER PRIMARY KEY,
+        exit TEXT NOT NULL,
+        device TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        rcode TEXT NOT NULL
+    );
+    CREATE INDEX edge_dns_names_device ON edge_dns_names (device, id);
+    """,
 ]
 
 

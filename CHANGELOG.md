@@ -2,6 +2,12 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+
+- **Encrypted DNS for remote devices, on the `proxy` branch. Built, not lab-tested.** Each exit can answer its remote devices' DNS over HTTPS (RFC 8484, `https://dns.<zone>/dns-query`, GET and POST) and over TLS (RFC 7858, port 853, Android's Private DNS), with the same answers as the tunnel's plain DNS. Off until a plan turns it on (`dns-client-set`, the Devices tab or `storageforge-edge dns-client set`). By default only devices in the tunnel can ask; an exit can publish it on its public address, and then it answers devices with a token only: 160 random bits per device in the DoH path or the DoT host name, kept as SHA-256, compared in constant time, replaced with `dns-client-token`, gone when the device is revoked. A public resolver without a token is refused by the plan, the compiler and the exit. The certificate is from the ACME account over DNS-01 when the zone is under a domain the exits can prove, else from the exit's own authority, name-constrained to that name. The device's setup, shown once: the DoH URL, the DoT host, a QR code, an unsigned Apple profile, and the lines for Android, Windows 11 and systemd-resolved. Logs are counts per device by default; names only if an admin turns them on; kept 1 to 14 days. Optional DNS-over-TLS upstreams. The exit's nginx now has the stream `ssl_preread` module; 853 is open on the client address, and publicly only when published (the `edge-exit` and `edge-dnat` steps publish or forward it when asked). Tested in unit tests and in the exit's image in Docker on one machine (`test_edge_devicedns`, `test_edge_doh_image`); never with a real phone or a real ACME account. [docs/edge-devices.md](docs/edge-devices.md#encrypted-dns)
+
 ## 0.6.13 — 2026-12-12
 
 ### Added

@@ -6,6 +6,11 @@
                                authoritatively (dnspython builds the answer); a name it does not have gets NXDOMAIN, never the
                                internet's answer
     any other name             passed to the exit's own resolver (/etc/resolv.conf) and its answer passed back as it came
+    dns.<zone>, <token>.dns.<zone>   the name of the devices' encrypted DNS (devicedns.py, exitdoh.py) when it is on: A, the exit's
+                               client address
+
+With upstream servers set for the encrypted DNS (doh.json), other names go to them over DNS over TLS (forward_tls), their
+certificates checked, instead of to the exit's resolver in the clear.
 
 Why other names are passed on: the WireGuard apps send every DNS question to the tunnel's DNS server when one is set, so a phone
 whose tunnel names this one asks it for everything. The exit forwards only those questions: no other traffic of a device leaves
@@ -157,27 +162,124 @@ def _abs(name: str, zone: str) -> str:
     return (zone + '.') if name == '@' else f'{name}.{zone}.'
 
 
+def under(name: str, service: str | None) -> bool:
+    return bool(service) and (name == service or name.endswith('.' + service))
+
+
+def answer_service(q: Question, address: str) -> bytes:
+    """The reply for the encrypted DNS's own name (and a token's label under it): A, the exit's client address."""
+    return answer(q, {q.name: address})
+
+
 def failure(q: Question, rcode: int) -> bytes:
     flags = 0x8000 | (q.flags & 0x0100) | 0x0080 | rcode
     return struct.pack('!6H', q.ident, flags, 1, 0, 0, 0) + q.raw_question
 
 
 def forward(packet: bytes, servers: list[str], timeout: float = FORWARD_TIMEOUT) -> bytes | None:
-    """The upstream's reply to packet, as it came (its id checked against a fresh one of ours), or None."""
+    """The upstream's reply to packet, as it came (its id checked against a fresh one of ours), or None. A truncated reply (TC) is
+    asked again over TCP, so a DoH, DoT or TCP client, which never retries, gets the whole answer; a UDP client gets it cut to its
+    size by fit()."""
     ident = random.randrange(65536)
     asked = struct.pack('!H', ident) + packet[2:]
     for server in servers:
         fam = socket.AF_INET6 if ':' in server else socket.AF_INET
+        data = None
         with socket.socket(fam, socket.SOCK_DGRAM) as s:
             s.settimeout(timeout)
             try:
                 s.sendto(asked, (server, UPSTREAM_PORT))
                 while True:
-                    data, src = s.recvfrom(65535)
-                    if src[0] == server and len(data) >= 12 and data[:2] == asked[:2]:
-                        return packet[:2] + data[2:]
+                    got, src = s.recvfrom(65535)
+                    if src[0] == server and len(got) >= 12 and got[:2] == asked[:2]:
+                        data = got
+                        break
             except OSError:
                 continue
+        if data[2] & 0x02:
+            data = _forward_tcp(asked, server, fam, timeout)
+            if data is None:
+                continue
+        return packet[:2] + data[2:]
+    return None
+
+
+def _forward_tcp(asked: bytes, server: str, fam: int, timeout: float) -> bytes | None:
+    try:
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect((server, UPSTREAM_PORT))
+            s.sendall(struct.pack('!H', len(asked)) + asked)
+            head = _read(s, 2)
+            data = _read(s, struct.unpack('!H', head)[0]) if head else b''
+    except (OSError, struct.error):
+        return None
+    return data if len(data) >= 12 and data[:2] == asked[:2] else None
+
+
+def udp_limit(packet: bytes) -> int:
+    """The largest reply the asker takes over UDP: its EDNS buffer (RFC 6891), 512 without one."""
+    q = parse(packet)
+    if q is None:
+        return 512
+    ar = struct.unpack('!H', packet[10:12])[0]
+    i = 12 + len(q.raw_question)
+    for _ in range(ar):
+        while i < len(packet):                    # the owner name: labels, or a pointer that ends it
+            n = packet[i]
+            if n & 0xC0:
+                i += 2
+                break
+            i += 1 + n
+            if n == 0:
+                break
+        if i + 10 > len(packet):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack('!HHIH', packet[i:i + 10])
+        if rtype == 41:
+            return max(512, rclass)
+        i += 10 + rdlen
+    return 512
+
+
+def fit(packet: bytes, data: bytes | None) -> bytes | None:
+    """data cut for a UDP asker: past its limit, the header and question alone with TC set, so it asks again over TCP."""
+    if not data or len(data) <= udp_limit(packet):
+        return data
+    q = parse(packet)
+    if q is None or len(data) < 12:
+        return None
+    flags = struct.unpack('!H', data[2:4])[0] | 0x0200
+    return struct.pack('!6H', q.ident, flags, 1, 0, 0, 0) + q.raw_question
+
+
+def forward_tls(packet: bytes, servers: list[dict], timeout: float = FORWARD_TIMEOUT) -> bytes | None:
+    """The reply of the first upstream that answers over DNS over TLS (RFC 7858): servers [{'address', 'port', 'name'}], each
+    certificate checked against name with the system's authorities, hybrid groups offered first where this Python can set them."""
+    import ssl
+    from . import tls
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    setter = getattr(ctx, 'set_groups', None)
+    if callable(setter):
+        try:
+            setter(tls.SERVER_GROUPS)
+        except (ssl.SSLError, ValueError):
+            pass                          # an OpenSSL without the hybrids keeps its own list
+    ident = random.randrange(65536)
+    asked = struct.pack('!H', ident) + packet[2:]
+    for sv in servers:
+        try:
+            with socket.create_connection((sv['address'], int(sv.get('port') or 853)), timeout=timeout) as raw, \
+                    ctx.wrap_socket(raw, server_hostname=sv['name']) as s:
+                s.settimeout(timeout)
+                s.sendall(struct.pack('!H', len(asked)) + asked)
+                head = _read(s, 2)
+                data = _read(s, struct.unpack('!H', head)[0]) if head else b''
+                if len(data) >= 12 and data[:2] == asked[:2]:
+                    return packet[:2] + data[2:]
+        except (OSError, ssl.SSLError, struct.error, ValueError):
+            continue
     return None
 
 
@@ -189,6 +291,8 @@ class Resolver:
         self.servers = servers
         self.names: dict[str, str] = {}
         self.zones: dict[str, list[dict]] = {}          # the internal domains' records (exitdns.parse_internal)
+        self.service: str | None = None                  # dns.<zone> of the encrypted DNS, when it is on (exitdoh.py)
+        self.tls_upstreams: list[dict] = []              # where other names go over DNS over TLS, when set
         self.address: str | None = None
         self.range = None
         self.socks: list[socket.socket] = []
@@ -234,6 +338,10 @@ class Resolver:
         self.stopping.set()
         for s in self.socks:
             try:
+                s.shutdown(socket.SHUT_RDWR)      # wakes a thread in accept() or recvfrom(); close() alone leaves the port held
+            except OSError:
+                pass
+            try:
                 s.close()
             except OSError:
                 pass
@@ -249,6 +357,8 @@ class Resolver:
         q = parse(packet)
         if q is None:
             return None
+        if under(q.name, self.service) and self.address:
+            return answer_service(q, self.address)
         if ours(q.name):
             return answer(q, self.names)
         z = zone_of(q.name, self.zones)
@@ -257,7 +367,8 @@ class Resolver:
         if not self.slots.acquire(blocking=False):
             return failure(q, SERVFAIL)
         try:
-            got = forward(packet, self.servers if self.servers is not None else upstreams())
+            got = forward_tls(packet, self.tls_upstreams) if self.tls_upstreams else \
+                forward(packet, self.servers if self.servers is not None else upstreams())
         finally:
             self.slots.release()
         return got if got is not None else failure(q, SERVFAIL)
@@ -268,13 +379,15 @@ class Resolver:
                 packet, src = s.recvfrom(4096)
             except OSError:
                 return
+            if src is None:                       # shut down by stop()
+                return
             if not self.allowed(src[0]):
                 continue
             q = parse(packet)
-            if q is not None and (ours(q.name) or zone_of(q.name, self.zones)):
-                self._send(s, self.reply(packet), src)
+            if q is not None and (ours(q.name) or under(q.name, self.service) or zone_of(q.name, self.zones)):
+                self._send(s, fit(packet, self.reply(packet)), src)
             else:
-                threading.Thread(target=lambda p=packet, a=src: self._send(s, self.reply(p), a), daemon=True).start()
+                threading.Thread(target=lambda p=packet, a=src: self._send(s, fit(p, self.reply(p)), a), daemon=True).start()
 
     @staticmethod
     def _send(s: socket.socket, data: bytes | None, to) -> None:

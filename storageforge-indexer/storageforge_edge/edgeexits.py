@@ -16,7 +16,8 @@ health checks (max_fails, fail_timeout), and a target marked backup only when th
 exit_files() is the exit's part of its bundle, under exit/; publish.py puts it in the bundle with the edge network's file, and the
 exit checks it (CHECK: nft -c and nginx -t on the set rendered for that exit) before it is swapped in, and reloads after (RELOAD).
 An exit with remote devices (edgedevices.py) also gets clients.json (its client interface, its devices and the names its DNS
-answers, 0600), the private resources' servers on its client address, and the client network's part of its firewall.
+answers, 0600), the private resources' servers on its client address, and the client network's part of its firewall; with its
+encrypted DNS on (devicedns.py), doh.json (0600) and the DNS over HTTPS and over TLS servers.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ import time
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx as cn, compile_workers as cw, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
+from . import brand, compile_nginx as cn, compile_workers as cw, devicedns, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
 
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
@@ -406,6 +407,16 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         v6 = [str(x) for x in ipaddress.collapse_addresses([ipaddress.ip_network(a) for a in g[1]] + [ipaddress.ip_network(e) for e in eps if ':' in e])]
         g = (v4, v6)
     ctl = edgenet.controller_of(network)
+    # encrypted DNS for the remote devices (devicedns.py): 853 on the client interface; published, 853 and 443 from anyone
+    # (nft_ruleset opens those two by dns_public: the gate stays on the stream ports, and nginx's rules on 443)
+    ddns = devicedns.exit_part(conn, name, clients)
+    if ddns:
+        files[devicedns.FILE] = devicedns.config_text(ddns['cfg'])
+        files['http/_dns.conf'] = ddns['http']
+        files['stream/_dns.conf'] = ddns['stream']
+        clients['firewall']['tcp'] = sorted(set(clients['firewall']['tcp']) | {cn.DNS_DOT_PORT})
+        if ddns['domain']:
+            domains.append(ddns['domain'])
     if clients:
         files[edgedevices.FILE] = edgedevices.config_text(clients['cfg'])
         files['http/_clients.conf'] = cn.clients_conf(client)
@@ -427,6 +438,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                                          'banned': [b['address'] for b in bans(conn)],
                                          'never_ban': [b['address'] for b in bans(conn, NEVER_KEY)],
                                          'clients': clients['firewall'] if clients else None,
+                                         'dns_public': bool(ddns and ddns['public']),
                                          # the other exits, on the edge network: what they probe, ask and pass on here
                                          'peers': {'addresses': sorted(m['address'] for m in peers.values()),
                                                    'tcp': sorted(mine_tcp | {cn.PEER_ACME_PORT} | relay_tcp), 'udp': sorted(relay_udp)}
@@ -473,7 +485,7 @@ def bundle_files(conn, network, links_, name: str, now: int | None = None, users
     files = exit_files(conn, network, links_, name, now, users, staff)
     if files is None:
         return None
-    return [(f'exit/{k}', 0o600 if k == edgedevices.FILE else 0o644, v) for k, v in sorted(files.items())]
+    return [(f'exit/{k}', 0o600 if k in (edgedevices.FILE, devicedns.FILE) else 0o644, v) for k, v in sorted(files.items())]
 
 
 def findings(conn, name: str) -> list[dict]:

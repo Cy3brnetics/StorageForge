@@ -1026,6 +1026,80 @@ monitoring*), shown on the device's page and in the Visitors tab with the device
 
 **Behind a Proxmox host's one address** (answer 11): the devices' WireGuard port is forwarded too, and listed in the wizard before anything is applied.
 
+### Encrypted DNS for remote devices (DNS over HTTPS and over TLS)
+
+The owner's request of 2026-12-12: "dns over https support for clients on the SF proxy and private DNS server". Each exit answers its
+remote devices' DNS over HTTPS (RFC 8484, `https://<name>/dns-query`, GET and POST, `application/dns-message`) and DNS over TLS
+(RFC 7858, port 853, which is what Android's *Private DNS* speaks), with the same answers as the client network's plain DNS on 53
+(`clientdns.py`). It is off until a plan (`dns-client-set`) turns it on, per exit. The user's guide is the *Encrypted DNS* section
+of [docs/edge-devices.md](../../edge-devices.md); certificates and zones are in [docs/edge-dns.md](../../edge-dns.md).
+
+**Who may ask.** By default, only the client network (`sfc-*`): the DoH server listens on the exit's client address only, and the
+DoT stream closes any connection from outside the client range. Per exit, an admin may *publish* it on the exit's public address,
+so a device asks from wherever it is, tunnel up or not. The mechanism, chosen against the alternatives:
+
+- **A token per device** (`auth token`, the default and the only choice when published): 160 random bits, written as 32 base32
+  letters so it is one DNS label. DoH carries it in the path (`/dns-query/<token>`, inside TLS); DoT carries it as the first
+  label of the server name (`<token>.dns.<zone>`), because Android's Private DNS takes a host name only and nothing else. This is
+  how public encrypted-DNS services identify a profile, and it works in every client named below. The controller makes it once
+  (shown with the device's configuration, or later with `dns-client-token`, which replaces the old one), keeps its SHA-256 only,
+  and sends the exit the hashes; the exit hashes what it is given and compares it with every hash with `hmac.compare_digest`,
+  with no early end. Revoking the device takes its hash away at the next bundle.
+- **The tunnel only** (`auth tunnel`): no token; the device is known by its address in the client network. Refused when published:
+  a public resolver without a token is an open resolver. The plan, the compiler and the exit each refuse it.
+- **Not chosen:** mutual TLS with a client certificate (Android's Private DNS and Apple's DNS settings take none); HTTP basic
+  authentication in the URL (Windows and Apple drop it); the source address alone on the public side (a phone's address changes,
+  and anyone could ask).
+- **The DoT token is not secret on the path.** The server name travels in the clear in the TLS hello (no encrypted hello yet), so
+  on a published exit an observer of the device's traffic can read it. DoH's is inside TLS. Recorded in the crypto inventory, and
+  the reason the default is the tunnel only.
+
+**How it is served.** nginx terminates DoH, with the hybrid groups first as everywhere else, and passes the question to the exit's
+own listener on 127.0.0.1 with the client's address and which side it came in on (`X-Real-IP`, `X-Sfe-Via client|public`). nginx's
+stream module reads the DoT server name (`ssl_preread`, now built into the exit's nginx), checks its shape and the client range,
+and passes the connection on with the PROXY protocol to the exit's listener, which terminates TLS itself and reads the token from
+the name. Python terminating DoT is deliberate: nginx's stream cannot speak DNS, and terminating TLS there would need a second hop
+and a second place the token is seen. nginx writes **no access log** for either (the path and the name hold tokens) and logs
+errors at `crit` only there (its error lines quote the request line). A request rate per address (50/s) and a size limit (4 KiB)
+apply.
+
+**The same answers.** The exit's listener asks the client network's resolver the same question in the same way: `edge.internal`
+and the internal zones from the exit's own names, `dns.<zone>` and `<token>.dns.<zone>` as the exit's client address, everything
+else forwarded. Forwarding can now use **DNS over TLS upstreams** (`--upstream address#name`, up to three, the certificate checked
+against the name): when set, plain forwarding is not used for those names.
+
+**Certificates.** `dns.<zone>` and `*.dns.<zone>` (the wildcard for the DoT token label):
+
+- **From the ACME account over DNS-01** when the zone is an external domain whose DNS the exits can change, or an internal domain
+  under one (`home.example.org` under `example.org`): the same path as `edge-dns`'s certificates. Every device trusts it.
+- **Otherwise, the exit's own authority**: ECDSA P-384, made on the exit and never leaving it, critical name constraint to
+  `dns.<zone>`, path length 0, ten years; the leaf 397 days, renewed 30 days before its end. The device's profile carries the
+  authority. Its name constraint means a device that installs it trusts nothing else because of it. Android does not trust a
+  user-installed authority for Private DNS, so on Android only the ACME certificate works (the page says so).
+
+**Firewall and ports.** `tcp 853` on the client interface's address; on the public address only while published (`dns_public` in
+`firewall.json`), and then the exit's port-443 gate is off, since a device asks from any address. The `edge-exit` and `edge-dnat`
+steps publish and forward 853 only when asked. A resource may not take tcp 853, or the name `dns` while an exit uses
+`dns.edge.internal`. Turning it on, publishing it, and a new token are plans: review, the re-confirm, the audit (which never holds
+a token). On the exit the rules come with the bundle, checked (`nft -c`) before it is applied, as every bundle's are; the
+`edge-dnat` step's forward of 853 on a Proxmox host has the rollback timer its other forwards have.
+
+**Device setup**, shown once with the device and with a new token: the DoH URL, the DoT host, a QR code of the DoH URL, an
+**unsigned** Apple profile (`com.apple.dnsSettings.managed`, with `SupplementalMatchDomains` for `edge.internal` and the internal
+zones when not published, so the device's other names stay with its own DNS, plus the authority when the certificate is the
+exit's own). It is unsigned because signing needs a certificate the device trusts for code signing, which the controller does not
+have: iOS and macOS show it as *Not Verified* and install it after the user confirms. Android Private DNS, Windows 11
+(`Add-DnsClientDohServerAddress`, then the adapter's DNS settings) and systemd-resolved (wg-quick `PostUp` lines) get lines to copy.
+
+**Logging.** Counts only by default: per device and day, queries, NXDOMAIN, refused and SERVFAIL. Names only if an admin turns them
+on per exit (`log_names`), and turning them off deletes the names already kept on the controller. Never an address or a token. The
+exit keeps `dns.json` 1 to 14 days (`keep_days`, default 7); the controller takes it like the other logs and shows the counts in
+Monitoring and the names to those who may read the audit.
+
+**Not done:** published DoT with the token out of the server name (needs an encrypted hello); a signed profile; DNS over QUIC;
+the device's own DNS for every name when not published (the profile's split domains keep the device's other names with its own
+DNS, by design).
+
 ### Access rules (deny by default)
 
 A resource has an ordered list of rules. The first rule that matches decides; when none matches, the request is refused (HTTP: `403`

@@ -31,7 +31,7 @@ MAX_PATHS = 300
 OTHER_PATHS = '(other paths)'
 OTHERS = '(others)'
 MAX_WAF_ROWS = 1000
-KINDS = ('access', 'stream', 'waf', 'worker')       # worker lines are kept by edgeworkers.take_logs, not counted here
+KINDS = ('access', 'stream', 'waf', 'worker', 'dns')   # worker and dns lines are kept by edgeworkers and devicedns, not counted here
 MAX_LINES = 2000
 
 

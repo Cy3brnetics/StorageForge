@@ -122,6 +122,84 @@ The page shows it per platform; in short:
 - **What it reached**: requests, refusals and bytes per device, resource and day, for 14 days (the Devices tab); the Visitors tab
   names the device instead of its address.
 
+## Encrypted DNS
+
+A device can ask its exit's DNS over HTTPS (`https://dns.edge.internal/dns-query/…`) or over TLS (port 853, what Android calls
+*Private DNS*) and get the same answers as the tunnel's plain DNS: `edge.internal`, your internal zones, and everything else
+forwarded. It is off until you turn it on for an exit. The
+[design](superpowers/specs/2026-12-12-sf-edge-design.md#encrypted-dns-for-remote-devices-dns-over-https-and-over-tls) explains
+the choices.
+
+**Turning it on.** Devices tab, **Encrypted DNS**, the exit's **Settings…**, or from the host:
+
+```
+storageforge-edge dns-client set exit1 --on --apply
+storageforge-edge dns-client set exit1 --zone home.example.org --upstream 9.9.9.9#dns.quad9.net --apply
+storageforge-edge dns-client show
+```
+
+It is a plan (`dns-client-set`): reviewed, applied with your second factor, audited, published at once. The settings:
+
+| Setting | What it does |
+| :--- | :--- |
+| **zone** | The name is `dns.<zone>`: `edge.internal` (the default) or one of your internal domains. Under a domain the exits can prove over DNS-01 it gets a public certificate; otherwise the exit's own authority signs it (below). |
+| **auth** | `token` (the default): each device has a token of its own in its URL and host name. `tunnel`: no token, the device is known by its tunnel address; only on the client network. |
+| **publish** | Off by default: only devices in the tunnel can ask. On: the exit's public address answers too, on 443 and 853, to devices with a token only (on 853 the bare `dns.<zone>`, with no token in front, is closed from outside before anything else happens). Refused with `auth tunnel` (that would be an open resolver). The firewall then lets anyone reach 443, where your resources stay behind their own rules; every other port keeps its address limits. Under a zone with a public certificate, the controller keeps the `A`/`AAAA` records for `dns.<zone>` and `*.dns.<zone>` pointing at the exit; one exit publishes per zone. |
+| **log names** | Off by default: counts only. On: the names asked, per device. Turning it off deletes the names kept. |
+| **keep days** | How long the exit keeps its DNS log, 1 to 14 (default 7). |
+| **upstream** | Up to three DNS-over-TLS resolvers, as `address#name`, for the names that are not yours. Empty: the exit's own resolver, as before. |
+
+**Refused.** Turning it on while a TCP resource on that exit (or relayed to its devices) uses 853; a resource or record named `dns`
+in a zone an exit's DNS answers for, while it does; resources on 9471 to 9473, which the exit uses itself.
+
+**The exit's own authority.** It is limited to `dns.<zone>` and excludes every IP address, so it can sign nothing else a device
+would trust. The controller checks that before it puts the authority in a profile (one certificate, a CA with path length 0,
+certificate signing only, that limit, critical), and **pins** the first one it accepts from each exit (SHA-256, shown on the
+setting). If the exit reports another one later, the controller refuses it and the page says so, since a changed authority
+on a public host is what a taken-over exit would do. If you rebuilt the exit or know why it changed, tick **forget the pinned
+authority** (`storageforge-edge dns-client set EXIT --reset-ca`): the next one is checked and pinned, and each device needs the
+new profile. Moving the zone to one with a public certificate makes the exit ask for one at its next check.
+
+**Limits.** On 853, 16 connections at a time per address (nginx) and 64 at once in all (the exit); a device's token is checked on
+every question, so one taken away ends an open connection.
+
+**Tokens.** A device added while it is on gets its token with its configuration, shown once. A device added before, or one whose
+token was seen by someone, gets a new one with **New DNS token…** (`storageforge-edge dns-client token alex-phone --apply`); the
+old one stops working at once. The controller keeps a hash only. Revoking the device takes its token away. A token in a DoT host
+name is sent in the clear when the device connects (the TLS hello has no encryption for the name yet): on the client network
+that is inside the tunnel; on a published exit, someone watching the device's network can read it. DoH keeps it inside TLS.
+
+**Setting up a device.** The page shows, once: the DoH URL, the DoT host, a QR code of the DoH URL, and the steps for each
+platform.
+
+- **iPhone, iPad, Mac:** download the profile (`.mobileconfig`) and install it (Settings, *Profile Downloaded*). It is **not
+  signed**: signing needs a code-signing certificate the device already trusts, which the controller does not have, so the device
+  shows it as *Not Verified* and asks you to confirm. Check what it lists before you do: one DNS setting and, when the certificate
+  is the exit's own, one authority named for that exit's DNS only. Not published, it sends only `edge.internal` and your
+  internal zones to the exit, and the device's other names to its usual DNS. With the exit's own authority, also turn it on in
+  Settings, General, About, *Certificate Trust Settings*.
+- **Android 9 and later:** Settings, Network, *Private DNS*, *Private DNS provider hostname*: the DoT host. Android uses its
+  system authorities only for Private DNS, so this needs the public certificate (a zone under a domain the exits prove over
+  DNS-01); with the exit's own authority it fails, and the page says so. Not published, Private DNS fails when the tunnel is
+  down, and Android then resolves nothing: keep *Always-on VPN* on, or leave Private DNS off (the plain DNS inside the tunnel is
+  encrypted by WireGuard already).
+- **Windows 11:** in an administrator PowerShell, `Add-DnsClientDohServerAddress` with the line the page shows, then Settings,
+  Network, the adapter, *DNS server assignment*: the address, *DNS over HTTPS: On (manual template)*, the URL.
+- **Linux with systemd-resolved:** the `PostUp` lines the page shows, in the device's WireGuard `.conf` (DNS over TLS to the exit
+  for `edge.internal` and your zones on that link).
+
+**Seen and logged.** Monitoring, *Encrypted DNS of remote devices*: per device and day, the questions, NXDOMAIN, refused and
+failed. Names only where an admin turned them on, for those who may read the audit (`storageforge-edge dns-client names`). Never
+an address or a token: nginx writes no access log for these requests.
+
+**Ports.** 853 is open on the exit's client address. Published, it is open on the public address too: with the repository's
+compose file uncomment `853:853/tcp`; the `edge-exit` step publishes it and the `edge-dnat` step forwards it when asked.
+
+**Tested:** the configuration, the tokens, the refusals, the firewall's rules, the profile's content and the plans in unit tests;
+the exit's image answering DoH and DoT with a token, refusing without one and from outside the client network, with a hybrid
+group, in Docker on one machine (`test_edge_doh_image`). **Not tested:** a real iPhone, Android phone, Windows or Linux client;
+a certificate from a real ACME account; a published exit across the internet; nft loading these rules on a real exit.
+
 ## The exit's side
 
 - **The client network** is one range for every exit (a /20 from the same candidates as the edge network's, never the edge
@@ -139,6 +217,8 @@ The page shows it per platform; in short:
   across the internet.
 - `user` is the person a device belongs to, not a sign-in through Authelia: a device is a machine identity.
 - IPv4 only on the client network. Disabling a device (rather than revoking it) is not there.
+- Encrypted DNS: the DoT token is in the clear in the TLS hello on a published exit; the Apple profile is unsigned; no DNS over
+  QUIC.
 - The page for devices is served by the exits that have devices; a person whose device is on another exit than the edge
   controller's uses that exit, as for any private resource.
 - Built, not lab-tested: it has run in containers on one machine (a WireGuard client container, the exit, a site connector and a

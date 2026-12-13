@@ -190,7 +190,8 @@ class Render(Workdirs):
 
     def test_placeholders_are_self_signed_until_the_authority_issues(self):
         made = ex.ensure_placeholders(ex.sample_set(), self.state)
-        self.assertEqual(sorted(made), ['app.example.test', 'nas.edge.internal', 'nothing.example.test', 'signin.example.test', 'web.example.test'])
+        self.assertEqual(sorted(made), ['app.example.test', 'dns.edge.internal', 'nas.edge.internal', 'nothing.example.test', 'signin.example.test',
+                                       'web.example.test'], 'dns.edge.internal: the devices\' encrypted DNS, from the exit\'s own authority')
         info = ex.cert_info(self.state, 'web.example.test')
         self.assertTrue(info['placeholder'])
         self.assertEqual(ex.ensure_placeholders(ex.sample_set(), self.state), [])

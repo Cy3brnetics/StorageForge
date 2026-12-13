@@ -173,6 +173,8 @@ function review(p) {
   $('#shownhelp').hidden = true;
   $('#shownkit').hidden = true;
   $('#shownkit').replaceChildren();
+  $('#showndns').hidden = true;
+  $('#showndns').replaceChildren();
   if (p.state === 'planned') $('#applycode').focus();
 }
 
@@ -185,6 +187,7 @@ async function applyWith(confirmation) {
       $('#shown').hidden = false;
     }
     if (done.shown_once.device) showDevice(done.shown_once.device);
+    if (done.shown_once.device_dns) showDns(done.shown_once.device_dns, true);
     if (done.shown_once.kit) showKit(done.shown_once.kit);
     if (done.shown_once.dns_key) {
       $('#shownvalue').textContent = done.shown_once.dns_key.key;
@@ -232,6 +235,33 @@ function showDevice(d) {
     : 'The device keeps its own private key: in its WireGuard app, edit the tunnel it made and add these lines (Address, DNS, and the [Peer]); its PrivateKey line stays as it is.', true);
   $('#shownhelp').className = 'muted small';
   $('#shown').hidden = false;
+  if (d.dns) showDns(d.dns, false);
+}
+
+// A device's encrypted DNS: the DoH address and the DoT name, a QR code of the first, an Apple profile to download and the lines for
+// Android, Windows and Linux. With a token in them they are shown once, as the configuration is.
+function showDns(x, alone) {
+  const box = $('#showndns');
+  const download = (text, name, type) => el('a', { class: 'btn sm', download: name, href: `data:${type};charset=utf-8,${encodeURIComponent(text)}` }, `Download ${name}`);
+  const kids = [el('h3', {}, 'Encrypted DNS'),
+    el('dl', { class: 'facts' }, el('dt', {}, 'DNS over HTTPS'), el('dd', {}, el('code', {}, x.doh_url)),
+      el('dt', {}, 'DNS over TLS'), el('dd', {}, el('code', {}, x.dot_host), ` (port ${x.dot_port})`),
+      el('dt', {}, 'Reached'), el('dd', {}, x.published ? 'through the tunnel, and on the exit\'s public address' : 'through the tunnel only'))];
+  if (x.qr_svg) kids.push(el('img', { class: 'qr', alt: 'QR code of the DNS over HTTPS address', src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(x.qr_svg)}` }));
+  kids.push(el('span', { class: 'row' }, download(x.mobileconfig, x.mobileconfig_filename, 'application/x-apple-aspen-config'),
+    x.ca_pem ? download(x.ca_pem, 'dns-ca.crt', 'application/x-x509-ca-cert') : ''));
+  kids.push(el('p', { class: 'muted small' }, 'iPhone, iPad and Mac: open the profile, then Settings, Profile Downloaded, Install. It is not signed: the device says so, and installing it is your confirmation.'
+    + (x.ca_pem ? ' It carries the exit\'s own authority, which is limited to this DNS name: on iPhone and iPad, turn it on under General, About, Certificate Trust Settings.' : '')));
+  for (const [title, text] of [['Android', x.android], ['Windows 11', x.windows], ['Linux (systemd-resolved)', x.linux]]) {
+    kids.push(el('h4', {}, title), el('pre', {}, text));
+  }
+  if (x.token_included) kids.push(el('p', { class: 'muted small' }, 'These hold the device\'s token: it is shown only now and kept here as a hash only. Anyone with it can ask this DNS.'));
+  box.replaceChildren(...kids);
+  box.hidden = false;
+  if (alone) {
+    $('#shownvalue').textContent = x.doh_url;
+    $('#shown').hidden = false;
+  }
 }
 
 $('#copyshown').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('#shownvalue').textContent));
@@ -658,6 +688,12 @@ loaders.devices = async () => {
     el('dt', {}, 'This page from devices'),
     el('dd', {}, data.admin_page ? `on: https://${data.admin_name}/ for the devices of people with a role here, behind the same sign-in` : 'off: reach this page on the network it is published on',
       may('settings') ? el('button', { class: 'btn sm', onclick: () => plan('admin-page-set', { on: !data.admin_page }) }, data.admin_page ? 'Turn off…' : 'Turn on…') : ''));
+  const dnsOn = Object.fromEntries(data.dns.exits.map((x) => [x.exit, x.on]));
+  fill($('#devdns'), data.dns.exits.map((x) => [x.exit, x.on ? (x.publish ? 'on, and on its public address' : 'on, through the tunnel') : 'off',
+    x.on ? x.name : '', x.auth === 'token' ? 'a device\'s token' : 'the tunnel only',
+    x.certificate === 'acme' ? 'from the ACME authority' : `the exit's own authority${x.on && !x.ca ? ' (not reported yet)' : ''}`,
+    `${x.log_names ? 'names and counts' : 'counts only'}, ${x.keep_days} days`,
+    may('settings') ? el('button', { class: 'btn sm', onclick: () => dnsForm(x, data.dns.zones) }, 'Change…') : '']));
   const rows = [];
   for (const p of data.people) {
     for (const d of p.devices) {
@@ -666,13 +702,42 @@ loaders.devices = async () => {
       rows.push([p.owner, d.name + (d.groups.length ? ` (${d.groups.join(', ')})` : ''), d.exit, d.address,
         d.key_made_here ? 'made here, shown once' : 'made on the device',
         el('span', { class: stale ? 'bad' : '' }, age(d.handshake_age)), reached,
-        may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('device-revoke', { name: d.name }) }, 'Revoke…') : '']);
+        el('span', { class: 'row' }, may('change') && dnsOn[d.exit] ? el('button', { class: 'btn sm', onclick: () => plan('dns-client-token', { device: d.name }) },
+          data.dns.tokens[d.name] ? 'New DNS token…' : 'DNS token…') : '',
+        may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('device-revoke', { name: d.name }) }, 'Revoke…') : '')]);
     }
   }
   fill($('#devices'), rows);
   fill($('#privres'), data.private.map((r) => [r.name, r.host + (r.port ? ` port ${r.port}` : ''), r.protocol, r.exits.join(', ') || '(no exit yet)',
     r.audience === 'both' ? 'remote devices and the internet' : 'remote devices only']));
 };
+let dnsEditing = null;
+function dnsForm(x, zones) {
+  dnsEditing = x.exit;
+  const f = $('#dnsform');
+  $('#dnsformtitle').textContent = `Encrypted DNS on ${x.exit}`;
+  const z = f.querySelector('[name=zone]');
+  z.replaceChildren(...zones.map((n) => el('option', { value: n }, `dns.${n}`)));
+  z.value = x.zone;
+  f.querySelector('[name=on]').checked = x.on;
+  f.querySelector('[name=publish]').checked = x.publish;
+  f.querySelector('[name=auth]').value = x.auth;
+  f.querySelector('[name=log_names]').checked = x.log_names;
+  f.querySelector('[name=ca_reset]').checked = false;
+  f.querySelector('[name=keep_days]').value = String(x.keep_days);
+  f.querySelector('[name=upstream]').value = x.upstream.map((u) => `${u.address}${u.port !== 853 ? `:${u.port}` : ''}#${u.name}`).join(', ');
+  f.hidden = false;
+}
+$('#dnsplan').addEventListener('click', () => {
+  const f = $('#dnsform');
+  const v = (n) => f.querySelector(`[name=${n}]`);
+  plan('dns-client-set', { exit: dnsEditing, on: v('on').checked, publish: v('publish').checked, zone: v('zone').value, auth: v('auth').value,
+    log_names: v('log_names').checked, keep_days: Number(v('keep_days').value) || 7, upstream: splitList(v('upstream').value),
+    ...(v('ca_reset').checked ? { ca_reset: true } : {}) });
+  f.hidden = true;
+});
+$('#dnscancel').addEventListener('click', () => { $('#dnsform').hidden = true; });
+
 $('#deviceform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target.elements;
@@ -1149,6 +1214,8 @@ loaders.monitor = async () => {
     n.certs.map((c) => `${c.domain}: ${c.placeholder ? 'self-signed until issued' : `until ${new Date(c.not_after * 1000).toLocaleDateString()}`}`).join(', ') || (n.kind === 'exit' ? 'none' : ''),
     `in ${num((n.counters.dropped_in || {}).packets)}, out ${num((n.counters.dropped_out || {}).packets)}` + (n.bans_total ? `, ${num(n.bans_total)} CrowdSec bans` : ''),
     ago(n.status_at, m.now)]));
+  fill($('#mondns'), m.device_dns.map((d) => [d.exit, d.device === '-' ? '(no device: refused)' : d.device, num(d.queries), num(d.nxdomain),
+    num(d.refused), num(d.servfail)]));
   const f = $('#alertform').elements;
   f.webhook.value = a.notify.webhook;
   for (const k of ['to', 'from', 'host', 'port', 'user']) f[k].value = a.notify.email[k] || '';

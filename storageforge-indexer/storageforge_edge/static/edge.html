@@ -173,6 +173,10 @@
       <h3>WAF: last matches</h3>
       <table id="monwaf"><thead><tr><th>Time</th><th>Client</th><th>Request</th><th>Rule</th><th>Blocked</th></tr></thead><tbody></tbody></table>
     </div>
+    <h2>Encrypted DNS of remote devices</h2>
+    <p class="muted">Questions each device asked its exit over DNS over HTTPS or over TLS, as the exits count them (no name, unless an
+      exit logs names: Devices). Kept as each exit's DNS setting says, 14 days at most.</p>
+    <table id="mondns"><thead><tr><th>Exit</th><th>Device</th><th>Questions</th><th>No such name</th><th>Refused</th><th>Failed</th></tr></thead><tbody></tbody></table>
     <h2>Exits and sites</h2>
     <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Last pull</th><th>Bundle applied / made</th><th>Tunnel handshakes</th><th>Certificates</th><th>Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
     <div class="card">
@@ -265,6 +269,23 @@
     <dl id="devnet" class="facts"></dl>
     <h2>Devices</h2>
     <table id="devices"><thead><tr><th>Person</th><th>Device</th><th>Exit</th><th>Address</th><th>Key</th><th>Last handshake</th><th>Reached (14 days)</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Encrypted DNS</h2>
+    <p class="muted">Each exit's DNS for its devices, also as DNS over HTTPS and DNS over TLS, so a device can set it as its system's
+      encrypted DNS (Android's Private DNS, an Apple profile, Windows, systemd-resolved). Off until turned on. On the public address only
+      with a device's token: never an open resolver. A token is shown once, when the device is added or given a new one.</p>
+    <table id="devdns"><thead><tr><th>Exit</th><th>State</th><th>Name</th><th>Who</th><th>Certificate</th><th>Logging</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="dnsform" class="card grid" data-need="settings" hidden>
+      <b id="dnsformtitle">Encrypted DNS</b>
+      <label class="check"><input type="checkbox" name="on"> on, on the exit's client address (through the tunnel)</label>
+      <label class="check"><input type="checkbox" name="publish"> also on its public address (a device's token needed there)</label>
+      <label class="field">Name <select name="zone"></select></label>
+      <label class="field">Who <select name="auth"><option value="token">a device's token</option><option value="tunnel">the tunnel only (client address, no token)</option></select></label>
+      <label class="check"><input type="checkbox" name="log_names"> log every name asked (otherwise counts per device only)</label>
+      <label class="check"><input type="checkbox" name="ca_reset"> forget the pinned authority: the exit made a new one, and its devices need the new profile</label>
+      <label class="field">Keep the log (days, 1 to 14) <input name="keep_days" type="number" min="1" max="14"></label>
+      <label class="field">Other names over DNS over TLS to (address#name, up to 3) <input name="upstream" placeholder="9.9.9.9#dns.quad9.net"></label>
+      <span class="row"><button id="dnsplan" class="btn pri" type="button">Plan it</button><button id="dnscancel" class="btn" type="button">Cancel</button></span>
+    </div>
     <h2>Private resources</h2>
     <table id="privres"><thead><tr><th>Resource</th><th>Name on devices</th><th>Protocol</th><th>Exits</th><th>Who reaches it</th></tr></thead><tbody></tbody></table>
     <div class="card">
@@ -507,6 +528,7 @@
         <span class="row"><button class="btn sm" type="button" id="copyshown">Copy</button>
           <a id="showndownload" class="btn sm" hidden>Download</a></span>
         <div id="shownkit" class="stack" hidden></div>
+        <div id="showndns" class="stack" hidden></div>
       </div>
     </div>
     <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th>Decided</th><th></th></tr></thead><tbody></tbody></table>

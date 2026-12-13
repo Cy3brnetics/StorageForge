@@ -423,6 +423,15 @@ def warnings(d: dict) -> list[str]:
     return out
 
 
+def _not_devices_dns(conn, zone: str, rr: dict) -> None:
+    """A record at dns.<zone> or under it, while an exit's devices' DNS answers that name itself, would never be reached: refused."""
+    from . import devicedns
+    fq = dr.fqdn(rr['name'], zone).rstrip('.')
+    e = devicedns.holder(conn, fq)
+    if e:
+        raise DnsError(f'{fq} is the remote devices\' DNS name on exit {e} (dns-client-set), which answers it itself: pick another name')
+
+
 def _plan_records(conn, p: dict) -> tuple[dict, list[dict], str]:
     zone = _zone_param(p.get('zone'))
     if not domain(conn, zone):
@@ -446,6 +455,7 @@ def _plan_records(conn, p: dict) -> tuple[dict, list[dict], str]:
         k = dr.key(rr)
         if k in touched:
             raise DnsError(f'{dr.fqdn(*k[:1], zone)} {k[1]} is set twice')
+        _not_devices_dns(conn, zone, rr)
         touched.add(k)
         if rr['type'] == 'NS' and rr['name'] == '@' and domain(conn, zone)['hosting'] == 'exits':
             raise DnsError('the apex NS of a domain the exits serve are its nameservers: change them with domain-change')
@@ -535,6 +545,16 @@ def _plan_import(ctl, conn, p: dict) -> tuple[dict, list[dict], str]:
     replace = bool(p.get('replace'))
     want = {k: {x: v for x, v in r.items() if x in ('name', 'type', 'ttl', 'values')} for k, r in have.items()}
     changes, sets, removes = [], [], []
+    held = []
+    for rr in got:
+        try:
+            _not_devices_dns(conn, zone, rr)
+        except DnsError:
+            held.append(rr)
+    if held:
+        got = [r for r in got if r not in held]
+        notes.append(f'{len(held)} not taken: at the remote devices\' DNS name, which its exit answers itself '
+                     f'({", ".join(sorted({dr.fqdn(r["name"], zone) for r in held})[:5])})')
     for rr in got:
         k = dr.key(rr)
         old = have.get(k)
@@ -727,10 +747,17 @@ def managed_for(conn, d: dict, network, client_net=None) -> dict:
             except edgedevices.DeviceError:
                 continue
             put(f'{name}.{zone}.', 'A', MANAGED_TTL, [addr], f'resource:{name}')
+    if d['kind'] == 'external':
+        # the remote devices' encrypted DNS, published: dns.<zone> and *.dns.<zone> to its exit (devicedns.public_records)
+        from . import devicedns
+        for x in devicedns.public_records(conn, network):
+            if x['zone'] == zone:
+                for n in x['names']:
+                    put(n + '.', _addr_type(x['address']), MANAGED_TTL, [x['address']], f'{devicedns.MANAGED}{x["exit"]}')
     return out
 
 
-AUTO = ('resource:', 'ns', 'glue:')
+AUTO = ('resource:', 'ns', 'glue:', 'device-dns:')
 
 
 def refresh(conn, zone: str, now: int, network=None, client_net=None) -> bool:
@@ -1069,6 +1096,10 @@ def dns_certs(conn, exit_: str, network=None) -> list[dict]:
                     wild_done.add(rzone)
             else:
                 out.append({'domain': f'{name}.{rzone}', 'names': [f'{name}.{rzone}'], 'zone': parent})
+    from . import devicedns
+    mine = devicedns.acme_cert(conn, exit_)      # the remote devices' encrypted DNS: dns.<zone> and *.dns.<zone>
+    if mine:
+        out.append(mine)
     return out
 
 

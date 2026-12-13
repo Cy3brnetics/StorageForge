@@ -1076,6 +1076,7 @@
     - private resources
     - device and user rules
     - revoke
+    - encrypted dns (doh and dot)
   - monitoring
     - shipped logs
     - visitors and map
