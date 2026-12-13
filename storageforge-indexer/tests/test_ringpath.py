@@ -134,6 +134,82 @@ class Choice(unittest.TestCase):
         self.assertEqual(rp.choose(r, m, None, None, NOW)[rp.pair_key('a', 'b')]['mode'], 'relay')
 
 
+    def test_a_node_clock_that_is_off_moves_nothing_and_a_time_after_written_is_refused(self):
+        r = ring(node('a'), node('b'), node('c'))
+        legs = {'b': row('up'), 'c': row('up')}
+
+        def state(skew, down_for, **extra):
+            """a's state, written now by a clock `skew` seconds off, with a-b down for down_for seconds by that clock."""
+            t = NOW + skew
+            peers = {'b': {**row('down', t - down_for), 'tested_at': t, 'handshake': t - 30, **extra}}
+            return {'a': {'written': t, 'peers': peers}, 'b': {'written': NOW, 'peers': {'c': {**legs['c'], 'tested_at': NOW, 'handshake': NOW - 30}}},
+                    'c': {'written': NOW, 'peers': {'a': {**row('up'), 'tested_at': NOW, 'handshake': NOW - 30}}}}
+        key_ = rp.pair_key('a', 'b')
+        for skew in (-90, 0, 300):
+            m = rp.matrix(state(skew, 6), NOW, None, None, {'a': NOW, 'b': NOW, 'c': NOW})
+            self.assertEqual(m[key_]['since'], NOW - 6, skew)
+            self.assertEqual(rp.choose(r, m, None, None, NOW)[key_]['why'], 'blip', skew)       # 6 s down is a blip, whatever a's clock says
+            m = rp.matrix(state(skew, 70), NOW, None, None, {'a': NOW, 'b': NOW, 'c': NOW})
+            self.assertEqual(rp.choose(r, m, None, None, NOW)[key_]['mode'], 'relay', skew)
+        # a test stamped long after its state was written (a forged one) is no row, and cannot win against the other end
+        st = state(0, 6, tested_at=1 << 61)
+        st['b']['peers']['a'] = {**row('up'), 'tested_at': NOW, 'handshake': NOW - 30}
+        m = rp.matrix(st, NOW, None, None, {'a': NOW, 'b': NOW, 'c': NOW})
+        self.assertEqual((m[key_]['by'], m[key_]['state']), ('b', 'up'))
+
+    def test_a_stale_row_neither_switches_nor_takes_a_pair_back(self):
+        r = ring(node('a'), node('b'), node('c'))
+        key_ = rp.pair_key('a', 'b')
+        # a reading caught 5 s into a blip, looked at an hour later: the row is stale, and the pair is not relayed on it
+        m = rp.matrix({'a': {'peers': {'b': row('down', NOW - 5), 'c': row('up')}}, 'b': {'peers': {'c': row('up')}}}, NOW + 3600)
+        self.assertTrue(m[key_]['stale'])
+        got = rp.choose(r, m, None, None, NOW + 3600)[key_]
+        self.assertEqual((got['mode'], got['why']), ('direct', 'stale'))
+        # a pair relayed stays so on a stale row, and is not taken back
+        prev = {key_: {'mode': 'relay', 'primary': 'c', 'better': None}}
+        m = rp.matrix({'a': {'peers': {'b': row('up', NOW - 600), 'c': row('up')}}, 'b': {'peers': {'c': row('up')}}}, NOW + 3600)
+        got = rp.choose(r, m, prev, None, NOW + 3600)[key_]
+        self.assertEqual((got['mode'], got['why']), ('relay', 'stale'))
+        # a stale leg is no healthy leg: a relay with fresh legs goes first
+        r = ring(node('a'), node('b'), node('c'), node('d'))
+        st = {'a': {'peers': {'b': {**row('down', NOW + 3000), 'tested_at': NOW + 3600}, 'c': row('up', rtt=1), 'd': {**row('up', rtt=40), 'tested_at': NOW + 3600}}},
+              'b': {'peers': {'c': row('up', rtt=1), 'd': {**row('up', rtt=40), 'tested_at': NOW + 3600}}}}
+        got = rp.choose(r, rp.matrix(st, NOW + 3600), None, None, NOW + 3600)[key_]
+        self.assertEqual((got['mode'], got['primary']), ('relay', 'd'))
+
+    def test_a_relay_whose_leg_is_relayed_is_no_candidate_and_a_refused_pair_costs_only_its_own(self):
+        r = ring(node('a'), node('b'), node('c'), node('d'), pairs=(('a', 'b'), ('a', 'c')))
+        prev = {rp.pair_key('a', 'c'): {'mode': 'relay', 'primary': 'd', 'better': None}}
+        m = seen({('a', 'b'): row('down', NOW - 100), ('a', 'c'): row('up', NOW - 30), ('a', 'd'): row('up'), ('b', 'c'): row('up'),
+                  ('b', 'd'): row('up'), ('c', 'd'): row('up')})
+        got = rp.choose(r, m, prev, None, NOW)
+        ab, ac = got[rp.pair_key('a', 'b')], got[rp.pair_key('a', 'c')]
+        self.assertEqual((ac['mode'], ac['why'], ac['primary']), ('relay', 'returning', 'd'))
+        self.assertEqual((ab['mode'], ab['primary']), ('relay', 'd'))
+        self.assertNotIn('c', ab['candidates'])
+        rp.validate(r, rp.allocations(r, got))
+        # a pair refused for itself leaves the others' allocations alone
+        allocs = rp.allocations(r, got)
+        bad = [{**x, 'port': 41000} if x['pair'] == rp.pair_key('a', 'c') else x for x in allocs]
+        kept, why = rp.checked(r, bad)
+        self.assertEqual({x['pair'] for x in kept}, {rp.pair_key('a', 'b')})
+        self.assertTrue(why and all('for a and c' in w for w in why), why)
+
+    def test_a_node_speaks_only_for_the_pairs_it_probes(self):
+        # c relays and reports legs it does not probe (to a, which steers for them, and to b), all up and fast
+        r = ring(node('a', endpoint=None), node('b'), node('c'), node('d'), pairs=(('a', 'b'),))
+        self.assertEqual(rp.probes_of(r, 'c'), ['d'])
+        fake = {**row('up', rtt=0), 'tested_at': NOW}
+        st = {'a': {'peers': {'b': row('down', NOW - 600), 'c': {**row('down'), 'tested_at': NOW - 1}, 'd': row('up', rtt=9)}},
+              'b': {'peers': {'d': row('up', rtt=9)}}, 'c': {'peers': {'a': fake, 'b': fake, 'd': row('up')}}}
+        m = rp.matrix(st, NOW, None, r)
+        self.assertEqual((m[rp.pair_key('a', 'c')]['by'], m[rp.pair_key('a', 'c')]['state']), ('a', 'down'))
+        self.assertNotIn(rp.pair_key('b', 'c'), m)
+        got = rp.choose(r, m, None, None, NOW)[rp.pair_key('a', 'b')]
+        self.assertEqual((got['mode'], got['primary']), ('relay', 'd'))
+        self.assertNotIn('c', got['candidates'])
+
+
 class Caller(unittest.TestCase):
     def test_caller_of_picks_the_nat_side(self):
         public, natted, hidden = node('z-pub'), node('m-nat', nat=True, endpoint='198.51.100.2:4000'), node('y-none', endpoint=None)
@@ -235,6 +311,22 @@ class State(unittest.TestCase):
         self.assertIn('sec path', inframeasure.BODY)
         self.assertIsNone(inframeasure.parse_path([]))
 
+    def test_the_reading_takes_a_state_of_every_peer_the_probe_may_have_and_a_cut_one_is_unreadable_not_absent(self):
+        wide = (1 << 62) - 1
+        peers = {f'{i:03d}' + 'n' * 60: {'state': 'unknown', 'since': wide, 'misses': 1 << 20, 'rtt_ms': 600000, 'tested_at': wide,
+                                         'handshake': wide, 'rx': wide, 'mode': 'direct', 'via': None, 'switches': []} for i in range(rp.MAX_PEERS)}
+        text = json.dumps({**self.GOOD, 'written': wide, 'peers': peers}, separators=(',', ':'))
+        self.assertIsNotNone(rp.parse_state(text))
+        self.assertIn(f'head -c {inframeasure.PATH_CAP} /var/lib/storageforge/sfnet-path.json', inframeasure.BODY)
+        self.assertLessEqual(len(text.encode()), inframeasure.PATH_CAP)
+        self.assertEqual(inframeasure.parse_path([text[:65536]]), {'unreadable': True})
+        self.assertIsNone(inframeasure.parse_path(['']))
+
+    def test_the_reading_says_whether_systemd_runs_the_host(self):
+        self.assertIn('sec init', inframeasure.BODY)
+        for lines, want in ((['systemd'], 'systemd'), (['other'], 'other'), ([], None)):
+            self.assertEqual(inframeasure.parse_init(lines), want)
+
     def test_the_matrix_takes_the_newer_end(self):
         old, new = {**row('down'), 'tested_at': NOW - 100}, {**row('up'), 'tested_at': NOW}
         m = rp.matrix({'a': {'peers': {'b': old}}, 'b': {'peers': {'a': new}}}, NOW)
@@ -276,8 +368,9 @@ class StorageNetwork(unittest.TestCase):
         self.conn.execute("INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES (:h, 'infra', :t, 'controller', :d)",
                           {'h': host, 't': int(time.time()), 'd': json.dumps({'access': {'wireguard': []}, 'path': state})})
 
-    def state(self, host, peers, conf=''):
-        return {'format': 1, 'agent': 1, 'self': host, 'iface': 'sf0', 'mode': 'observe', 'conf': conf, 'every': 2, 'written': NOW, 'peers': peers}
+    def state(self, host, peers, conf='', written=None):
+        return {'format': 1, 'agent': 1, 'self': host, 'iface': 'sf0', 'mode': 'observe', 'conf': conf, 'every': 2, 'written': written or int(time.time()),
+                'peers': peers}
 
     def test_the_ring_of_the_storage_network(self):
         r = sfnetwork.ring_of(sfnetwork.load(self.conn))
@@ -305,8 +398,9 @@ class StorageNetwork(unittest.TestCase):
         self.assertEqual(kinds(), [('nas', 'absent'), ('pi', 'absent'), ('relay1', 'absent')])
 
     def test_paths_show_the_matrix_and_the_would_be_relay_and_switch_nothing(self):
-        down = {**row('down', int(time.time()) - 120), 'tested_at': int(time.time())}
-        up = {**row('up'), 'tested_at': int(time.time())}
+        t = int(time.time())
+        down = {**row('down', t - 120), 'tested_at': t, 'handshake': t - 30}
+        up = {**row('up', t - 600), 'tested_at': t, 'handshake': t - 30}
         self.read('pi', self.state('pi', {sfcontroller.NAME: down, 'relay1': up, 'nas': up}))
         self.read('relay1', self.state('relay1', {sfcontroller.NAME: up}))
         before = json.dumps(sfnetwork.load(self.conn), sort_keys=True)
@@ -324,9 +418,75 @@ class StorageNetwork(unittest.TestCase):
         self.assertEqual((pi['caller'], pi['mode'], pi['primary'], pi['why']), ('pi', 'relay', 'relay1', 'down'))
         self.assertEqual([(x['relay'], x['port']) for x in got['allocations']], [('relay1', 44000)])
         self.assertEqual(json.dumps(sfnetwork.load(self.conn), sort_keys=True), before)           # nothing switched, nothing stored on the network
+        # looking writes nothing: the minute loop keeps the hysteresis
+        self.assertIsNone(alerts.get_setting(self.conn, sfnetwork.RING_KEY))
+        self.assertTrue(sfnetwork.keep_paths(self.conn))
+        self.assertFalse(sfnetwork.keep_paths(self.conn))
         self.assertEqual(alerts.get_setting(self.conn, sfnetwork.RING_KEY)['choice'][rp.pair_key('pi', sfcontroller.NAME)]['mode'], 'relay')
         self.assertTrue(got['observe'])
         self.assertEqual(len(got['matrix']), 4)
+
+    def test_a_member_named_like_an_address_breaks_neither_the_plan_nor_the_paths(self):
+        network = sfnetwork.load(self.conn)
+        for name, n in (('fe80::10', 5), ('_db1', 6), ('n' * 70, 7)):
+            network['members'].append(member(name, n))
+        alerts.set_setting(self.conn, 'sfnet', network, 'test')
+        sfnetwork.set_measure(self.conn, True, 'gabe')
+        network = sfnetwork.load(self.conn)
+        for name in ('fe80::10', '_db1', 'n' * 70):
+            self.assertIsNone(sfnetwork.path_conf(network, name))
+        planned = sorted(t['host'] for t in sfnetwork.tasks(self.conn) if t['type'] == 'sfnet-path')
+        self.assertEqual(planned, ['nas', 'pi', 'relay1'])
+        got = sfnetwork.paths(self.conn)
+        self.assertEqual(sum('the path probe takes names' in p for p in got['problems']), 3)
+        odd = next(n for n in got['nodes'] if n['name'] == 'fe80::10')
+        self.assertEqual((odd['probe']['refused'], odd['probes']), (True, []))
+        self.assertNotIn('fe80::10', sfnetwork.path_conf(network, 'pi'))
+
+    def test_a_member_whose_rules_drop_echo_is_probed_over_tcp_to_its_ssh_port(self):
+        self.conn.execute("UPDATE hosts SET ssh_port = 2222 WHERE hostname = 'relay1'")
+        for h, reading in (('relay1', {'fwrules': {'version': 1}}), ('nas', {'firewall': {'readable': True, 'policies': {'input': 'drop'}, 'rules': [
+                {'table': 'inet storageforge_sfnet', 'comment': 'sfnet-self-echo', 'packets': 0, 'bytes': 0}], 'chains': []}})):
+            self.conn.execute("INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES (:h, 'infra', :t, 'controller', :d)",
+                              {'h': h, 't': int(time.time()), 'd': json.dumps(reading)})
+        conf = sfnetwork.path_conf(sfnetwork.load(self.conn), 'pi', self.conn)
+        how = {line.split(' ', 4)[4]: line.split(' ')[3] for line in conf.splitlines() if line.startswith('peer ')}
+        self.assertEqual(how, {'relay1': 'tcp:2222', 'nas': 'icmp', sfcontroller.NAME: 'icmp'})
+        self.assertEqual(sfnetwork.probe_how(None, 22), 'icmp')
+        self.assertEqual(sfnetwork.probe_how({'firewall': {'readable': True, 'policies': {'input': 'accept'}, 'rules': [], 'chains': []}}, 22), 'icmp')
+        self.assertEqual(sfnetwork.probe_how({'firewall': {'readable': True, 'policies': {}, 'rules': [], 'chains': [{'table': 'inet storageforge_sfnet'}]}}, 22), 'tcp:22')
+        # the step carries what the plan check shows
+        plan = changes.normalize({'name': 'probe', 'tasks': [{'type': 'sfnet-path', 'host': 'pi', 'params': {'state': 'present'}}]})
+        self.assertIn(base64.b64encode(conf.encode()).decode(), changes.script(self.conn, plan))
+
+    def test_no_probe_is_planned_where_the_reading_says_there_is_no_systemd(self):
+        sfnetwork.set_measure(self.conn, True, 'gabe')
+        self.conn.execute("INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES ('pi', 'infra', :t, 'controller', :d)",
+                          {'t': int(time.time()), 'd': json.dumps({'init': 'other'})})
+        planned = sorted(t['host'] for t in sfnetwork.tasks(self.conn) if t['type'] == 'sfnet-path')
+        self.assertEqual(planned, ['nas', 'relay1'])
+        self.assertTrue(next(n for n in sfnetwork.paths(self.conn)['nodes'] if n['name'] == 'pi')['probe']['no_systemd'])
+
+    def test_the_plan_settles_once_the_step_ran_until_a_newer_reading_says_otherwise(self):
+        kinds = lambda: sorted((t['host'], t['params']['state']) for t in sfnetwork.tasks(self.conn) if t['type'] == 'sfnet-path')  # noqa: E731
+        sfnetwork.set_measure(self.conn, True, 'gabe')
+        network = sfnetwork.load(self.conn)
+        t = int(time.time())
+        for h in ('nas', 'pi', 'relay1'):
+            self.read(h, None)
+            self.conn.execute("UPDATE security_measurements SET measured_at = :t WHERE host = :h", {'t': t - 100, 'h': h})
+        # what an apply printed is kept: nothing is planned again before a reading
+        steps_sfnetpath._heard(self.db, 'nas', [], f'  ok        the path probe runs, observing 2 peers\nPATH-PROBE {rp.conf_id(sfnetwork.path_conf(network, "nas", self.conn))}\n')
+        sfnetwork.record_path(self.conn, 'pi', rp.conf_id(sfnetwork.path_conf(network, 'pi', self.conn)), now=t - 50)
+        self.assertEqual(kinds(), [('relay1', 'present')])
+        # a reading taken after it, with no state, plans it again
+        self.conn.execute("UPDATE security_measurements SET measured_at = :t WHERE host = 'pi'", {'t': t + 10})
+        self.assertEqual(kinds(), [('pi', 'present'), ('relay1', 'present')])
+        # off: absent where a probe was put, until the removal is heard
+        sfnetwork.set_measure(self.conn, False, 'gabe')
+        self.assertEqual(kinds(), [('nas', 'absent'), ('pi', 'absent')])
+        steps_sfnetpath._heard(self.db, 'nas', [], '  ok        the path probe is removed\nPATH-PROBE \n')
+        self.assertEqual(kinds(), [('pi', 'absent')])
 
     def test_the_step_carries_the_probe_and_its_configuration(self):
         plan = changes.normalize({'name': 'probe', 'tasks': [{'type': 'sfnet-path', 'host': 'pi', 'params': {'state': 'present'}}]})
@@ -440,6 +600,35 @@ class AgentInBash(unittest.TestCase):
         self.assertEqual((link['state'], link['handshake'], link['rx']), ('down', NOW, 5000))
         self.assertGreaterEqual(link['misses'], 3)
         self.assertEqual(st['peers']['nas']['state'], 'up')
+
+    def test_the_reply_to_the_last_answered_ping_is_not_taken_for_traffic(self):
+        """The rx bytes are read after the pings: the reply of the last answered round is in them then, so three unanswered rounds
+        after it are down at the third, not the fourth."""
+        self.conf()
+        link = key(1)
+        (self.bin / 'ping').write_text('#!/bin/bash\naddr=${@: -1}\ngrep -qxF "$addr" "$FAKE/answers" 2>/dev/null || exit 1\n'
+                                       'if [[ $addr == 10.203.0.1 ]]; then n=$(( $(cat "$FAKE/rx" 2>/dev/null || echo 0) + 100 )); echo "$n" >"$FAKE/rx"\n'
+                                       f'  printf "{link}\\t(hidden)\\t192.0.2.99:51903\\t10.203.0.1/32\\t{NOW}\\t%s\\t600\\toff\\n" "$n" >"$FAKE/dump"; fi\n'
+                                       'echo "64 bytes from $addr: icmp_seq=1 ttl=64 time=1.0 ms"\n')
+        (self.fake / 'answers').write_text('10.203.0.1\n')
+        lib = rp.AGENT.replace('export LC_ALL=C PATH=', f'export LC_ALL=C PATH={self.bin}:', 1).rsplit('case ${1:-run} in', 1)[0]
+        (self.d / 'lib.sh').write_text(lib)
+        script = (f'source {self.d}/lib.sh\nWORK=$(mktemp -d)\nload_conf || exit 1\nround\nround\n: >"$FAKE/answers"\n'
+                  'for i in 1 2 3; do round; printf "%s %s\\n" "${ST[StorageForge controller]}" "${MS[StorageForge controller]}"; done\nrm -rf "$WORK"\n')
+        p = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ['up 1', 'up 2', 'down 3'])
+
+    def test_without_systemd_the_step_installs_nothing_and_is_no_fault(self):
+        conf = self.conf().encode()
+        prog = rp.AGENT.encode()
+        words = ['present', base64.b64encode(prog).decode(), hashlib.sha256(prog).hexdigest(), base64.b64encode(conf).decode(), hashlib.sha256(conf).hexdigest(), '3']
+        self.env['SF_SYSTEMD_RUN'] = str(self.d / 'no-systemd')
+        p = self.run_step(*words)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('ok: no systemd here', p.stdout)
+        self.assertIn(f'PATH-PROBE {rp.conf_id(conf.decode())}', p.stdout)
+        self.assertFalse((self.d / 'sbin').exists())
 
     def run_step(self, *words, apply=True):
         harness = ('set -u\nok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; PROBLEMS=$((PROBLEMS + 1)); }; info() { :; }\n'

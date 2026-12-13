@@ -95,6 +95,7 @@ READS = {
     'inframeasure.parse_listeners': lambda t: inframeasure.parse_listeners(t.splitlines()), 'inframeasure.parse_storage_clients': lambda t: inframeasure.parse_storage_clients(t.splitlines()),
     'inframeasure.parse_fwrules': lambda t: inframeasure.parse_fwrules(t.splitlines()),
     'inframeasure.parse_path': lambda t: inframeasure.parse_path(t.splitlines()), 'ringpath.parse_state': ringpath.parse_state,
+    'inframeasure.parse_init': lambda t: inframeasure.parse_init(t.splitlines()),
     'inframeasure.parse_wireguard': lambda t: inframeasure.parse_wireguard(t.splitlines()), 'inframeasure.parse_tailscale': lambda t: inframeasure.parse_tailscale(t.splitlines()),
     'inframeasure.parse_overlays': lambda t: inframeasure.parse_overlays({k: t.splitlines() for k in ('tailscale_json', 'netbird_json', 'headscale_json', 'openvpn_status', 'zt_info', 'zt_networks', 'zt_peers',
                                                                                                     'openvpn_pki', 'nebula_conf', 'nebula_cert', 'netmaker_json', 'swan_sas', 'swan_conns')}),
