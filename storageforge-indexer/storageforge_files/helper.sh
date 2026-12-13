@@ -165,11 +165,24 @@ case "$op" in
     [ "$P" != / ] || die notfile 'not a regular file'
     allowed "$P"
     dir=${P%/*}; [ -n "$dir" ] || dir=/
+    name=${P##*/}
     no_symlinks "$dir"
     [ -d "$dir" ] || die notdir 'its folder is not there'
-    [ ! -L "$P" ] || die symlink 'the path is a symlink'
-    if [ -e "$P" ]; then
-      [ -f "$P" ] || die notfile 'not a regular file'
+    # From here on the folder is the one we stand in, whatever happens to its path, and names are relative to it: a folder swapped
+    # for a symlink after the check above cannot send a write elsewhere.
+    cd -P -- "$dir" 2>/dev/null || die notdir 'its folder cannot be opened'
+    [ "$(pwd -P)" = "$dir" ] || die symlink 'the folder moved while it was opened'
+    read -r downer dmode <<< "$(stat -c '%u %a' .)"
+    if [ "$downer" = 0 ] && (( 8#$dmode & 8#022 )) && ! (( 8#$dmode & 8#1000 )); then
+      die denied 'a root-owned folder others can write in, and not sticky: they could swap names while it is saved'
+    fi
+    # one save at a time in this folder, from the hash check to the rename (other savers of SF Files wait; a person on the host
+    # does not, which the hash check at load is for)
+    exec 5<. || die io 'the folder cannot be opened'
+    flock -w 30 -x 5 || die busy 'another save in this folder is still running'
+    [ ! -L "./$name" ] || die symlink 'the path is a symlink'
+    if [ -e "./$name" ]; then
+      [ -f "./$name" ] || die notfile 'not a regular file'
       [ "$want" != new ] || die conflict 'a file of that name is there already'
       open3
       have=$(sha256sum <&3 | cut -d' ' -f1) || die io 'the file cannot be read'
@@ -177,26 +190,35 @@ case "$op" in
     else
       [ "$want" = new ] || die conflict 'the file is gone since it was loaded'
     fi
-    tmp=$(mktemp -p "$dir" .sff-write.XXXXXXXXXX) || die io 'no temporary file in that folder'
+    # the temporary file: made new (noclobber: O_EXCL for a name that is not there), then checked through the fd we hold, which is
+    # what everything after uses: a name swapped for a symlink or a device meanwhile is never followed
+    tmp=.sff-write.$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    set -o noclobber
+    { exec 4> "$tmp"; } 2>/dev/null || die io 'no temporary file in that folder'
+    set +o noclobber
     trap 'rm -f -- "$tmp"' EXIT
-    head -c "$size" > "$tmp" || die io 'the content could not be written'
-    [ "$(stat -c %s -- "$tmp")" = "$size" ] || die short 'the content ended before its size'
-    new=$(sha256sum < "$tmp" | cut -d' ' -f1)
+    [ -f /proc/self/fd/4 ] && [ "$(readlink /proc/self/fd/4)" = "${dir%/}/$tmp" ] \
+      && [ "$(stat -L -c '%u %h %s' /proc/self/fd/4)" = "$(id -u) 1 0" ] || die io 'the temporary file is not the one made'
+    head -c "$size" >&4 || die io 'the content could not be written'
+    [ "$(stat -L -c %s /proc/self/fd/4)" = "$size" ] || die short 'the content ended before its size'
+    new=$(sha256sum < /proc/self/fd/4 | cut -d' ' -f1)
     backup=-
     if [ -n "${have:-}" ]; then
-      chown --reference=/proc/self/fd/3 -- "$tmp" && chmod --reference=/proc/self/fd/3 -- "$tmp" || die io 'owner and mode could not be kept'
+      chown --reference=/proc/self/fd/3 /proc/self/fd/4 && chmod --reference=/proc/self/fd/3 /proc/self/fd/4 \
+        || die io 'owner and mode could not be kept'
       day=$(date +%F)
       backup="$ROOT/.storageforge-trash/$day$P"
       [ ! -e "$backup" ] || backup="$backup.$(date +%H%M%S).$$"
       install -d -m 0700 -- "${backup%/*}" || die io 'no trash folder'
       cp --preserve=all -- /proc/self/fd/3 "$backup" || die io 'the old file could not be kept'
     else
-      chown --reference="$dir" -- "$tmp" && chmod 0644 -- "$tmp" || die io 'owner and mode could not be set'
+      chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
     fi
-    sync -- "$tmp" || die io 'the content could not be flushed'
-    mv -f -T -- "$tmp" "$P" || die io 'the file could not be replaced'
+    sync /proc/self/fd/4 || die io 'the content could not be flushed'
+    mv -f -T -- "$tmp" "$name" || die io 'the file could not be replaced'
     trap - EXIT
-    sync -- "$dir" 2>/dev/null || true
+    [ "$(stat -c %i -- "$name")" = "$(stat -L -c %i /proc/self/fd/4)" ] || die io 'the file was swapped while it was saved'
+    sync . 2>/dev/null || true
     printf 'OK write %s %s %s\n' "$size" "$new" "$(printf '%s' "$backup" | base64 -w0)"
     exit 0
     ;;
