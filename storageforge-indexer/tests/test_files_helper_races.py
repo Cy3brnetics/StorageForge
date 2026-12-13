@@ -102,6 +102,27 @@ class Races(unittest.TestCase):
         out = self.finish(self.start(open_dir / 'x', 1, None), b'x')
         self.assertTrue(out.startswith(b'OK write'), out)
 
+    def test_a_symlink_planted_in_the_trash_is_refused_not_followed(self):
+        target = self.root / 'home' / 'b.txt'
+        target.write_bytes(b'secret-ish old\n')
+        day = time.strftime('%Y-%m-%d')
+        planted = Path(f'{self.root}/.storageforge-trash/{day}{self.root}')
+        planted.mkdir(parents=True)
+        os.chmod(self.root / '.storageforge-trash', 0o700)
+        os.symlink(self.outside, planted / 'home')
+        out = self.finish(self.start(target, 4, hashlib.sha256(b'secret-ish old\n').hexdigest()), b'abcd')
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertTrue(out.startswith(b'ERR denied'), out)
+        self.assertEqual(target.read_bytes(), b'secret-ish old\n')                # refused before the rename
+
+    def test_a_trash_folder_of_someone_elses_mode_is_refused(self):
+        target = self.root / 'home' / 'c.txt'
+        target.write_bytes(b'c')
+        (self.root / '.storageforge-trash').mkdir(mode=0o777)
+        os.chmod(self.root / '.storageforge-trash', 0o777)
+        out = self.finish(self.start(target, 1, hashlib.sha256(b'c').hexdigest()), b'd')
+        self.assertTrue(out.startswith(b'ERR denied'), out)
+
 
 if __name__ == '__main__':
     unittest.main()
