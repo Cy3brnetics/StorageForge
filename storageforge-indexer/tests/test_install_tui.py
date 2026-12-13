@@ -1297,7 +1297,7 @@ class SignInNames(Base):
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         self.assertIn('STORAGEFORGE_AUTH_DOMAINS=nas.example.org,forge.office.example', self.dotenv())
         # at a terminal: the names an installation has are the answer already chosen; typed ones are checked, and shown in the summary
-        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 2', ''), (r'Choose 1 to 6', ''),
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 2', ''), (r'Choose 1 to 7', ''),
                  (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Sign-in name ==[\s\S]*Answer \(Enter for lab\.example\.org\): ', ''),
                  (r'== More sign-in names ==[\s\S]*Answer \(Enter for nas\.example\.org,forge\.office\.example, a dash for none\): ', 'x.lab.example.org'),
@@ -1415,14 +1415,15 @@ class SignInNames(Base):
     def test_the_answers_file_it_writes_and_the_command_carry_the_names(self):
         values = {'dir': '/srv/lab', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'auth_domain': 'forge.home.arpa',
                   'auth_domains': 'nas.example.org,forge.office.example', 'display_name': '', 'logo': '', 'site_name': '', 'admin_user': '',
-                  'admin_email': '', 'auto': '0', 'features': '', 'start': '1', 'ts': '', 'ts_host': '', 'ts_keyfile': '', 'ts_yes': '0'}
+                  'admin_email': '', 'auto': '0', 'features': '', 'start': '1', 'ts': '', 'ts_host': '', 'ts_keyfile': '', 'ts_yes': '0',
+                  'edge': '0', 'domain': '', 'bind': '', 'edge_public': '0'}
         out = self.tmp / 'written.txt'
         script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in values.items()) + f'\nwrite_answers {shlex.quote(str(out))}\nreproduce\n'
         first = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn('auth_domains=nas.example.org,forge.office.example\n', out.read_text())
         self.assertIn('--auth-domain forge.home.arpa --auth-domains nas.example.org,forge.office.example', first.stdout)
-        blank = {k: '' for k in values} | {'postgres': '0', 'localhost': '0', 'auto': '0', 'start': '1', 'ts_yes': '0'}
+        blank = {k: '' for k in values} | {'postgres': '0', 'localhost': '0', 'auto': '0', 'start': '1', 'ts_yes': '0', 'edge': '0', 'edge_public': '0'}
         script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in blank.items()) + f'\nread_answers {shlex.quote(str(out))}\nreproduce\n'
         again = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
         self.assertEqual(again.stdout, first.stdout, again.stderr)
