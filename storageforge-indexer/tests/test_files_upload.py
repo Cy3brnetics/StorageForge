@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from storageforge_files import paths, scanner, staging
@@ -145,6 +146,32 @@ class StagingArea(Base):
 
 
 class ParallelQuota(Base):
+    def test_disk_space_includes_pending_writes_but_not_already_written_bytes(self):
+        st = staging.Staging(self.tmp / 'stage')
+        usage = type(shutil.disk_usage(self.tmp))
+        with patch.object(shutil, 'disk_usage', return_value=usage(100, 75, 25)):
+            st._reserve('pending', 'alice', 10)
+            with self.assertRaises(staging.StagingError):
+                st.receive('bob', io.BytesIO(b'x' * 6), 6)
+            st.drop('pending')
+            st.receive('alice', io.BytesIO(b'x' * 10), 10)
+        with patch.object(shutil, 'disk_usage', return_value=usage(100, 85, 15)):
+            st.receive('bob', io.BytesIO(b'x' * 5), None)
+
+    def test_quarantine_snapshot_and_live_reservations_share_the_lock(self):
+        st = staging.Staging(self.tmp / 'stage', user_most=10)
+        part = st.receive('alice', io.BytesIO(b'x' * 10), 10)
+        snapshot = st._quarantine_sizes
+
+        def check_snapshot():
+            self.assertTrue(st._lock.locked())
+            return snapshot()
+
+        with patch.object(st, '_quarantine_sizes', check_snapshot):
+            st.quarantine_part(part, 'alice', {}, {})
+            with self.assertRaises(staging.StagingError):
+                st.receive('alice', io.BytesIO(b'x'), 1)
+
     def test_a_second_upload_at_the_same_time_cannot_pass_the_quota_the_first_is_using(self):
         st = staging.Staging(self.tmp / 'stage', file_most=100, user_most=15)
         go = threading.Event()

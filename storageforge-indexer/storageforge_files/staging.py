@@ -52,28 +52,32 @@ class Staging:
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.file_most, self.user_most, self.total_most, self.fs_most = file_most, user_most, total_most, fs_most
         self._lock = threading.Lock()
-        self._owner: dict[str, tuple[str, int]] = {}            # part id → (user, bytes reserved: the declared length, or so far)
+        # A part counts in full against quotas, but only unwritten bytes are missing from disk_usage.
+        self._owner: dict[str, tuple[str, int, int]] = {}  # part id → (user, reserved, pending)
 
     # ── receiving ───────────────────────────────────────────────────
     def _reserve(self, pid: str, user: str, more: int):
         """Check the limits and reserve more bytes for part pid, in one step under the lock: two uploads at once cannot both pass a
         check the other is about to use up."""
-        held = self._quarantine_sizes()
         with self._lock:
-            mine = sum(n for u, n in self._owner.values() if u == user) + held.get(user, 0)
-            total = sum(n for _, n in self._owner.values()) + sum(held.values())
+            held = self._quarantine_sizes()
+            mine = sum(n for u, n, _ in self._owner.values() if u == user) + held.get(user, 0)
+            total = sum(n for _, n, _ in self._owner.values()) + sum(held.values())
             if mine + more > self.user_most:
                 raise StagingError(507, f'you have {self.user_most} bytes staged at most at once')
             if total + more > self.total_most:
                 raise StagingError(507, 'the staging area is full: try again later')
             st = shutil.disk_usage(self.folder)
-            if (st.used + more) / st.total > self.fs_most:
+            needed = more + sum(pending for _, _, pending in self._owner.values())
+            if needed > st.free or st.used + needed > st.total * self.fs_most:
                 raise StagingError(507, 'the staging disk is nearly full: try again later')
-            u, had = self._owner.get(pid, (user, 0))
-            self._owner[pid] = (user, had + more)
+            _, had, pending = self._owner.get(pid, (user, 0, 0))
+            self._owner[pid] = (user, had + more, pending + more)
 
     def receive(self, user: str, stream, length: int | None) -> dict:
         """Read stream into a new part. {id, path, size, sha256}. StagingError when a limit is passed (the part is removed)."""
+        if length is not None and length < 0:
+            raise StagingError(400, 'negative upload length')
         if length is not None and length > self.file_most:
             raise StagingError(413, f'a file is at most {self.file_most} bytes here')
         pid = secrets.token_hex(12)
@@ -93,7 +97,10 @@ class Staging:
                         raise StagingError(400, 'the upload is longer than its length')
                     h.update(block)
                     f.write(block)
-                f.flush()
+                    f.flush()
+                    with self._lock:
+                        _, reserved, pending = self._owner[pid]
+                        self._owner[pid] = (user, reserved, pending - len(block))
                 os.fsync(f.fileno())
             if length is not None and size != length:
                 raise StagingError(400, 'the upload ended before its length')
@@ -104,20 +111,28 @@ class Staging:
 
     def drop(self, pid: str) -> None:
         with self._lock:
+            (self.parts / f'{pid}.part').unlink(missing_ok=True)
             self._owner.pop(pid, None)
-        (self.parts / f'{pid}.part').unlink(missing_ok=True)
 
     # ── quarantine ──────────────────────────────────────────────────
     def quarantine_part(self, part: dict, user: str, verdict: dict, about: dict) -> str:
         qid = part['id']
         where = self.quarantine / qid
-        where.mkdir(mode=0o700)
-        os.replace(part['path'], where / 'file')
-        meta = {'id': qid, 'user': user, 'at': int(time.time()), 'size': part['size'], 'sha256': part['sha256'], 'verdict': verdict, **about}
-        fd = os.open(where / 'verdict.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(meta, f, sort_keys=True)
+        meta = {**about, 'id': qid, 'user': user, 'at': int(time.time()), 'size': part['size'], 'sha256': part['sha256'], 'verdict': verdict}
+        # Publish the verdict and retire the live reservation in the same quota snapshot.
         with self._lock:
+            where.mkdir(mode=0o700)
+            try:
+                fd = os.open(where / 'verdict.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'w') as f:
+                    json.dump(meta, f, sort_keys=True)
+                os.replace(part['path'], where / 'file')
+                os.replace(where / 'verdict.tmp', where / 'verdict.json')
+            except BaseException:
+                shutil.rmtree(where)
+                part['path'].unlink(missing_ok=True)
+                self._owner.pop(qid, None)
+                raise
             self._owner.pop(qid, None)
         return qid
 
