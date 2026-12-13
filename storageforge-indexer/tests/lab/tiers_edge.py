@@ -15,7 +15,11 @@ the lab's controller (sf-ctl) as the main controller. Without that file every ch
      "domains":  {"controller": "edge.example.net", "resource": "files.example.net", "home_controller": "edge.home.example.net"},
      "acme_email": "someone@example.net",
      "main_host": "<sf-ctl as a scanned host, optional: without it, the wizard asks which host it runs on when it needs to>",
-     "phone":    true}
+     "phone":    true,
+     "dns":      {"zone": "lab.example.net"}}
+
+dns.zone (optional, edge-dns): a zone the exit may serve as its nameserver for the edge-dns checks. Its delegation at the registrar is
+not needed: the checks ask the exit's public address directly. Without it the edge-dns checks are skips that say so.
 
 The operator's own set-up, as the owner runs it: a Proxmox VE host on the internet with one public IPv4 (the exit is a new Debian 13
 LXC guest on it, behind its forwards), a site in the homelab, and a phone with the WireGuard app. Before the tier: both domains
@@ -64,6 +68,17 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
                         allowed target through the site connector
     edge-main-down      sf-ctl's StorageForge stopped: the resource keeps serving and the edge controller's page answers
     edge-ctl-down       the edge controller stopped too: the resource keeps serving; both started again
+    edge-dns-zone       a domain hosted by the exit (domain-add with the exit as ns1, applied on the edge controller): the Proxmox
+                        host forwards 53 udp and tcp to the guest and still nothing on 22, 8006, 8470 or 8471; the exit's public address
+                        answers the zone's SOA, NS and glue authoritatively, from the internet
+    edge-dns-notify     a record set by a plan is answered by the exit within 30 seconds (NOTIFY from the hidden primary over the edge
+                        network, not the SOA's refresh)
+    edge-dns-closed     the hidden primary is not reached from the internet (the Proxmox host's public address and the guest's 5300
+                        and 8081/8082 do not answer from the lab machine); a zone transfer from the exit without its key is refused
+    edge-dns-acme       a wildcard certificate for *.zone from Let's Encrypt staging by DNS-01, through the exit's hook and the
+                        controller over the edge network (exit-side DNS-01, not yet run anywhere)
+    edge-dns-key-scope  a key for the PowerDNS-compatible API made with names _acme-challenge.* and type TXT: a TXT change applied
+                        at once and audited with the key's name; an A record refused (403)
     edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
                         connection forgotten and the last backup still on the main controller
 
@@ -101,7 +116,8 @@ GUEST = 'sf-edge-exit'
 CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards',
           'edge-mgmt-private', 'edge-mgmt-way', 'edge-admin-page', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
-          'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
+          'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-dns-zone', 'edge-dns-notify', 'edge-dns-closed', 'edge-dns-acme',
+          'edge-dns-key-scope', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
           'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
 HOME = CHECKS[CHECKS.index('edge-home-plan'):]
 EDGE_DB = ('python3 -c "import json, os, sqlite3; c = sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\', \'/data\') + \'/edge.db\'); '
@@ -422,6 +438,86 @@ def tier30(r):
             demo.ssh('sf-ctl', f'{demo.COMPOSE} start storageforge')
         return 'served for a minute with both controllers stopped'
     r.check('edge-ctl-down', state['guest'], ctl_down)
+
+    zone = (hwf.get('dns') or {}).get('zone')
+    dns_checks = CHECKS[CHECKS.index('edge-dns-zone'):CHECKS.index('edge-remove')]
+    if not zone:
+        for check in dns_checks:
+            r.add(check, '-', None, 'no dns.zone in edge-hardware.json')
+    else:
+        dns_state = {}
+
+        def dig(name, rtype, server=None, tcp=False):
+            server = server or pve['public']
+            argv = ['dig', '+norec', '+time=5', '+tries=1', *(['+tcp'] if tcp else []), f'@{server}', name, rtype]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60).stdout
+
+        def edge_plan(kind, params):
+            return hw(f'sfadmin@{state["guest_ip"]}', f'{EDGE_CLI} plan new {kind} '
+                      + ' '.join(f'--set {shlex.quote(k + "=" + (json.dumps(v) if not isinstance(v, str) else v))}' for k, v in params.items())
+                      + ' --apply')
+
+        def dns_zone():
+            exit_name = re.sub(r'[^a-z0-9-]+', '-', state['guest'].split('.')[0].lower()).strip('-')
+            edge_plan('domain-add', {'name': zone, 'hosting': 'exits', 'exits': [exit_name]})
+            table = hw(pve['ssh'], 'nft list table ip storageforge_edge_dnat', check=False)
+            want(re.search(r'udp dport 53\b', table) and re.search(r'tcp dport 53\b', table), f'53 is not forwarded: {table}')
+            want(not re.search(r'dport (22|8006|8470|8471)\b', table), f'a management port is forwarded: {table}')
+            soa = demo.wait('the zone on the exit', lambda: (lambda o: o if 'flags: qr aa' in o and 'SOA' in o else None)(dig(zone, 'SOA')), timeout=300)
+            ns = dig(zone, 'NS', tcp=True)
+            want(f'ns1.{zone}.' in ns and 'flags: qr aa' in ns, f'no authoritative NS over TCP: {ns[-400:]}')
+            glue = dig(f'ns1.{zone}', 'A')
+            want(pve['public'] in glue, f'the glue is not the public address: {glue[-300:]}')
+            return f'{zone} answered by {pve["public"]}: {soa.count("SOA")} SOA lines'
+        r.check('edge-dns-zone', state['guest'], dns_zone)
+
+        def dns_notify():
+            value = f'192.0.2.{int(time.time()) % 200 + 1}'
+            edge_plan('records-set', {'zone': zone, 'set': [{'name': 'notify-check', 'type': 'A', 'ttl': 60, 'values': [value]}]})
+            start = time.time()
+            demo.wait('the record on the exit', lambda: value in dig(f'notify-check.{zone}', 'A'), timeout=30)
+            return f'answered {time.time() - start:.0f} s after the plan'
+        r.check('edge-dns-notify', state['guest'], dns_notify)
+
+        def dns_closed():
+            for port in (5300, 8081, 8082):
+                for addr in (pve['public'],):
+                    reached = subprocess.run(['python3', '-c', PROBE.split('-c ', 1)[1].strip('"'), addr, str(port)], capture_output=True,
+                                             timeout=30).returncode == 0
+                    want(not reached, f'{addr}:{port} answers from the internet')
+            axfr = subprocess.run(['dig', f'@{pve["public"]}', zone, 'AXFR'], capture_output=True, text=True, timeout=60).stdout
+            want('Transfer failed' in axfr or 'REFUSED' in axfr or not re.search(r'\sIN\s+SOA\s', axfr), f'a transfer without a key: {axfr[-300:]}')
+            return 'no primary or API from the internet; no transfer without a key'
+        r.check('edge-dns-closed', state['guest'], dns_closed)
+
+        def dns_acme():
+            edge_plan('domain-change', {'name': zone, 'wildcard': True})
+            issuer = demo.wait('the wildcard staging certificate', lambda: (lambda i: i if 'STAGING' in i else None)(
+                subprocess.run(f'openssl s_client -connect {shlex.quote(pve["public"])}:443 -servername x.{shlex.quote(zone)} </dev/null '
+                               '2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName', shell=True, capture_output=True, text=True,
+                               timeout=60).stdout), timeout=900)
+            want(f'*.{zone}' in issuer, f'not the wildcard: {issuer}')
+            return issuer.splitlines()[0]
+        r.check('edge-dns-acme', state['guest'], dns_acme)
+
+        def dns_key_scope():
+            out = edge_plan('dnskey-add', {'name': 'labacme', 'scopes': [{'zone': zone, 'names': ['_acme-challenge.*'], 'types': ['TXT']}]})
+            key = re.search(r'"key":\s*"([^"]+)"', out)
+            want(key, 'no key shown once')
+            base = f'https://{state["guest_ip"]}:8470/api/v1/servers/localhost/zones/{zone}.'
+
+            def patch(name, rtype, content, frm):
+                body = json.dumps({'rrsets': [{'name': f'{name}.{zone}.', 'type': rtype, 'ttl': 60, 'changetype': 'REPLACE',
+                                               'records': [{'content': content, 'disabled': False}]}]})
+                return frm(f'curl -sk -o /dev/null -w "%{{http_code}}" -X PATCH -H "X-API-Key: {key[1]}" -H "Content-Type: application/json" '
+                           f'--data {shlex.quote(body)} {base}').strip()
+            lan = lambda c: demo.ssh('sf-ctl', c)  # noqa: E731
+            want(patch('_acme-challenge.lab', 'TXT', '"lab-check"', lan) == '204', 'the TXT in scope was not taken')
+            want(patch('www', 'A', '192.0.2.9', lan) == '403', 'an A record outside the scope was taken')
+            audit = hw(f'sfadmin@{state["guest_ip"]}', f'{EDGE_CLI} audit --limit 20', check=False)
+            want('labacme' in audit, 'the key\'s change is not audited with its name')
+            return 'in scope applied and audited, out of scope refused'
+        r.check('edge-dns-key-scope', state['guest'], dns_key_scope)
 
     def remove():
         made = api.post('/api/edge/plan', {'remove': True})
