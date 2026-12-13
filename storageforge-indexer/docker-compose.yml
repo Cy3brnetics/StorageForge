@@ -81,8 +81,9 @@ services:
       # the sign-in service, the same accounts. Names with a dot, no wildcard, no address, none inside another.
       STORAGEFORGE_AUTH_DOMAINS: ${STORAGEFORGE_AUTH_DOMAINS:-}
       # The stack's own name on your tailnet, <machine>.<tailnet>.ts.net, as the tailscale service below reports it once it has
-      # joined (its log says the line to put in .env; install.sh does it). People then sign in there too, on 443. Never a guess: a
-      # name that is not this node's signs nobody in.
+      # joined (its log says the line to put in .env; install.sh does it). People then sign in there too, on 443. Never a guess. The
+      # proxy answers it only on the tailscale service's own listener (8444, not published), never on the LAN port, and that service
+      # serves nothing while this is not its node's name: a name the tailnet has since given another machine signs nobody in.
       STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}
       STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
@@ -262,7 +263,7 @@ services:
     environment:
       STORAGEFORGE_TS_AUTHKEY: ${STORAGEFORGE_TS_AUTHKEY:-}          # or, better, a file: STORAGEFORGE_TS_AUTHKEY_FILE
       STORAGEFORGE_TS_HOSTNAME: ${STORAGEFORGE_TS_HOSTNAME:-storageforge}
-      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}            # only compared with the name the tailnet gave, and said when they differ
+      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}            # compared with the name the tailnet gave: the web UI is not served on the tailnet while they differ
       # where the tailnet's requests go: the proxy's listener for this sidecar (8444), which tells the app their TLS group is not
       # known, since the proxy sees only this sidecar's own connection. Never the published 8443, which would credit every tailnet
       # session with the sidecar's group: where "proxy" does not resolve, see .env.example

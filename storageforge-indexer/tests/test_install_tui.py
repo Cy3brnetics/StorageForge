@@ -1167,6 +1167,109 @@ class SignInNames(Base):
         self.assertIn('Sign-in name:   lab.example.org, and other.example.org', shown)
         self.assertIn('--auth-domain lab.example.org --auth-domains other.example.org', shown, 'the command to do it again')
 
+    def env_names(self) -> dict:
+        """The sign-in names .env holds, as init-secrets reads them (authelia.sites_from_env raises where the deploy would stop)."""
+        keys = ('STORAGEFORGE_AUTH_DOMAIN', 'STORAGEFORGE_AUTH_DOMAINS', 'STORAGEFORGE_TS_DOMAIN', 'STORAGEFORGE_HTTPS_PORT')
+        return {k: v for k, _, v in (line.partition('=') for line in self.dotenv()) if k in keys}
+
+    def test_the_stack_s_tailnet_name_given_among_the_extra_ones_becomes_the_tailnet_s(self):
+        from storageforge_index import authelia
+        self.many_release()
+        self.sudo_logs()
+        self.joined('lab.tail1234.ts.net')
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab', '--auth-domains', 'nas.example.org,Lab.tail1234.ts.net',
+                           STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.env_names()
+        self.assertEqual((env['STORAGEFORGE_AUTH_DOMAINS'], env['STORAGEFORGE_TS_DOMAIN']), ('nas.example.org', 'lab.tail1234.ts.net'))
+        self.assertEqual(authelia.sites_from_env(env), [('sf.home.lan', 8443), ('nas.example.org', 8443), ('lab.tail1234.ts.net', 443)],
+                         'the deploy after it starts')
+        self.assertNotIn('or https://lab.tail1234.ts.net:8443', got.stdout)
+        self.assertIn('or https://lab.tail1234.ts.net   (on your tailnet', got.stdout)
+        # the same command again: the name stays the tailnet's alone
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org,lab.tail1234.ts.net')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAINS'], 'nas.example.org')
+        # typed into .env by hand: taken out there as well
+        envf = self.dir / 'storageforge-indexer' / '.env'
+        envf.write_text(envf.read_text().replace('STORAGEFORGE_AUTH_DOMAINS=nas.example.org', 'STORAGEFORGE_AUTH_DOMAINS=nas.example.org,lab.tail1234.ts.net'))
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAINS'], 'nas.example.org')
+
+    def test_a_tailnet_that_holds_back_a_name_it_no_longer_has_is_given_its_own(self):
+        # the tailscale container serves nothing while .env names another node: the installer reads the name it has, and starts again
+        self.many_release()
+        self.sudo_logs()
+        self.joined('lab.tail1234.ts.net')
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab', STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_TS_DOMAIN'], 'lab.tail1234.ts.net')
+        (self.tmp / 'ts-status').write_text(TS_STATUS.replace('lab.tail1234.ts.net', 'Lab-1.tail1234.ts.net'))
+        (self.tmp / 'ts-serve').write_text('{}\n')
+        (self.tmp / 'calls').write_text('')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_names()['STORAGEFORGE_TS_DOMAIN'], 'lab-1.tail1234.ts.net')
+        self.assertEqual([c for c in self.calls() if c.startswith('compose up')], ['compose up -d --build', 'compose up -d'])
+        self.assertNotIn('did not join', got.stdout + got.stderr)
+
+    def test_the_names_in_env_are_checked_with_a_new_main_name_before_anything_is_written(self):
+        self.many_release()
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.home.lan')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        (self.tmp / 'calls').write_text('')
+        for main, why in (('home.lan', 'nas.home.lan is inside home.lan'), ('a.nas.home.lan', 'a.nas.home.lan is inside nas.home.lan')):
+            got = self.install('--dir', str(self.dir), '--auth-domain', main)
+            self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+            self.assertIn(why, got.stderr)
+            self.assertIn('STORAGEFORGE_AUTH_DOMAINS in', got.stderr)
+            self.assertIn('Nothing was started', got.stderr)
+            self.assertEqual(self.env_names()['STORAGEFORGE_AUTH_DOMAIN'], 'sf.home.lan', 'the main name is not written either')
+        self.assertNotIn('compose up -d --build', self.calls())
+        # a name typed into .env that is not one stops it the same way
+        envf = self.dir / 'storageforge-indexer' / '.env'
+        envf.write_text(envf.read_text().replace('STORAGEFORGE_AUTH_DOMAINS=nas.home.lan', 'STORAGEFORGE_AUTH_DOMAINS=10.0.0.1'))
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('not a name with a dot', got.stderr)
+
+    def test_a_release_that_signs_in_at_one_name_lists_no_extra_names(self):
+        self.many_release('0.9.0')
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.authelia_release('0.9.1')                   # the newest release, say, without them
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('nas.example.org', got.stdout)
+        self.assertNotIn('Each address has its own sign-in session', got.stdout)
+
+    def test_the_certificate_note_names_only_what_it_was_not_made_for(self):
+        self.many_release()
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        (self.tmp / 'authelia-users').write_text('[{"username": "admin"}]\n')        # accounts there: not a move into the sign-in service
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'nas.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('does not name', got.stdout, 'the same names again: the certificate has them')
+        self.assertNotIn('rm -f /secrets/proxy/tls_cert', got.stdout)
+        got = self.install('--dir', str(self.dir), '--auth-domains', 'NAS.example.org,new.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('does not name new.example.org, so browsers warn', got.stdout)
+        self.assertNotIn('does not name nas.example.org', got.stdout)
+
+    def test_a_pattern_is_refused_whatever_files_the_folder_holds(self):
+        here = self.tmp / 'cwd'
+        here.mkdir()
+        (here / 'backup.example.org').write_text('')
+        (here / 'notes.txt').write_text('')
+        for names in ('*.example.org', '*.*', 'nas.example.org,*.txt'):
+            got = subprocess.run([shutil.which('sh'), str(INSTALL), '--dir', str(self.dir), '--auth-domains', names], capture_output=True,
+                                 text=True, timeout=60, env=self.env(), cwd=str(here))
+            self.assertEqual(got.returncode, 1, names)
+            self.assertIn('not a name with a dot', got.stderr, names)
+        self.assertEqual(self.calls(), [])
+
     def test_the_answers_file_it_writes_and_the_command_carry_the_names(self):
         values = {'dir': '/srv/lab', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'auth_domain': 'forge.home.arpa',
                   'auth_domains': 'nas.example.org,forge.office.example', 'display_name': '', 'logo': '', 'site_name': '', 'admin_user': '',

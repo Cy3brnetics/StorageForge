@@ -123,7 +123,9 @@ class Spoofing(Base):
 
     def test_the_proxy_sets_every_identity_header_itself_in_every_location_that_reaches_the_app(self):
         # with what both of its servers include (the routes past the sign-in) in its place, once
+        # and the sign-in's locations, which both servers that sign people in include, once too
         text = (DOCKER / 'nginx-http.conf').read_text().replace('include nginx-shared.conf;', (DOCKER / 'nginx-shared.conf').read_text(), 1)
+        text = text.replace('include nginx-signin.conf;', (DOCKER / 'nginx-signin.conf').read_text(), 1).replace('include nginx-signin.conf;', '')
         text = re.sub(r'#[^\n]*', '', text)
         locations = re.findall(r'location\s+([^{]+)\{(.*?)\n        \}', text, re.S)
         reaching = [(where.strip(), body) for where, body in locations if 'nginx-app-hop.conf' in body]
@@ -1104,6 +1106,14 @@ out['other_portal'] = call(anon, 'GET', '/authelia/api/state', **other)
 out['other_health'] = call(anon, 'GET', '/healthz', **other)
 out['other_report'] = call(anon, 'POST', '/api/jobs/report', {'x': 1}, headers=spoof, **other)
 out['other_on_tail_listener'] = call(anon_tail, 'GET', '/api/me', base=tail['base'], host=OTHER)
+# the tailnet's name on the published port: not a sign-in name there (a name the tailnet has since given another machine must sign
+# nobody in by this port), and the main names are not on the tailscale container's listener either
+tail_on_lan = {'base': f'https://{TAIL}:{PORT}'}
+out['tail_on_lan_api'] = call(anon_tail, 'GET', '/api/me', **tail_on_lan)
+out['tail_on_lan_page'] = call(anon_tail, 'GET', '/planner', **tail_on_lan)
+out['tail_on_lan_portal'] = call(anon_tail, 'GET', '/authelia/api/state', **tail_on_lan)
+out['tail_on_lan_signin'] = call(anon_tail, 'POST', '/authelia/api/firstfactor', {'username': 'tess', 'password': os.environ['PW']}, **tail_on_lan)
+out['main_on_tail_listener'] = call(anon_tail, 'GET', '/api/me', base=tail['base'], host=BASE.split('//')[1].split(':')[0])
 out['wild_host'] = call(anon, 'GET', '/api/me', host='x.' + BASE.split('//')[1])
 # alice's session at the main name is none at another name: her browser sends no cookie there
 out['alice_at_also'] = call(op, 'GET', '/api/me', **also)
@@ -1113,6 +1123,7 @@ out['redirect_own'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', 
 out['redirect_other_name'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': also['base'] + '/planner'})
 out['redirect_inside'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': 'https://' + BASE.split('//')[1].split(':')[0] + '.evil.example/'})
 out['redirect_tailnet'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': 'https://other.' + TAIL.split('.', 1)[1] + '/'})
+carry = lambda j: {'Cookie': 'sf_auth=' + [c.value for c in j if c.name == 'sf_auth'][0]}
 # tess signs in at each of the other two, with the same account
 op3, jar3, out['tess_also_first'], out['tess_also_second'] = sign_in('tess', now - 1, **also)
 out['tess_also_me'] = call(op3, 'GET', '/api/me', **also)
@@ -1120,12 +1131,12 @@ out['tess_also_domains'] = sorted({c.domain for c in jar3 if c.name == 'sf_auth'
 op4, jar4, out['tess_tail_first'], out['tess_tail_second'] = sign_in('tess', now, context=loose, **tail)
 out['tess_tail_me'] = call(op4, 'GET', '/api/me', **tail)
 out['tess_tail_page'] = call(op4, 'GET', '/planner', **tail)
+out['tess_tail_cookie_on_lan'] = call(anon_tail, 'GET', '/api/me', headers=carry(jar4), **tail_on_lan)
 out['tess_tail_domains'] = sorted({c.domain for c in jar4 if c.name == 'sf_auth'})
 out['tess_tail_cross'] = call(op4, 'POST', '/api/logout', {}, **{**tail, 'origin': BASE})
 out['tess_tail_still'] = call(op4, 'GET', '/api/me', **tail)
 out['tess_tail_fresh'] = call(op4, 'POST', '/api/reauth', {'method': 'totp', 'code': totp(os.environ['SECRET_tess'], now + 1)}, **tail)
 # last, as the sign-in service ends a session whose cookie turns up at another name: a cookie carried over by hand is not taken there
-carry = lambda j: {'Cookie': 'sf_auth=' + [c.value for c in j if c.name == 'sf_auth'][0]}
 out['alice_cookie_at_main'] = call(anon, 'GET', '/api/me', headers=carry(jar))
 out['alice_cookie_at_also'] = call(anon, 'GET', '/api/me', headers=carry(jar), **also)
 out['alice_cookie_after'] = call(anon, 'GET', '/api/me', headers=carry(jar))
@@ -1220,7 +1231,7 @@ class LiveStack(unittest.TestCase):
         (live / 'proxy_auth.conf').chmod(0o644)          # the proxy's uid 101 reads it; a throwaway secret
         # the proxy's names, as init-secrets writes them from the same settings the app and the sign-in service get
         names = authelia.sites(self.DOMAIN, self.PORT, self.ALSO, self.TAILNET)
-        for fname, body in authelia.proxy_names(names).items():
+        for fname, body in authelia.proxy_names(names, self.TAILNET).items():
             (live / fname).write_text(body)
             (live / fname).chmod(0o644)
         # the sign-in service's files, as `authelia init` and `authelia user add` write them
@@ -1267,6 +1278,7 @@ class LiveStack(unittest.TestCase):
                            '-v', f'{live / "proxy.crt"}:/run/secrets/tls_cert:ro', '-v', f'{live / "proxy.key"}:/run/secrets/tls_key:ro',
                            '-v', f'{live / "proxy_auth.conf"}:/run/secrets/proxy_auth.conf:ro',
                            '-v', f'{live / "signin_names.conf"}:/run/secrets/signin_names.conf:ro',
+                           '-v', f'{live / "signin_tail.conf"}:/run/secrets/signin_tail.conf:ro',
                            '-v', f'{live / "signin_else.conf"}:/run/secrets/signin_else.conf:ro',
                            '-v', f'{where / "tls"}:/run/authelia-tls:ro', self.PROXY_IMAGE, '-c', '/etc/nginx/nginx.conf')
         for _ in range(90):
@@ -1346,6 +1358,14 @@ class LiveStack(unittest.TestCase):
         self.assertEqual(got['other_health']['status'], 200)
         self.assertEqual(got['other_report']['status'], 401, 'the app, which wants the report\'s own token')
         self.assertEqual(got['other_on_tail_listener']['status'], 421)
+        # the tailnet's name by the LAN port, and the main name by the tailscale container's listener: the server for everything else
+        self.assertEqual(got['tail_on_lan_api']['status'], 421, logs())
+        self.assertEqual((got['tail_on_lan_page']['status'], got['tail_on_lan_page']['location']), (302, f'{main}/planner'))
+        self.assertEqual((got['tail_on_lan_portal']['status'], got['tail_on_lan_portal']['location']), (302, f'{main}/authelia/api/state'))
+        self.assertEqual(got['tail_on_lan_signin']['status'], 302, 'no sign-in reaches the sign-in service by that name')
+        self.assertEqual(got['main_on_tail_listener']['status'], 421)
+        self.assertEqual(got['tess_tail_me']['status'], 200, logs())
+        self.assertEqual(got['tess_tail_cookie_on_lan']['status'], 421, 'a tailnet session is worth nothing on the LAN port')
         self.assertEqual(got['wild_host']['status'], 421, 'a name inside a sign-in name is not one')
         # one session per name: signed in at the main name is not signed in at another, by the browser or by hand
         self.assertEqual(got['cookie_domains'], ['.' + self.DOMAIN], 'the cookie is for the name itself')

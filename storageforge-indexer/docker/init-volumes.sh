@@ -3,8 +3,9 @@
 # on the host can deploy the repo as it is. Runs at deploy time, not build time: a secret made in the Dockerfile would
 # be in the image's layers, and the same in every container made from it.
 #   /secrets/app    uid 10001: vault_secret, session_secret, proxy_auth, tls_cert
-#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app), signin_names.conf and
-#                              signin_else.conf (the names people sign in by, and where everything else is sent)
+#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app), signin_names.conf,
+#                              signin_tail.conf and signin_else.conf (the names people sign in by on the published listener and on
+#                              the tailscale container's, and where everything else is sent)
 #   /secrets/vault  uid 10001: vault_secret, only with docker-compose.enclave.yml (then it is not in /secrets/app)
 #   /secrets/authelia, /secrets/authelia-tls, /secrets/breakglass  uid 10001: owned here, filled by the app
 # Existing files are never overwritten. A missing one comes from /seed (./secrets, made by docker/init-secrets.sh) when
@@ -77,7 +78,8 @@ printf 'proxy_set_header X-SF-Proxy-Auth "%s";\n' "$(tr -d '\r\n' < "$APP/proxy_
 
 # The names people sign in by (storageforge_index/authelia.py): STORAGEFORGE_AUTH_DOMAIN, the extra ones of STORAGEFORGE_AUTH_DOMAINS
 # and the tailnet's STORAGEFORGE_TS_DOMAIN, checked by the same code that writes the sign-in service's configuration from them. The
-# proxy's server_name is exactly these (signin_names.conf), written again at each deploy; a name that is not one stops the deploy
+# proxy's server_names are exactly these, written again at each deploy: the published listener's (signin_names.conf) without the
+# tailnet's, which only the tailscale container's listener answers (signin_tail.conf); a name that is not one stops the deploy
 # here, before anything starts. The ones on the published port are named in the certificate too (the tailnet's is served by
 # tailscale, with a certificate of its own).
 signin=''
@@ -93,6 +95,7 @@ except authelia.AutheliaError as exc:
 else
   # no sign-in name (a stack whose compose file asks for none): the proxy signs nobody in, by any name
   printf 'server_name no-sign-in-name.invalid;\n' > "$PROXY/signin_names.conf"
+  printf 'server_name no-sign-in-name.invalid;\n' > "$PROXY/signin_tail.conf"
   printf 'return 421;\n' > "$PROXY/signin_else.conf"
 fi
 

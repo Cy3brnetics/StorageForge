@@ -140,7 +140,8 @@ def check_domain(domain: str) -> str:
     # ts.net is a public suffix to it), and a cookie for that would go to every machine of the tailnet: one machine's full name only
     if domain == TAILNET_SUFFIX or (domain.endswith('.' + TAILNET_SUFFIX) and domain.count('.') < 3):
         raise AutheliaError(f'{domain} is a whole tailnet, not one machine on it: the sign-in cookie would go to every machine there. '
-                            f'Give this machine\'s full name, such as storageforge.{domain if domain.count(".") == 2 else "tail1234.ts.net"}')
+                            f'Give one machine\'s full name, such as storageforge.{domain if domain.count(".") == 2 else "tail1234.ts.net"} '
+                            '(the stack\'s own name on its tailnet is STORAGEFORGE_TS_DOMAIN, which the installer writes once it has joined)')
     return domain
 
 
@@ -164,22 +165,25 @@ def sites(domain: str, port: int, extra=(), tailnet: str = '') -> list[tuple[str
     """Every name people sign in by, each with the port its portal is on: the main name and the extra ones on the published port, the
     tailnet's name on 443 (tailscale serve). Each is checked as the main one is (a name with a dot, no wildcard, no address); a name
     given twice counts once; a name inside another (a.sf.home.lan beside sf.home.lan) is refused, as Authelia refuses two cookies that
-    share a scope."""
+    share a scope. The tailnet's name given among the extra ones too is the tailnet's, on 443: it is what the installer writes once
+    the stack has joined, and a deploy must not stop on a name that was typed before that. As the main name it is refused unless the
+    published port is 443 as well, since a browser sent to the main name must find the portal on the port it is told."""
     port = int(port)
     if not 1 <= port <= 65535:
         raise AutheliaError(f'{port} is not a port')
-    out: list[tuple[str, int]] = [(check_domain(domain), port)]
+    main = check_domain(domain)
+    tail = check_tailnet(tailnet) if (tailnet or '').strip() else ''
+    if tail and tail == main and port != TAILNET_PORT:
+        raise AutheliaError(f'{main} is the sign-in name, on port {port} (STORAGEFORGE_AUTH_DOMAIN), and this stack\'s name on its tailnet, which '
+                            f'is served on {TAILNET_PORT} (STORAGEFORGE_TS_DOMAIN). Give STORAGEFORGE_AUTH_DOMAIN another name, the one browsers '
+                            'on the LAN open, or take the STORAGEFORGE_TS_DOMAIN line out')
+    seen: dict[str, int] = {main: port}
     for n in split_names(extra):
-        out.append((check_domain(n), port))
-    if (tailnet or '').strip():
-        out.append((check_tailnet(tailnet), TAILNET_PORT))
-    seen: dict[str, int] = {}
-    for name, p in out:
-        if name in seen:
-            if seen[name] != p:
-                raise AutheliaError(f'{name} is both a sign-in name on port {seen[name]} and the tailnet\'s, on {p}: give it once')
-            continue
-        seen[name] = p
+        n = check_domain(n)
+        if n != tail:
+            seen.setdefault(n, port)
+    if tail and tail != main:
+        seen[tail] = TAILNET_PORT
     names = list(seen)
     if len(names) > MAX_NAMES:
         raise AutheliaError(f'at most {MAX_NAMES} sign-in names')
@@ -236,34 +240,43 @@ def origin_of(origin: str, names) -> tuple[str, int] | None:
 
 
 # ── the proxy's names (docker/nginx-http.conf) ──────────────────────
-PROXY_NAMES, PROXY_ELSE = 'signin_names.conf', 'signin_else.conf'
+PROXY_NAMES, PROXY_TAIL, PROXY_ELSE = 'signin_names.conf', 'signin_tail.conf', 'signin_else.conf'
 NO_NAME = 'no-sign-in-name.invalid'            # a server_name no request can have: nobody is signed in through the proxy
 
 
-def proxy_names(names) -> dict[str, str]:
-    """The two lines nginx includes, by file name (the init-secrets service writes them beside the proxy's certificate,
-    docker/init-volumes.sh): its server_name, exactly the sign-in names and nothing wider (no wildcard, no pattern, no default), and
-    where a browser that opened the web UI by anything else (an address, a name not listed) is sent: the main name. The names are
-    checked ones (DOMAIN), so nothing in them can end the directive."""
+def proxy_names(names, tailnet: str = '') -> dict[str, str]:
+    """The three lines nginx includes, by file name (the init-secrets service writes them beside the proxy's certificate,
+    docker/init-volumes.sh). signin_names.conf is the server_name of the published listener: the main name and the extra ones, and
+    never the tailnet's, so a name the tailnet has since given to another machine signs nobody in on the LAN port.
+    signin_tail.conf is the server_name of the listener the tailscale container alone reaches: the tailnet's name (tailnet, one of
+    names) and no other. Both are exact names and nothing wider (no wildcard, no pattern, no default). signin_else.conf is where a
+    browser that opened the web UI by anything else (an address, a name not listed, a name on the listener that is not its own) is
+    sent: the main name. The names are checked ones (DOMAIN), so nothing in them can end the directive."""
     for n, p in names:
         if not DOMAIN.fullmatch(n) or not 1 <= int(p) <= 65535:
             raise AutheliaError(f'{n!r} is not a sign-in name')
     if not names:
-        return {PROXY_NAMES: f'server_name {NO_NAME};\n', PROXY_ELSE: 'return 421;\n'}
-    return {PROXY_NAMES: 'server_name ' + ' '.join(n for n, _ in names) + ';\n',
+        return {PROXY_NAMES: f'server_name {NO_NAME};\n', PROXY_TAIL: f'server_name {NO_NAME};\n', PROXY_ELSE: 'return 421;\n'}
+    tail = tailnet if tailnet and any(n == tailnet for n, _ in names) else ''
+    # the main name is always on the published listener (also when it is the tailnet's, with everything on 443)
+    lan = [n for i, (n, _) in enumerate(names) if i == 0 or n != tail]
+    return {PROXY_NAMES: 'server_name ' + ' '.join(lan) + ';\n',
+            PROXY_TAIL: f'server_name {tail or NO_NAME};\n',
             PROXY_ELSE: f'return 302 {public_url(*names[0])}$request_uri;\n'}
 
 
 def write_proxy_names(where, env=None) -> list[str]:
-    """signin_names.conf and signin_else.conf into the proxy's folder, from the environment. Returns the names the stack's own
-    certificate should carry: the ones on the published port (the tailnet's is served by tailscale, with a certificate of its own)."""
+    """signin_names.conf, signin_tail.conf and signin_else.conf into the proxy's folder, from the environment. Returns the names the
+    stack's own certificate should carry: the ones on the published port (the tailnet's is served by tailscale, with a certificate
+    of its own)."""
     env = os.environ if env is None else env
     names = sites_from_env(env)
     tail = (env.get('STORAGEFORGE_TS_DOMAIN') or '').strip()
     tail = check_tailnet(tail) if tail and names else ''
-    for name, body in proxy_names(names).items():
+    lines = proxy_names(names, tail)
+    for name, body in lines.items():
         _private(Path(where) / name, body.encode())
-    return [n for n, _ in names if n != tail]
+    return [n for i, (n, _) in enumerate(names) if i == 0 or n != tail]
 
 
 def public_url(domain: str, port: int) -> str:

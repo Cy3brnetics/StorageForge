@@ -114,8 +114,16 @@ class Names(unittest.TestCase):
         for bad in ('forge.example.org', 'forge.tail1234.ts.net.example.org', 'forge.tail1234.tsxnet', 'forge.ts.net.'):
             with self.assertRaises(authelia.AutheliaError, msg=bad):
                 authelia.sites(MAIN, 8443, '', bad)
-        with self.assertRaisesRegex(authelia.AutheliaError, 'give it once'):
-            authelia.sites(MAIN, 8443, TAIL, TAIL)                     # on the published port and on 443: one cookie could not be both
+        # the stack's tailnet name among the extra ones too (typed there before the installer wrote STORAGEFORGE_TS_DOMAIN): it is the
+        # tailnet's, on 443, and the deploy goes on; as the main name it is refused unless the published port is 443 as well
+        self.assertEqual(authelia.sites(MAIN, 8443, f'{ALSO},{TAIL}', TAIL), [(MAIN, 8443), (ALSO, 8443), (TAIL, 443)])
+        self.assertEqual(authelia.sites_from_env({'STORAGEFORGE_AUTH_DOMAIN': MAIN, 'STORAGEFORGE_AUTH_DOMAINS': TAIL.upper(), 'STORAGEFORGE_TS_DOMAIN': TAIL}),
+                         [(MAIN, 8443), (TAIL, 443)])
+        with self.assertRaisesRegex(authelia.AutheliaError, 'STORAGEFORGE_TS_DOMAIN'):
+            authelia.sites(TAIL, 8443, '', TAIL)
+        self.assertEqual(authelia.sites(TAIL, 443, ALSO, TAIL), [(TAIL, 443), (ALSO, 443)])
+        with self.assertRaisesRegex(authelia.AutheliaError, 'STORAGEFORGE_TS_DOMAIN'):
+            authelia.check_domain('tail1234.ts.net')                  # the hint names where the stack's own tailnet name goes
         self.assertEqual(authelia.sites(MAIN, 8443, 'host.tail1234.ts.net'), [(MAIN, 8443), ('host.tail1234.ts.net', 8443)],
                          "the machine's own tailnet name, reaching the published port, is an extra name like another")
 
@@ -235,27 +243,47 @@ def servers(text: str) -> list[str]:
 class Proxy(unittest.TestCase):
     def test_the_lines_nginx_includes_are_exactly_the_names(self):
         names = authelia.sites(MAIN, 9443, ALSO, TAIL)
-        self.assertEqual(authelia.proxy_names(names), {'signin_names.conf': f'server_name {MAIN} {ALSO} {TAIL};\n',
-                                                       'signin_else.conf': 'return 302 https://sf.home.lan:9443$request_uri;\n'})
+        # the tailnet's name on the tailscale container's listener alone: on the published one it would outlive the node's holding it
+        self.assertEqual(authelia.proxy_names(names, TAIL), {'signin_names.conf': f'server_name {MAIN} {ALSO};\n',
+                                                             'signin_tail.conf': f'server_name {TAIL};\n',
+                                                             'signin_else.conf': 'return 302 https://sf.home.lan:9443$request_uri;\n'})
+        self.assertEqual(authelia.proxy_names(authelia.sites(MAIN, 9443, ALSO))['signin_tail.conf'], 'server_name no-sign-in-name.invalid;\n')
         self.assertEqual(authelia.proxy_names(authelia.sites(MAIN, 443))['signin_else.conf'], 'return 302 https://sf.home.lan$request_uri;\n')
+        # the tailnet's name as the main one too (everything on 443): it is on the published listener as the main name
+        self.assertEqual(authelia.proxy_names(authelia.sites(TAIL, 443, ALSO, TAIL), TAIL)['signin_names.conf'], f'server_name {TAIL} {ALSO};\n')
         none = authelia.proxy_names([])
-        self.assertEqual(none, {'signin_names.conf': 'server_name no-sign-in-name.invalid;\n', 'signin_else.conf': 'return 421;\n'})
+        self.assertEqual(none, {'signin_names.conf': 'server_name no-sign-in-name.invalid;\n', 'signin_tail.conf': 'server_name no-sign-in-name.invalid;\n',
+                                'signin_else.conf': 'return 421;\n'})
+        # the longest name there is goes through to nginx, whose server_name hash must hold it (nginx-http.conf)
+        long = '.'.join(['a' * 61] * 4) + '.lan'
+        self.assertEqual(len(long), 251)
+        self.assertIn(long, authelia.proxy_names(authelia.sites(long, 8443))['signin_names.conf'])
         for bad in ([('*.home.lan', 8443)], [('~^.*$', 8443)], [('_', 8443)], [('a.b; return 200', 8443)], [('a.b\nserver_name _', 8443)], [(MAIN, 0)]):
             with self.assertRaises(authelia.AutheliaError, msg=bad):
                 authelia.proxy_names(bad)
 
     def test_the_first_server_answers_the_names_and_the_second_signs_nobody_in(self):
         conf = (DOCKER / 'nginx-http.conf').read_text()
-        named, other = servers(conf)
+        lan, tailnet, other = servers(conf)
         plain = re.sub(r'#[^\n]*', '', conf)
-        # the only server_name anywhere is the line the init-secrets service writes: nothing wider is built into the image
-        self.assertEqual(re.findall(r'include\s+(\S*signin_\S+);', plain), ['/run/secrets/signin_names.conf', '/run/secrets/signin_else.conf'])
+        # the only server_names anywhere are the lines the init-secrets service writes: nothing wider is built into the image
+        self.assertEqual(re.findall(r'include\s+(\S*signin_\S+);', plain),
+                         ['/run/secrets/signin_names.conf', '/run/secrets/signin_tail.conf', '/run/secrets/signin_else.conf'])
         for f in DOCKER.glob('nginx*.conf'):
             self.assertNotRegex(re.sub(r'#[^\n]*', '', f.read_text()), r'(?<![\w$])server_name\b', f.name)
-        self.assertIn('include /run/secrets/signin_names.conf;', named)
-        self.assertNotIn('default_server', named)
-        self.assertEqual(re.findall(r'listen\s+([^;]+);', named), ['8443 ssl', '8444 ssl'])
+        # each listener its own names: the published one never the tailnet's, the tailscale container's only the tailnet's
+        self.assertEqual(re.findall(r'listen\s+([^;]+);', lan), ['8443 ssl'])
+        self.assertEqual(re.findall(r'include\s+(\S*signin_\S+);', lan), ['/run/secrets/signin_names.conf'])
+        self.assertEqual(re.findall(r'listen\s+([^;]+);', tailnet), ['8444 ssl'])
+        self.assertEqual(re.findall(r'include\s+(\S*signin_\S+);', tailnet), ['/run/secrets/signin_tail.conf'])
         self.assertEqual(re.findall(r'listen\s+([^;]+);', other), ['8443 ssl default_server', '8444 ssl default_server'])
+        for one in (lan, tailnet):
+            self.assertNotIn('default_server', one)
+            self.assertEqual(re.findall(r'include\s+(nginx-\S+);', one), ['nginx-shared.conf', 'nginx-signin.conf'], 'the same locations both')
+        # a name of 253 characters, the longest authelia.DOMAIN takes: nginx's default bucket (64) holds one of 46, and it then does not start
+        self.assertIn('{1,253}', authelia.DOMAIN.pattern)
+        self.assertRegex(plain, r'\n    server_names_hash_bucket_size 512;')
+        named = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-signin.conf').read_text())
         # the sign-in, the portal and the app's pages and API are in the named server alone
         for only in ('auth_request', 'authelia:9091', 'nginx-authelia-hop.conf', '$authelia_user', 'location /authelia'):
             self.assertIn(only, named)
@@ -280,7 +308,13 @@ class Proxy(unittest.TestCase):
         dockerfile = (ROOT / 'Dockerfile').read_text()
         self.assertIn('docker/nginx-shared.conf', dockerfile)
         self.assertIn("-e 's#/run/secrets/signin_#/check/signin_#' nginx-http.conf > /check/try-http.conf", dockerfile)
-        self.assertIn('cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-shared.conf /ok/', dockerfile)
+        self.assertIn('cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-shared.conf nginx-signin.conf /ok/', dockerfile)
+        self.assertIn('docker/nginx-signin.conf', dockerfile)
+        # nginx -t with names of the longest length there is, on both listeners (4 labels of 61 and a last one: 253 characters)
+        self.assertIn("long=$(head -c 61 /dev/zero | tr '\\0' a)", dockerfile)
+        self.assertIn("printf 'server_name sf.check.test other.check.test %s.%s.%s.%s.check;\\n' \"$long\" \"$long\" \"$long\" \"$long\" > /check/signin_names.conf", dockerfile)
+        self.assertIn("printf 'server_name %s.%s.%s.%s.tsnet;\\n' \"$long\" \"$long\" \"$long\" \"$long\" > /check/signin_tail.conf", dockerfile)
+        self.assertEqual(len('.'.join(['a' * 61] * 4) + '.check'), 253)
         self.assertNotRegex(dockerfile, r'signin_\w+\.conf\s+/ok', 'the names are the deploy\'s, never the image\'s')
 
     def test_compose_gives_the_names_to_what_is_set_up_from_them(self):
@@ -332,9 +366,10 @@ class InitSecrets(unittest.TestCase):
         r = self.run_init(STORAGEFORGE_AUTH_DOMAIN='SF.home.lan', STORAGEFORGE_AUTH_DOMAINS=f'{ALSO}, forge.office.example',
                           STORAGEFORGE_TS_DOMAIN=TAIL, STORAGEFORGE_HTTPS_PORT='9443', STORAGEFORGE_TLS_NAMES=f'{ALSO},10.0.0.9')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.proxy / 'signin_names.conf').read_text(), f'server_name {MAIN} {ALSO} forge.office.example {TAIL};\n')
+        self.assertEqual((self.proxy / 'signin_names.conf').read_text(), f'server_name {MAIN} {ALSO} forge.office.example;\n')
+        self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), f'server_name {TAIL};\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 302 https://sf.home.lan:9443$request_uri;\n')
-        for name in ('signin_names.conf', 'signin_else.conf'):
+        for name in ('signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
             self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
         sans = self.sans()
         for name in (MAIN, ALSO, 'forge.office.example'):
@@ -347,6 +382,7 @@ class InitSecrets(unittest.TestCase):
         r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN, STORAGEFORGE_AUTH_DOMAINS='new.example.org')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.proxy / 'signin_names.conf').read_text(), f'server_name {MAIN} new.example.org;\n')
+        self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), 'server_name no-sign-in-name.invalid;\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 302 https://sf.home.lan:8443$request_uri;\n')
         self.assertIn('warning: tls_cert does not name new.example.org', r.stderr)
         self.assertNotIn(f'does not name {MAIN}', r.stderr)
@@ -365,9 +401,10 @@ class InitSecrets(unittest.TestCase):
         r = self.run_init()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.proxy / 'signin_names.conf').read_text(), 'server_name no-sign-in-name.invalid;\n')
+        self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), 'server_name no-sign-in-name.invalid;\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 421;\n')
-        self.assertEqual(authelia.proxy_names([]), {n: (self.proxy / n).read_text() for n in ('signin_names.conf', 'signin_else.conf')},
-                         'the same two lines as the code writes')
+        self.assertEqual(authelia.proxy_names([]), {n: (self.proxy / n).read_text() for n in ('signin_names.conf', 'signin_tail.conf', 'signin_else.conf')},
+                         'the same three lines as the code writes')
 
 
 # ── the app ─────────────────────────────────────────────────────────
@@ -502,10 +539,35 @@ class Sidecar(unittest.TestCase):
         self.assertIn('nobody can sign in at https://storageforge-1.tail1234.ts.net yet', r.stdout)
         self.assertIn('tailscale: STORAGEFORGE_TS_DOMAIN=storageforge-1.tail1234.ts.net\n', r.stdout, 'the name the tailnet gave, not the one asked for')
 
-    def test_a_name_in_env_that_is_not_this_node_s_is_said(self):
-        r, _log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_DOMAIN='storageforge.tail1234.ts.net')
-        self.assertIn('.env says STORAGEFORGE_TS_DOMAIN=storageforge.tail1234.ts.net, which is not this node\'s name', r.stdout)
+    def test_a_name_in_env_that_is_not_this_node_s_is_not_served(self):
+        # renamed, or joined again as storageforge-1: the stack still signs people in by the old name, which the tailnet may have given
+        # another machine; served through this node, that machine could pass a session or a whole sign-in on by it
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_DOMAIN='storageforge.tail1234.ts.net')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('the web UI is not served on the tailnet: .env says STORAGEFORGE_TS_DOMAIN=storageforge.tail1234.ts.net, which is not this node\'s name', r.stdout)
         self.assertIn('tailscale: STORAGEFORGE_TS_DOMAIN=storageforge-1.tail1234.ts.net\n', r.stdout)
+        self.assertNotIn('serve --bg', log)
+        self.assertIn('serve reset', log, 'what a start before served is taken away too')
+        self.assertNotIn('web UI on the tailnet:', r.stdout)
+
+    def test_renamed_while_it_runs_it_stops_serving_and_named_back_it_serves_again(self):
+        other = STATUS.replace('Storageforge-1', 'storageforge-2')
+        (self.tmp / 'status2.json').write_text(other)
+        # the first two answers have the name .env says, the next ones another (renamed in the admin console), then the first again
+        (self.bin / 'tailscale').write_text(tsstack.STUBS['tailscale'].replace('exit 0\n', f"""case " $* " in *" status --json --peers=false "*)
+  n=$(cat {self.tmp}/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {self.tmp}/n
+  if [ $n -ge 3 ] && [ $n -le 4 ]; then cat {self.tmp}/status2.json; else cat {self.tmp}/status.json; fi ;; esac
+exit 0
+"""))
+        (self.bin / 'tailscaled').write_text(tsstack.STUBS['tailscaled'].replace('sleep 1', 'sleep 3'))     # long enough to be watched
+        dev = self.tmp / 'netdev'
+        dev.write_text('Inter-|   Receive\n face |bytes\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n  eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n')
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_DOMAIN='storageforge-1.tail1234.ts.net', STORAGEFORGE_TS_NETDEV=str(dev),
+                             STORAGEFORGE_TS_WATCH_EVERY='0.05')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        serve = [line for line in log.splitlines() if ' serve ' in line]
+        self.assertEqual([line.split(' serve ')[1].split()[0] for line in serve], ['--bg', 'reset', '--bg'], log)
+        self.assertIn("which is not this node's name (storageforge-2.tail1234.ts.net)", r.stdout)
 
     def test_with_its_name_in_env_people_sign_in_there(self):
         r, _log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_DOMAIN='Storageforge-1.tail1234.ts.net.')
