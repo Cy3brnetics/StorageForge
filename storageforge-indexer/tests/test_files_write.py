@@ -88,6 +88,16 @@ class HelperWrite(unittest.TestCase):
             acl = subprocess.run(['getfacl', '-n', '-c', str(self.file)], capture_output=True, text=True).stdout
             self.assertIn('user:65534:r--', acl)
 
+    def test_trash_opened_directory_is_checked_before_use(self):
+        # Model a mode discrepancy at cd, without a concurrent filesystem race.
+        self.helper.write_text('cd() { builtin cd "$@" || return; if [[ $PWD == */.storageforge-trash ]]; '
+                               'then chmod 0755 .; fi; }\n' + self.helper.read_text())
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.file, b'second\n', sha(b'first\n'))
+        self.assertEqual(caught.exception.kind, 'denied')
+        self.assertEqual(self.file.read_bytes(), b'first\n')
+        self.assertEqual(list((self.root / '.storageforge-trash').iterdir()), [])
+
     def test_old_days_of_the_trash_are_pruned_and_a_full_disk_refuses_the_save(self):
         self.write(self.file, b'second\n', sha(b'first\n'))
         trash = self.root / '.storageforge-trash'

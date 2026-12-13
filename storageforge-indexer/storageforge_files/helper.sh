@@ -69,6 +69,9 @@ trash_copy() {   # fd 3 (the old file) copied into <root>/.storageforge-trash/<d
     [ -d "$comp" ] && [ ! -L "$comp" ] && [ -O "$comp" ] && [ "$(stat -c %a -- "$comp")" = 700 ] \
       || die denied 'a trash folder that is not root'"'"'s own, 0700'
     cd -P -- "$comp" 2>/dev/null || die io 'the trash cannot be opened'
+    # The name checked above is not authoritative: validate the directory
+    # actually entered before pruning, making children or copying any data.
+    [ -O . ] && [ "$(stat -c %a .)" = 700 ] || die denied 'the opened trash folder is not private'
     here="$here/$comp"
     [ "$(pwd -P)" = "$here" ] || die symlink 'the trash moved while it was opened'
     if [ "$comp" = .storageforge-trash ]; then     # the trash's own folder: days older than TRASH_DAYS go (rm never follows a link)
