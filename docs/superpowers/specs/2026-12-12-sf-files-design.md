@@ -713,7 +713,9 @@ Each phase is its own commits with unit tests, and each is *built, not lab-teste
    its scoped token, the **host transport** (SSH with the helper) and fakes for both, the **verify loop and diff**, the page (all-hosts
    sidebar, index-first folder view with the live overlay, StorageForge's search, read-only viewers: text through the editor engine's
    first slice, image, audio/video, hex; download; a PDF is a download). `docs/files.md`.
-2. **The write path and the code editor** (being built on `main`; slices 1 to 3, the guarded write path, uploads through staging and ClamAV, and the editor engine's first editing slice, built, not lab-tested): the guarded write (hash, trash, atomic rename, audit, managed-file warning, re-confirm),
+2. **The write path and the code editor** (in progress; built, not lab-tested: guarded writes, uploads through staging and ClamAV,
+   the first editing slice with inline save diff, and the multi-host folder tree, tabs and side-by-side or stacked panes;
+   re-confirmation, folder operations, folding, minimap, palette, configurable keys, quick open and conflict diff remain): the guarded write (hash, trash, atomic rename, audit, managed-file warning, re-confirm),
    make folder, rename, delete; **upload, with staging, the container's ClamAV and quarantine** (answer 10: an upload is scanned
    before it reaches a host, so the scanner comes with the first write that brings bytes from outside); the editor engine's editing, undo, cursors, find/replace, folding, minimap, palette,
    keybindings, split and diff; the workspace with tree, tabs and panes.

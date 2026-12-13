@@ -260,3 +260,47 @@ class FindInAWorker(unittest.TestCase):
         got = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(got['capped'], [5, True])
         self.assertEqual((got['fromClone'], got['timeout'], got['limit']), ('v=k', 'stopped', 10000))
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class WorkspaceInNode(unittest.TestCase):
+    def test_identity_history_and_close_guards_survive_layout_changes(self):
+        script = r'''
+import assert from 'node:assert/strict';
+const { Workspace } = await import(process.argv[1] + '/workspace.js');
+const w = new Workspace();
+const first = w.open('nas', 'L2E', 'a', '/a');
+first.dirty = true; first.loaded = 'first';
+const other = w.open('backup', 'L2E', 'a', '/a');
+const collision = w.open('nas', 'L_8', 'a', '/a'); // same display name, different bytes
+assert.equal(w.open('nas', 'L2E', 'a', '/a'), first);
+assert.equal(w.tabs.length, 3);
+w.arrange('columns');
+assert.deepEqual(w.panes.map(p => p.selected), [other, first]);
+w.arrange('rows');
+assert.equal(w.active.selected.loaded, 'first');
+assert.equal(w.close(first, () => false), false);
+assert.equal(first.abort.signal.aborted, false);
+assert.equal(w.dirty, true);
+w.arrange('single');
+assert.equal(w.active.selected, first);
+w.select(collision);
+assert.equal(w.close(collision), true);
+assert.equal(w.active.selected, first);
+w.arrange('columns');
+first.saving = true;
+assert.equal(w.close(first, () => true), false);
+first.saving = false;
+assert.equal(w.close(first, () => true), true);
+assert.equal(w.layout, 'single');
+assert.equal(w.active.selected, other);
+assert.equal(w.dirty, false);
+assert.equal(first.abort.signal.aborted, true);
+const reopened = w.open('nas', 'L2E', 'a', '/a');
+w.select(first); // a late callback for the old document cannot select its replacement
+assert.equal(w.active.selected, reopened);
+assert.notEqual(first, reopened);
+assert.equal(reopened.loaded, undefined);
+'''
+        r = subprocess.run(['node', '--input-type=module', '-e', script, str(EDITOR)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)

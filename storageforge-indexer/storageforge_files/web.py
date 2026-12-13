@@ -61,6 +61,7 @@ PAGE = {'/': ('files.html', 'text/html'), '/files.js': ('files.js', 'text/javasc
         '/editor/buffer.js': ('editor/buffer.js', 'text/javascript'), '/editor/view.js': ('editor/view.js', 'text/javascript'),
         '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript'),
         '/editor/editor.js': ('editor/editor.js', 'text/javascript'), '/editor/input.js': ('editor/input.js', 'text/javascript'),
+        '/editor/workspace.js': ('editor/workspace.js', 'text/javascript'),
         '/editor/editview.js': ('editor/editview.js', 'text/javascript'), '/editor/find.js': ('editor/find.js', 'text/javascript')}
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 WRITE_MOST = 8 << 20            # bytes a write through the page carries (the editor's files); uploads stream (the upload route)

@@ -58,15 +58,29 @@
       <p id="results-note" class="note"></p>
       <ul id="results-list" class="results"></ul>
     </section>
-    <section id="viewer" class="viewer" aria-labelledby="viewer-title" hidden>
-      <div class="viewer-bar">
-        <h2 id="viewer-title"></h2>
-        <span id="viewer-info" class="note"></span>
-        <a id="viewer-download" href="#">Download</a>
-        <button type="button" id="viewer-close">Close</button>
+    <section id="viewer" aria-label="Open files" hidden>
+      <div class="workspace-tools">
+        <h2>Open files</h2>
+        <div role="group" aria-label="Pane layout" id="layouts">
+          <button type="button" data-layout="single">Single</button>
+          <button type="button" data-layout="columns">Side by side</button>
+          <button type="button" data-layout="rows">Stacked</button>
+        </div>
+        <small class="note" id="tab-help">Open two files to split. Use ← →, Home, End or Delete on tabs. F6 switches panes.</small>
       </div>
-      <div id="viewer-body" class="viewer-body"></div>
+      <div id="panes"></div>
     </section>
+    <template id="document">
+      <div class="document" role="tabpanel" tabindex="0">
+        <div class="viewer-bar">
+          <h3></h3>
+          <span class="note" role="status">Opening…</span>
+          <a>Download</a>
+          <button type="button" class="close">Close</button>
+        </div>
+        <div class="viewer-body"></div>
+      </div>
+    </template>
   </main>
 </div>
 <div id="live" class="vh" aria-live="polite"></div>
