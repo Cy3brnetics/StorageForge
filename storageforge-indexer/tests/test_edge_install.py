@@ -18,6 +18,7 @@ echo "$*" >> "$LOG"
 case "$*" in
   *"exec -T edge storageforge-edge tls show"*) echo 'SHA-256  AB:CD:EF'; echo 'key      ECDSA secp256r1' ;;
   *"authelia user list --json"*) [ -n "$USERS" ] && echo "$USERS" || echo '[]' ;;
+  *"authelia user add"*) cat > "$LOG.stdin"; env > "$LOG.env"; [ -z "$ADD_FAILS" ] || exit 1 ;;
 esac
 exit 0
 '''
@@ -91,12 +92,13 @@ class InstallEdge(unittest.TestCase):
         docker.write_text(FAKE_DOCKER)
         docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
         self.docker, self.log = docker, self.root / 'docker.log'
+        self.add_fails = ''
 
     def install(self, users='', **settings):
         script = functions() + '\n'.join(f'{k}={v!r}'.replace("'", "'") for k, v in {
             'dir': str(self.root / 'repo'), 'target': 'proxy', 'start': '1', 'localhost': '0', 'bind': '', 'port': '', 'domain': '',
             'DOCKER': str(self.docker), **settings}.items()) + '\ninstall_edge\n'
-        env = {**os.environ, 'LOG': str(self.log), 'USERS': users}
+        env = {**os.environ, 'LOG': str(self.log), 'USERS': users, 'ADD_FAILS': self.add_fails}
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=env, timeout=60)
 
     def env(self) -> dict:
@@ -127,6 +129,45 @@ class InstallEdge(unittest.TestCase):
         self.assertEqual(len(re.findall('^STORAGEFORGE_EDGE_DOMAIN=', (self.app / '.env').read_text(), re.M)), 1)
         self.assertIn('There is a user already', out.stdout)
         self.assertIn('this machine only', out.stdout, 'loopback by default')
+
+    def test_the_first_admin_is_made_with_the_password_on_stdin(self):
+        out = self.install(domain='edge.example.net', admin_user='alice', admin_email='alice@example.org', admin_pw='correct horse battery')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = self.log.read_text()
+        self.assertIn('compose -f docker-compose.edge.yml exec -T edge storageforge-edge authelia user add alice --role admin '
+                      '--email alice@example.org --password-stdin', calls)
+        self.assertEqual(Path(f'{self.log}.stdin').read_text(), 'correct horse battery\n')
+        self.assertNotIn('correct horse', calls + out.stdout + out.stderr + Path(f'{self.log}.env').read_text(),
+                         'on no command line, in no environment and never printed')
+        self.assertLess(calls.index('healthcheck'), calls.index('authelia user add'), 'once it is healthy')
+        self.assertIn('2. Sign in as alice', out.stdout)
+        self.assertNotIn('user add NAME', out.stdout)
+        self.assertIn('authelia codes', out.stdout, 'the second factor is still said')
+
+    def test_an_admin_that_cannot_be_made_or_is_not_needed_is_said(self):
+        self.add_fails = '1'
+        out = self.install(domain='edge.example.net', admin_user='alice', admin_pw='correct horse battery')
+        self.assertIn('could not be made', out.stderr)
+        self.assertIn('authelia user add alice --role admin', out.stdout, 'the command to make it by hand')
+        self.add_fails = ''
+        out = self.install(users='[{"username": "bob"}]', admin_user='alice', admin_pw='correct horse battery')
+        self.assertIn('There is a user already', out.stdout)
+        self.assertIn('alice was not made', out.stderr)
+        self.assertNotIn('user add alice', self.log.read_text().split('healthcheck')[-1])
+
+    def test_the_last_steps_lead_to_the_first_exit_and_never_open_22(self):
+        out = self.install(domain='edge.example.net')
+        text = out.stdout
+        self.assertIn('4. Enrol an exit', text)
+        self.assertIn('80/tcp, 443/tcp', text)
+        self.assertIn("WireGuard\n   port (UDP", text)
+        self.assertIn('Never 22', text)
+        script = functions() + 'next_steps'
+        got = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
+        self.assertIn('5. SF Edge: add the exit host', got.stdout)
+        self.assertIn('Tailscale (100.x) address', got.stdout)
+        self.assertIn('Infrastructure, Edge, Set up (docs/edge.md)', got.stdout)
+        self.assertIn('Never 22', got.stdout)
 
     def test_no_start_starts_nothing(self):
         out = self.install(domain='edge.example.net', start='0')

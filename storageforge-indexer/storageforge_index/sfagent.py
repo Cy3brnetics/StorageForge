@@ -53,7 +53,7 @@ import time
 from pathlib import Path
 
 
-from . import agenttunnel, agentwatch, deploy, names, pqsign
+from . import agenttunnel, agentwatch, deploy, errlog, hostpaths, names, pqsign
 from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
@@ -893,16 +893,18 @@ def read_reply(out: bytes) -> dict:
     return reply
 
 
-def _send(vault: Vault, conn, name: str, req: bytes, timeout: int) -> tuple[int, bytes, bytes]:
-    """One request over ssh as the managing account, with its key from the vault and the host key that is pinned."""
+def _send(vault: Vault, conn, name: str, req: bytes, timeout: int, log=None) -> tuple[int, bytes, bytes]:
+    """One request over ssh as the managing account, with its key from the vault and the host key that is pinned. log: the run's, for a
+    move to another path."""
     addr = connect_address(conn, name)
     port = conn.scalar('SELECT ssh_port FROM hosts WHERE hostname = :h', {'h': name}) or 22
     kid = conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': LOGIN_KEY})
     if kid is None:
         raise AgentError('no agent login key yet: set the agent up on a host first')
     with ephemeral_agent(vault.decrypt_key(kid, 'deploy'), ttl=timeout + 60) as sock:
-        t = Transport(host=addr, user=MANAGER, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
-                      subject_type='host', subject=name)
+        t = hostpaths.open_transport(conn, Transport, host=addr, port=port, what='agent', audit=AuditLog(vault.db, conn, vault.audit_key), log=log,
+                                     user=MANAGER, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
+                                     subject_type='host', subject=name)
         try:
             # the account can start one program whatever is asked for here, so what is asked for is its name
             p = subprocess.run(t.argv('storageforge-agentctl'), input=req, capture_output=True, timeout=timeout, env=child_env())
@@ -915,7 +917,7 @@ def call(db: Database, host: str, op: str, *, timeout: int = 900, group_id: str 
     """One signed request to a host's storageforge-agentctl; returns its answer. Raises AgentError when it refused or failed, with
     its reason. With group_id the request is recorded as a run of that group, as a deploy is, so the UI can show it."""
     conn = db.connect()
-    run_id, status, text = None, 'failed', ''
+    run_id, status, text, moved = None, 'failed', '', []
     try:
         name = deploy.canonical(conn, host)
         machine = deploy._machine(conn, name)
@@ -928,7 +930,8 @@ def call(db: Database, host: str, op: str, *, timeout: int = 900, group_id: str 
         try:
             with Vault(db, conn).unlock() as v:
                 pq, pq_public = _pq_signer(v, conn, name)
-                rc, out, err = _send(v, conn, name, request(_signer(v), op, machine, pq=pq, pq_public=pq_public, **fields), timeout)
+                rc, out, err = _send(v, conn, name, request(_signer(v), op, machine, pq=pq, pq_public=pq_public, **fields), timeout,
+                                     log=moved.append if run_id else errlog.say)
         except subprocess.TimeoutExpired:
             raise AgentError(f'{name} did not answer {op} in {timeout} seconds') from None
         try:
@@ -949,7 +952,7 @@ def call(db: Database, host: str, op: str, *, timeout: int = 900, group_id: str 
     finally:
         if run_id:
             conn.execute('UPDATE deploy_runs SET status = :s, output = :o, finished_at = :f WHERE run_id = :r',
-                         {'s': status, 'o': text, 'f': int(time.time()), 'r': run_id})
+                         {'s': status, 'o': ''.join(m.strip() + '\n' for m in moved) + text, 'f': int(time.time()), 'r': run_id})
         conn.close()
 
 

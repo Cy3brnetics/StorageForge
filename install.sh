@@ -13,10 +13,11 @@
 # and timer (storageforge-update) that install each new signed release of the installation's branch.
 #
 # Run with no options in a terminal (also through `curl … | sh`, which reads the answers from /dev/tty), it asks: where to
-# install, which branch, the database, the network, a display name and logo, the sign-in name and the first admin, automatic updates and which
-# features to turn on. It shows a summary and the command that installs the same way without questions, and changes nothing
-# until you confirm. It uses whiptail or dialog when one is installed, and plain numbered questions otherwise (or with --plain,
-# which also suits a screen reader). Give any option, or --non-interactive, and it asks nothing, as before.
+# install, which branch, the database, the network, whether to join a tailnet, a display name and logo, the sign-in name and the
+# first admin, automatic updates and which features to turn on. It shows a summary and the command that installs the same way
+# without questions, and changes nothing until you confirm. It uses whiptail or dialog when one is installed, and plain numbered
+# questions otherwise (or with --plain, which also suits a screen reader). Give any option, or --non-interactive, and it asks
+# nothing, as before. An answers file (--answers FILE: KEY=VALUE lines, read as text, never run) gives every answer at once.
 #
 # --edge installs SF Edge's controller alone (docker-compose.edge.yml), without the rest of StorageForge: its page and API over
 # TLS behind a reverse proxy, and Authelia for the sign-in. Installing SF Edge from StorageForge is the preferred way; this is the
@@ -80,24 +81,38 @@ Usage: install.sh [options]
   --logo FILE          an SVG or PNG logo for the web UI, at most 256 KiB
   --site-name NAME     the site's own name (default: the display name), set with the display name and logo
   --admin-user NAME    make the first admin with this name; the password is read from $STORAGEFORGE_ADMIN_PASSWORD
-                       (12 characters or more), or asked for when the installer asks questions
+                       (12 characters or more), or asked for when the installer asks questions. With --edge, SF Edge's
+                       first admin, in its own sign-in service
   --admin-email EMAIL  the first admin's email, for the sign-in service when this version has one
   --edge               install only SF Edge's controller (alias SFProxy), not the StorageForge stack; it runs the proxy
                        branch unless --branch or --ref says otherwise
   --domain NAME        with --edge: the name browsers reach it by (default this machine's full name, when it has a dot);
                        the sign-in cookie is for it, so it has to be a name, not an address
   --bind ADDR          with --edge: publish its page on this address (default 127.0.0.1, this machine only; use the LAN
-                       address for a browser elsewhere). --port sets its port (default 8470). Its nodes never use it: they
+                       address for a browser elsewhere, or its Tailscale 100.x address for your tailnet: SF Edge's own
+                       stack has no Tailscale container). --port sets its port (default 8470). Its nodes never use it: they
                        reach it over the edge network, which its link joins by calling out to each exit. A public address
                        (anything but a private, loopback, CGNAT, link-local or ULA one, and 0.0.0.0 or ::) is refused
   --edge-public        with --edge --bind: allow a public address after all. The page is then on the internet, guarded only
                        by its sign-in: it is never there by default (docs/edge-standalone.md)
+  --tailscale-authkey-file FILE
+                       join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
+                       key in $STORAGEFORGE_TS_AUTHKEY (which wins over an answers file's tailscale_authkey_file). It is
+                       copied to DIR/secrets/ts-authkey (0600), never into .env
+  --tailscale-hostname NAME
+                       the name on the tailnet (default storageforge): https://NAME.<tailnet>.ts.net. It needs a key,
+                       unless the installation joined before. With the sign-in service, sign in from the LAN, not there
+  --no-tailscale       do not join a tailnet, and do not ask. An installation that joined one stays on it
+  --answers FILE       take the answers from FILE, KEY=VALUE lines (also $STORAGEFORGE_INSTALL_ANSWERS). In a terminal
+                       it asks with them as the answers already chosen; with --non-interactive it installs straight
+                       through. Options given as well win over the file. docs/install.md, "An answers file"
   --interactive        ask, with your options as the answers already chosen (needs a terminal)
   --non-interactive    ask nothing, even in a terminal
   --plain              ask in plain numbered questions, not whiptail or dialog (good with a screen reader)
   -h, --help           show this help
 
-With no options, in a terminal, it asks for each of these and shows the command that installs the same way.
+With no options, in a terminal, it asks for each of these and shows the command that installs the same way, and can write
+the answers to a file for --answers. Passwords and keys are never in either.
 Run it again at any time to upgrade to the newest release, or the newest commit of the branch.
 EOF
 }
@@ -118,12 +133,22 @@ main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''
     edge=0; bind=''; domain=''; edge_public=0
-    interactive=''; plain=0; nopts=0
+    ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
+    ts_from=''; ts_keyfile_from=''; ts_unowned=0              # answers or option: where ts=no and ts_keyfile came from
+    interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
+    # The answers file first, so that the options given as well win over it
+    prev=''
+    for a in "$@"; do
+        [ "$prev" != --answers ] || answers=$a
+        prev=$a
+    done
+    [ -z "$answers" ] || read_answers "$answers"
     while [ $# -gt 0 ]; do
         case $1 in
             --interactive) interactive=1; shift; continue ;;
             --non-interactive) interactive=0; shift; continue ;;
             --plain) plain=1; shift; continue ;;
+            --answers) [ $# -ge 2 ] || die "--answers needs a value"; shift 2; continue ;;
         esac
         nopts=$((nopts + 1))
         case $1 in
@@ -146,6 +171,10 @@ main() {
             --bind) [ $# -ge 2 ] || die "--bind needs a value"; bind=$2; shift 2 ;;
             --domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
             --edge-public) edge_public=1; shift ;;
+            --tailscale-authkey-file) [ $# -ge 2 ] || die "--tailscale-authkey-file needs a value"
+                ts_keyfile=$2; ts_keyfile_from=option; ts_key=''; ts_unsay; shift 2 ;;
+            --tailscale-hostname) [ $# -ge 2 ] || die "--tailscale-hostname needs a value"; ts_host=$2; ts_unsay; shift 2 ;;
+            --no-tailscale) ts=no; ts_from=option; ts_key=''; ts_keyfile=''; ts_host=''; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
@@ -158,8 +187,11 @@ main() {
         [ "$postgres" -eq 0 ] || die "--postgres is for the StorageForge stack: SF Edge keeps its own SQLite database"
         [ "$localhost" -eq 0 ] || [ -z "$bind" ] || die "give --localhost or --bind, not both"
         [ "$auto" -eq 0 ] || die "--auto-update is for the StorageForge stack: upgrade SF Edge by running this again with --edge"
-        [ -z "$features$display_name$logo$site_name$admin_user$admin_email" ] || \
-            die "--features, --display-name, --logo, --site-name, --admin-user and --admin-email are for the StorageForge stack: SF Edge's first admin is made after (the last steps say how)"
+        [ -z "$features$display_name$logo$site_name" ] || \
+            die "--features, --display-name, --logo and --site-name are for the StorageForge stack"
+        [ -z "$ts_keyfile$ts_host" ] && [ "$ts_yes" -eq 0 ] || \
+            die "SF Edge's own stack has no Tailscale container: publish its page on this machine's Tailscale address instead, with --bind 100.x.y.z"
+        ts=no
         [ -z "$domain" ] || domain=$(domain_check "$domain") || exit 1
         if [ -n "$bind" ]; then
             bind_check "$bind" || exit 1
@@ -178,7 +210,25 @@ main() {
     [ -z "$admin_user" ] || name_check "$admin_user" || exit 1
     [ -z "$admin_email" ] || email_check "$admin_email" || exit 1
     case ${#display_name} in 6[5-9]|[7-9][0-9]|[1-9][0-9][0-9]*) die "--display-name is at most 64 characters" ;; esac
-    admin_pw=${STORAGEFORGE_ADMIN_PASSWORD:-}
+    [ -z "${STORAGEFORGE_ADMIN_PASSWORD:-}" ] || admin_pw=$STORAGEFORGE_ADMIN_PASSWORD
+    # Tailscale: --tailscale-authkey-file, else the key in the environment, else the answers file's key file. Neither stays in the
+    # environment: docker compose would hand STORAGEFORGE_TS_AUTHKEY to the container over the file, and no child needs the
+    # admin's password from it
+    [ -z "$ts_host" ] || ts_host_check "$ts_host" || exit 1
+    if [ -n "$ts_keyfile" ] && { [ "$ts_keyfile_from" = option ] || [ -z "${STORAGEFORGE_TS_AUTHKEY:-}" ]; }; then
+        [ "$ts" != no ] || die "give --no-tailscale or a Tailscale key, not both"
+        secret_read "$ts_keyfile" 'the Tailscale key file' || die "$aerr"
+        ts_key=$secret; secret=''
+    elif [ -z "$ts_key" ] && [ -n "${STORAGEFORGE_TS_AUTHKEY:-}" ] && [ "$ts" != no ] && [ "$edge" -eq 0 ]; then
+        ts_key=$STORAGEFORGE_TS_AUTHKEY
+        ts_keyfile=''                                  # not the answers file's: the command to do it again names neither
+    fi
+    if [ -n "$ts_key" ]; then
+        ts_key_check "$ts_key" || exit 1
+        ts='join'
+    fi
+    [ "$ts" != no ] || [ -z "$ts_host" ] || die "give --no-tailscale or --tailscale-hostname, not both"
+    unset STORAGEFORGE_TS_AUTHKEY STORAGEFORGE_ADMIN_PASSWORD
 
     [ "$(uname -s)" = Linux ] || die "StorageForge runs on Linux. This is $(uname -s)."
     if [ -z "$dir" ]; then
@@ -189,7 +239,8 @@ main() {
     # With no options, in a terminal: ask. Options mean a script, which runs as it always has.
     if [ -z "$interactive" ]; then
         interactive=0
-        [ "$nopts" -eq 0 ] && [ -t 1 ] && tty_ok && interactive=1
+        # an answers file is answers already chosen, like --interactive, when there is a terminal to confirm them on
+        { [ "$nopts" -eq 0 ] || [ -n "$answers" ]; } && [ -t 1 ] && tty_ok && interactive=1
     fi
     if [ "$interactive" -eq 1 ]; then
         tty_ok || die "--interactive needs a terminal to ask in; give the options instead (install.sh --help)"
@@ -208,6 +259,7 @@ main() {
         fi
     fi
     $DOCKER compose version >/dev/null 2>&1 || die "Docker Compose v2 is missing. Install the docker-compose-plugin package, then run this again."
+    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '    # in the commands it prints
 
     if [ "$interactive" -eq 1 ]; then
         wizard
@@ -219,6 +271,13 @@ main() {
         esac
         [ -z "$loc_low" ] || warn "$loc_low"
         [ -n "$admin_user" ] && [ -z "$admin_pw" ] && warn "--admin-user without STORAGEFORGE_ADMIN_PASSWORD: make the admin yourself after (the last steps say how)"
+        if [ "$ts_yes" -eq 1 ] && [ "$ts" != join ] && ! ts_joined "$dir/storageforge-indexer/.env"; then
+            die "tailscale=yes needs the key: tailscale_authkey_file=FILE in the answers, --tailscale-authkey-file FILE or STORAGEFORGE_TS_AUTHKEY"
+        fi
+        # a name alone joins nothing: the container waits for a key
+        if [ -n "$ts_host" ] && [ "$ts" != join ] && ! ts_joined "$dir/storageforge-indexer/.env"; then
+            die "a tailnet name needs the key to join with: --tailscale-authkey-file FILE or STORAGEFORGE_TS_AUTHKEY (tailscale_authkey_file=FILE in the answers)"
+        fi
         [ -z "$admin_pw" ] || password_check "$admin_pw" || exit 1
     fi
 
@@ -279,6 +338,25 @@ main() {
     # the features that are on until an admin changes them in the web UI (features.py reads it while nothing is saved)
     [ -z "$features" ] || set_env STORAGEFORGE_FEATURES "$(features_csv "$features")"
 
+    # ── the tailnet ──────────────────────────────────────────────────────────────────────────────────────────────────────
+    # The stack's tailscale container joins with the key in the file STORAGEFORGE_TS_AUTHKEY_FILE names, and keeps the node in its
+    # volume: an installation that joined before stays joined with no key, and is not asked again
+    ts_ready=0; grep -q '^  tailscale:' "$app/docker-compose.yml" 2>/dev/null && ts_ready=1
+    if [ "$ts" = join ]; then
+        [ "$ts_ready" -eq 1 ] || \
+            die "$target has no Tailscale container (docker-compose.yml, service tailscale): use a newer release or --no-tailscale. Nothing was started."
+        ts_write_key
+        set_env STORAGEFORGE_TS_AUTHKEY_FILE "$keyfile"
+        set_env STORAGEFORGE_TS_HOSTNAME "${ts_host:-storageforge}"
+    elif [ -n "$ts_host" ]; then
+        set_env STORAGEFORGE_TS_HOSTNAME "$ts_host"
+    fi
+    # joined before: it stays joined, also with --no-tailscale (only a new key joins it anew)
+    if [ "$ts" != join ] && ts_joined "$env"; then
+        [ "$ts" != no ] || say "This installation joined a tailnet before and stays on it (to leave it: docs/install.md, Tailscale)"
+        ts=kept
+    fi
+
     # ── the sign-in name ─────────────────────────────────────────────────────────────────────────────────────────────────
     # A version that signs in at the sign-in service (Authelia) does not start without STORAGEFORGE_AUTH_DOMAIN: the name given, or
     # the one .env has, or this machine's full name when it has a dot. It goes into the certificate's names too.
@@ -304,7 +382,7 @@ main() {
     [ "$auto" -eq 0 ] || auto_update
 
     if [ "$start" -eq 0 ]; then
-        say "Ready in $app. Start it with: cd $app && docker compose up -d --build"
+        say "Ready in $app. Start it with: cd $app && ${sudo_prefix}docker compose up -d --build"
         [ "$auto" -eq 0 ] || say "Then turn on automatic updates with: ${SUDO:+$SUDO }systemctl enable --now storageforge-update.timer"
         exit 0
     fi
@@ -318,15 +396,17 @@ main() {
     i=0
     until $DOCKER compose exec -T storageforge storageforge-index healthcheck >/dev/null 2>&1; do
         i=$((i + 1))
-        [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && docker compose logs"
+        [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && ${sudo_prefix}docker compose logs"
         sleep 5
     done
+
+    ts_url=''
+    { [ "$ts" = join ] || [ "$ts" = kept ]; } && [ "$ts_ready" -eq 1 ] && ts_wait
 
     addr=$(hostname -I 2>/dev/null | awk '{print $1}')
     [ "$localhost" -eq 1 ] && addr=127.0.0.1
     https_port=$(env_get STORAGEFORGE_HTTPS_PORT "$env"); https_port=${https_port:-8443}
     url="https://${addr:-<this machine>}:$https_port"
-    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
     # An upgrade into the sign-in service: while it has no accounts, the web UI's are moved in (and a run that stopped half way
     # is caught up, whatever the version checked out before)
     moved_in=0
@@ -368,10 +448,34 @@ main() {
     fi
     first_run
     [ "$moved_in" -eq 0 ] || move_accounts
+    tailnet_step=''
+    if [ -n "$ts_url" ] && [ "$needs_auth" -eq 1 ]; then
+        # the sign-in service's cookie and portal are for $auth_domain alone, which the tailnet does not reach
+        tailnet_step="
+
+   It is on your tailnet as $ts_url, but nobody can sign in at that address yet: the sign-in service
+   signs in at $auth_domain only, which a computer on the tailnet alone cannot reach. Sign in from your LAN
+   at $url (docs/install.md, Tailscale). Over the tailnet, StorageForge reaches your hosts by their 100.x address."
+    elif [ -n "$ts_url" ]; then
+        tailnet_step="
+
+   On your tailnet it is also at $ts_url (a certificate browsers trust)."
+    elif [ "$ts_unowned" -eq 1 ]; then
+        tailnet_step="
+
+   It is not on your tailnet yet: the Tailscale container cannot read the key file while it is yours. Run:
+
+     sudo chown root:root $keyfile
+     cd $app && ${sudo_prefix}docker compose up -d"
+    elif [ "$ts" = join ] || [ "$ts" = kept ]; then
+        tailnet_step="
+
+   It is not on your tailnet yet. The reason is in: cd $app && ${sudo_prefix}docker compose logs tailscale"
+    fi
 
     cat <<EOF
 
-StorageForge $target is running in $app
+StorageForge $target is running in $app. From here to the first working connection:
 
 1. Copy the vault secret somewhere that is not this machine, such as a password manager.
    Without it the vault's SSH keys can't be read, and backups never hold it:
@@ -383,9 +487,12 @@ $admin_step
 $open_step
    The certificate is self-signed. Before you accept it, compare its fingerprint with:
 
-     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint
+     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step
 
-Next: scan your first host (docs/install.md, section 3). To upgrade later, run this installer again.$auto_note
+4. Add your first host: put a key on it (Keys, Install on a host), then scan it (Scans). Add a host on your tailnet
+   by its Tailscale (100.x) address: tailnet names are not looked up inside the stack. docs/install.md, section 3.
+$(next_steps)
+To upgrade later, run this installer again.$auto_note
 StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8). Keep it on your LAN, not on the internet.
 EOF
 }
@@ -437,6 +544,7 @@ install_edge() {
 
     if [ "$start" -eq 0 ]; then
         say "Ready in $app. Start it with: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml up -d --build"
+        [ -z "${admin_user:-}" ] || say "Then make its first admin: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml exec edge storageforge-edge authelia user add $admin_user --role admin"
         return 0
     fi
 
@@ -448,29 +556,35 @@ install_edge() {
     i=0
     until $compose exec -T edge storageforge-edge healthcheck >/dev/null 2>&1; do
         i=$((i + 1))
-        [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && docker compose -f docker-compose.edge.yml logs"
+        [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml logs"
         sleep 5
     done
 
     fingerprint=$($compose exec -T edge storageforge-edge tls show | sed -n 's/^SHA-256 *//p' | tr -d '\r')
     exec_edge="cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml exec edge storageforge-edge"
+    second="   At the first sign-in, register a second factor (an authenticator app or a security key): every page asks for
+   one. The one-time code the portal asks for at registration is written on this machine, not mailed:
+
+     $exec_edge authelia codes"
     if [ -n "$($compose exec -T edge storageforge-edge authelia user list --json 2>/dev/null | tr -d '[:space:][]')" ]; then
         admin="2. There is a user already: sign in with that account."
+        [ -z "${admin_user:-}" ] || warn "SF Edge has users already, so $admin_user was not made"
+    elif [ -n "${admin_user:-}" ] && [ -n "${admin_pw:-}" ] && edge_admin; then
+        admin="2. Sign in as $admin_user, with the password you chose.
+$second"
     else
         admin="2. Make the first admin, a user of the sign-in service (Authelia), in the edge-admins group. It asks for the password:
 
-     $exec_edge authelia user add NAME --role admin
+     $exec_edge authelia user add ${admin_user:-NAME} --role admin${admin_email:+ --email $admin_email}
 
    Until that user exists the sign-in service restarts over and over; it comes up by itself after it.
-   Then sign in and register a second factor (an authenticator app or a security key): every page asks for one. The
-   one-time code the portal asks for at registration is written on this machine, not mailed:
-
-     $exec_edge authelia codes"
+$second"
     fi
+    admin_pw=''
     reach=''
     [ "$addr" = 127.0.0.1 ] && reach="
    Its page is published on this machine only. For a browser elsewhere, run this installer again with
-   --edge --bind <this machine's LAN address>."
+   --edge --bind <this machine's LAN or Tailscale address>."
 
     cat <<EOF
 
@@ -484,11 +598,42 @@ SF Edge's controller ($target) is running in $app, published on $addr:$port
 
 $admin
 
-3. Once you have signed in, make a backup and keep it off this machine (docs/edge-standalone.md, "Backup"). Then enrol exits
-   and sites with one-time tokens (the Tokens tab). To upgrade later, run this installer again with --edge.
+3. Once you have signed in, make a backup and keep it off this machine (docs/edge-standalone.md, "Backup").
+
+4. Enrol an exit: a token for it with its public address (the Tokens tab), then its container on that machine
+   (docs/edge-exit.md, "Install"). On the exit's public address open 80/tcp, 443/tcp and the edge network's WireGuard
+   port (UDP, the Network tab), and the remote devices' port if you use them. Never 22, and never this page's port.
+
+5. Enrol each site the same way (a token, then its container on the site), then publish a resource (Resources).
+
+To upgrade later, run this installer again with --edge.
 
 SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
+}
+# next_steps: what a branch adds to the last steps, after the first host: on the proxy branch, SF Edge (docs/edge.md)
+next_steps() {
+    cat <<EOF
+
+5. SF Edge: add the exit host the same way, by its Tailscale (100.x) address when it is on your tailnet, and scan it.
+   Then run the wizard: Infrastructure, Edge, Set up (docs/edge.md). It offers only hosts that can be an exit.
+
+6. On the exit's public address open 80/tcp, 443/tcp and the edge network's WireGuard port (UDP; the wizard shows it),
+   and the remote devices' port if you use them. Never 22: StorageForge reaches the exit over your tailnet or LAN
+   (docs/edge-exit.md).
+EOF
+}
+
+# edge_admin: SF Edge's first admin, in its sign-in service's group for admin, with the password on stdin (never on a command line)
+edge_admin() {
+    set -- "$admin_user" --role admin
+    [ -z "${admin_email:-}" ] || set -- "$@" --email "$admin_email"
+    say "Making SF Edge's first admin, $admin_user"
+    if printf '%s\n' "$admin_pw" | $compose exec -T edge storageforge-edge authelia user add "$@" --password-stdin >/dev/null; then
+        return 0
+    fi
+    warn "SF Edge's first admin $admin_user could not be made: the last steps say how to make it"
+    return 1
 }
 
 # --auto-update: docker/update/storageforge-update as a systemd service and hourly timer, for this folder and channel. It installs
@@ -599,6 +744,47 @@ domain_check() {
 default_domain() {
     domain_check "$(hostname -f 2>/dev/null || true)" 2>/dev/null || true
 }
+# secret_read FILE WHAT: the first line of FILE in $secret, when it is a file of yours or root's that no one else may read or
+# write; else why not in $aerr. Read with the shell's own read, so the secret is on no command line
+secret_read() {
+    secret=''; aerr=''
+    if [ ! -f "$1" ] || [ ! -r "$1" ]; then aerr="cannot read $2 $1"; return 1; fi
+    # shellcheck disable=SC2012  # ls -n is the portable way to read a file's mode and owner
+    set -- "$1" "$2" "$(ls -ln -- "$1" 2>/dev/null)"
+    case $3 in
+        -??-------*) ;;
+        *) aerr="$2 $1 may be read or written by others: chmod 600 it"; return 1 ;;
+    esac
+    owner=$(printf '%s\n' "$3" | awk '{print $3}')
+    [ "$owner" = "$(id -u)" ] || [ "$owner" = 0 ] || { aerr="$2 $1 is not yours or root's"; return 1; }
+    IFS= read -r secret < "$1" || :
+    secret=${secret%"$(printf '\r')"}
+    [ -n "$secret" ] || { aerr="$2 $1 is empty"; return 1; }
+}
+# ts_key_check KEY: a Tailscale auth key's shape (the key itself is never in the message)
+ts_key_check() {
+    case $1 in
+        tskey-auth-?*) case ${1#tskey-auth-} in *[!A-Za-z0-9-]*) ;; *) return 0 ;; esac ;;
+    esac
+    printf 'error: that is not a Tailscale auth key, which starts with tskey-auth- (Tailscale admin console, Settings, Keys)\n' >&2
+    return 1
+}
+# ts_host_check NAME: a name on the tailnet, as docker/tailscale/entrypoint.sh takes it
+ts_host_check() {
+    case $1 in
+        ''|-*|*-|*[!A-Za-z0-9-]*) ;;
+        *) [ ${#1} -gt 63 ] || return 0 ;;
+    esac
+    printf 'error: a tailnet name is letters, digits and hyphens, at most 63, not starting or ending with a hyphen: %s\n' "$1" >&2
+    return 1
+}
+# ts_joined ENV: true when an installation's .env gives the tailscale container a key, so it joined (or was told to). A name
+# alone joins nothing
+ts_joined() {
+    [ -n "$(env_get STORAGEFORGE_TS_AUTHKEY_FILE "$1")$(env_get STORAGEFORGE_TS_AUTHKEY "$1")" ]
+}
+# ts_unsay: an option about Tailscale wins over the answers file's tailscale=no
+ts_unsay() { [ "$ts_from" != answers ] || [ "$ts" != no ] || { ts=''; ts_from=''; }; }
 # env_get KEY FILE: the last value of KEY in an .env file, or nothing
 env_get() {
     [ -f "$2" ] || return 0
@@ -628,6 +814,10 @@ bind_check() {
     esac
     printf 'error: --bind takes an IP address of this machine (such as 192.168.1.10 or 127.0.0.1): %s\n' "$1" >&2
     return 1
+}
+# tailnet_addr: this machine's IPv4 address on a tailnet (its tailscale0), or nothing
+tailnet_addr() {
+    ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }' || true
 }
 # bind_public ADDR: true, with what it is on stdout, when ADDR is not one of a private network: RFC 1918, loopback, CGNAT
 # (100.64.0.0/10), link-local, an IPv6 ULA (fc00::/7), or 0.0.0.0 and ::, which are every address of the machine, a public one too
@@ -751,13 +941,13 @@ authelia_hook() {
 move_accounts() {
     say "Moving the accounts into the sign-in service (authelia migrate)"
     if ! got=$(sfx authelia migrate --json); then
-        warn "the accounts could not be moved. Move them yourself: cd $app && docker compose exec storageforge storageforge-index authelia migrate"
+        warn "the accounts could not be moved. Move them yourself: cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia migrate"
         return 0
     fi
     moved=$(printf '%s\n' "$got" | json_list moved)
     relock=$(printf '%s\n' "$got" | json_list needs_password)
     nogroup=$(printf '%s\n' "$got" | awk '/"no_group":/ { on = 1 } on && /"username":/ { gsub(/[ ",]/, ""); sub(/username:/, ""); print } on && /^  \]/ { exit }' | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
-    $DOCKER compose restart authelia >/dev/null || warn "the sign-in service could not be restarted: cd $app && docker compose restart authelia"
+    $DOCKER compose restart authelia >/dev/null || warn "the sign-in service could not be restarted: cd $app && ${sudo_prefix}docker compose restart authelia"
     admin_step="2. The accounts moved into the sign-in service: ${moved:-none}."
     if [ -n "$relock" ]; then
         admin_step="$admin_step
@@ -802,11 +992,184 @@ brand_site() {
     sfx site init "$@" >/dev/null || warn "the name and logo could not be set: set them in Preferences → Name and logo"
 }
 
+# ── the tailnet ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# ts_write_key: the key into DIR/secrets/ts-authkey (0600, in a folder of 0700), named in $keyfile. The tailscale container reads it
+# as root with every capability dropped, so only through the file's own mode: it has to be root's, which sudo makes it when this
+# runs as someone else (ts_ready=0, and the last steps say what to do, when it cannot)
+ts_write_key() {
+    keyfile=$dir/secrets/ts-authkey
+    mkdir -p "$dir/secrets"
+    chmod 700 "$dir/secrets"
+    rm -f "$keyfile"
+    ( umask 077 && printf '%s\n' "$ts_key" > "$keyfile" )
+    ts_key=''
+    chmod 600 "$keyfile"
+    [ "$(id -u)" -ne 0 ] || return 0
+    say "Giving $keyfile to root, as the Tailscale container reads it as root (sudo)"
+    command -v sudo >/dev/null 2>&1 && sudo chown 0:0 "$keyfile" && return 0
+    ts_ready=0; ts_unowned=1
+    warn "the Tailscale container cannot read $keyfile while it is yours: sudo chown root:root $keyfile, then cd $app && ${sudo_prefix}docker compose up -d"
+}
+
+# ts_wait: until the tailscale container has joined and serves the web UI (two minutes at most), then its address there in $ts_url
+ts_wait() {
+    tsx="$DOCKER compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock"    # the socket of docker/tailscale/entrypoint.sh
+    say "Waiting for StorageForge to join your tailnet"
+    i=0; st=''; served=''
+    while :; do
+        st=$($tsx status --json --peers=false 2>/dev/null || true)
+        case $st in
+            *'"BackendState": "Running"'*|*'"BackendState":"Running"'*)
+                served=$($tsx serve status --json 2>/dev/null || true)
+                case $served in *'"Web"'*) break ;; esac ;;
+        esac
+        i=$((i + 1))
+        if [ "$i" -gt 24 ]; then
+            case $st in
+                *Running*) warn "StorageForge is on your tailnet, but the web UI is not served there: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then: cd $app && ${sudo_prefix}docker compose restart tailscale" ;;
+                *) warn "StorageForge did not join your tailnet within 2 minutes. The reason is in: cd $app && ${sudo_prefix}docker compose logs tailscale" ;;
+            esac
+            return 0
+        fi
+        sleep 5
+    done
+    name=$(printf '%s\n' "$st" | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -n 1)
+    name=${name%.}
+    [ -z "$name" ] || ts_url="https://$name"
+}
+
+# ── the answers file (--answers) ─────────────────────────────────────────────────────────────────────────────────────────
+
+# read_answers FILE: its KEY=VALUE lines as the answers. Read as text, never run: blank lines and lines starting with # are
+# skipped, a value may be put in quotes, and an unknown key, a key given twice or a value its option would refuse stops it, with
+# the line. No password or key is taken in it, only a file of yours that holds one (mode 0600)
+read_answers() {
+    [ -f "$1" ] && [ -r "$1" ] || die "cannot read the answers file $1"
+    n=0; seen=' '
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%"$(printf '\r')"}
+        line=${line#"${line%%[! 	]*}"}
+        case $line in ''|'#'*) continue ;; esac
+        case $line in [a-z_]*=*) ;; *) die "$1, line $n: not KEY=VALUE" ;; esac
+        k=${line%%=*}; v=${line#*=}
+        case $k in *[!a-z_]*) die "$1, line $n: not KEY=VALUE" ;; esac
+        case $v in \"*\"|\'*\') v=${v#?}; v=${v%?} ;; esac          # "a value" or 'a value': the quotes are not part of it
+        case $seen in *" $k "*) die "$1, line $n: $k is given twice" ;; esac
+        seen="$seen$k "
+        answer "$k" "$v" || die "$1, line $n: $aerr"
+    done < "$1"
+}
+
+# answer KEY VALUE: one answer, checked as its option is (why not in $aerr)
+answer() {
+    k=$1 v=$2 aerr=''
+    case $k in
+        *_file) ;;
+        *) case $v in tskey-*) aerr="$k looks like a Tailscale key, which is never put in the answers file: give tailscale_authkey_file=FILE"; return 1 ;; esac ;;
+    esac
+    case $k in
+        dir)
+            # shellcheck disable=SC2088  # a ~ in the file, which no shell has expanded
+            case $v in /*) dir=$v ;; "~/"*) dir=$HOME/${v#"~/"} ;; *) aerr="dir is a full path, such as /opt/storageforge"; return 1 ;; esac ;;
+        branch) case $v in release) branch='' ;; main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;;
+                    *) aerr="branch is release, main, mcp, proxy, mcp-proxy or sf-files, not $v"; return 1 ;; esac ;;
+        ref) case $v in ''|-*|*[!A-Za-z0-9._/-]*) aerr="ref is a tag or a commit, not $v"; return 1 ;; esac; ref=$v ;;
+        postgres) yes_no "$v" || return 1; postgres=$yn ;;
+        localhost) yes_no "$v" || return 1; localhost=$yn ;;
+        auto_update) yes_no "$v" || return 1; auto=$yn ;;
+        port)
+            case $v in ''|*[!0-9]*) aerr="port is a number from 1 to 65535, not $v"; return 1 ;; esac
+            if [ "$v" -lt 1 ] || [ "$v" -gt 65535 ]; then aerr="port is a number from 1 to 65535, not $v"; return 1; fi
+            port=$v ;;
+        auth_domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; auth_domain=$got ;;
+        display_name) [ ${#v} -le 64 ] || { aerr='display_name is at most 64 characters'; return 1; }; display_name=$v ;;
+        site_name) site_name=$v ;;
+        logo) got=$(logo_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; logo=$v ;;
+        admin_user) got=$(name_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; admin_user=$v ;;
+        admin_email) got=$(email_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; admin_email=$v ;;
+        admin_password_file)
+            secret_read "$v" "the admin's password file" || return 1
+            got=$(password_check "$secret" 2>&1) || { secret=''; aerr=${got#error: }; return 1; }
+            admin_pw=$secret; secret='' ;;
+        features) got=$(features_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; features=$got ;;
+        tailscale) yes_no "$v" || return 1; if [ "$yn" -eq 1 ]; then ts_yes=1; else ts=no; ts_from=answers; fi ;;
+        tailscale_hostname) got=$(ts_host_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; ts_host=$v ;;
+        tailscale_authkey_file)
+            secret_read "$v" 'the Tailscale key file' || return 1
+            got=$(ts_key_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
+            secret=''; ts_keyfile=$v; ts_keyfile_from=answers ;;
+        edge) yes_no "$v" || return 1; edge=$yn ;;
+        edge_public) yes_no "$v" || return 1; edge_public=$yn ;;
+        domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; domain=$got ;;
+        bind) got=$(bind_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; bind=$v ;;
+        *password*|*authkey*|*secret*|*token*)
+            aerr="$k: a password or key is never put in the answers file. Give admin_password_file= or tailscale_authkey_file=, a file of yours with mode 0600, or STORAGEFORGE_ADMIN_PASSWORD and STORAGEFORGE_TS_AUTHKEY"
+            return 1 ;;
+        *) aerr="unknown key $k"; return 1 ;;
+    esac
+}
+# yes_no VALUE: 1 or 0 in $yn
+yes_no() {
+    case $1 in
+        yes|true|on|1) yn=1 ;;
+        no|false|off|0) yn=0 ;;
+        *) aerr="$k is yes or no, not $1"; return 1 ;;
+    esac
+}
+
+# write_answers FILE: the answers as an answers file for --answers, with no password or key in it
+write_answers() {
+    word() { if [ "$1" -eq 1 ]; then echo yes; else echo no; fi; }
+    ( umask 077
+      {
+        printf '%s\n' '# install.sh --answers FILE (docs/install.md, "An answers file"). No password or key is in it: give those as files of' \
+            '# yours with mode 0600 (admin_password_file=, tailscale_authkey_file=), or in STORAGEFORGE_ADMIN_PASSWORD and STORAGEFORGE_TS_AUTHKEY.'
+        printf 'dir=%s\n' "$dir"
+        if [ -n "$ref" ]; then printf 'ref=%s\n' "$ref"; else printf 'branch=%s\n' "${branch:-release}"; fi
+        if [ "$edge" -eq 1 ]; then
+            printf 'edge=yes\n'
+            [ -z "$domain" ] || printf 'domain=%s\n' "$domain"
+            [ -z "$bind" ] || printf 'bind=%s\n' "$bind"
+            [ "$edge_public" -eq 0 ] || printf 'edge_public=yes\n'
+            [ -z "$port" ] || printf 'port=%s\n' "$port"
+            if [ -n "$admin_user" ]; then
+                printf 'admin_user=%s\n' "$admin_user"
+                [ -z "$admin_email" ] || printf 'admin_email=%s\n' "$admin_email"
+                printf '#admin_password_file=/root/storageforge-admin-password\n'
+            fi
+            exit 0
+        fi
+        printf 'postgres=%s\nlocalhost=%s\n' "$(word "$postgres")" "$(word "$localhost")"
+        [ -z "$port" ] || printf 'port=%s\n' "$port"
+        [ -z "$auth_domain" ] || printf 'auth_domain=%s\n' "$auth_domain"
+        [ -z "$display_name" ] || printf 'display_name=%s\n' "$display_name"
+        [ -z "$logo" ] || printf 'logo=%s\n' "$logo"
+        [ -z "$site_name" ] || printf 'site_name=%s\n' "$site_name"
+        if [ -n "$admin_user" ]; then
+            printf 'admin_user=%s\n' "$admin_user"
+            [ -z "$admin_email" ] || printf 'admin_email=%s\n' "$admin_email"
+            printf '#admin_password_file=/root/storageforge-admin-password\n'
+        fi
+        [ -z "$features" ] || printf 'features=%s\n' "$(features_csv "$features")"
+        printf 'auto_update=%s\n' "$(word "$auto")"
+        case $ts in
+            join)
+                printf 'tailscale=yes\n'
+                [ -z "$ts_host" ] || printf 'tailscale_hostname=%s\n' "$ts_host"
+                if [ -n "$ts_keyfile" ]; then printf 'tailscale_authkey_file=%s\n' "$ts_keyfile"
+                else printf '#tailscale_authkey_file=/root/ts-authkey\n'; fi ;;
+            no) printf 'tailscale=no\n' ;;
+        esac
+      } > "$1" )
+}
+
 # ── the questions ────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Each step is a function step_NAME, asked in the order of WIZARD_STEPS. A branch with more to ask (the proxy branch's --edge)
 # adds its step to the list and a function, and nothing else changes. When the edition is the edge controller alone, step_edge asks
 # its domain and address, step_network only its port, and the steps of the StorageForge stack ask nothing.
-WIZARD_STEPS='location edition edge database network brand signin updates features'
+WIZARD_STEPS='location edition edge database network tailscale brand signin updates features'
 
 tty_ok() { ( : <"$TTY" ) 2>/dev/null && ( : >"$TTY" ) 2>/dev/null; }
 
@@ -918,7 +1281,7 @@ ask_input() {
     [ "$ans" != - ] || [ "${4:-}" != optional ] || ans=''
 }
 
-# ask_secret TITLE TEXT: typed without being shown, in $ans
+# ask_secret TITLE TEXT [WHAT]: typed without being shown, in $ans (WHAT names it in the plain question: Password by default)
 ask_secret() {
     if [ "$UI" != plain ]; then
         tui --title "$1" --passwordbox "$2" 12 78 || cancelled
@@ -927,7 +1290,7 @@ ask_secret() {
     out '' "== $1 ==" "$2"
     trap 'stty echo <"$TTY" 2>/dev/null; exit 130' INT TERM
     stty -echo <"$TTY" 2>/dev/null || true     # before the question, so that nothing typed is shown
-    printf 'Password (not shown as you type): ' >"$TTY"
+    printf '%s (not shown as you type): ' "${3:-Password}" >"$TTY"
     read -r ans <"$TTY" || ans=''
     stty echo <"$TTY" 2>/dev/null || true
     trap - INT TERM
@@ -1006,6 +1369,7 @@ prefill() {
         v=$(grep '^STORAGEFORGE_EDGE_BIND=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || bind=$v
         v=$(grep '^STORAGEFORGE_EDGE_PORT=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || port=$v
     fi
+    { [ "$ts" != join ] && ts_joined "$e"; } && ts=kept          # also over --no-tailscale: it stays joined
     return 0
 }
 
@@ -1033,7 +1397,7 @@ step_edition() {
 step_edge() {
     [ "$edge" -eq 1 ] || return 0
     # what only the StorageForge stack takes, which an earlier pass through the questions may have set
-    postgres=0; localhost=0; auto=0; features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''
+    postgres=0; localhost=0; auto=0; features=''; display_name=''; logo=''; site_name=''; ts=''; ts_key=''; ts_keyfile=''; ts_host=''
     def=$domain
     if [ -z "$def" ]; then
         def=$(hostname -f 2>/dev/null || true)
@@ -1046,8 +1410,25 @@ step_edge() {
         tell 'Edge domain' "${err#error: }"
     done
     lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    # SF Edge's own stack has no Tailscale container, but this machine may be on a tailnet: its address there (100.64.0.0/10)
+    # is private, so its page can be published on it, for browsers on the tailnet only. Offered only when it is private: a
+    # coordination server such as Headscale may give any range, a public one too, which the question below refuses
+    tsa=$(tailnet_addr)
+    [ -z "$tsa" ] || ! bind_public "$tsa" >/dev/null || tsa=''
+    if [ -n "$tsa" ]; then
+        def=local
+        case ${bind:-127.0.0.1} in 127.0.0.1) ;; "$tsa") def=tailnet ;; *) def=other ;; esac
+        ask_menu 'Edge address' "Where SF Edge's page is published. Its nodes never use it. A public address is refused: the page is never on the internet by default." "$def" \
+            local '127.0.0.1: this machine only' \
+            tailnet "$tsa: this machine's Tailscale address, for browsers on your tailnet" \
+            other 'Another address of this machine, such as its LAN address'
+        case $ans in
+            local) bind=''; return 0 ;;
+            tailnet) bind=$tsa; return 0 ;;
+        esac
+    fi
     while :; do
-        ask_input 'Edge address' "The address of this machine SF Edge's page is published on. 127.0.0.1 is this machine only; for a browser elsewhere on your LAN, give this machine's LAN address${lan:+, such as $lan}. Its nodes never use it. A public address is refused: the page is never on the internet by default." "${bind:-127.0.0.1}"
+        ask_input 'Edge address' "The address of this machine SF Edge's page is published on. 127.0.0.1 is this machine only; for a browser elsewhere on your LAN, give this machine's LAN address${lan:+, such as $lan}; for your tailnet, its Tailscale (100.x) address. Its nodes never use it. A public address is refused: the page is never on the internet by default." "${bind:-127.0.0.1}"
         if ! err=$(bind_check "$ans" 2>&1); then tell 'Edge address' "${err#error: }"; continue; fi
         if why=$(bind_public "$ans") && [ "$edge_public" -eq 0 ]; then
             tell 'Edge address' "$ans is $why. SF Edge's page is never on the internet by default: give 127.0.0.1 or a LAN address of this machine. (Without questions, --edge --bind ADDR --edge-public publishes it there anyway.)"
@@ -1092,6 +1473,35 @@ step_network() {
     if [ "$ans" = localhost ]; then localhost=1; else localhost=0; fi
 }
 
+# Tailscale: the stack's tailscale container joins the tailnet with an auth key, which goes into a file, never into .env. An
+# installation that joined keeps its node in a volume, so it is not asked again (--tailscale-authkey-file joins it anew)
+step_tailscale() {
+    [ "$edge" -eq 0 ] || return 0                    # SF Edge's own stack has no Tailscale container: step_edge offers this machine's address
+    if [ "$ts" = kept ]; then
+        [ -z "$upgrade_dir" ] || return 0
+        ts=''                                          # another folder was picked: a new installation
+    fi
+    def=no; { [ "$ts" = join ] || [ "$ts_yes" -eq 1 ]; } && def='join'
+    ask_menu 'Tailscale' 'Put StorageForge on your tailnet too: hosts reached by their Tailscale address, and the web UI served at https://NAME.<your tailnet>.ts.net. With the sign-in service, nobody can sign in at that address yet: people sign in from the LAN, by the sign-in name. It needs an auth key (Tailscale admin console, Settings, Keys) and MagicDNS and HTTPS certificates turned on there. The key is used once: the node is kept.' "$def" \
+        no 'No: the LAN only (add it later: docs/install.md, Tailscale)' \
+        join 'Join my tailnet with an auth key'
+    if [ "$ans" != join ]; then ts=no; ts_key=''; ts_keyfile=''; ts_host=''; return 0; fi
+    ts='join'
+    while [ -z "$ts_key" ] && [ -z "$ts_keyfile" ]; do
+        ask_secret 'Tailscale key' 'The auth key, tskey-auth-... It is never shown, and goes into a file only root may read, not into .env.' Key
+        if err=$(ts_key_check "$ans" 2>&1); then ts_key=$ans; else tell 'Tailscale key' "${err#error: }"; fi
+        ans=''
+    done
+    while :; do
+        ask_input 'Tailnet name' 'The name StorageForge takes on your tailnet: letters, digits and hyphens.' "${ts_host:-storageforge}"
+        if err=$(ts_host_check "$ans" 2>&1); then
+            if [ "$ans" = storageforge ] && [ -z "$ts_host" ]; then ts_host=''; else ts_host=$ans; fi
+            return 0
+        fi
+        tell 'Tailnet name' "${err#error: }"
+    done
+}
+
 step_brand() {
     [ "$edge" -eq 0 ] || return 0                    # the StorageForge stack's, not SF Edge's
     if [ -n "$upgrade_dir" ]; then return 0; fi       # an installation changes them in Preferences → Name and logo
@@ -1108,7 +1518,10 @@ step_brand() {
 }
 
 step_signin() {
-    [ "$edge" -eq 0 ] || return 0                    # the StorageForge stack's, not SF Edge's
+    if [ "$edge" -eq 1 ]; then                       # SF Edge's controller: its own sign-in service, under its domain
+        [ -n "$upgrade_dir" ] || ask_admin 'the sign-in service of SF Edge'
+        return 0
+    fi
     # the name people sign in at: asked of an upgrade too, as a version before the sign-in service had none
     def=$auth_domain; [ -n "$def" ] || def=$(default_domain)
     while :; do
@@ -1118,6 +1531,12 @@ step_signin() {
         tell 'Sign-in name' "${got#error: }"
     done
     if [ -n "$upgrade_dir" ]; then return 0; fi       # an installation has its accounts
+    ask_admin 'the sign-in service'
+}
+
+# ask_admin WHERE: the first admin's name, email and password (typed twice, never shown), or no name to make the admin after
+ask_admin() {
+    where=$1
     while :; do
         ask_input 'First admin' 'The name of the first admin account, such as admin. Leave it empty to make the admin yourself after.' "$admin_user" optional
         if [ -z "$ans" ]; then admin_user=''; admin_email=''; admin_pw=''; return 0; fi
@@ -1125,7 +1544,7 @@ step_signin() {
         tell 'First admin' "${err#error: }"
     done
     while :; do
-        ask_input 'Email' 'The admin'"'"'s email, for the sign-in service. Optional.' "$admin_email" optional
+        ask_input 'Email' "The admin's email, for $where. Optional." "$admin_email" optional
         if [ -z "$ans" ]; then admin_email=''; break; fi
         if err=$(email_check "$ans" 2>&1); then admin_email=$ans; break; fi
         tell 'Email' "${err#error: }"
@@ -1183,6 +1602,10 @@ reproduce() {
     [ -z "$admin_email" ] || printf ' --admin-email %s' "$(q "$admin_email")"
     [ "$auto" -eq 0 ] || printf ' --auto-update'
     [ -z "$features" ] || printf ' --features %s' "$(features_csv "$features")"
+    if [ "$ts" = join ]; then
+        [ -z "$ts_keyfile" ] || printf ' --tailscale-authkey-file %s' "$(q "$ts_keyfile")"
+        [ -z "$ts_host" ] || printf ' --tailscale-hostname %s' "$(q "$ts_host")"
+    fi
     [ "$start" -eq 1 ] || printf ' --no-start'
     printf '\n'
 }
@@ -1204,6 +1627,11 @@ summary() {
     [ -z "$admin_email" ] || admin="$admin ($admin_email)"
     what=Install; [ -z "$upgrade_dir" ] || what=Upgrade
     if [ "$edge" -eq 1 ]; then
+        pwnote=''
+        [ -z "$admin_user" ] || pwnote="
+(with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
+        ea="${admin_user:-none now: you make it after}${admin_email:+ ($admin_email)}"
+        [ -z "$upgrade_dir" ] || ea='the accounts there are kept'
         where="${bind:-127.0.0.1}, port ${port:-8470}"
         case ${bind:-127.0.0.1} in 127.0.0.1|::1) where="$where, this machine only" ;; esac
         cat <<EOF
@@ -1211,20 +1639,29 @@ $what into:     $dir
 Edition:        SF Edge's controller alone, $edition
 Edge domain:    $domain
 Edge page:      $where
+First admin:    $ea
 
 To install this way again without questions:
-$(reproduce)
+$(reproduce)$pwnote
 EOF
         return 0
     fi
+    tsn=no
+    case $ts in
+        join) tsn="joins your tailnet as ${ts_host:-storageforge}" ;;
+        kept) tsn='kept: it joined before (to leave it: docs/install.md, Tailscale)' ;;
+    esac
     pwnote=''
     [ -z "$admin_user" ] || pwnote="
 (with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
+    [ "$ts" != join ] || [ -n "$ts_keyfile" ] || pwnote="$pwnote
+(with the Tailscale key in STORAGEFORGE_TS_AUTHKEY or --tailscale-authkey-file FILE: it is never shown here)"
     cat <<EOF
 $what into:     $dir
 Edition:        $edition
 Database:       $db
 Web UI:         port ${port:-8443}, $reach
+Tailscale:      $tsn
 Sign-in name:   ${auth_domain:-none}
 Display name:   ${display_name:-none}${logo:+, logo $logo}
 First admin:    $admin
@@ -1262,8 +1699,29 @@ wizard() {
             quit) cancelled ;;
         esac
     done
+    step_answers
     [ "$UI" = plain ] || clear >"$TTY" 2>/dev/null || true
     printf '%s\n' "To install this way again without questions:" "  $(reproduce)"
+    [ -z "$answers_out" ] || printf '%s\n' "Or with the answers written to $answers_out:" \
+        "  curl -fsSL $INSTALL_URL | sh -s -- --answers $(q "$answers_out") --non-interactive"
+}
+
+# step_answers: the answers written to a file, for --answers, when one is named
+step_answers() {
+    while :; do
+        q_text='To install this way again, here or on another machine, the answers can be written to a file for --answers (no password or key goes in it). A file to write them to. Optional.'
+        # asked after Install was chosen: Cancel or Escape here means no file, not stopping the install
+        if [ "$UI" = plain ]; then ask_input 'Answers file' "$q_text" '' optional
+        else tui --title 'Answers file' --inputbox "$q_text" 12 78 '' || return 0; fi
+        [ -n "$ans" ] || return 0
+        # shellcheck disable=SC2088  # a ~ typed in the answer
+        case $ans in "~/"*) ans=$HOME/${ans#"~/"} ;; /*) ;; *) ans=$(pwd)/$ans ;; esac
+        if [ -e "$ans" ]; then tell 'Answers file' "$ans exists already: name another file."; continue; fi
+        if [ ! -d "$(dirname "$ans")" ] || [ ! -w "$(dirname "$ans")" ]; then tell 'Answers file' "cannot write to $(dirname "$ans")"; continue; fi
+        write_answers "$ans"
+        answers_out=$ans
+        return 0
+    done
 }
 
 main "$@"

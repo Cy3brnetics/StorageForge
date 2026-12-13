@@ -56,6 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge), `mcp-proxy` (both) or `sf-files` (a file browser and editor) | `--branch`, `--ref` |
 | Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
 | Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
+| Tailscale | Whether the stack joins your tailnet ([Tailscale](#tailscale)): no (the default), or an auth key, typed without being shown, and the name on the tailnet (`storageforge` by default). Not asked of an installation that joined before: its node is kept. With the sign-in service the web UI cannot be signed in to at its tailnet address yet ([Tailscale](#tailscale)) | `--tailscale-authkey-file`, `STORAGEFORGE_TS_AUTHKEY`, `--tailscale-hostname`, `--no-tailscale` |
 | Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
 | Sign-in | First the **sign-in name**: the name browsers open the web UI by, with a dot in it, such as `sf.home.lan`. People sign in at `https://<name>:<port>`, so your DNS, or the hosts file of each computer you browse from, must point it at this machine. The answer already chosen is this machine's full name (`hostname -f`) when it has a dot; without one you type a name. It is asked on an upgrade too, with the name `.env` has. It goes into `.env` as `STORAGEFORGE_AUTH_DOMAIN` and into `STORAGEFORGE_TLS_NAMES`, the certificate's names. Then, for a new installation, the first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--auth-domain`, `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
 | Automatic updates | On or off | `--auto-update` |
@@ -67,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir /home/me/storageforge --localhost --port 9443 --auth-domain sf.home.lan --display-name 'Acme Lab' --admin-user alice --admin-email alice@example.org --features backups,moves,schedule,planner,workloads,toolbox,network,hostlogs
 ```
 
-The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
+The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`. Nor is a Tailscale key typed at the questions: give it with `--tailscale-authkey-file FILE` or in `STORAGEFORGE_TS_AUTHKEY`. After the summary it offers to write the answers to a file for `--answers` (below), with no password or key in it.
 
 **How it asks.** In a dialog with `whiptail`, or `dialog` when there is no `whiptail`: arrow keys move, Space ticks a feature, Tab reaches the buttons. With neither, or with `--plain`, it asks plain numbered questions, one line each, that any terminal and a screen reader can follow. Type a number, or several numbers for the features. It never installs a dialog program for you.
 
@@ -95,6 +96,45 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
 | `--interactive` | Ask, even with options, which become the answers already chosen. It needs a terminal |
 | `--non-interactive` | Ask nothing, even in a terminal |
 | `--plain` | Ask plain numbered questions, not in a dialog |
+| `--tailscale-authkey-file FILE` | Join your tailnet with the auth key in `FILE`, a file of yours or root's that no one else may read (mode 0600). Or put the key in `STORAGEFORGE_TS_AUTHKEY`. The installer copies it to `DIR/secrets/ts-authkey` (0600, in a folder of 0700), makes that file root's (with `sudo` when you are not root: the `tailscale` container reads it as root with no capabilities), and writes `STORAGEFORGE_TS_AUTHKEY_FILE` to `.env`, never the key. Then it waits up to two minutes for the node to join and serve the web UI, and the last steps give its address on the tailnet |
+| `--tailscale-hostname NAME` | The name on the tailnet (`STORAGEFORGE_TS_HOSTNAME`, default `storageforge`): letters, digits and hyphens. With a key; alone it only renames an installation that joined before, and a new one stops, as a name joins nothing |
+| `--no-tailscale` | Do not join a tailnet, and do not ask. An installation that joined one stays on it, and the summary says so: to leave, see [Tailscale](#tailscale) |
+| `--answers FILE` | Take the answers from `FILE` (or `STORAGEFORGE_INSTALL_ANSWERS`): see [An answers file](#an-answers-file). Options given as well win over it |
+
+#### An answers file
+
+For an install you repeat, or one done by a script such as cloud-init, put the answers in a file, one `KEY=VALUE` a line:
+
+```ini
+# /root/storageforge.answers
+dir=/opt/storageforge
+branch=release
+postgres=no
+localhost=no
+port=8443
+auth_domain=sf.home.lan
+display_name=Acme Lab
+admin_user=alice
+admin_email=alice@example.org
+admin_password_file=/root/sf-admin-password
+features=backups,moves,schedule,planner,workloads,toolbox,network,hostlogs
+auto_update=yes
+tailscale=yes
+tailscale_hostname=storageforge
+tailscale_authkey_file=/root/ts-authkey
+```
+
+```bash
+install -m 0600 /dev/null /root/ts-authkey && $EDITOR /root/ts-authkey          # the key, one line
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --answers /root/storageforge.answers --non-interactive
+```
+
+The keys are `dir`, `branch` (`release`, `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files`), `ref`, `postgres`, `localhost`, `port`, `auth_domain`, `display_name`, `logo`, `site_name`, `admin_user`, `admin_email`, `admin_password_file`, `features`, `auto_update`, `tailscale`, `tailscale_hostname` and `tailscale_authkey_file`; `yes` and `no` (or `true`, `false`, `on`, `off`, `1`, `0`) for the switches. Each value is checked as its option is.
+
+- The file is read as text, never run as a script. Blank lines and lines starting with `#` are skipped, and a value may be put in quotes, which are not part of it. An unknown key, a key given twice or a value its option would refuse stops the installer before it changes anything, with the file and line.
+- No password or key goes in it. A key such as `admin_password` or a value that looks like a Tailscale key is refused. `admin_password_file` and `tailscale_authkey_file` name files that hold one, on their first line; each must be yours or root's, and no one else may read or write it (mode 0600). `STORAGEFORGE_ADMIN_PASSWORD` and `STORAGEFORGE_TS_AUTHKEY` win over them, and `--tailscale-authkey-file` given as an option wins over `STORAGEFORGE_TS_AUTHKEY`. An option about Tailscale (`--tailscale-authkey-file`, `--tailscale-hostname`) wins over `tailscale=no` in the file.
+- In a terminal, it asks the questions with the file's answers already chosen, as `--interactive` does. With `--non-interactive`, or with no terminal, it installs straight through.
+- `edge=yes`, `domain`, `bind` and `edge_public` install SF Edge's controller alone ([SF Edge on its own](edge-standalone.md)), with `dir`, `branch`, `port`, `admin_user`, `admin_email` and `admin_password_file`; the StorageForge stack's keys and the `tailscale` ones are refused with it.
 
 Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- --branch mcp --localhost`. To read the script before it runs, download it first: `curl -fsSL …/install.sh -o install.sh && less install.sh && sh install.sh`. Then go on at [Back up the vault secret now](#back-up-the-vault-secret-now).
 
@@ -325,7 +365,7 @@ See [Console](console.md).
 
 ### Tailscale
 
-**The stack on your tailnet.** Give the stack a Tailscale auth key and it joins your tailnet itself: the web UI is then also at `https://storageforge.<your-tailnet>.ts.net` with a certificate browsers trust, and StorageForge reaches hosts by their Tailscale (100.x) address over the tailnet, while LAN hosts stay on the LAN. The Docker host does not need Tailscale.
+**The stack on your tailnet.** Give the stack a Tailscale auth key and it joins your tailnet itself: the web UI is then also served at `https://storageforge.<your-tailnet>.ts.net` with a certificate browsers trust (but see the sign-in service, below), and StorageForge reaches hosts by their Tailscale (100.x) address over the tailnet, while LAN hosts stay on the LAN. The Docker host does not need Tailscale.
 
 1. In the Tailscale admin console, turn on MagicDNS and HTTPS certificates, and make an auth key (reusable is not needed: the node is kept in the `sf-tailscale` volume after the first start; tag it if your ACLs use tags).
 2. Give the stack the key. With a deploy tool that only has the repository (Dockhand, Portainer, Komodo), set `STORAGEFORGE_TS_AUTHKEY=tskey-auth-…` in the stack's environment, deploy once, then remove it and deploy again: the node is kept in the `sf-tailscale` volume, and `docker inspect` shows the key for as long as it is set. Where compose runs on the Docker host, a file only root can read is better:
@@ -338,6 +378,8 @@ See [Console](console.md).
 
    `STORAGEFORGE_TS_HOSTNAME` changes the name (default `storageforge`).
 3. `docker compose logs tailscale` says where the UI is, or why not. Without a key the container joins nothing and waits.
+
+The installer does steps 2 and 3 for you: the Tailscale question, or `--tailscale-authkey-file FILE` ([Every option](#every-option)). It keeps the key in `DIR/secrets/ts-authkey`, root's and mode 0600, and prints the address on the tailnet once the node has joined. You can delete that file, and the `STORAGEFORGE_TS_AUTHKEY_FILE` line, once it has: the node is in the volume. **With the sign-in service, nobody can sign in at the tailnet address yet.** The sign-in service has one name, the sign-in name (`STORAGEFORGE_AUTH_DOMAIN`): its portal is at `https://<sign-in name>:8443/authelia` and its cookie is for that name alone. A browser at the `ts.net` address is sent to that portal, which the tailnet does not carry (only 443 comes in there), and a cookie got on the LAN is never sent to the `ts.net` name. So sign in from your LAN at `https://<sign-in name>:<port>`. Over the tailnet the stack still reaches your hosts by their 100.x address.
 
 What it does and does not do:
 
