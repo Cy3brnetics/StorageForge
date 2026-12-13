@@ -252,6 +252,12 @@ class UploadRoute(Base):
         self.assertEqual(r.get_json()['verdict']['state'], 'unscannable')
         self.assertNotIn(b'/srv/new.bin', self.f.transport.files['nas'])
 
+    def test_an_upload_also_asks_when_the_controller_cannot_say_whether_it_is_managed(self):
+        self.f.index.down = True
+        r = self.upload(b'hello')
+        self.assertEqual((r.status_code, r.get_json()['managed']), (409, 'unknown'))
+        self.assertEqual(self.upload(b'hello', managed_ok='1').status_code, 200)
+
     def test_replacing_a_file_needs_its_hash_and_an_upload_needs_its_header(self):
         self.assertEqual(self.upload(b'x', b'old.txt').status_code, 409)
         r = self.upload(b'x', b'old.txt', sha256=hashlib.sha256(b'old').hexdigest())

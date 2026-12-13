@@ -328,7 +328,7 @@ function reviewAndSave(editor, f, tell) {
     ok.removeAttribute('aria-busy');
     const res = await r.json().catch(() => ({}));
     if (r.ok) { f.loaded = res.sha256; editor.markSaved(); tell(); d.close(); d.remove(); say(`Saved${res.backup ? '; the old file is in the trash' : ''}`); return; }
-    if (r.status === 409 && res.managed) { managedOk = true; note.textContent = `! ${res.error}`; ok.textContent = 'Save anyway'; return; }
+    if (r.status === 409 && res.managed) { managedOk = true; note.textContent = `! ${res.error}`; ok.textContent = 'Save anyway'; return; }   // managed, or the controller could not say
     if (r.status === 409 && res.conflict) { note.textContent = `✕ Someone changed the file on ${f.host} since you opened it. Copy your changes, reopen it, and edit again.`; return; }
     note.textContent = `✕ ${res.error || r.status}`;
   });

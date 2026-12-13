@@ -174,6 +174,14 @@ class WriteRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertTrue([e for e in self.f.audit() if e['action'] == 'file.write'][0]['detail']['managed'])
 
+    def test_when_the_controller_cannot_say_whether_a_file_is_managed_it_is_asked_too(self):
+        self.f.index.down = True
+        r = self.save(self.ed)
+        self.assertEqual((r.status_code, r.get_json()['managed']), (409, 'unknown'))
+        self.assertIn('could not be asked', r.get_json()['error'])
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.txt'][3], b'one\n')
+        self.assertEqual(self.save(self.ed, managed_ok=True).status_code, 200)
+
     def test_viewers_no_rule_and_other_sites_are_refused(self):
         self.assertEqual(self.save(self.f.browser('vic', 'viewer')).status_code, 403)
         self.f.set_rules([allow(ops=('read',))])

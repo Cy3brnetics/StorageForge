@@ -266,6 +266,20 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                                  **extra})
 
     # ── one file, written (phase 2) ──────────────────────────────────
+    def confirm_managed(host: str, path: bytes, confirmed: bool):
+        """A change to a file StorageForge manages is drift, so it is confirmed first; and so is one where the controller could not be
+        asked (the security review of phase 2, M5: not knowing is not 'no'). Returns True, False or 'unknown' for the audit."""
+        managed = library.managed(g.user, host, path)
+        if confirmed:
+            return 'unknown' if managed is None else managed
+        if managed:
+            raise Refused(409, 'StorageForge manages this file: a change here is drift, and its next deploy may put the file back. '
+                               'Save again to change it anyway.', managed=True)
+        if managed is None:
+            raise Refused(409, 'the controller could not be asked whether StorageForge manages this file, so it may: a change there would '
+                               'be drift. Save again to change it anyway.', managed='unknown')
+        return False
+
     def needs_scan(content: bytes) -> bool:
         """A save is content entering a host from outside (the owner's answers 10 and 12 (c)): anything that is not text is scanned,
         and every save when an admin sets scan_saves to all."""
@@ -324,10 +338,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
             authn.require_fresh_second_factor(g.user, 'writing over a file someone else changed', b.get('proof'))
         library.may_write(conn(), g.user, host, path)
         verdict = scan_save(host, path, content)
-        managed = library.managed(g.user, host, path)
-        if managed and b.get('managed_ok') is not True:
-            raise Refused(409, 'StorageForge manages this file: a change here is drift, and its next deploy may put the file back. '
-                               'Save again to change it anyway.', managed=True)
+        managed = confirm_managed(host, path, b.get('managed_ok') is True)
         detail = {'host': host, 'path': paths.display(path), 'size': len(content), 'old_sha256': loaded, 'managed': managed,
                   **({'verdict': verdict.state, 'signatures': verdict.signatures} if verdict else {})}
         try:
@@ -423,9 +434,8 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         if loaded is not None and not re.fullmatch(r'[0-9a-f]{64}', loaded):
             raise Refused(400, 'sha256: the hash of the file it replaces, when it replaces one')
         library.may_write(conn(), g.user, host, path)
-        if library.managed(g.user, host, path) and request.args.get('managed_ok') != '1':
-            raise Refused(409, 'StorageForge manages this file: a change here is drift. Upload again to replace it anyway.', managed=True)
-        about = {'host': host, 'path': paths.display(path), 'name': paths.display(name)}
+        managed = confirm_managed(host, path, request.args.get('managed_ok') == '1')
+        about = {'host': host, 'path': paths.display(path), 'name': paths.display(name), 'managed': managed}
         try:
             part = staging.receive(g.user['username'], request.stream, request.content_length)
         except staging_mod.StagingError as exc:
