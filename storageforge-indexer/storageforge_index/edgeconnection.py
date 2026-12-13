@@ -622,7 +622,9 @@ def exposure_items(conn) -> list[dict]:
         level = 'any' if r.get('public') and not r.get('sign_in') else 'any-login' if r.get('serves') and r.get('audience', 'public') == 'public' \
             else 'vpn' if r.get('serves') else 'blocked'
         out.append({'kind': 'edge', 'name': r['name'], 'domain': r.get('domain'), 'protocol': r.get('protocol'), 'exit': r.get('exit'),
-                    'exit_host': hosts_of.get(r.get('exit')), 'standby': r.get('standby'), 'audience': r.get('audience'),
+                    'exit_host': hosts_of.get(r.get('exit')), 'standby': r.get('standby'),
+                    'exits': [{'exit': x.get('exit'), 'role': x.get('role'), 'host': hosts_of.get(x.get('exit'))}
+                              for x in r.get('exits') or [] if isinstance(x, dict)], 'audience': r.get('audience'),
                     'public': bool(r.get('public')), 'sign_in': bool(r.get('sign_in')), 'allow_no_login': no_login, 'waf': r.get('waf'),
                     'level': level, 'serves': bool(r.get('serves'))})
     return out

@@ -379,7 +379,7 @@ def check(conn, a: dict) -> dict:
             item.update({'pve': pve, 'iface': str(via.get('iface') or 'vmbr0'), 'public': public, 'guest': guest, 'address': public})
         exits.append(item)
     real = [e for e in exits if 'new' not in e]
-    for e in real:
+    for e in real:                      # answers saved before several exits: a standby of an exit here
         if e['standby_of'] and e['standby_of'] not in names:
             raise DeployError(f'{e["name"]} is a standby of {e["standby_of"]}, which is not an exit here')
     sites = []
@@ -410,9 +410,7 @@ def check(conn, a: dict) -> dict:
         rdomain = str(r.get('domain') or '').lower().rstrip('.')
         if not DOMAIN.fullmatch(rdomain):
             raise DeployError('the resource\'s domain is a name, such as files.example.org')
-        rexit = r.get('exit') or (real[0]['name'] if real else None)
-        if rexit not in {e['name'] for e in real}:
-            raise DeployError('the resource\'s exit is one of the exits here')
+        rexits = _resource_exits(r, real)
         rsite = r.get('site') or None
         if rsite and rsite not in {s['name'] for s in sites}:
             raise DeployError('the resource\'s site is one of the sites here')
@@ -424,8 +422,7 @@ def check(conn, a: dict) -> dict:
             want = edgesites.target_text(*edgesites.parse_target(f'{r.get("address")}:{r.get("port")}')[:2], 'tcp')
             if want not in next(s for s in sites if s['name'] == rsite)['allow']:
                 raise DeployError(f'{want} is not on site {rsite}\'s allow list: add it there first')
-        standby = next((e['name'] for e in real if e['standby_of'] == rexit), None)
-        r = {'name': rname, 'domain': rdomain, 'exit': rexit, 'standby': standby, 'site': rsite, 'address': r.get('address') if rsite else None,
+        r = {'name': rname, 'domain': rdomain, 'exits': rexits, 'site': rsite, 'address': r.get('address') if rsite else None,
              'port': int(r.get('port')) if rsite else None, 'rule': rule, 'sources': ' '.join(r.get('sources') or []) if isinstance(r.get('sources'), list) else str(r.get('sources') or ''),
              'protocol': r.get('protocol') if r.get('protocol') in ('http', 'https') else 'https'}
     if not ctl['adopted'] and not any('new' in e for e in exits):          # a new guest first: the way in is planned with it
@@ -435,6 +432,39 @@ def check(conn, a: dict) -> dict:
 
 
 DOMAIN_HOSTINGS = ('exits', 'manual')
+EXIT_ROLES = ('active', 'standby', 'drain')
+
+
+def _resource_exits(r: dict, real: list[dict]) -> list[dict]:
+    """The first resource's exits, [{exit, role}]: as picked (several, each active, standby or drain), or from answers saved before
+    several exits (its exit active, and the exit that was a standby of it), or else every exit here, active: the resource is in DNS
+    at each healthy one."""
+    here = {e['name'] for e in real}
+    picked = r.get('exits')
+    if isinstance(picked, list):
+        out, seen = [], set()
+        for x in picked:
+            x = x if isinstance(x, dict) else {'exit': x}
+            name, role = str(x.get('exit') or ''), x.get('role') or 'active'
+            if name not in here:
+                raise DeployError(f'the resource\'s exits are exits here: not {name or "(none)"}')
+            if role not in EXIT_ROLES:
+                raise DeployError(f'an exit\'s role is active, standby or drain, not {role}')
+            if name in seen:
+                raise DeployError(f'{name} is named twice in the resource\'s exits')
+            seen.add(name)
+            out.append({'exit': name, 'role': role})
+        if not any(x['role'] == 'active' for x in out):
+            raise DeployError('the resource needs at least one active exit')
+        return out
+    if r.get('exit'):
+        if r['exit'] not in here:
+            raise DeployError('the resource\'s exit is one of the exits here')
+        return [{'exit': r['exit'], 'role': 'active'}] + [{'exit': e['name'], 'role': 'standby'} for e in real
+                                                          if e['standby_of'] == r['exit'] and e['name'] != r['exit']][:1]
+    if not real:
+        raise DeployError('the resource\'s exit is one of the exits here')
+    return [{'exit': e['name'], 'role': 'standby' if e['standby_of'] else 'active'} for e in real]
 
 
 def _check_domains(v, real: list[dict]) -> list[dict]:
@@ -588,14 +618,14 @@ def plan_tasks(conn, answers: dict) -> dict:
     endpoints = ' '.join(f'{e["name"]}={e["address"]}' for e in a['exits'] if e.get('address'))
     if endpoints or r or a['domains']:
         tasks.append(_task('edge-configure', 'edge:controller', endpoints=endpoints, domains=domains_text(a['domains']), resource=r.get('name'), domain=r.get('domain'),
-                           protocol=r.get('protocol') or 'https', exit=r.get('exit'), standby=r.get('standby'), site=r.get('site'), address=r.get('address'),
+                           protocol=r.get('protocol') or 'https', exits=' '.join(f'{x["exit"]}:{x["role"]}' for x in r.get('exits') or []), site=r.get('site'), address=r.get('address'),
                            port=str(r.get('port') or ''), rule=r.get('rule') or 'none', sources=r.get('sources') or '', wait='300'))
     followup = []
     for n in late:
         followup += [enrol_task(n), node_task(n)]
     if r:
         for e in a['exits']:
-            if e['name'] in (r.get('exit'), r.get('standby')):
+            if e['name'] in {x['exit'] for x in r.get('exits') or []}:
                 followup.append(_task('edge-cert', e['host'], domain=r['domain']))
                 followup.append(_task('edge-route', e['host'], name=r['name']))
     plans = []
