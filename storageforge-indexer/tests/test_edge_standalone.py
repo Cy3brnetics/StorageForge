@@ -17,7 +17,7 @@ PRODUCT = re.compile(r'storage\s*-?\s*forge|sf\s*-?\s*edge|sf\s*-?\s*proxy|sfedg
 ANSWERS = {'url': 'https://edge.example.net:8470',
            'exits': [{'name': 'exit1', 'address': '203.0.113.7', 'devices_port': 51900,
                       'proxmox': {'iface': 'vmbr0', 'public': '203.0.113.7', 'guest': '10.10.10.20'}},
-                     {'name': 'exit2', 'standby_of': 'exit1'}],
+                     {'name': 'exit2'}],
            'sites': [{'name': 'home', 'allow': ['192.168.1.10:443', '192.168.1.20:53/udp']}]}
 
 
@@ -94,7 +94,7 @@ class Kit(unittest.TestCase):
     def test_wrong_answers_are_refused_with_a_reason(self):
         for bad in ({'url': 'http://edge.example.net', 'exits': [{'name': 'x'}]},
                     {**ANSWERS, 'exits': [{'name': 'exit1'}, {'name': 'exit1'}]},
-                    {**ANSWERS, 'exits': [{'name': 'exit2', 'standby_of': 'nowhere'}]},
+                    {**ANSWERS, 'exits': [{'name': 'Exit 2'}]},
                     {**ANSWERS, 'exits': [{'name': 'exit1', 'proxmox': {'iface': 'vmbr0', 'public': '203.0.113.7', 'guest': 'not-an-address'}}]},
                     {**ANSWERS, 'sites': [{'name': 'home', 'allow': ['nas.lan:443']}]},
                     {'url': ANSWERS['url'], 'exits': [], 'sites': []}):

@@ -35,12 +35,13 @@ class NoProductName(unittest.TestCase):
         b = e.browser('alice', 'admin')
         # with nodes on the edge network, so its page and the plans, audit and crypto inventory that name it have something to say
         e.join('exit1', 'exit')
+        e.join('exit2', 'exit')
         e.join('site1', 'site')
         b.post('/api/plans', {'kind': 'exit-endpoint', 'params': {'name': 'exit1', 'endpoint': '203.0.113.7'}})
         # and a site with a target, for the Sites page (phase 3)
         from storageforge_edge import plans
         with e.ctl.connect() as conn:
-            for kind, params in (('resource-add', {'name': 'files', 'domain': 'files.example.org'}), ('resource-exit', {'name': 'files', 'exit': 'exit1'}),
+            for kind, params in (('resource-add', {'name': 'files', 'domain': 'files.example.org'}), ('resource-exit', {'name': 'files', 'exits': ['exit1', {'exit': 'exit2', 'role': 'standby'}]}),
                                  ('site-add', {'name': 'site1', 'allowed': ['192.168.1.10:443']}),
                                  ('target-add', {'resource': 'files', 'site': 'site1', 'address': '192.168.1.10', 'port': 443})):
                 plans.apply(e.ctl, conn, plans.make(e.ctl, conn, kind, params, 'authelia:alice', ('change',))['id'], 'authelia:alice', ('change',))
@@ -53,6 +54,14 @@ class NoProductName(unittest.TestCase):
                                        ('dnskey-add', {'name': 'pve', 'scopes': [{'zone': 'example.org', 'names': ['*.vm'], 'types': ['A']}]}, 'settings')):
                 plans.apply(e.ctl, conn, plans.make(e.ctl, conn, kind, params, 'authelia:alice', (perm,))['id'], 'authelia:alice', (perm,))
         b.post('/api/plans', {'kind': 'domain-add', 'params': {'name': 'example.net', 'hosting': 'manual'}})
+        # several exits: a drain waiting, and health that moved the records (the Exits page, the audit and the alerts)
+        b.post('/api/plans', {'kind': 'exit-drain', 'params': {'exit': 'exit2', 'drain': True}})
+        from storageforge_edge import exithealth
+        exithealth.tick(e.ctl, 1_900_000_000)
+        exithealth.tick(e.ctl, 1_900_000_100)
+        with e.ctl.connect() as conn:
+            from storageforge_edge import monitor
+            self.assertTrue({'exit-unhealthy', 'exits-all-down'} <= {a['kind'] for a in monitor.listing(conn)}, 'their texts are checked too')
         # phase 5: an alert open (a node that never pulled), for the Monitoring page, and what it sends
         from storageforge_edge import monitor
         sent = []
@@ -65,7 +74,7 @@ class NoProductName(unittest.TestCase):
         for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net',
                      '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
                      '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json', '/api/domains',
-                     '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org'):
+                     '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org', '/api/exits'):
             resp = b.get(path)
             self.assertEqual(hits(resp.get_data(as_text=True)), [], path)
             self.assertEqual(hits(' '.join(f'{k}: {v}' for k, v in resp.headers.items())), [], path)

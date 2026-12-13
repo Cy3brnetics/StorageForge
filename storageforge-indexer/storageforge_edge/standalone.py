@@ -91,8 +91,7 @@ def check(conn, p: dict) -> dict:
                     raise KitError(f'{name}: {exc}') from None
         if network is not None and not address:
             raise KitError(f'{name}: its public address is needed: this controller calls the exit there to enrol it')
-        standby = str(e.get('standby_of') or '').strip() or None
-        rec = {'name': name, 'address': address or None, 'standby_of': standby, 'devices_port': _port(e.get('devices_port'), f'{name}: the devices\' port'),
+        rec = {'name': name, 'address': address or None, 'devices_port': _port(e.get('devices_port'), f'{name}: the devices\' port'),
                'dns': bool(e.get('dns'))}
         if ctl_ep:
             rec['controller_endpoint'] = ctl_ep
@@ -105,9 +104,6 @@ def check(conn, p: dict) -> dict:
                 raise KitError(f'{name}, its Proxmox VE host: {exc}') from None
             rec['proxmox'] = {'iface': iface, 'public': public, 'guest': guest}
         exits.append(rec)
-    for e in exits:
-        if e['standby_of'] and (e['standby_of'] == e['name'] or e['standby_of'] not in {x['name'] for x in exits}):
-            raise KitError(f'{e["name"]} is a standby of an exit in this kit, not of {e["standby_of"]}')
     for s in p.get('sites') or []:
         name = str((s or {}).get('name') or '')
         if name in seen:
@@ -140,8 +136,6 @@ def plan(conn, p: dict, change) -> tuple[dict, list[dict], str]:
     for e in kept['exits']:
         after = {'kind': 'exit', 'enrolment token': f'one new, shown once in its host\'s files when this plan is applied, good for {tokens.HOURS} hours',
                  'files': 'setup.sh and compose.yml' + (', and nftables lines for its Proxmox VE host' if e.get('proxmox') else '')}
-        if e['standby_of']:
-            after['standby of'] = e['standby_of']
         if network is not None and bootstrap.ready(conn):
             after['enrols'] = f'over the edge network: this controller calls it at {e.get("controller_endpoint") or e["address"]}'
         if e.get('dns'):
