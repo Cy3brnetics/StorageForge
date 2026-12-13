@@ -14,8 +14,9 @@ StorageForge runs as one container (the app) behind an nginx container (TLS). It
 From `storageforge-indexer/`:
 
 ```bash
+echo STORAGEFORGE_AUTH_DOMAIN=storageforge.lan >> .env        # the name browsers open it by, with a dot in it
 docker compose up -d --build
-docker compose exec storageforge storageforge-index user add admin
+docker compose exec storageforge storageforge-index authelia user add admin --role admin
 ```
 
 The first deploy runs the one-shot `init-secrets` service, which creates the vault secret, session secret and a self-signed certificate in Docker volumes, and exits. No step on the host is needed, so a stack manager can deploy the repo as it is. The certificate names the host's hostname and main address; set `STORAGEFORGE_TLS_NAMES` before the first deploy to add others. Existing secrets in `./secrets` are copied instead of replaced.
@@ -26,7 +27,7 @@ Back up the vault secret somewhere else: without it the vault cannot be decrypte
 docker compose exec storageforge cat /run/sf-secrets/vault_secret
 ```
 
-The second command above prompts for a password (at least 12 characters). Open `https://<this machine>:8443`, accept the certificate once (compare the fingerprint in `docker compose logs init-secrets`), and sign in.
+The last command prompts for a password (at least 12 characters). Open `https://storageforge.lan:8443` (the name in `STORAGEFORGE_AUTH_DOMAIN`, in your DNS), accept the certificate once (compare the fingerprint in `docker compose logs init-secrets`), sign in at the portal and register a second factor; `authelia codes` shows the code that confirms it. See [Install](install.md#make-the-first-admin).
 
 ![Sign-in page](images/login.jpg)
 
@@ -84,11 +85,10 @@ examples/demo/demo.sh
 pip install .                    # or: pip install '.[postgres]'
 export STORAGEFORGE_VAULT_SECRET="$(openssl rand -base64 48)"     # keep it; it unlocks the vault
 storageforge-index vault init
-storageforge-index user add admin
 storageforge-index serve --listen 127.0.0.1 --port 8080
 ```
 
-The database defaults to `~/.local/share/storageforge/index.db`. Without `STORAGEFORGE_SESSION_SECRET`, sessions end whenever the server restarts. Plain HTTP is fine on loopback; put a TLS proxy in front for anything else and set `STORAGEFORGE_COOKIE_SECURE=1` and `STORAGEFORGE_PROXY_HOPS=1`.
+The database defaults to `~/.local/share/storageforge/index.db`. Without `STORAGEFORGE_SESSION_SECRET`, sessions end whenever the server restarts. Plain HTTP is fine on loopback; put a TLS proxy in front for anything else and set `STORAGEFORGE_COOKIE_SECURE=1` and `STORAGEFORGE_PROXY_HOPS=1`. Signing in takes a proxy that asks a sign-in service and sets `Remote-User` and `Remote-Groups`; see [Install](install.md#5-without-docker).
 
 You can scan without the vault too, with a key file on the command line:
 

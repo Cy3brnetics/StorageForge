@@ -66,7 +66,8 @@ def _exit_rows(conn) -> list[dict]:
     certificate a browser accepts is."""
     from . import compile_nginx
     exits = conn.execute("SELECT count(*) FROM edge_nodes WHERE kind = 'exit'").fetchone()[0]
-    served = conn.execute("SELECT count(*) FROM edge_resources WHERE protocol IN ('http', 'https') AND exit_host IS NOT NULL").fetchone()[0]
+    served = conn.execute("SELECT count(*) FROM edge_resources r WHERE protocol IN ('http', 'https') "
+                          'AND EXISTS (SELECT 1 FROM edge_resource_exits x WHERE x.resource = r.name)').fetchone()[0]
     first = compile_nginx.GROUPS.split(':')[0]
     return [
         row('exit-tls', 'Exits', 'Visitors to a published resource (https)', f'TLS 1.2 and 1.3, {first} first, then classical groups', 'hybrid',

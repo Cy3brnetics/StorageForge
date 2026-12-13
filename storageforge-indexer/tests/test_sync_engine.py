@@ -16,6 +16,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -730,7 +731,7 @@ class Plans(unittest.TestCase):
         web = server.create_app(server.App(self.db), 's' * 48).test_client()
         self.assertEqual(web.get('/api/deploy/jobs').status_code, 401)
         self.assertEqual(web.get('/api/deploy/job-runs').status_code, 401)
-        self.assertEqual(web.post('/api/login', json={'username': 'admin', 'password': 'a very secure password for tests'}).status_code, 200)
+        self.assertEqual(sign_in(web, 'admin').status_code, 200)
         with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': 'started sf-job-p1-a.service'}):
             res = web.post('/api/deploy/jobs/p1-a/run', json={})
         self.assertEqual(res.status_code, 200)
@@ -771,7 +772,7 @@ class Plans(unittest.TestCase):
         jobs.ingest_state(c, {'job': 'p1-music', 'run': stuck_uuid, 'state': 'starting', 'started_at': now - 1800, 'at': now - 1800})
 
         web = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(web.post('/api/login', json={'username': 'admin', 'password': 'a very secure password for tests'}).status_code, 200)
+        self.assertEqual(sign_in(web, 'admin').status_code, 200)
 
         # Case 1: Runner host actually has sf-job-p1-music.service active and writing a 50 MiB .sf-part file, even without report_url!
         active_out = 'SF-STATUS ' + json.dumps({

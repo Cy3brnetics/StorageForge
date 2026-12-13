@@ -455,7 +455,8 @@ class SiteGuard(unittest.TestCase):
                            r'export BORG_RSH="\$\{BK_SSH\[\*\]\}"',                              # BK_SSH starts with BK_KEX
                            r'local f=\$BK_KOPIA/ssh', r'BK_STORAGE=\(sftp --path=/ .*--ssh-command=\$BK_KOPIA/ssh',
                            r'exec ssh "\$\{w\[@\]\}"'],                                         # w starts with BK_KEX
-        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host',     # help text
+        'cli.py': [r"print\('    ssh -L 8442:",                                  # break-glass: a person's own ssh, to the socket
+                   r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host',     # help text
                    r'could not run ssh -Q kex'],                                               # a message: ssh -Q kex failed
         'cloudinit_keys.py': [r'spacewalk ssh ssh_authorized_keys'],                           # cloud-init's module names
         'cryptoinventory.py': [r'ssh -Q kex', r"\('ssh', 'SSH'\)", r'served as sftp \'$'],         # its row says ssh -Q kex failed; a section
@@ -469,6 +470,7 @@ class SiteGuard(unittest.TestCase):
         'jobscript.py': [r'"\$\{SSHO\[@\]\}"', r'\$\{SSHO\[\*\]\}', r'"\$\{COMP_SSHO\[@\]\}"',  # both start with kex_for's word
                          r'"\$\(command -v ssh\)" "\$\{SSHO\[\*\]\}"', r'-e "ssh \$\{SSHO\[\*\]\}"',
                          r'GIT_SSH_COMMAND="ssh \$\{SSHO\[\*\]\}"'],
+        'breakglass.py': [r'ssh -L 8442:'],                                                     # the docstring: a person's own ssh, to the socket
         'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r"if not shutil\.which\('ssh-copy-id'\)"],   # is it there
         'moves.py': [r'ssh "\$kex"', r'"ssh \$kex ', r'ssh-copy-id \$\{S_SRC_LOGIN', r'sudo ssh-copy-id',      # advice to a person
                      r'"\$\(command -v ssh\)" "\$\{kex:\+\$kex \}"',

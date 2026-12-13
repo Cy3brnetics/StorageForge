@@ -16,6 +16,7 @@ from unittest import mock
 import dbfactory
 from storageforge_index import changes, hostlogs, logrules, netconsole, pstore, server, steps_netconsole, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 PW = 'correct horse battery staple'
 
@@ -171,7 +172,7 @@ class OverTheWeb(Db):
     def client(self, role):
         users.create(self.conn, role, PW, role)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def test_an_operator_adds_a_source_with_the_password_fresh_and_it_is_audited(self):

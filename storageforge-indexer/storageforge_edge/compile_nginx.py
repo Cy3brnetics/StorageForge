@@ -53,6 +53,14 @@ refuses any address outside the client network. A private TCP or UDP resource li
 opens that port on the client interface only. The sign-in's cookie is not for edge.internal, so a rule that needs a sign-in refuses
 there (403): devices are told apart by device and user instead.
 
+**Several exits.** Every exit a resource lists gets the same files for it. The exits peer with each other on the edge network, and
+three things go between them there, nothing else: certificate checks (an exit that is asked for an HTTP-01 token it does not hold
+asks the other exits for it, on PEER_ACME_PORT of their edge addresses: acme_conf, peer_acme_conf), the probes the controller judges
+their health by (exithealth.py), and the private resources of remote devices on an exit that does not serve them: the exit that
+terminates the device applies the resource's rules and WAF, and passes what they let through, as bytes, to an exit that serves it,
+on the resource's relay port of that exit's edge address (relay_conf), which hands it to the resource's own targets. A relay port
+lets in only the exits that pass the resource on (a geo on the address, and the firewall), and never decides anything itself.
+
 Every value that reaches a configuration file is checked by accessrules.validate before it is stored, and quoted again here.
 """
 from __future__ import annotations
@@ -89,6 +97,9 @@ CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not a
 VERDICTS = ('allow', 'login', 'deny', 'close')
 AUDIENCES = ('public', 'private', 'both')
 PRIVATE_SUFFIX = 'edge.internal'
+PEER_ACME_PORT = 8480               # an exit's HTTP-01 tokens, for the other exits, on its edge network address only
+RELAY_PORTS = (39000, 39999)        # a resource's relay port, on the exits that serve it: for the exits of remote devices that do not
+RESERVED_PORTS = (PEER_ACME_PORT,)  # no TCP or UDP resource listens on these, or in RELAY_PORTS
 
 
 class CompileError(ValueError):
@@ -540,6 +551,74 @@ def clients_conf(client: dict) -> str:
         'server {', f'    listen {addr}:443 ssl default_server;', '    ssl_reject_handshake on;', '}']) + '\n'
 
 
+def _peer_addrs(addrs) -> list[str]:
+    return sorted({str(ipaddress.ip_address(a)) for a in addrs or []}, key=lambda a: (':' in a, ipaddress.ip_address(a)))
+
+
+def acme_conf(peers: bool = False) -> str:
+    """common/acme.conf: HTTP-01 on port 80. With other exits (peers), a token this exit does not hold is asked of them, in turn, on
+    their edge network address: the authority may check any of a resource's addresses, and only the exit that asked has the token."""
+    if not peers:
+        return ('# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
+                'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n')
+    return ('# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere; a token another exit asked for is\n'
+            '# fetched from the other exits over the edge network (PEER_ACME_PORT), never from anywhere else\n'
+            'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri @sfe_acme_peers; }\n'
+            'location @sfe_acme_peers {\n'
+            '    proxy_pass http://sfe__acme_peers;\n'
+            '    proxy_http_version 1.1;\n'
+            '    proxy_set_header Host $host;\n'
+            '    proxy_set_header Connection "";\n'
+            '    proxy_connect_timeout 2s;\n'
+            '    proxy_read_timeout 5s;\n'
+            '    proxy_next_upstream error timeout http_404;\n'
+            f'    proxy_next_upstream_tries {16};\n'
+            '}\n')
+
+
+def peers_conf(peers: list[str]) -> str:
+    """http/_peers.conf: the other exits' edge network addresses, which this exit asks for tokens it does not hold, and the
+    listener on PEER_ACME_PORT where they ask this one: its own tokens only, never passed on (so a question never goes round), and
+    nothing at all to an address that is not another exit's. The firewall opens that port on the edge interface to them alone."""
+    addrs = _peer_addrs(peers)
+    if not addrs:
+        return '# no other exit\n'
+    out = ['# the other exits on the edge network: written by the edge controller', 'upstream sfe__acme_peers {',
+           *[f'    server {_host(a)}:{PEER_ACME_PORT} max_fails=0;' for a in addrs], '}',
+           'geo $remote_addr $sfe__peer {', '    default 0;', *[f'    {a}/{128 if ":" in a else 32} 1;' for a in addrs], '}',
+           'server {', f'    listen {PEER_ACME_PORT};', '    server_name _;', '    set $sfe_resource "";', '    set $sfe_verdict "";',
+           '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";', '    access_log off;',
+           '    if ($sfe__peer = 0) { return 444; }',
+           '    location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }',
+           '    location / { return 444; }', '}']
+    return '\n'.join(out) + '\n'
+
+
+def relay_conf(relays: list[dict]) -> str:
+    """stream/_relay.conf: the resources this exit passes on to the exits of remote devices that do not serve them. relays:
+    [{'name', 'protocol', 'port' (its relay port), 'balance', 'targets' (this exit's own, as upstream() takes them), 'from' (the edge
+    network addresses of the exits that pass it on)}]. Each is a listener on its relay port that lets only those addresses through,
+    to the resource's targets; whatever else connects is closed at once. The rules and the WAF are the terminating exit's: this
+    is bytes only, and its log lines say relay, so they are not counted twice."""
+    out = ['# resources passed on to the exits of remote devices that do not serve them: written by the edge controller. Bytes only.']
+    for r in sorted(relays, key=lambda r: r['name']):
+        stem = var(r['name'])
+        rv = 'sfe__relay_' + stem[4:]
+        port = int(r['port'])
+        if not RELAY_PORTS[0] <= port <= RELAY_PORTS[1]:
+            raise CompileError(f'{r["name"]}: a relay port is {RELAY_PORTS[0]} to {RELAY_PORTS[1]}')
+        froms = _peer_addrs(r.get('from'))
+        udp = r['protocol'] == 'udp'
+        out += [f'# {r["name"]}: from {", ".join(froms) or "nobody"}', f'geo $remote_addr ${rv}_ok {{', '    default 0;',
+                *[f'    {a}/{128 if ":" in a else 32} 1;' for a in froms], '}']
+        if r.get('targets'):
+            out.append(upstream(rv, {'balance': r.get('balance') or 'round_robin', 'targets': r['targets']}, stream=True).rstrip('\n'))
+        out += [f'map ${rv}_ok ${rv}_pass {{', '    default sfe_closed;', f'    1 {rv if r.get("targets") else "sfe_closed"};', '}',
+                'server {', f'    listen {port}{" udp" if udp else ""};', f'    set $sfe_resource {r["name"]};', '    set $sfe_verdict relay;',
+                '    set $sfe_rkey "";', f'    proxy_pass ${rv}_pass;', '    proxy_connect_timeout 5s;', '}']
+    return '\n'.join(out) + '\n'
+
+
 def portal_rules(resources: list[dict]) -> list[dict]:
     """Who may reach the sign-in portal: whoever some sign-in rule of these resources could let in (its source, country and
     network), and nobody else. Deny by default here too."""
@@ -727,8 +806,8 @@ stream {
 """
 
 
-def common_files() -> dict[str, str]:
-    """The pieces every server includes."""
+def common_files(peers: bool = False) -> dict[str, str]:
+    """The pieces every server includes. peers: there are other exits to ask for a certificate token (acme_conf)."""
     errors = '\n'.join(f'error_page {c} /.sfe-error/{c}.html;' for c in CODES)
     tls_to_signin = ('proxy_ssl_protocols TLSv1.3;\n'
                      f'proxy_ssl_conf_command Groups {GROUPS.split("/")[0]}:X25519;\n')
@@ -743,8 +822,7 @@ def common_files() -> dict[str, str]:
                                '# and plain http inside the tunnel stays usable)\n'
                                'include @CONF@/common/errors.conf;\n'
                                'location ^~ /.sfe-error/ { internal; alias @CONF@/errors/; }\n',
-        'common/acme.conf': '# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
-                            'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n',
+        'common/acme.conf': acme_conf(peers),
         'common/proxy.conf': '# what goes to a target: who asked (the identity headers are identity-on.conf\'s or identity-off.conf\'s)\n'
                              'proxy_http_version 1.1;\n'
                              'proxy_set_header Host $host;\n'
@@ -861,7 +939,11 @@ def nft_ruleset(cfg: dict) -> str:
     Every drop is counted, logged at a limited rate, and its address noted in the table's own drop sets (drops.py), which the exit
     ships to the controller with its status.
 
+    With other exits (cfg['peers']: their edge network addresses and the ports they may reach here), those come in on the edge
+    interface from those addresses only; what this exit reaches of theirs is in targets.
+
     cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)],
+          peers: {addresses, tcp: [port], udp: [port]} or None,
           controller_net: (address, port) | None, relay: [site address], api_only: port | None,
           banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit,
           clients: {iface, address, range, port, tcp: [port], udp: [port]} or None,
@@ -904,6 +986,7 @@ def nft_ruleset(cfg: dict) -> str:
           '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
           *([f'\t\tiifname "{iface}" {d_fam} saddr {d_addr} udp dport {d_port} counter accept comment "NOTIFY from the hidden primary"']
             if dns else []),
+          *_peer_in_lines(iface, cfg.get('peers')),
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
           *([f'\t\tiifname != "{c_if}" ip saddr {c_range} counter name "dropped_in" drop comment "the client network comes in on its interface only"',
              f'\t\tiifname "{c_if}" ip daddr {c_addr} tcp dport {{ {", ".join(map(str, c_tcp))} }} counter accept comment "remote devices: the proxy and its DNS"',
@@ -964,6 +1047,25 @@ def nft_ruleset(cfg: dict) -> str:
             if cl else []),
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}', '}']
     return '\n'.join(L) + '\n'
+
+
+def _peer_in_lines(iface: str, peers: dict | None) -> list[str]:
+    """On the edge interface, from the other exits only: the ports they probe (443 and the TCP resources'), their questions for a
+    certificate token (PEER_ACME_PORT) and the resources passed on to them (relay ports, TCP and UDP)."""
+    if not peers or not peers.get('addresses'):
+        return []
+    out = []
+    for fam, ver in (('ip', 4), ('ip6', 6)):
+        addrs = sorted({str(ipaddress.ip_address(a)) for a in peers['addresses'] if ipaddress.ip_address(a).version == ver},
+                       key=ipaddress.ip_address)
+        if not addrs:
+            continue
+        for proto in ('tcp', 'udp'):
+            ports = sorted({int(p) for p in peers.get(proto) or [] if 1 <= int(p) <= 65535})
+            if ports:
+                out.append(f'\t\tiifname "{iface}" {fam} saddr {{ {", ".join(addrs)} }} {proto} dport {{ {", ".join(map(str, ports))} }} counter accept '
+                           'comment "the other exits: probes, certificate tokens, resources passed on"')
+    return out
 
 
 def _relay_lines(iface: str, cfg: dict) -> list[str]:

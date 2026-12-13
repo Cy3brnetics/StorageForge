@@ -15,6 +15,7 @@ import dbfactory
 from storageforge_index import alerts, enclave_stepup, lock2, rotate_keys, server, users, vault
 from test_enclave import SECRET
 from test_enclave_stepup import PW, Base
+from signin import sign_in
 
 MASTER = 'm' * 48
 DAY = 86400
@@ -43,16 +44,21 @@ class SessionKeys(unittest.TestCase):
 
     def signed_in(self):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         return c
 
     def cookie_of(self, client):
         return client.get_cookie(self.web.config['SESSION_COOKIE_NAME']).value
 
-    def with_cookie(self, value):
-        c = self.web.test_client()
-        c.set_cookie(self.web.config['SESSION_COOKIE_NAME'], value)
-        return c.get('/api/me').status_code
+    def with_cookie(self, value, web=None):
+        """Whether the session in this cookie still holds: who comes from the proxy's headers on every request, so what the cookie
+        carries is the session here, and a confirmation is the part of it that shows (confirmed_until)."""
+        web = web or self.web
+        c = web.test_client()
+        c.environ_base.update(HTTP_REMOTE_USER='root', HTTP_REMOTE_GROUPS='admins')
+        c.set_cookie(web.config['SESSION_COOKIE_NAME'], value)
+        r = c.get('/api/me')
+        return r.status_code == 200 and r.get_json()['confirmed_until'] is not None
 
     def test_a_new_key_signs_after_a_day_and_nobody_is_signed_out_by_it(self):
         self.assertEqual(self.tick(), {'session': True})
@@ -63,8 +69,8 @@ class SessionKeys(unittest.TestCase):
         kept = self.cookie_of(c)
         self.assertEqual(self.tick(25 * 3600), {'session': True})
         self.assertEqual((self.web.config['SECRET_KEY'] != first, self.web.config['SECRET_KEY_FALLBACKS']), (True, [first]))
-        self.assertEqual(c.get('/api/me').status_code, 200, 'the cookie the old key signed is still good')
-        self.assertEqual(self.with_cookie(kept), 200)
+        self.assertIsNotNone(c.get('/api/me').get_json()['confirmed_until'], 'the cookie the old key signed is still good')
+        self.assertTrue(self.with_cookie(kept))
         self.assertEqual(self.signed_in().get('/api/me').status_code, 200)
         self.assertEqual(self.audited, [('session.key.rotate', 'ok')] * 2)
 
@@ -72,12 +78,12 @@ class SessionKeys(unittest.TestCase):
         self.tick()
         kept = self.cookie_of(self.signed_in())
         self.tick(25 * 3600)                                                   # it stops signing here
-        self.assertEqual(self.with_cookie(kept), 200)
+        self.assertTrue(self.with_cookie(kept))
         self.tick(25 * 3600 + 7 * 3600)
-        self.assertEqual(self.with_cookie(kept), 200, 'seven hours on: a session may last eight')
+        self.assertTrue(self.with_cookie(kept), 'seven hours on: a session may last eight')
         self.tick(50 * 3600)                                                   # the next rotation, more than eight hours after
         self.assertEqual(len(self.web.config['SECRET_KEY_FALLBACKS']), 1, 'the first key is forgotten, the second still checks')
-        self.assertEqual(self.with_cookie(kept), 401, 'a cookie signed with a forgotten key is no cookie')
+        self.assertFalse(self.with_cookie(kept), 'a cookie signed with a forgotten key is no cookie')
 
     def test_the_key_is_made_from_the_secret_and_the_database_and_neither_alone_gives_it(self):
         self.tick()
@@ -91,9 +97,7 @@ class SessionKeys(unittest.TestCase):
         again = server.create_app(server.App(self.db), MASTER)
         rotate_keys.tick(self.db, again, MASTER, now=self.t0)
         c = self.signed_in()
-        c2 = again.test_client()
-        c2.set_cookie(again.config['SESSION_COOKIE_NAME'], self.cookie_of(c))
-        self.assertEqual(c2.get('/api/me').status_code, 200)
+        self.assertTrue(self.with_cookie(self.cookie_of(c), again))
 
     def test_with_the_period_at_zero_the_session_secret_signs_as_before(self):
         os.environ[rotate_keys.SESSION_HOURS_ENV] = '0'

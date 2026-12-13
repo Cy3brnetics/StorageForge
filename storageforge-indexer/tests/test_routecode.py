@@ -1,7 +1,7 @@
 """Sensitive routes that move (roadmap section 14, "Layers"; routecode.py). What must hold: a session that asked for it at sign-in has to
 send the code of the moment on every request that changes keys, the enclave, deploys, consoles or host access; the code is for one
-route, one method and one half minute; a session that did not ask is left as it was; a copied cookie gets no route key without the
-password; and taking the code out of the path changes nothing about which rules a route falls under."""
+route, one method and one half minute; a session that did not ask is left as it was; a copied cookie gets no route key without a
+fresh second factor; and taking the code out of the path changes nothing about which rules a route falls under."""
 import shutil
 import tempfile
 import time
@@ -11,6 +11,7 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import routecode, server, users
+from signin import CODE, sign_in
 
 PW = 'a long enough password'
 
@@ -30,7 +31,7 @@ class RouteCodes(unittest.TestCase):
     def browser(self, name='root'):
         """A browser: the sign-in page asks for the route key."""
         c = self.web.test_client()
-        r = c.post('/api/login', json={'username': name, 'password': PW, 'route_code': True})
+        r = sign_in(c, name, route_code=True)
         self.assertEqual(r.status_code, 200)
         got = r.get_json()
         self.assertLess(abs(got['now'] - time.time()), 5)
@@ -72,33 +73,36 @@ class RouteCodes(unittest.TestCase):
 
     def test_a_session_that_did_not_ask_at_sign_in_is_left_as_it_was(self):
         c = self.web.test_client()
-        got = c.post('/api/login', json={'username': 'root', 'password': PW}).get_json()
-        self.assertEqual(got, {'username': 'root'})
+        got = sign_in(c, 'root').get_json()
+        self.assertEqual((got['username'], 'route_key' in got), ('root', False))
         self.assertIsNone(c.post('/api/bindings', json={}).get_json().get('routecode'))
-        got = c.post('/api/login', json={'username': 'root', 'password': PW, 'route_code': 'yes'}).get_json()
+        got = c.post('/api/reauth', json={'method': 'totp', 'code': CODE, 'route_code': 'yes'}).get_json()
         self.assertNotIn('route_key', got, 'asked for with true, and nothing else')
 
     def test_a_copied_cookie_gets_no_route_key_without_the_password(self):
+        """The thief has both cookies (this app's and the sign-in service's), so the proxy vouches for them as the owner: what they do
+        not have is the owner's authenticator."""
         c, key = self.browser()
         thief = self.web.test_client()
+        sign_in(thief, 'root', fresh=False)
         cookie = c.get_cookie(self.web.config['SESSION_COOKIE_NAME'])
         thief.set_cookie(self.web.config['SESSION_COOKIE_NAME'], cookie.value)
         self.assertEqual(thief.get('/api/me').status_code, 200, 'the cookie is the session')
         self.assertEqual(thief.post('/api/keys', json={'name': 'stolen'}).get_json().get('routecode'), True, 'and it changes nothing on a sensitive route')
         self.assertNotIn('route_key', thief.get('/api/me').get_json())
         with thief.session_transaction() as s:
-            s['auth_at'] = 0                                                    # the password was typed in the owner's browser, a while ago
+            s['auth_at'] = 0                                                    # the code was typed in the owner's browser, a while ago
         self.assertEqual(thief.post('/api/routecode', json={}).status_code, 403)
-        self.assertEqual(thief.post('/api/routecode', json={'password': 'not the password'}).status_code, 403)
+        self.assertEqual(thief.post('/api/routecode', json={'method': 'totp', 'code': '999999'}).status_code, 403)
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM ssh_keys WHERE name = 'stolen'"), 0)
-        self.assertEqual(c.post('/api/routecode', json={'password': PW}).get_json()['route_key'], key)          # the owner, whose browser lost its key
+        self.assertEqual(c.post('/api/routecode', json={'method': 'totp', 'code': CODE}).get_json()['route_key'], key)   # the owner, whose browser lost its key
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'web.routecode'"), 3, 'two refusals and the owner\'s, each recorded')
 
     def test_the_mark_on_the_session_cannot_be_taken_off_and_asking_for_the_key_puts_it_on(self):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         self.assertIsNone(c.post('/api/bindings', json={}).get_json().get('routecode'))
-        key = c.post('/api/routecode', json={'password': PW}).get_json()['route_key']
+        key = c.post('/api/routecode', json={'method': 'totp', 'code': CODE}).get_json()['route_key']
         self.assertEqual(c.post('/api/bindings', json={}).get_json().get('routecode'), True, 'from then on this session sends codes')
         self.assertIsNone(c.post(self.coded(key, 'POST', '/api/bindings'), json={}).get_json().get('routecode'))
 
@@ -110,7 +114,7 @@ class RouteCodes(unittest.TestCase):
         admin, admin_key = self.browser()
         with admin.session_transaction() as s:
             s['auth_at'] = 0
-        self.assertEqual(admin.post(self.coded(admin_key, 'POST', '/api/bindings'), json={}).get_json().get('reauth'), True, 'and the password is still asked for')
+        self.assertEqual(admin.post(self.coded(admin_key, 'POST', '/api/bindings'), json={}).get_json().get('reauth'), True, 'and the confirmation is still asked for')
         self.assertEqual(admin.post('/api/~nothexat/keys', json={}).status_code, 404)
         self.assertEqual(admin.post('/api/~0123456/keys', json={}).status_code, 404)
         self.assertEqual(self.web.test_client().post('/api/~01234567/keys', json={}).status_code, 401, 'without a session it is the sign-in that is missing')

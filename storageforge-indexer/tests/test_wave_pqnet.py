@@ -16,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in, confirm
 
 try:
     import dbfactory
@@ -41,10 +42,16 @@ def free_port() -> int:
 
 def nginx_tls(name: str) -> dict:
     """The TLS directives of one proxy configuration, its include followed: the groups, the TLS 1.3 suites and the protocols."""
-    text = (DOCKER / name).read_text()
-    for inc in re.findall(r'^\s*include\s+([^;]+);', text, re.M):
-        text += '\n' + (DOCKER / inc.strip()).read_text()
+    text, seen = (DOCKER / name).read_text(), {name}
+    while True:                     # every include, each once (nginx-http.conf includes the hops to the app and to the sign-in service)
+        more = [i.strip() for i in re.findall(r'^\s*include\s+([^;]+);', text, re.M) if i.strip() not in seen]
+        if not more:
+            break
+        for inc in dict.fromkeys(more):
+            seen.add(inc)
+            text += '\n' + (DOCKER / inc).read_text()
     text = re.sub(r'#[^\n]*', '', text)
+    text = re.sub(r'\bproxy_ssl_\w+[^;]*;', '', text)   # the proxy's own TLS client, to the sign-in service: not what it offers browsers
 
     def one(pattern):
         found = re.findall(pattern, text)
@@ -169,6 +176,8 @@ class ProxyTls(unittest.TestCase):
         work.mkdir(exist_ok=True)
         http = (DOCKER / 'nginx-http.conf').read_text().replace('/run/secrets/tls_cert', str(self.dir / 'cert.pem')).replace('/run/secrets/tls_key', str(self.dir / 'key.pem'))
         (work / 'nginx-http.conf').write_text(http.replace('/tmp/', f'{work}/'))
+        (work / 'nginx-app-hop.conf').write_text((DOCKER / 'nginx-app-hop.conf').read_text())
+        (work / 'nginx-authelia-hop.conf').write_text((DOCKER / 'nginx-authelia-hop.conf').read_text().replace('/run/authelia-tls/authelia.crt', str(self.dir / 'cert.pem')))
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
             (work / name).write_text((DOCKER / name).read_text().replace('/tmp/', f'{work}/'))
             r = subprocess.run(['nginx', '-e', '/dev/stderr', '-t', '-c', str(work / name)], capture_output=True, text=True)
@@ -206,15 +215,18 @@ class VisibleBase(unittest.TestCase):
         self.db.migrate(self.conn)
         users.create(self.conn, 'alice', PW, 'admin')
 
-    def app(self, hops=1, proxy='127.0.0.2', tls_headers=True):
-        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy, proxy_tls_headers=tls_headers)
+    def app(self, hops=1, proxy='127.0.0.2', tls_headers=True, auth_trusted=None):
+        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy, proxy_tls_headers=tls_headers,
+                                 auth_trusted=auth_trusted)
 
-    def login(self, web, peer, group='0x11ec', protocol='TLSv1.3', password=PW):
+    def login(self, web, peer, group='0x11ec', protocol='TLSv1.3', groups='admins'):
+        """Signed in as the proxy says (Remote-User and Remote-Groups, on every request of this client), over the TLS it says."""
         client = web.test_client()
-        r = client.post('/api/login', json={'username': 'alice', 'password': password}, environ_base={'REMOTE_ADDR': peer},
-                        headers={'X-SF-TLS-Group': group, 'X-SF-TLS-Protocol': protocol, 'X-Forwarded-For': '203.0.113.7'})
-        last = vault.AuditLog(self.db, self.conn, None).tail(1)[0]
-        return client, r, last
+        client.environ_base.update(HTTP_REMOTE_USER='alice', HTTP_REMOTE_GROUPS=groups)
+        r = client.get('/api/me', environ_base={'REMOTE_ADDR': peer},
+                       headers={'X-SF-TLS-Group': group, 'X-SF-TLS-Protocol': protocol, 'X-Forwarded-For': '203.0.113.7'})
+        tail = vault.AuditLog(self.db, self.conn, None).tail(1)
+        return client, r, (tail[0] if tail else None)
 
     def me(self, client, peer, group='0x11ec'):
         r = client.get('/api/me', environ_base={'REMOTE_ADDR': peer},
@@ -233,22 +245,19 @@ class Visible(VisibleBase):
         self.assertEqual(self.me(client, '127.0.0.2', 'X25519')['kind'], 'classical', 'each request says its own connection')
         client, r, last = self.login(self.app(), '127.0.0.2', group='x25519')
         self.assertEqual(last['detail']['tls'], 'signed in over TLSv1.3, X25519 (classical: no post-quantum key exchange)')
-        _, r, last = self.login(self.app(), '127.0.0.2', password='wrong password!!')
-        self.assertEqual((r.status_code, last['outcome'], last['detail']['tls']), (401, 'denied', 'TLSv1.3, X25519MLKEM768 (post-quantum)'))
 
     def test_a_spoofed_header_from_a_direct_client_is_ignored(self):
+        """A direct client gets nowhere with identity headers, so it never comes to its TLS headers either."""
         client, r, last = self.login(self.app(), '10.0.0.9')
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(last['detail']['tls'], 'signed in over not known (not through the proxy)')
-        self.assertEqual(self.me(client, '10.0.0.9')['kind'], 'unknown')
-        self.assertEqual(self.me(client, '10.0.0.9')['group'], None)
+        self.assertEqual(r.status_code, 403)
+        self.assertIsNone(last, 'nothing was signed in')
 
     def test_without_a_proxy_or_behind_a_second_one_nothing_is_believed(self):
-        for web in (self.app(hops=0, proxy=''), self.app(hops=2)):
-            client, r, last = self.login(web, '127.0.0.2')
+        for web, peer in ((self.app(hops=0, proxy=''), '127.0.0.1'), (self.app(hops=2), '127.0.0.2')):
+            client, r, last = self.login(web, peer)
             self.assertEqual(r.status_code, 200)
             self.assertEqual(last['detail']['tls'], 'signed in over not known (not through the proxy)')
-            self.assertEqual(self.me(client, '127.0.0.2')['kind'], 'unknown')
+            self.assertEqual(self.me(client, peer)['kind'], 'unknown')
 
     def test_a_host_report_records_the_group_its_curl_used(self):
         import hashlib
@@ -498,12 +507,12 @@ class SfnetPsk(PskBase):
         app = server.create_app(server.App(self.db), SECRET)
         admin, viewer = app.test_client(), app.test_client()
         for client, name in ((admin, 'admin'), (viewer, 'viewer')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         self.assertEqual(viewer.post('/api/sfnet/psk', json={}).status_code, 403)
         with admin.session_transaction() as sess:
             sess['auth_at'] = 0
         self.assertEqual(admin.post('/api/sfnet/psk', json={}).status_code, 403, 'a fresh password first')
-        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(confirm(admin).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/psk', json={'host': 'nobody'}).status_code, 400)
         got = admin.post('/api/sfnet/psk', json={'host': 'PI'}).get_json()
         self.assertEqual(sorted(got['pairs']), [['ctl', 'pi'], ['nas', 'pi']])
@@ -917,7 +926,7 @@ class DevicePsk(test_toolbox.Base):
 
     def client(self, who='admin', fresh=True):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         if not fresh:
             with c.session_transaction() as sess:
                 sess['auth_at'] = 0

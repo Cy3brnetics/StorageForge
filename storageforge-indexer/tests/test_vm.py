@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -379,7 +380,7 @@ class Clone(Db):
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
         self.assertEqual(client.get('/api/vm/specs').status_code, 401)
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         self.assertIn('debian13', [i['key'] for i in client.get('/api/vm/images').json['images']])
         self.assertEqual(client.put('/api/vm/specs/db', json={'vcpus': '8'}).json['vcpus'], '8')
         self.assertEqual(client.put('/api/vm/specs/db', json={'vcpus': 'x'}).status_code, 400)

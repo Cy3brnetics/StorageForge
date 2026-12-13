@@ -18,7 +18,12 @@ second factor was not taken, refused when the plan is stale or out of date) and 
                       has its only targets there
     target-add        a target of a resource on a site, from the site's allow list
     target-remove     a target
-    resource-exit     the exit (and standby exit) a resource is served from
+    resource-exit     the exits a resource is served from, in order, each active, standby or drain (resourceexits.py); and whether
+                      its DNS records are pinned (left as they are by health and plans alike). exit and standby, as before, are
+                      the first two: the exit active, the standby standby only
+    exit-drain        an exit taken out of DNS for every resource it serves (role drain, each role kept), or given them back
+    failover-set      how health moves the records that follow the exits: their TTL, when an exit is down and up again, how
+                      often the exits probe each other (exithealth.py)      admin
     rules-set         a resource's access rules, whole, in the order they are tried; no rule matching is deny
     list-set          a named rule list (addresses, networks, ranges, country:XX, asn:N), made or changed: every resource whose
                       rules name it changes with it
@@ -69,17 +74,21 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
+from . import (brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, exithealth, monitor,
+               resourceexits, store, tokens)
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
-         'admin-page-set', *edgedns.KINDS)
+         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS)
 PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
-             'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
-PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set') else 'change')
+             'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set',
+             'exit-drain', 'failover-set')
+PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set', 'failover-set') else 'change')
               for k in KINDS} | edgedns.PERMISSION
 GOOD_FOR = 24 * 3600
+# plans after which each resource's records' exits are worked out again (exithealth.follow), as part of the plan
+FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set')
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
 AUDIENCES = compile_nginx.AUDIENCES
@@ -174,10 +183,17 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return {'listens on': f'port {t["listen_port"]} of the site\'s edge network address', 'exits that may reach it': t['exits'] or '(none yet)',
                 'weight': t['weight'], 'backup': 'yes: only when every other target is down' if t['backup'] else 'no'}
     if what == 'route':
-        row = conn.execute('SELECT exit_host, standby_host FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        row = conn.execute('SELECT dns_pinned FROM edge_resources WHERE name = ?', (name,)).fetchone()
         if not row:
             return None
-        return {'exit': row[0] or '(none)', 'standby': row[1] or '(none)'}
+        return {'exits': resourceexits.text(resourceexits.exits_of(conn, name)), 'DNS records': _pin_text(bool(row[0]))}
+    if what == 'drain':
+        if not conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (name,)).fetchone():
+            return None
+        return {'drained': 'yes: out of DNS for every resource it serves, still configured' if resourceexits.drained(conn, name) else 'no',
+                'roles': [f'{r}: {resourceexits.role_on(conn, r, name)}' for r in resourceexits.resources_on(conn, name)] or '(it serves nothing)'}
+    if what == 'settings' and name == 'failover':
+        return exithealth.text(exithealth.settings(conn))
     if what == 'net' and name == 'keys':
         st = edgenet.psk_state(conn)
         return {'pairs with a preshared key': len(st['pairs']), 'generations': sorted({int(r['gen']) for r in st['pairs'].values()}),
@@ -212,6 +228,11 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         network = edgenet.load(conn)
         return {'range': network['range'], 'port': network['port']} if network else None
     raise PlanError(f'no such kind of object: {what}')
+
+
+def _pin_text(pinned: bool) -> str:
+    return ('pinned: left as they are, by health and by plans' if pinned
+            else 'follow the exits: every healthy active exit, else the healthy standbys, never empty')
 
 
 def _audience_text(audience: str, name: str) -> str:
@@ -353,6 +374,9 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
                 raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
             if port == edgedevices.ADMIN_PORT and audience != 'public' and protocol == 'tcp':
                 raise PlanError(f'tcp {port} on the exit\'s client address is the controller\'s own page ({edgedevices.private_name(edgedevices.ADMIN)})')
+            if port in compile_nginx.RESERVED_PORTS or compile_nginx.RELAY_PORTS[0] <= port <= compile_nginx.RELAY_PORTS[1]:
+                raise PlanError(f'{port} is the exits\' own, between each other (certificate tokens {compile_nginx.PEER_ACME_PORT}, and '
+                                f'{compile_nginx.RELAY_PORTS[0]} to {compile_nginx.RELAY_PORTS[1]} for what they pass on): pick another port')
             if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
                 raise PlanError(f'{protocol} port {port} is another resource\'s')
             kept['port'] = after['port'] = port
@@ -558,15 +582,25 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         after = {'sign-in portal': portal or '(none: rules that need a sign-in refuse)'}
         if portal:
             after['session cookie for'] = edgelogin.cookie_domain(portal)
-            outside = [r[0] for r in conn.execute('SELECT name, domain FROM edge_resources WHERE (exit_host = ? OR standby_host = ?) '
-                                                   "AND protocol IN ('http', 'https')", (exit_, exit_)).fetchall()
-                       if edgelogin.outside({'cookie_domain': after['session cookie for']}, r[1])]
+            on = set(resourceexits.resources_on(conn, exit_))
+            outside = [r[0] for r in conn.execute("SELECT name, domain FROM edge_resources WHERE protocol IN ('http', 'https') ORDER BY name").fetchall()
+                       if r[0] in on and edgelogin.outside({'cookie_domain': after['session cookie for']}, r[1])]
             if outside:
                 after['not under it (their sign-in refuses)'] = outside
         if after == before:
             raise PlanError('that changes nothing')
         return {'exit': exit_, 'portal': portal}, [_change(conn, f'portal:{exit_}', after)], \
             f'exit {exit_}\'s sign-in portal: {portal or "none"}'
+    if kind == 'failover-set':
+        try:
+            kept = exithealth.check_settings(p)
+        except exithealth.HealthError as exc:
+            raise PlanError(str(exc)) from None
+        before = current(conn, 'settings:failover')
+        after = exithealth.text({**exithealth.settings(conn), **kept})
+        if after == before:
+            raise PlanError('that changes nothing')
+        return kept, [_change(conn, 'settings:failover', after)], 'how the records follow the exits\' health'
     if kind == 'alerts-set':
         try:
             kept = monitor.check_settings(p)
@@ -644,7 +678,7 @@ def _plan_rules(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
     return a, [_change(conn, 'settings:acme', after)], 'the ACME account the exits get certificates with'
 
 
-SITE_KINDS = ('site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
+SITE_KINDS = ('site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'exit-drain')
 
 
 def _target_obj(t: dict) -> str:
@@ -683,7 +717,7 @@ def _plan_site(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
         obj = _target_obj(t)
         if current(conn, obj):
             raise PlanError(f'{t["resource"]} has that target already')
-        exits = [e for e in (current(conn, f'route:{t["resource"]}') or {}).values() if e != '(none)']
+        exits = resourceexits.names_of(conn, t['resource'])
         weight, backup = p.get('weight', 1), bool(p.get('backup'))
         if type(weight) is not int or not 1 <= weight <= 100:
             raise PlanError('a target\'s weight is 1 to 100')
@@ -708,24 +742,60 @@ def _plan_site(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
         if not before:
             raise PlanError(f'no resource {name}', 404)
         kept, after = {'name': name}, dict(before)
-        for what in ('exit', 'standby'):
-            if p.get(what) is None:
-                continue
-            value = p[what] or None
-            if value is not None:
-                _need(value, f'the {what} exit\'s name', tokens.NAME)
-                if not conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (value,)).fetchone():
-                    raise PlanError(f'{value} is not an enrolled exit')
-            kept[what] = value
-            after[what] = value or '(none)'
-        if after['standby'] != '(none)' and after['standby'] == after['exit']:
-            raise PlanError('the standby is another exit than the exit')
-        if after['standby'] != '(none)' and after['exit'] == '(none)':
-            raise PlanError('a standby goes with an exit')
+        try:
+            if p.get('exits') is not None:
+                if p.get('exit') is not None or p.get('standby') is not None:
+                    raise PlanError('give exits, or exit and standby as before, not both')
+                entries = resourceexits.check(conn, p['exits'])
+            elif p.get('exit') is not None or p.get('standby') is not None:
+                for what in ('exit', 'standby'):
+                    if p.get(what):
+                        _need(p[what], f'the {what} exit\'s name', tokens.NAME)
+                        if not conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (p[what],)).fetchone():
+                            raise PlanError(f'{p[what]} is not an enrolled exit')
+                entries = resourceexits.from_legacy(conn, name, p.get('exit'), p.get('standby'))
+            else:
+                entries = None
+        except resourceexits.ExitsError as exc:
+            raise PlanError(str(exc)) from None
+        if entries is not None:
+            kept['exits'] = entries
+            after['exits'] = resourceexits.text(entries)
+        if p.get('dns_pinned') is not None:
+            if type(p['dns_pinned']) is not bool:
+                raise PlanError('dns_pinned is true or false')
+            kept['dns_pinned'] = p['dns_pinned']
+            after['DNS records'] = _pin_text(p['dns_pinned'])
         if after == before:
             raise PlanError('that changes nothing')
-        return kept, [_change(conn, f'route:{name}', after)], f'{name} is served from {after["exit"]}' + \
-            (f', standby {after["standby"]}' if after['standby'] != '(none)' else '')
+        if entries is not None and entries and not any(e['role'] == 'active' for e in entries):
+            after['note'] = 'no active exit: its records hold its standbys (or keep what they had) until one is listed'
+        names = [e['exit'] for e in entries] if entries is not None else resourceexits.names_of(conn, name)
+        return kept, [_change(conn, f'route:{name}', after)], (f'{name} is served from {", ".join(names)}' if names else f'{name} is served from no exit') \
+            + (' (records pinned)' if kept.get('dns_pinned') else ' (records follow the exits)' if kept.get('dns_pinned') is False else '')
+    if kind == 'exit-drain':
+        name = _need(p.get('exit'), 'the exit\'s name', tokens.NAME)
+        before = current(conn, f'drain:{name}')
+        if before is None:
+            raise PlanError(f'no exit {name} is enrolled', 404)
+        on = p.get('drain', True)
+        if type(on) is not bool:
+            raise PlanError('drain is true or false')
+        rs = resourceexits.resources_on(conn, name)
+        if not rs:
+            raise PlanError(f'{name} serves nothing: there is nothing to drain')
+        roles = {r: resourceexits.role_on(conn, r, name) for r in rs}
+        if on:
+            after = {'drained': 'yes: out of DNS for every resource it serves, still configured', 'roles': [f'{r}: drain' for r in rs]}
+        else:
+            rows = {r[0]: r[1] for r in conn.execute('SELECT resource, drained_from FROM edge_resource_exits WHERE exit = ?', (name,)).fetchall()}
+            after = {'drained': 'no', 'roles': [f'{r}: {rows.get(r) or roles[r]}' for r in rs]}
+        if after == before:
+            raise PlanError('that changes nothing')
+        alone = [r for r in rs if on and not any(e['exit'] != name and e['role'] != 'drain' for e in resourceexits.exits_of(conn, r))]
+        if alone:
+            after['note'] = f'{", ".join(alone)} have no other exit in DNS: their records keep what they had (never empty)'
+        return {'exit': name, 'drain': on}, [_change(conn, f'drain:{name}', after)], f'{"drain" if on else "undrain"} exit {name}'
     raise PlanError(f'no such kind of plan: {kind}')        # pragma: no cover
 
 
@@ -825,6 +895,10 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
     try:
         with store.tx(conn):
             result = _do(ctl, conn, plan, actor, now, shown)
+            if plan['kind'] in FOLLOWS:
+                moved = exithealth.follow(ctl, conn, now, cause=f'plan:{plan_id}', actor=actor)
+                if moved:
+                    result = {**result, 'records_follow': [{'resource': m['resource'], 'exits': m['after']} for m in moved]}
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
@@ -860,7 +934,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_tokens WHERE name = ? AND used_at IS NULL', (p['name'],))
         conn.execute('DELETE FROM edge_nonces WHERE node = ?', (p['name'],))
         conn.execute('DELETE FROM edge_nodes WHERE name = ?', (p['name'],))
-        ctl.audit(conn, actor, 'node-remove', 'ok', p['name'], {'bundles': bundles, 'plan': plan['id']})
+        off = resourceexits.remove_exit(conn, p['name'])
+        ctl.audit(conn, actor, 'node-remove', 'ok', p['name'], {'bundles': bundles, 'plan': plan['id'], **({'off_resources': off} if off else {})})
         network = edgenet.load(conn)
         if network and edgenet.remove(network, p['name']):
             edgenet.save(conn, network)
@@ -869,9 +944,11 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     if kind == 'resource-add':
         waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
         audience = p.get('audience') or 'public'
+        used = {r[0] for r in conn.execute('SELECT relay_port FROM edge_resources WHERE relay_port IS NOT NULL').fetchall()}
+        relay = next((x for x in range(compile_nginx.RELAY_PORTS[0], compile_nginx.RELAY_PORTS[1] + 1) if x not in used), None)
         conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance, "
-                     "audience, zone) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?, ?)",
-                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience, p.get('zone')))
+                     "audience, zone, relay_port) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?, ?, ?)",
+                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience, p.get('zone'), relay))
         ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id'],
                                                                  **({'audience': audience} if audience != 'public' else {})})
         return {}
@@ -935,6 +1012,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_rule_hits WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_targets WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
+        resourceexits.remove_resource(conn, p['name'])
         ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
         return {}
     if kind == 'exit-endpoint':
@@ -992,13 +1070,20 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                                                                        'plan': plan['id']})
         return {}
     if kind == 'resource-exit':
-        sets, args = ['updated_at = ?', 'updated_by = ?'], [now, actor]
-        for what, col in (('exit', 'exit_host'), ('standby', 'standby_host')):
-            if what in p:
-                sets.append(f'{col} = ?')
-                args.append(p[what])
-        conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
+        if 'exits' in p:
+            resourceexits.set_exits(conn, p['name'], p['exits'])
+        if 'dns_pinned' in p:
+            conn.execute('UPDATE edge_resources SET dns_pinned = ? WHERE name = ?', (int(p['dns_pinned']), p['name']))
+        conn.execute('UPDATE edge_resources SET updated_at = ?, updated_by = ? WHERE name = ?', (now, actor, p['name']))
         ctl.audit(conn, actor, 'resource-exit', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
+        return {}
+    if kind == 'exit-drain':
+        changed = resourceexits.drain(conn, p['exit'], p['drain'])
+        ctl.audit(conn, actor, 'exit-drain', 'ok', p['exit'], {'drain': p['drain'], 'resources': changed, 'plan': plan['id']})
+        return {'resources': changed}
+    if kind == 'failover-set':
+        store.set_setting(conn, exithealth.KEY, json.dumps({**exithealth.settings(conn), **p}, sort_keys=True))
+        ctl.audit(conn, actor, 'failover-set', 'ok', 'settings:failover', {**p, 'plan': plan['id']})
         return {}
     if kind in ('ban-set', 'never-ban-set'):
         store.set_setting(conn, edgeexits.BANS_KEY if kind == 'ban-set' else edgeexits.NEVER_KEY, json.dumps(p['entries'], sort_keys=True))

@@ -35,6 +35,7 @@ from storageforge_index import (
 )
 from test_osinstall_more import CA_2011, DB, PRELUDE, pe_file
 from test_osoffer import KEY, NAS, form
+from signin import sign_in
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
 PW = 'correct horse battery staple'
@@ -256,7 +257,7 @@ class TrueNasWizard(DbMixin, unittest.TestCase):
         users.create(self.conn, 'viewer', PW, 'viewer')
         app = server.create_app(server.App(self.db), 's' * 48)
         c = app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'viewer', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'viewer').status_code, 200)
         body = c.get('/api/workloads').get_json()
         self.assertEqual([x['host'] for x in body['truenas_makers']], ['tn1'])
         self.assertIn("truenas: ['truenas-seed']", (STATIC / 'workloadwiz.js').read_text())

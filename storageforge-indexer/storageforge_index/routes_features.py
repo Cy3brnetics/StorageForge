@@ -1,6 +1,7 @@
 """Web routes: the feature switches (features.py). Reading them takes settings.manage, as the Features section of Admin is theirs; anyone
-signed in learns which are off from /api/me, which the pages need to hide them. Changing them takes settings.manage and a fresh password,
-as switching network scanning or traffic recording does, and goes in the audit log, refused or not."""
+signed in learns which are off from /api/me, which the pages need to hide them. Changing them takes settings.manage and a fresh second
+factor at the sign-in service (password_confirmed, the re-confirmation), as switching network scanning or traffic recording does, and goes
+in the audit log, refused or not."""
 from __future__ import annotations
 
 from flask import jsonify

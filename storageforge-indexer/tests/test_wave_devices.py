@@ -16,6 +16,7 @@ from unittest import mock
 from storageforge_index import alerts, cli, netdevice, permissions, secretstore, security, server, users, vault, wlread, workloads
 from storageforge_index.db import Database
 from test_security import PW, Base
+from signin import sign_in
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / 'storageforge_index' / 'static'
@@ -518,7 +519,7 @@ class QuadletWorkloads(unittest.TestCase):
         conn.execute("INSERT INTO hosts (hostname, ssh_host) VALUES ('h', 'h')")
         security._save_measurement(conn, 'h', 'infra', 1, 'measure', {'quadlets': self.units, 'podman_rootless': [{'user': 'alice', 'containers': self.containers}], 'tools': ['podman']})
         c = server.create_app(server.App(db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         listing = c.get('/api/workloads?host=h').get_json()
         by = {w['name']: w for w in listing['workloads']}
         self.assertEqual((by['webpod']['kind'], by['site.kube']['kind'], by['app']['pod']), ('pod', 'kube', 'webpod'))

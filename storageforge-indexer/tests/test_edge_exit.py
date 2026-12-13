@@ -49,7 +49,8 @@ class ExitPlans(SiteCase):
         self.assertEqual(json.loads(files['certs.json'])['domains'], [{'domain': 'files.example.org', 'role': 'exit'}])
         self.assertEqual(json.loads(self.exit_files('exit2')[0]['certs.json'])['domains'], [{'domain': 'files.example.org', 'role': 'standby'}])
         fw = json.loads(files['firewall.json'])
-        self.assertEqual(fw['gate'], [[], []], 'no rule allows anyone: 443 is closed to everyone in the firewall too')
+        self.assertEqual(fw['gate'], [['198.51.100.9/32'], []],
+                         'no rule allows anyone: 443 is closed to everyone in the firewall too, but the other exit, which probes it')
 
         p = self.make('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['192.0.2.0/24']}}])
         self.assertEqual(p['changes'][0]['after']['then'], 'deny')
@@ -58,7 +59,7 @@ class ExitPlans(SiteCase):
         files, _ = self.exit_files()
         self.assertIn('192.0.2.0/24 1;', files['http/files.conf'])
         self.assertIn('"~^1" allow;', files['http/files.conf'])
-        self.assertEqual(json.loads(files['firewall.json'])['gate'], [['192.0.2.0/24'], []])
+        self.assertEqual(json.loads(files['firewall.json'])['gate'], [['192.0.2.0/24', '198.51.100.9/32'], []])
         self.assertIn(('authelia:alice', 'rules-set', 'ok'), self.e.audit())
 
     def test_public_to_everyone_is_marked_in_the_plan(self):
@@ -239,7 +240,7 @@ class Certificates(Workdirs):
     def test_issued_over_http_01_through_the_exit_and_a_failure_waits(self):
         with mock.patch.object(ex, '_tool', lambda n: '/usr/bin/acme.sh' if n == 'acme.sh' else None), \
                 mock.patch.object(ex, '_call', self.fake_acme(fail=('cold.example.test',))), \
-                mock.patch.object(ex, 'points_here', lambda d, e: (True, 'ok')):
+                mock.patch.object(ex, 'points_here', lambda d, e, peers=(): (True, 'ok')):
             said = ex.certs_once(self.state, now=1000.0)
             self.assertEqual(len(said), 2, said)
             issue = next(a for a in self.calls if '--issue' in a and 'web.example.test' in a)

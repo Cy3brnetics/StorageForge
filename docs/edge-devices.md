@@ -54,6 +54,13 @@ A resource has an audience: **public** (the internet, as before), **private** (r
   address, NXDOMAIN for any other name under `edge.internal`. The `.conf` sets that DNS and the search domain `edge.internal`, so
   `nas` alone works too. The WireGuard apps send every DNS question to the tunnel's DNS, so the exit passes the others on to its own
   resolver and back (nothing is cached or logged): that is the only traffic of a device that leaves the exit.
+- **Whichever exit serves it**: a device on any exit reaches every private resource its rules allow, wherever it is served. Its own
+  exit's DNS answers every private name (and every name of an internal domain) with that exit's own client address. A resource its
+  exit does not serve is passed on: device → its exit's proxy → the edge network → the serving exit's relay port for that resource →
+  the site → the target. The access rules, the WAF and the device's identity are applied at the device's own exit, where it
+  terminates (that exit knows its devices; the serving exit does not); the serving exit passes bytes through to the resource's
+  targets and lets only the other exits' edge addresses in on that port. A resource that is passed on is logged once, at the
+  device's exit.
 
 ## The edge controller's own page
 
@@ -128,8 +135,8 @@ The page shows it per platform; in short:
 
 ## Not done yet
 
-- A device reaches the private resources served by its own exit (or standby). A resource on another exit is not brought to it: the
-  design's "home exit" peering is for later.
+- A resource passed on to another exit (above) has run in Docker on one machine only (`test_edge_exit_smoke.SeveralExits`), not
+  across the internet.
 - `user` is the person a device belongs to, not a sign-in through Authelia: a device is a machine identity.
 - IPv4 only on the client network. Disabling a device (rather than revoking it) is not there.
 - The page for devices is served by the exits that have devices; a person whose device is on another exit than the edge

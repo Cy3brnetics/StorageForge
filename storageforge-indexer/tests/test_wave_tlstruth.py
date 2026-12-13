@@ -1080,7 +1080,7 @@ class FromHere(pqnet.VisibleBase):
         client = web.test_client()
         where = {'environ_base': {'REMOTE_ADDR': '127.0.0.2'},
                  'headers': {'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3', 'X-Forwarded-For': forwarded}}
-        self.assertEqual(client.post('/api/login', json={'username': 'alice', 'password': pqnet.PW}, **where).status_code, 200)
+        where['headers'].update({'Remote-User': 'alice', 'Remote-Groups': 'admins'})
         r = client.get('/api/me', **where)
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         return r.get_json()['tls']

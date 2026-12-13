@@ -16,6 +16,10 @@ wireguard-tools, with NET_ADMIN) brings up the .conf it was shown, resolves app.
 private resource through exit → site → target; what it sends to an "internet" container through the tunnel is dropped and counted;
 once the device is revoked, the next bundle takes its peer off and it reaches nothing.
 
+SeveralExits: two exits and one site, a resource on both, and the hidden primary (the pinned PowerDNS image, which must be here:
+docker pull it first). A device on exit1 reaches a private resource only exit2 serves; exit2 stopped leaves the primary's answer
+within the hysteresis window and comes back once started. ManagementOverTheEdgeNetwork: the controller at home behind a router.
+
 The three images are the caller's, built before:
 
     docker build --target edge -t edge-test:1 . && docker build --target edgesite -t edgesite-test:1 . \\
@@ -572,3 +576,187 @@ class ManagementOverTheEdgeNetwork(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# one DNS question to the hidden primary: the answer's values, sorted
+ASK_DNS = r'''
+import json, sys
+import dns.message, dns.query, dns.rcode
+r = dns.query.udp(dns.message.make_query(sys.argv[2], sys.argv[3]), sys.argv[1], port=int(sys.argv[4]), timeout=4)
+print(json.dumps({'rcode': dns.rcode.to_text(r.rcode()), 'values': sorted(rd.to_text() for rr in r.answer for rd in rr),
+                  'ttl': min([rr.ttl for rr in r.answer] or [0])}))
+'''
+
+
+@unittest.skipUnless(shutil.which('docker') and EDGE and SITE and EXIT,
+                     'needs docker and STORAGEFORGE_TEST_EDGE_IMAGE, STORAGEFORGE_TEST_EDGESITE_IMAGE and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class SeveralExits(unittest.TestCase):
+    """Two exits and one site, a resource on both exits, and the hidden primary (the pinned PowerDNS image in the controller's
+    network namespace, as the compose file runs it in the link's): the exits peer with each other on the edge network and probe
+    each other. A device on exit1 reaches a private resource that only exit2 serves (device → exit1's proxy and rules → the edge
+    network → exit2's relay port → the site → the target). Then exit2 is stopped: its address leaves the hidden primary's answer
+    within the hysteresis window, without a plan; started again, it comes back once it has been up for up_after."""
+
+    def setUp(self):
+        from storageforge_edge import dnsprimary
+        self.pdns_image = dnsprimary.IMAGE
+        if docker('image', 'inspect', self.pdns_image, check=False).returncode != 0:
+            self.skipTest('the pinned PowerDNS image is not here (docker pull it first)')
+        tag = secrets.token_hex(4)
+        self.net = f'sfe-multi-{tag}'
+        self.names = {k: f'{self.net}-{k}' for k in ('ctl', 'pdns', 'target', 'site', 'exit1', 'exit2', 'device')}
+        self.volumes = [f'{self.net}-{v}' for v in ('dns', 'site-state', 'site-root', 'exit1-state', 'exit1-root', 'exit1-logs',
+                                                     'exit2-state', 'exit2-root', 'exit2-logs')]
+        for _ in range(20):
+            self.p = f'172.30.{secrets.randbelow(200) + 20}'
+            if docker('network', 'create', '--internal', '--subnet', f'{self.p}.0/24', self.net, check=False).returncode == 0:
+                break
+        else:
+            self.skipTest('no free /24 for a test network')
+        self.addCleanup(self.clean)
+
+    def clean(self):
+        docker('rm', '-f', '-v', *self.names.values(), check=False)
+        docker('network', 'rm', self.net, check=False)
+        docker('volume', 'rm', *self.volumes, check=False)
+
+    def edge(self, *args):
+        return docker('exec', self.names['ctl'], 'storageforge-edge', *args).stdout
+
+    def plan(self, kind, **params):
+        sets = [a for k, v in params.items() for a in ('--set', f'{k}={json.dumps(v) if not isinstance(v, str) else v}')]
+        return self.edge('plan', 'new', kind, *sets, '--apply')
+
+    def wait(self, what, test, seconds=120):
+        end = time.time() + seconds
+        while time.time() < end:
+            if test():
+                return
+            time.sleep(1)
+        logs = {k: docker('logs', '--tail', '25', self.names[k], check=False) for k in ('exit1', 'exit2', 'site', 'ctl', 'pdns')}
+        self.fail(f'{what} did not happen in {seconds} s\n' + '\n'.join(f'--- {k}\n{v.stdout}{v.stderr}' for k, v in logs.items())
+                  + '\nexits: ' + docker('exec', self.names['ctl'], 'storageforge-edge', 'exits', '--json', check=False).stdout)
+
+    def applied(self, *names):
+        nodes = {n['name']: n for n in json.loads(self.edge('nodes', 'list', '--json'))}
+        return all(n in nodes and nodes[n]['applied_serial'] and nodes[n]['applied_serial'] == nodes[n]['bundle_serial'] for n in names)
+
+    def exit_container(self, name, ip, token):
+        i = 3 if name == 'exit1' else 6
+        docker('run', '-d', '--name', self.names[name], '--network', self.net, '--ip', ip, *HARDEN, '--cap-add', 'CHOWN',
+               '--sysctl', 'net.ipv4.ip_unprivileged_port_start=0', '--sysctl', 'net.ipv4.conf.all.src_valid_mark=1',
+               '--tmpfs', '/run/storageforge-edge-exit:mode=0711', '--tmpfs', '/tmp',
+               '-v', f'{self.volumes[i]}:/var/lib/storageforge-edge-exit', '-v', f'{self.volumes[i + 1]}:/etc/storageforge-edge',
+               '-v', f'{self.volumes[i + 2]}:/var/log/storageforge-edge-exit',
+               '-e', 'STORAGEFORGE_EDGE_URL=https://edge.example.test:8470', '-e', f'STORAGEFORGE_EDGE_TOKEN={token}',
+               '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', '-e', 'STORAGEFORGE_EDGE_SHIP_EVERY=3', '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', EXIT)
+
+    def answer(self, name='web.example.test'):
+        got = docker('run', '--rm', '--network', f'container:{self.names["ctl"]}', '--entrypoint', PY, EXIT, '-c', ASK_DNS,
+                     '127.0.0.1', name, 'A', '5300', check=False, timeout=60)
+        try:
+            return json.loads(got.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            return {'rcode': 'ERROR', 'values': [], 'said': (got.stdout + got.stderr)[-300:]}
+
+    def ask(self, exit_ip, client_ip, requests):
+        got = docker('run', '--rm', '--network', self.net, '--ip', f'{self.p}.{client_ip}', '--entrypoint', PY, EXIT, '-c', CLIENT,
+                     json.dumps(requests), exit_ip, timeout=300)
+        return json.loads(got.stdout.strip().splitlines()[-1])
+
+    def device(self, conf, steps):
+        n = self.names['device']
+        if docker('inspect', n, check=False).returncode != 0:
+            docker('run', '-d', '--name', n, '--network', self.net, '--ip', f'{self.p}.40', '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+                   '--cap-add', 'NET_RAW', '--entrypoint', 'sleep', EXIT, 'infinity')
+        got = docker('exec', n, PY, '-c', DEVICE, conf, json.dumps(steps), timeout=120, check=False)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        return json.loads(got.stdout.strip().splitlines()[-1])
+
+    def test_two_exits_a_device_across_them_and_the_records_following_their_health(self):
+        P, n = self.p, self.names
+        W = 'web.example.test'
+        e1, e2 = f'{P}.2', f'{P}.4'
+        from storageforge_edge import composefiles
+        docker('run', '-d', '--name', n['ctl'], '--network', self.net, '--ip', f'{P}.3', '--network-alias', 'edge.example.test', '--read-only',
+               '--tmpfs', '/tmp', '--tmpfs', '/var/lib/storageforge-edge:uid=10003,gid=10003,mode=0700',
+               '--tmpfs', '/tls:uid=10003,gid=10003,mode=0700', '--tmpfs', '/authelia:uid=10003,gid=10003,mode=0700',
+               '-v', f'{self.volumes[0]}:/dns', '-e', 'STORAGEFORGE_EDGE_DNS_DIR=/dns', '-e', 'STORAGEFORGE_EDGE_DNS_API=http://127.0.0.1:8081',
+               '-e', 'STORAGEFORGE_EDGE_FAILOVER_EVERY=2',
+               '-e', 'STORAGEFORGE_EDGE_DOMAIN=edge.example.test', '-e', 'STORAGEFORGE_EDGE_TLS_DIR=/tls', '-e', 'STORAGEFORGE_EDGE_AUTHELIA_DIR=/authelia', EDGE)
+        self.wait('the controller answering', lambda: docker('exec', n['ctl'], 'storageforge-edge', 'healthcheck', '--listen', '127.0.0.1:8470',
+                                                            check=False).returncode == 0)
+        # the hidden primary in the controller's namespace, as the compose file runs it in the link's, from the config the controller wrote
+        docker('run', '-d', '--name', n['pdns'], '--network', f'container:{n["ctl"]}', '--user', '10003:10003', '--read-only',
+               '-v', f'{self.volumes[0]}:/dns', '--tmpfs', '/tmp', '--entrypoint', '/usr/bin/tini', self.pdns_image,
+               '--', '/bin/sh', '-c', composefiles.DNS_COMMAND)
+        docker('run', '-d', '--name', n['target'], '--network', self.net, '--ip', f'{P}.10', '--read-only', '--entrypoint', PY, EXIT, '-c', TARGET, 'home')
+        for name, ip in (('exit1', e1), ('exit2', e2)):
+            self.exit_container(name, ip, self.edge('token', 'new', '--kind', 'exit', '--name', name).strip())
+        self.wait('both exits joining', lambda: all(x in self.edge('nodes', 'list', '--json') for x in ('exit1', 'exit2')))
+        self.edge('net', 'endpoint', 'exit1', e1)
+        self.edge('net', 'endpoint', 'exit2', e2)
+        self.plan('failover-set', heard_seconds=10, down_after=5, up_after=10, probe_every=5)
+        self.plan('domain-add', name='example.test', hosting='exits', exits=['exit1', 'exit2'])
+
+        # a public resource on both exits, and a private one only exit2 serves
+        self.plan('resource-add', name='web', domain=W, protocol='http')
+        self.edge('site', 'exit', 'web', 'exit1', 'exit2')
+        token = self.edge('site', 'add', 'home', '--allow', f'{P}.10:8080').strip().splitlines()[-1]
+        self.edge('site', 'target', 'add', 'web', 'home', f'{P}.10', '8080')
+        self.plan('rules-set', resource='web', rules=[{'action': 'allow', 'match': {'source': [f'{P}.21']}}])
+        self.plan('resource-add', name='app', audience='private', protocol='http')
+        self.edge('site', 'exit', 'app', 'exit2')
+        self.edge('site', 'target', 'add', 'app', 'home', f'{P}.10', '8080')
+        self.plan('rules-set', resource='app', rules=[{'action': 'allow', 'match': {'device': ['alex-phone']}}])
+        out = self.plan('device-add', name='alex-phone', owner='alex', exit='exit1', make=True)
+        conf = out[out.index('[Interface]'):]
+        exit1_client = re.search(r'^AllowedIPs = (\S+)$', conf, re.M)[1].split('/')[0]
+        docker('run', '-d', '--name', n['site'], '--network', self.net, '--ip', f'{P}.11', *HARDEN,
+               '--tmpfs', '/run/storageforge-edge-site:mode=0700', '--tmpfs', '/tmp',
+               '-v', f'{self.volumes[1]}:/var/lib/storageforge-edge-site', '-v', f'{self.volumes[2]}:/etc/storageforge-edge',
+               '-e', 'STORAGEFORGE_EDGE_URL=https://edge.example.test:8470', '-e', f'STORAGEFORGE_EDGE_TOKEN={token}',
+               '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', SITE)
+        self.wait('both exits and the site applying their bundles', lambda: self.applied('exit1', 'exit2', 'home'), 180)
+        for ip in (e1, e2):
+            self.wait(f'a request through {ip}', lambda ip=ip: self.ask(ip, 21, [[W, 'GET', '/', '']]) == ['200'], 90)
+
+        # the records: both exits' addresses, at the TTL set
+        self.wait('the hidden primary answering with both exits', lambda: self.answer()['values'] == sorted([e1, e2]), 90)
+        self.assertEqual(self.answer()['ttl'], 60)
+
+        # a device on exit1 reaches app, which only exit2 serves: exit1's rules, then exit2's relay port, then the site
+        steps = [['resolve', 'app.edge.internal'], ['get', 'app.edge.internal', exit1_client]]
+        got, end = None, time.time() + 90
+        while time.time() < end:
+            got = self.device(conf, steps)
+            if got[1][0] == '200':
+                break
+            time.sleep(2)
+        self.assertEqual(got[0], exit1_client, 'exit1\'s DNS answers a name it does not serve, with its own address')
+        self.assertEqual(got[1][0], '200', got)
+        self.assertIn('target home GET /', got[1][1], 'device → exit1 → exit2 → site → target')
+        access1 = docker('exec', n['exit1'], 'cat', '/var/log/storageforge-edge-exit/access.json').stdout
+        self.assertTrue(any(json.loads(line).get('resource') == 'app' for line in access1.splitlines() if line.strip()),
+                        'the request was decided at exit1, the device\'s own')
+
+        # the exits probe each other; then exit2 is stopped and its address leaves the answer, without a plan
+        self.wait('the probes reaching the controller', lambda: any(
+            r.get('why', '').startswith(('1 of 1', '2 of 2')) for x in json.loads(self.edge('exits', '--json'))['exits'] for r in x['resources']), 90)
+        docker('stop', '-t', '2', n['exit2'])
+        stopped = time.time()
+        # heard_seconds 10 or a probe round (5) and the status (3), down_after 5, a failover tick (2): within about 25 s; 60 at most
+        self.wait('exit2 leaving the records', lambda: self.answer()['values'] == [e1], 60)
+        took = time.time() - stopped
+        self.assertLess(took, 60)
+        q = 'import json, sqlite3; print(json.dumps(sqlite3.connect("/var/lib/storageforge-edge/edge.db").execute(' \
+            '"SELECT actor, subject, detail_json FROM edge_audit WHERE action = \'dns-failover\'").fetchall()))'
+        audit = json.loads(docker('exec', n['ctl'], PY, '-c', q).stdout)
+        self.assertTrue(any(a[0] == 'system' and a[1] == 'web' and json.loads(a[2])['after'] == ['exit1'] for a in audit), audit)
+        view = {x['name']: x for x in json.loads(self.edge('exits', '--json'))['exits']}
+        self.assertEqual(view['exit2']['health'], 'down')
+        self.assertEqual(self.ask(e1, 21, [[W, 'GET', '/', '']]), ['200'], 'exit1 keeps serving')
+        # back: in the records again once it has been up for up_after (10)
+        docker('start', n['exit2'])
+        self.wait('exit2 back in the records', lambda: self.answer()['values'] == sorted([e1, e2]), 120)
+        print(f'\nexit2 left the hidden primary\'s answer {took:.0f} s after it stopped', flush=True)

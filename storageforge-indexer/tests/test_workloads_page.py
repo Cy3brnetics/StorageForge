@@ -6,6 +6,7 @@ from pathlib import Path
 
 from storageforge_index import changes, server, users, wlmanaged
 from storageforge_index.db import Database
+from signin import sign_in
 
 PW = 'a very secure password for tests'
 
@@ -25,7 +26,7 @@ class Page(unittest.TestCase):
         if role:
             users.create(self.conn, name, PW, role)
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def test_an_admin_gets_the_page_and_its_files(self):

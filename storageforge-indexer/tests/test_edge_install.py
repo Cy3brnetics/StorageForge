@@ -36,7 +36,7 @@ class Options(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.bin = Path(self._tmp.name) / 'bin'
         self.bin.mkdir()
-        for tool in ('uname', 'id', 'cat'):
+        for tool in ('uname', 'id', 'cat', 'tr', 'sed', 'grep'):         # domain_check's text tools
             (self.bin / tool).symlink_to(shutil.which(tool))
 
     def run_install(self, *args):
@@ -45,7 +45,7 @@ class Options(unittest.TestCase):
 
     def test_wrong_combinations_stop_before_anything_happens(self):
         for args, why in ((('--edge', '--postgres'), 'SQLite'), (('--bind', '0.0.0.0'), '--bind is for --edge'),
-                          (('--edge', '--bind', 'lan'), 'IP address'), (('--edge', '--domain', '192.0.2.1'), 'not an address'),
+                          (('--edge', '--bind', 'lan'), 'IP address'), (('--edge', '--domain', '192.0.2.1'), 'an address will not do'),
                           (('--edge', '--domain', 'edge'), 'dot'), (('--domain', 'edge.example.net'), '--domain is for --edge'),
                           (('--edge', '--domain', 'a b'), None)):
             out = self.run_install(*args)

@@ -25,6 +25,7 @@
       <button data-tab="nodes" class="tab">Nodes</button>
       <button data-tab="tokens" class="tab">Tokens</button>
       <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="exits" class="tab">Exits <span id="exitbadge" class="badge" hidden></span></button>
       <button data-tab="monitor" class="tab">Monitoring <span id="alertbadge" class="badge" hidden></span></button>
       <button data-tab="visitors" class="tab">Visitors</button>
       <button data-tab="lists" class="tab">Rule lists</button>
@@ -78,7 +79,18 @@
       blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
       https means the target speaks HTTPS; visitors always reach the exit over HTTPS. A private resource is never on the internet:
       remote devices reach it as name.edge.internal (Devices).</p>
-    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exit</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+
+    <div id="exiteditor" class="card" hidden>
+      <h2 id="exittitle">Exits</h2>
+      <p class="muted">Every exit a resource is on gets its configuration, certificate, WAF and access rules. active: in DNS while
+        healthy. standby: in DNS only when no active exit is healthy. drain: kept configured, out of DNS. Its DNS records hold the
+        healthy active exits, else the healthy standbys, and are never left empty.</p>
+      <table id="exitpick"><thead><tr><th>Exit</th><th>Role</th><th>Health</th><th>In DNS now</th></tr></thead><tbody></tbody></table>
+      <label class="check"><input type="checkbox" id="exitpin"> pin its DNS records: they stay as they are, whatever the exits' health or a plan does</label>
+      <p class="row" data-need="change"><button id="exitplan" class="btn pri">Plan these exits</button>
+        <button id="exitclose" type="button" class="btn ghost">Close</button></p>
+    </div>
 
     <div id="ruleeditor" class="card" hidden>
       <h2 id="ruletitle">Access rules</h2>
@@ -113,6 +125,28 @@
       </form>
       <p class="row" data-need="change"><button id="ruleplan" class="btn pri">Plan these rules</button>
         <button id="ruleclose" type="button" class="btn ghost">Close</button></p>
+    </div>
+  </section>
+
+  <section id="tab-exits" class="tab-body" hidden>
+    <p class="muted">Each exit's health, judged by the controller from when it last pulled or reported and from the other exits' probes
+      of each resource it serves, through its public address (as a visitor comes) and over the edge network. A change of health
+      moves the resources' DNS records at once, without a plan to review: each such move is in the audit log and raises an alert.
+      Drain an exit to take it out of DNS for every resource while keeping it configured.</p>
+    <table id="exits"><thead><tr><th>Exit</th><th>Health</th><th>Heard from</th><th>Nameserver</th><th>Last 24 hours</th><th>Resources (role, health, in DNS)</th><th></th></tr></thead><tbody></tbody></table>
+    <div class="card">
+      <h2>How the records follow the exits</h2>
+      <p class="muted">TTL: how long resolvers keep the records (each DNS host's minimum applies; Domains shows what each takes).
+        An exit is down once it has looked down for the down delay, and up again once it has looked up for the up delay, so a short
+        blip moves nothing. With no probe, an exit looks down when it has not been heard from for the silence limit.</p>
+      <form id="failoverform" class="row wrap" data-need="settings">
+        <label class="field">TTL (s) <input name="ttl" type="number" min="60" max="3600"></label>
+        <label class="field">Silence limit (s) <input name="heard_seconds" type="number" min="10" max="3600"></label>
+        <label class="field">Down after (s) <input name="down_after" type="number" min="0" max="3600"></label>
+        <label class="field">Up after (s) <input name="up_after" type="number" min="0" max="86400"></label>
+        <label class="field">Probe every (s) <input name="probe_every" type="number" min="5" max="600"></label>
+        <button class="btn pri">Plan it</button>
+      </form>
     </div>
   </section>
 

@@ -11,6 +11,7 @@ import dbfactory
 from storageforge_index import cloudinit as ci
 from storageforge_index import cloudinit_store as store
 from storageforge_index import server, users
+from signin import sign_in
 
 PW = 'a long enough password'
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGtleWtleWtleWtleQ me@laptop'
@@ -112,7 +113,7 @@ class Api(Base):
         if role:
             users.create(self.conn, name, PW, role)
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def test_from_step_is_a_read_a_viewer_may_make(self):

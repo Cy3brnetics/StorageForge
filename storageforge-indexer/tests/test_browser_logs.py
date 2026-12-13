@@ -9,6 +9,7 @@ import unittest
 
 from storageforge_index import hostlogs, server, users
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 try:
     from playwright.sync_api import sync_playwright
@@ -64,10 +65,7 @@ class BrowserLogs(unittest.TestCase):
         self.page.on('console', lambda m: self.errors.append(m.text) if 'Content Security Policy' in m.text else None)
         self.requests = []
         self.page.on('request', lambda r: self.requests.append(r.url) if '/api/hostlogs' in r.url else None)
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', 'admin')
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_url(self.base + '/**')
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_load_state('load')

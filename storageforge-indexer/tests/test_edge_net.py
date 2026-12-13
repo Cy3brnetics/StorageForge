@@ -14,7 +14,7 @@ import time
 import unittest
 from pathlib import Path
 
-from storageforge_edge import edgenet, inventory, keys, plans, seal, store
+from storageforge_edge import edgenet, inventory, keys, plans, resourceexits, seal, store
 from storageforge_edge import node as edgenode
 from storageforge_index import sfnet
 
@@ -63,6 +63,7 @@ def add_resource(e, name, exit_, *targets, standby=None):
     with e.ctl.connect() as conn, store.tx(conn):
         conn.execute("INSERT INTO edge_resources (name, domain, exit_host, standby_host, protocol, created_at, created_by) "
                      "VALUES (?, ?, ?, ?, 'https', 0, 'test')", (name, f'{name}.example.org', exit_, standby))
+        resourceexits.set_exits(conn, name, resourceexits.from_legacy(conn, name, exit_, standby))
         for site, address, port in targets:
             conn.execute('INSERT INTO edge_targets (resource, site, address, port) VALUES (?, ?, ?, ?)', (name, site, address, port))
 
@@ -135,8 +136,9 @@ class Peers(Net):
         peers = {n: {p['name']: p['allowed'] for p in (self.net_json(n) or {'peers': []})['peers']} for n in self.nodes}
         self.assertEqual(peers['site1'], {'exit1': [f'{a["exit1"]}/32'], 'exit2': [f'{a["exit2"]}/32']})
         self.assertEqual(peers['site2'], {'exit2': [f'{a["exit2"]}/32']}, 'site2 has no resource on exit1')
-        self.assertEqual(peers['exit1'], {'site1': [f'{a["site1"]}/32']}, 'exit1 serves nothing on site2')
-        self.assertEqual(peers['exit2'], {'site1': [f'{a["site1"]}/32'], 'site2': [f'{a["site2"]}/32']})
+        self.assertEqual(peers['exit1'], {'site1': [f'{a["site1"]}/32'], 'exit2': [f'{a["exit2"]}/32']},
+                         'exit1 serves nothing on site2; the exits peer with each other')
+        self.assertEqual(peers['exit2'], {'site1': [f'{a["site1"]}/32'], 'site2': [f'{a["site2"]}/32'], 'exit1': [f'{a["exit1"]}/32']})
         network = self.network()
         for n, ps in peers.items():
             for p in ps.values():
@@ -179,7 +181,8 @@ class Peers(Net):
             plan = plans.make(self.e.ctl, conn, 'node-remove', {'name': 'site1'}, 'test', ALL)
             done = plans.apply(self.e.ctl, conn, plan['id'], 'test', ALL)
         self.assertIn('exit1', done['published']['made'])
-        self.assertEqual(self.net_json('exit1')['peers'], [], 'the exit keeps its interface, with no peer left')
+        self.assertEqual([p['name'] for p in self.net_json('exit1')['peers']], ['exit2'],
+                         'the exit keeps its interface, with no site left: only the other exit')
         self.assertEqual(edgenet.member(self.network(), 'site1')['state'], 'revoked')
         self.assertIn(('test', 'net-leave', 'ok'), self.e.audit())
 
@@ -238,11 +241,11 @@ class PresharedKeys(Net):
         edgenode.join(self.e.root / 'node-site1-again', self.e.transport, self.e.token('site1', 'site', replace=True), self.e.root / 'root-site1-again')
         self.assertNotEqual(self.address('site1'), old_address)
         self.publish()
-        cfg = self.net_json('exit1')
-        self.assertEqual(cfg['peers'][0]['allowed'], [f'{self.address("site1")}/32'])
-        self.assertEqual(cfg['peers'][0]['gen'], 2)
+        mine = next(p for p in self.net_json('exit1')['peers'] if p['name'] == 'site1')
+        self.assertEqual(mine['allowed'], [f'{self.address("site1")}/32'])
+        self.assertEqual(mine['gen'], 2)
         key = seal.load(self.e.root / 'node-site1-again' / 'seal.key')
-        p = self.net_json('site1')['peers'][0]
+        p = next(x for x in self.net_json('site1')['peers'] if x['name'] == 'exit1')
         self.assertNotEqual(key.open(p['psk'], edgenet.psk_context(sfnet.pair_key('site1', 'exit1'), p['gen'], 'site1')).decode(), before)
 
     def test_a_node_without_a_seal_key_gets_no_peers_and_the_inventory_says_so(self):
@@ -250,7 +253,8 @@ class PresharedKeys(Net):
             conn.execute("UPDATE edge_nodes SET seal_public = NULL WHERE name = 'site1'")
         self.publish()
         self.assertEqual(self.net_json('site1')['peers'], [])
-        self.assertEqual(self.net_json('exit1')['peers'], [], 'no peer is ever written without its preshared key')
+        self.assertEqual([p['name'] for p in self.net_json('exit1')['peers']], ['exit2'],
+                         'no peer is ever written without its preshared key: only the other exit is left')
         with self.e.ctl.connect() as conn:
             rows = {r['id']: r for r in inventory.inventory(self.e.ctl, conn)['rows']}
         self.assertEqual(rows['wireguard-node-keys']['status'], 'needs-action')

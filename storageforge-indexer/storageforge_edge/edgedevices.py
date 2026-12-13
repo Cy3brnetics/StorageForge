@@ -555,13 +555,14 @@ def listing(conn, now: int | None = None, days: int = 14) -> dict:
             'key_made_here': d['key_made_here'], 'state': d['state'], 'last_handshake': seen,
             'handshake_age': now - seen if seen else None, 'rx_bytes': d['rx_bytes'], 'tx_bytes': d['tx_bytes'],
             'created_at': d['created_at'], 'created_by': d['created_by'], 'hits': got.get(d['name'], [])})
+    from . import resourceexits
     private = []
-    for name, protocol, audience, exit_, standby, port in conn.execute(
-            "SELECT name, protocol, audience, exit_host, standby_host, public_port FROM edge_resources WHERE audience IN ('private', 'both') "
-            'ORDER BY name').fetchall():
-        on = [e for e in (exit_, standby) if e]
+    for name, protocol, audience, port in conn.execute(
+            "SELECT name, protocol, audience, public_port FROM edge_resources WHERE audience IN ('private', 'both') ORDER BY name").fetchall():
+        on = resourceexits.names_of(conn, name)
+        # a device on any exit reaches it: through its own exit, passed on to one of these when its own does not serve it
         private.append({'name': name, 'host': private_name(name), 'protocol': protocol, 'audience': audience, 'port': port, 'exits': on,
-                        'addresses': {e: exit_address(net, e) for e in on if net and slot_of(net, e)}})
+                        'addresses': {e: exit_address(net, e) for e in sorted(net['exits']) if slot_of(net, e)} if net else {}})
     return {'network': {'range': net['range'], 'port': net['port'],
                         'exits': {e: {'iface': r['iface'], 'subnet': str(slots(net)[int(r['slot'])]), 'address': exit_address(net, e)}
                                   for e, r in sorted(net['exits'].items())}} if net else None,

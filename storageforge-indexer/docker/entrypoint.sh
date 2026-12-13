@@ -17,7 +17,7 @@ IMPORT_DIR=${STORAGEFORGE_IMPORT_DIR:-/run/secrets/ssh-import}
 # every storageforge-index subcommand (tests/test_consistency.py fails when one is missing)
 case "${1:-serve}" in
   remote|scan|search|changes|dupes|clamav|folders|access|crypto|moves|copies|archive|tasks|git|shares|agent|plan|deploy|jobs|schedule|docker|backup|restore|reset|site|features|prune|rotate|hosts|config|vm|cloudinit|clone|\
-  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|toolbox|-*) ;;
+  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|toolbox|authelia|breakglass|-*) ;;
   *) exec "$@" ;;
 esac
 # the subcommand, past the global options (--db takes a value); none for --version or --help
@@ -109,7 +109,14 @@ elif [ -d "$IMPORT_DIR" ] && [ -n "$(ls -A "$IMPORT_DIR" 2>/dev/null)" ]; then
   storageforge-index ${db:+--db "$db"} vault import-dir "$IMPORT_DIR" >&2 || log "warning: some keys in $IMPORT_DIR were not imported"
 fi
 
-# 7. optional: the MCP server's streamable HTTP endpoint in this container, beside the web app, with this container's database, vault
+# 7. the sign-in service's configuration (authelia.py): written again at each start from STORAGEFORGE_AUTH_DOMAIN, so a changed name or
+# group mapping takes; its secrets, certificate and users stay. The authelia container starts once this one is healthy.
+if [ "$cmd" = serve ] && [ -n "${STORAGEFORGE_AUTH_DOMAIN:-}" ]; then
+  storageforge-index ${db:+--db "$db"} authelia init --domain "$STORAGEFORGE_AUTH_DOMAIN" --port "${STORAGEFORGE_HTTPS_PORT:-8443}" >&2 \
+    || die "the sign-in service could not be configured for STORAGEFORGE_AUTH_DOMAIN=$STORAGEFORGE_AUTH_DOMAIN"
+fi
+
+# 8. optional: the MCP server's streamable HTTP endpoint in this container, beside the web app, with this container's database, vault
 #    secret and known_hosts (docker-compose.mcp.yml, docs/mcp.md). Unset, nothing starts. Bearer tokens only. It is started again if
 #    it stops, and it goes when the container does: tini reaps it.
 if [ "$cmd" = serve ] && [ -n "${STORAGEFORGE_MCP_LISTEN:-}" ]; then

@@ -38,6 +38,7 @@ HEAVY = {
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
     'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's six steps, to one saved plan
+    'test_edge_exits_browser.ExitsPage',  # the edge controller's Exits view and a resource's several exits: roles, pin, drain, the settings
     'test_edge_domains_browser.DomainsPage',  # the edge controller's Domains page: a domain, the zone editor, drift, a key, the export
     'test_edge_dns_live.HiddenPrimary',  # a real PowerDNS hidden primary and the exit's NSD: TSIG transfer, signed NOTIFY, refusals (docker)
     'test_edge_dns_live.AcmeDnsPdns',  # acme.sh dns_pdns through a scoped key against Pebble and the real primary (docker)
@@ -51,6 +52,7 @@ HEAVY = {
     'test_edge_login.AutheliaValidates',  # a real authelia binary validating the configuration an exit renders (skips without STORAGEFORGE_TEST_AUTHELIA_BIN)
     'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01
     'test_edge_exit_smoke.Smoke',         # controller, site connector, target, exit and clients in containers: published, allowed, denied, blocked, logs shipped, signed in
+    'test_edge_exit_smoke.SeveralExits',  # two exits, a site and the real PowerDNS: a device across exits, an exit stopped leaving the records (docker)
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker
@@ -275,7 +277,6 @@ MEDIUM = {
     'test_kvm.Api',
     'test_platform.ServerTests',
     'test_remote_nodes.Lockdown',
-    'test_roles.ResetLinks',
     'test_roles.SearchOnly',
     'test_scan_signs.Signs',
     'test_scheduler.SchedulerSafetyTests',

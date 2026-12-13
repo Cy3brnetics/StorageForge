@@ -5,6 +5,7 @@ lines themselves, and every count with an address in it for 14 days (owner's ans
     edge_visitors   per resource and client address: first and last seen, requests, errors, refusals by a rule, the WAF's matches
                     and blocks, bytes both ways, the country and network (ASN) the exit's GeoIP gave it
     edge_traffic    per resource and hour: the same, without the address, for the 24-hour and 7-day figures and the spike alert
+    edge_node_traffic  per exit and hour: its requests and bytes, for the Exits view (a relayed line is counted here, not per resource)
     edge_paths      per resource and day: requests and errors per path (never a query string), at most MAX_PATHS a day, the rest
                     counted as one "(other paths)"
     edge_waf        each rule the WAF matched: when, which resource, the client, the rule's id and message, whether it blocked
@@ -90,6 +91,7 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
     paths: dict[tuple, list] = {}
     hits: dict[tuple, list] = {}
     device_hits: dict[tuple, dict] = {}
+    node_hours: dict[int, dict] = {}            # this node's own requests and bytes per hour (the Exits view)
     from . import edgedevices
     devices = edgedevices.by_address(conn, node)
     counted = unknown = 0
@@ -111,8 +113,16 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
                 unknown += 1
                 continue
             t = _ts(line.get('time'), now)
+            nt = node_hours.setdefault(t - t % 3600, {'requests': 0, 'denied': 0, 'in': 0, 'out': 0})
+            nt['requests'] += 1
+            nt['in'] += _int(line.get('bytes_in'))
+            nt['out'] += _int(line.get('bytes_out'))
+            if line.get('verdict') == 'relay':
+                counted += 1          # passed on for another exit's remote device: counted there, by the exit that decided
+                continue
             status, verdict = _int(line.get('status')), _text(line.get('verdict'), 10)
             denied = verdict in ('deny', 'close')
+            nt['denied'] += int(denied)
             v = visitor(res, addr)
             v['first'] = t if v['first'] is None else min(v['first'], t)
             v['last'] = t if v['last'] is None else max(v['last'], t)
@@ -178,6 +188,11 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
         counted += 1
 
     _write(conn, vis, traffic, paths, hits, waf_rows)
+    for hour, h in node_hours.items():
+        conn.execute('INSERT INTO edge_node_traffic (node, hour, requests, denied, bytes_in, bytes_out) VALUES (?, ?, ?, ?, ?, ?) '
+                     'ON CONFLICT (node, hour) DO UPDATE SET requests = requests + excluded.requests, denied = denied + excluded.denied, '
+                     'bytes_in = bytes_in + excluded.bytes_in, bytes_out = bytes_out + excluded.bytes_out',
+                     (node, hour, h['requests'], h['denied'], h['in'], h['out']))
     for (device, res, day), d in device_hits.items():
         conn.execute('INSERT INTO edge_device_hits (device, resource, day, requests, denied, bytes_in, bytes_out, last_at) '
                      'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (device, resource, day) DO UPDATE SET '
@@ -269,7 +284,8 @@ def prune(conn, now: int | None = None, days: int = KEEP_DAYS) -> dict:
     cut = now - days * 86400
     out = {}
     for table, where in (('edge_visitors', 'last_seen < ?'), ('edge_traffic', 'hour < ?'), ('edge_paths', 'day < ?'),
-                         ('edge_waf', 'at < ?'), ('edge_device_hits', 'day < ?'), ('edge_alerts', 'cleared_at IS NOT NULL AND cleared_at < ?')):
+                         ('edge_waf', 'at < ?'), ('edge_device_hits', 'day < ?'), ('edge_alerts', 'cleared_at IS NOT NULL AND cleared_at < ?'),
+                         ('edge_node_traffic', 'hour < ?'), ('edge_probes', 'at < ?')):
         out[table] = conn.execute(f'DELETE FROM {table} WHERE {where}', (cut - (86400 if table in ('edge_paths', 'edge_device_hits') else 0),)).rowcount
     return out
 

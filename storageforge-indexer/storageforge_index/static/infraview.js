@@ -410,7 +410,9 @@ async function infExposure(content) {
     kids.push(text('p', 'Resources the edge controller publishes on its exits. What decides who gets in is each resource\'s access rules there; the WAF runs in front of every HTTP one.', 'muted small'));
     kids.push(infTable(['Who can reach it', 'Domain', 'Exit', 'Without a sign-in', 'WAF'], edge.map((i) => [
       text('span', EDGE_LEVEL[i.level] || i.level, i.level === 'any' ? 'st-failed' : i.level === 'any-login' ? 'st-warn' : 'muted'),
-      i.domain || i.name, [i.exit, i.exit_host ? `(${i.exit_host})` : '', i.standby ? `standby ${i.standby}` : ''].filter(Boolean).join(' '),
+      i.domain || i.name, (i.exits || []).length
+        ? i.exits.map((x) => [x.exit, x.host ? `(${x.host})` : '', x.role !== 'active' ? x.role : ''].filter(Boolean).join(' ')).join(', ')
+        : [i.exit, i.exit_host ? `(${i.exit_host})` : '', i.standby ? `standby ${i.standby}` : ''].filter(Boolean).join(' '),
       (i.allow_no_login || []).join(', ') || 'none', i.waf || '']))) ;
   }
   for (const h of hosts) {

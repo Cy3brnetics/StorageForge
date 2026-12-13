@@ -15,6 +15,7 @@ from pathlib import Path
 import dbfactory
 from storageforge_index import changes, desktop, server, steps_desktop, users
 from test_desktop import PROFILE
+from signin import sign_in
 
 PW = 'correct horse battery staple 9'
 ME = getpass.getuser()
@@ -237,7 +238,7 @@ class Kept(unittest.TestCase):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         self.assertEqual(viewer.put('/api/desktop/profiles/fleet', json=PROFILE).status_code, 403)
         self.assertEqual(admin.put('/api/desktop/profiles/fleet', json=PROFILE).status_code, 200)
         self.assertEqual(admin.put('/api/desktop/profiles/other', json=PROFILE).status_code, 400, 'a name in the body that is not the address')

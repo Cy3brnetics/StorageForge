@@ -25,9 +25,16 @@
                                                               part changed, where sites (and the controller) call an exit, new
                                                               preshared keys
     storageforge-edge site add NAME [--host H] [--allow ADDRESS:PORT[/udp]]... | list [--json] | allow NAME TARGET... | retire NAME
-    storageforge-edge site target add|remove RESOURCE SITE ADDRESS PORT   | exit RESOURCE EXIT [--standby EXIT]
+    storageforge-edge site target add|remove RESOURCE SITE ADDRESS PORT   | exit RESOURCE [EXIT...] [--standby EXIT]... [--drain EXIT]...
                                                               sites, their allow lists and the targets each resource has on them,
-                                                              and the exit a resource is served from (each a plan, applied as cli)
+                                                              and the exits a resource is served from, whole, in order: the ones
+                                                              named first active, then the standbys, then the drained (each a
+                                                              plan, applied as cli); no exit at all: it is served from none
+    storageforge-edge exits [--json] | drain EXIT | undrain EXIT | check
+                                                              every exit's health and role per resource (exithealth.py); an exit
+                                                              taken out of DNS for everything it serves, or given it back (a plan);
+                                                              health observed and the records followed now (serve does it every
+                                                              15 seconds)
     storageforge-edge plan new KIND [--set KEY=VALUE]... [--apply] | list [--json] | apply ID | discard ID
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
@@ -546,6 +553,32 @@ def _net(args, ctl: Controller) -> int:
     return 0
 
 
+def _exits(args, ctl: Controller) -> int:
+    from . import exithealth
+    if args.sub in ('drain', 'undrain'):
+        with ctl.connect() as conn:
+            return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, 'exit-drain', {'exit': args.exit, 'drain': args.sub == 'drain'},
+                                                              _actor(), ALL)['id'], _actor(), ALL, reconfirm='cli'))
+    if args.sub == 'check':
+        out = exithealth.tick(ctl)
+        print(json.dumps({k: v for k, v in out.items() if k != 'alerts'}, indent=1, default=str))
+        return 0
+    with ctl.connect() as conn:
+        rows = exithealth.exits_view(conn)
+        sets = {r[0]: json.loads(r[1]) for r in conn.execute('SELECT resource, exits_json FROM edge_failover').fetchall()}
+    if args.json:
+        print(json.dumps({'exits': rows, 'records': sets}, indent=1))
+        return 0
+    if not rows:
+        print('no exit is enrolled yet')
+    for x in rows:
+        print(f'{x["name"]:<20} {x["health"]:<9} {x["endpoint"] or "(no public address)":<22} heard {x["heard_age"] if x["heard_age"] is not None else "never"} s ago'
+              + ('  nameserver' if x['nameserver'] else '') + ('  DRAINED' if x['drained'] else ''))
+        for r in x['resources']:
+            print(f'    {r["resource"]:<24} {r["role"]:<8} {r["health"]:<8} {"in DNS" if r["in_dns"] else "not in DNS":<11} {r["why"] or ""}')
+    return 0
+
+
 def _site(args, ctl: Controller) -> int:
     def now_(kind, params):
         with ctl.connect() as conn:
@@ -557,7 +590,9 @@ def _site(args, ctl: Controller) -> int:
     if args.sub == 'retire':
         return now_('site-retire', {'name': args.name})
     if args.sub == 'exit':
-        return now_('resource-exit', {'name': args.resource, 'exit': args.exit, **({'standby': args.standby} if args.standby is not None else {})})
+        exits = [{'exit': x, 'role': 'active'} for x in args.exits if x] + [{'exit': x, 'role': 'standby'} for x in args.standby or [] if x] \
+            + [{'exit': x, 'role': 'drain'} for x in args.drain or [] if x]
+        return now_('resource-exit', {'name': args.resource, 'exits': exits})
     if args.sub == 'target':
         return now_(f'target-{args.op}', {'resource': args.resource, 'site': args.site, 'address': args.address, 'port': args.port})
     with ctl.connect() as conn:
@@ -759,8 +794,18 @@ def _serve(args, ctl: Controller) -> int:
                     bootstrap.link_token(ctl, link_file, now_)
             except Exception as exc:        # noqa: BLE001
                 print(f'the edge network: {exc}', file=sys.stderr)
+    def failover():
+        # each exit's health, and the records that follow it, every 15 seconds (exithealth.tick): applied at once, audited, alerted
+        from . import exithealth
+        while True:
+            time.sleep(exithealth.every())
+            try:
+                exithealth.tick(ctl)
+            except Exception as exc:        # noqa: BLE001
+                print(f'exit health: {exc}', file=sys.stderr)
     if not args.no_upkeep:
         threading.Thread(target=upkeep, daemon=True).start()
+        threading.Thread(target=failover, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -934,10 +979,17 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument('site')
     st.add_argument('address')
     st.add_argument('port', type=int)
-    se = si.add_parser('exit', help='the exit a resource is served from (empty: none)')
+    se = si.add_parser('exit', help='the exits a resource is served from, whole (none: no exit)')
     se.add_argument('resource')
-    se.add_argument('exit')
-    se.add_argument('--standby', help='a second exit (empty: none)')
+    se.add_argument('exits', nargs='*', help='its active exits, in order')
+    se.add_argument('--standby', action='append', help='a standby exit: in DNS only when no active one is healthy (again for more)')
+    se.add_argument('--drain', action='append', help='an exit kept configured but out of DNS (again for more)')
+    ex = sub.add_parser('exits', help='every exit\'s health and roles; drain, undrain, check')
+    ex.add_argument('--json', action='store_true')
+    exs = ex.add_subparsers(dest='sub')
+    exs.add_parser('drain', help='take an exit out of DNS for everything it serves (a plan)').add_argument('exit')
+    exs.add_parser('undrain', help='give a drained exit its roles back (a plan)').add_argument('exit')
+    exs.add_parser('check', help='observe health and follow the records now')
     aud = sub.add_parser('audit', help='the audit log').add_subparsers(dest='sub', required=True)
     aud.add_parser('verify', help='check its hash chain')
 
@@ -997,7 +1049,7 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'net': _net, 'site': _site, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
+                'plan': _plan_cmd, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:

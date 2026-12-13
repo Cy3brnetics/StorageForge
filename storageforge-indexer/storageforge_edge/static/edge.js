@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -275,8 +275,10 @@ $('#tokenform').addEventListener('submit', (ev) => {
   plan('token-new', { name: f.elements.name.value, kind: f.kind.value, replace: f.replace.checked });
 });
 
+let resourceData = null;
 loaders.resources = async () => {
   const data = await api('GET', '/api/resources');
+  resourceData = data;
   try {
     const doms = await api('GET', '/api/domains');
     const sel = $('#resourceform').elements.zone;
@@ -299,15 +301,12 @@ loaders.resources = async () => {
         acts.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
           onclick: () => plan('resource-change', { name: r.name, forward_identity: !ident }) }, ident ? 'Identity: off' : 'Identity: on'));
       }
-      acts.append(el('button', { class: 'btn sm', onclick: () => {
-        const ex = prompt(`The exit ${r.name} is served from (empty for none)`, r.exit === '(none)' ? '' : r.exit);
-        if (ex !== null) plan('resource-exit', { name: r.name, exit: ex.trim() });
-      } }, 'Exit…'));
+      acts.append(el('button', { class: 'btn sm', onclick: () => openExits(r.name) }, 'Exits…'));
       acts.append(el('button', { class: 'btn sm', onclick: () => tuneResource(r) }, 'Tune…'));
       acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
     acts.prepend(el('button', { class: 'btn sm', onclick: () => openRules(r.name) }, 'Rules…'));
-    return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, r.exit + (r.standby !== '(none)' ? `, standby ${r.standby}` : ''),
+    return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, exitsText(r),
       r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
   }));
 };
@@ -320,6 +319,80 @@ $('#resourceform').addEventListener('submit', (ev) => {
   if (f.port.value.trim()) params.port = Number(f.port.value);
   if (f.zone.value) params.zone = f.zone.value;
   plan('resource-add', params);
+});
+
+// ── a resource's exits: several, each active, standby or drain ─────
+const ROLE_TEXT = { active: 'active', standby: 'standby', drain: 'drain', '': 'not on it' };
+function exitsText(r) {
+  const list = r.exit_list || [];
+  if (!list.length) return 'none';
+  const inDns = new Set(r.dns_exits || []);
+  return list.map((x) => `${x.exit} (${x.role}${inDns.has(x.exit) ? ', in DNS' : ''})`).join(', ') + (r.dns_pinned ? '; DNS pinned' : '');
+}
+const EXITS = { name: null };
+async function openExits(name) {
+  const r = (resourceData.resources || []).find((x) => x.name === name);
+  if (!r) return;
+  EXITS.name = name;
+  $('#exiteditor').hidden = true;              // shown again once its rows are this resource's, as they are now
+  let health = {};
+  try {
+    const v = await api('GET', '/api/exits');
+    for (const x of v.exits) for (const y of x.resources) health[`${x.name}/${y.resource}`] = y.health;
+    health = { ...health, ...Object.fromEntries(v.exits.map((x) => [x.name, x.health])) };
+  } catch (_) { /* health is shown when it can be read */ }
+  const roles = Object.fromEntries((r.exit_list || []).map((x) => [x.exit, x.role]));
+  const order = [...(r.exit_list || []).map((x) => x.exit), ...resourceData.exits.filter((n) => !(n in roles))];
+  const inDns = new Set(r.dns_exits || []);
+  $('#exittitle').textContent = `Exits of ${name}`;
+  fill($('#exitpick'), order.map((n) => {
+    const s = el('select', { 'aria-label': `Role of ${n}`, 'data-exit': n }, ...['active', 'standby', 'drain', ''].map((v) => el('option', { value: v }, ROLE_TEXT[v])));
+    s.value = roles[n] || '';
+    s.disabled = !may('change');
+    return [n, s, health[`${n}/${name}`] || (roles[n] ? 'unknown' : health[n] || ''), inDns.has(n) ? 'yes' : 'no'];
+  }));
+  $('#exitpin').checked = !!r.dns_pinned;
+  $('#exitpin').disabled = !may('change');
+  $('#exiteditor').hidden = false;
+  $('#exiteditor').scrollIntoView({ block: 'nearest' });
+}
+$('#exitplan').addEventListener('click', () => {
+  const exits = [...document.querySelectorAll('#exitpick select')].filter((s) => s.value).map((s) => ({ exit: s.dataset.exit, role: s.value }));
+  plan('resource-exit', { name: EXITS.name, exits, dns_pinned: $('#exitpin').checked });
+});
+$('#exitclose').addEventListener('click', () => { $('#exiteditor').hidden = true; });
+
+// ── exits: health, roles, traffic, drain ───────────────────────────
+const bytes = (n) => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; n = Number(n || 0); while (n >= 1000 && i < u.length - 1) { n /= 1000; i += 1; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; };
+const HEALTH_CLASS = { up: 'good', down: 'bad', degraded: 'bad', unknown: 'muted', drained: 'muted' };
+loaders.exits = async () => {
+  const v = await api('GET', '/api/exits');
+  const bad = v.exits.filter((x) => x.health === 'down' || x.health === 'degraded').length;
+  $('#exitbadge').hidden = !bad;
+  $('#exitbadge').textContent = String(bad);
+  fill($('#exits'), v.exits.map((x) => {
+    const rs = x.resources.length ? el('ul', { class: 'plain' }, ...x.resources.map((y) => el('li', {},
+      `${y.resource}: ${y.role}, `, el('span', { class: HEALTH_CLASS[y.health] || '' }, y.health + (y.pending ? ` (turning ${y.pending})` : '')),
+      y.in_dns ? ', in DNS' : ', not in DNS', y.why ? el('span', { class: 'muted small' }, ` (${y.why})`) : ''))) : 'none';
+    const acts = el('span', { class: 'row' });
+    if (may('change') && x.resources.length) {
+      acts.append(x.drained
+        ? el('button', { class: 'btn sm', onclick: () => plan('exit-drain', { exit: x.name, drain: false }) }, 'Undrain…')
+        : el('button', { class: 'btn sm', onclick: () => plan('exit-drain', { exit: x.name, drain: true }) }, 'Drain…'));
+    }
+    const t = x.traffic;
+    return [el('span', {}, el('b', {}, x.name), el('span', { class: 'muted small mono' }, x.endpoint ? ` ${x.endpoint}` : '')),
+      el('span', { class: HEALTH_CLASS[x.health] || '' }, x.drained ? 'drained' : x.health),
+      age(x.heard_at ? x.heard_age : null), x.nameserver ? 'yes' : 'no',
+      `${num(t.requests)} requests, ${num(t.denied)} refused, ${bytes(t.bytes_in)} in, ${bytes(t.bytes_out)} out`, rs, acts];
+  }));
+  const f = $('#failoverform').elements;
+  for (const k of ['ttl', 'heard_seconds', 'down_after', 'up_after', 'probe_every']) f[k].value = v.settings[k];
+};
+$('#failoverform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('failover-set', Object.fromEntries(['ttl', 'heard_seconds', 'down_after', 'up_after', 'probe_every'].map((k) => [k, Number(f[k].value)])));
 });
 
 // How a resource is balanced, rate limited and how hard its WAF looks: one prompt each, empty to leave it as it is.
@@ -641,7 +714,9 @@ loaders.domains = async () => {
       acts.append(el('button', { class: 'btn sm', onclick: () => changeDomain(d) }, 'Change…'));
       acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('domain-remove', { name: d.name }) }, 'Remove…'));
     }
-    const where = d.hosting === 'provider' ? `${d.provider_label}${d.tested === 'real' ? '' : ' (tested against a stand-in)'}` : HOSTED[d.hosting];
+    const host = d.hosting === 'provider' ? `${d.provider_label}${d.tested === 'real' ? '' : ' (tested against a stand-in)'}` : HOSTED[d.hosting];
+    const ttl = d.follow_ttl ? `; records that follow the exits: TTL ${d.follow_ttl.effective} s${d.follow_ttl.why ? ` (${d.follow_ttl.why})` : ''}` : '';
+    const where = `${host}${ttl}`;
     return [d.name, d.kind, where, d.nameservers.join(', ') || (d.hosting === 'provider' ? 'the provider\'s' : ''),
       certText(d), d.resources.join(', ') || 'none', stateText(d), acts];
   }));
@@ -827,7 +902,7 @@ function kitRow(box, kind) {
   const row = kind === 'exit'
     ? el('fieldset', { class: 'card row wrap', 'data-kind': 'exit' }, el('legend', {}, 'Exit'),
       kitField('Name', 'name', 'exit1', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }), kitField('Public address', 'address', '203.0.113.7'),
-      kitField('Standby of', 'standby_of', '(none)'), kitField('Devices\' port (udp)', 'devices_port', '(none)', { inputmode: 'numeric' }),
+      kitField('Devices\' port (udp)', 'devices_port', '(none)', { inputmode: 'numeric' }),
       kitField('Proxmox VE: public interface', 'iface', 'vmbr0 (only for a guest)'), kitField('its public address', 'public', '203.0.113.7'),
       kitField('the guest\'s address', 'guest', '10.10.10.20'),
       el('label', { class: 'check' }, el('input', { type: 'checkbox', name: 'dns' }), 'a nameserver of a domain (Domains): publishes 53, udp and tcp'), rm)
@@ -843,7 +918,7 @@ $('#kitaddsite').addEventListener('click', () => kitRow($('#kitsites'), 'site'))
 function kitAnswers() {
   const val = (row, n) => ($(`[name="${n}"]`, row).value || '').trim();
   const exits = [...document.querySelectorAll('#kitexits fieldset')].map((r) => {
-    const e = { name: val(r, 'name'), address: val(r, 'address'), standby_of: val(r, 'standby_of'), devices_port: val(r, 'devices_port') };
+    const e = { name: val(r, 'name'), address: val(r, 'address'), devices_port: val(r, 'devices_port') };
     if (val(r, 'iface') || val(r, 'guest')) e.proxmox = { iface: val(r, 'iface'), public: val(r, 'public'), guest: val(r, 'guest') };
     if ($('[name="dns"]', r).checked) e.dns = true;
     return e;

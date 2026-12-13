@@ -86,7 +86,7 @@ RUN apk add --no-cache build-base linux-headers \
  && install -d /out/usr/share/nmap \
  && install -m 0644 nmap-services nmap-protocols nmap-rpc nmap-mac-prefixes /out/usr/share/nmap/
 
-# ── nginx: built from source, with the modules docker/nginx.conf uses and no others. Wolfi's nginx-mainline was at 1.31.8
+# ── nginx: built from source, with the modules docker/nginx.conf uses and no others (auth_request: the sign-in, nginx-http.conf). Wolfi's nginx-mainline was at 1.31.8
 # on the day 1.31.9 fixed CVE-2026-123007 and CVE-2026-123633 (memory corruption in HTTP/2, reachable before any login),
 # and its package carries forty modules this proxy never loads (mail, stream, perl, xslt, image filter, HTTP/3 …).
 # Position-independent with full RELRO, so the address space is randomized: what those two bugs need is to know it.
@@ -239,16 +239,18 @@ FROM nginx AS proxy-check
 RUN apk add --no-cache openssl \
  && echo 'nginx:x:101:' >> /etc/group \
  && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
-COPY docker/nginx.conf docker/nginx-pq-only.conf docker/nginx-http.conf /check/
+COPY docker/nginx.conf docker/nginx-pq-only.conf docker/nginx-http.conf docker/nginx-app-hop.conf docker/nginx-authelia-hop.conf /check/
 RUN cd /check \
  && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=proxy-check \
         -keyout /check/key.pem -out /check/cert.pem 2>/dev/null \
  && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' nginx-http.conf > /check/try-http.conf \
+ && sed -i 's#/run/authelia-tls/authelia.crt#/check/cert.pem#' nginx-authelia-hop.conf \
  && for c in nginx.conf nginx-pq-only.conf; do \
       sed 's#include nginx-http.conf;#include try-http.conf;#' "$c" > "/check/try-$c" \
       && /out/usr/bin/nginx -e /dev/stderr -t -c "/check/try-$c" || exit 1; \
     done \
- && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf /ok/
+ && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-app-hop.conf /ok/ \
+ && sed 's#/check/cert.pem#/run/authelia-tls/authelia.crt#' nginx-authelia-hop.conf > /ok/nginx-authelia-hop.conf
 
 # ── proxy: nginx with its config inside, so a deploy does not need the repo's files on the Docker host ─
 FROM ${BASE_IMAGE} AS proxy

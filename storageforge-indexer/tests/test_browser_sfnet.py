@@ -14,6 +14,7 @@ except ImportError:
 from storageforge_index import server, sfnet, sfnetwork, users
 from storageforge_index.db import Database
 from test_sfnet import key
+from signin import sign_in_page
 
 PW = 'correct horse battery staple'
 HOSTS = (('ctl', '10.42.0.2'), ('nas', '10.42.0.10'), ('pi', '10.42.0.20'))
@@ -60,10 +61,7 @@ class BrowserSfnet(unittest.TestCase):
         self.page.set_default_timeout(30000)
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
         self.page.on('console', lambda m: self.errors.append(m.text) if 'Content Security Policy' in m.text else None)
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', who)
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, who)
         self.page.wait_for_url(self.base + '/**')
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_selector('html[data-route-ready]', state='attached')

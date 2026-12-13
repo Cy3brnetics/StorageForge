@@ -20,6 +20,7 @@ import dbfactory
 import wgworld
 from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
+from signin import sign_in, confirm
 
 PW = 'correct horse battery staple 9'
 HOSTS = (('ctl', '10.42.0.2'), ('nas', '10.42.0.10'), ('pi', '10.42.0.20'))
@@ -210,9 +211,9 @@ class Rotation(Base):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         self.assertEqual(viewer.post('/api/sfnet/members/rotate', json={'host': 'nas'}).status_code, 403)
-        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(confirm(admin).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/members/rotate', json={'host': 'nobody'}).status_code, 400)
         asked = admin.post('/api/sfnet/members/rotate', json={'host': 'nas'})
         self.assertEqual((asked.status_code, asked.get_json()['rotation']), (200, 'asked'))

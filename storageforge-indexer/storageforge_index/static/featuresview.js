@@ -1,7 +1,7 @@
 'use strict';
 /* Admin → Features: the parts of the web UI that are on or off for everyone on this server (features.py). In three steps, as a plan is:
    change the switches, review what that turns off and on (and what comes with it, as a feature that needs another goes off with it), then
-   confirm, which asks for the password again. The page then loads again, so every page and link follows. Turning a feature off hides it,
+   confirm, which asks for a fresh second factor (a 403 with reauth, kernel.js). The page then loads again, so every page and link follows. Turning a feature off hides it,
    refuses its API and stops its background work; its data is kept, and turning it on again shows it as it was. DOM APIs only. */
 
 const FT = { state: null, draft: null };

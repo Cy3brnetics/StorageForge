@@ -7,7 +7,9 @@ without it, owner's answer 9). Its arithmetic is sfnet.py's own (a range, the lo
 by import; the storage network's helpers in sfnetwork.py take the setting key too, but they read the main controller's database,
 which the edge controller never opens.
 
-    exits are hubs   each exit peers only with the sites of its own resources, and trusts each for that site's /32
+    exits are hubs   each exit peers with the sites of its own resources, and trusts each for that site's /32; and with every
+                     other exit (the exit mesh), each trusted for its own /32 only: probes, certificate tokens, and the private
+                     resources passed on to remote devices on an exit that does not serve them (edgeexits.py)
     sites are spokes  each site peers only with the exits its resources use, and trusts each for that exit's /32; it dials out
     the controller   is a member too (its link, a node of kind controller, beside it), with its own address, key and preshared
                      keys. It dials out to every exit, with a keepalive, so a controller behind NAT needs nothing forwarded to it;
@@ -350,11 +352,16 @@ def set_ctl_endpoint(network: dict, name: str, endpoint) -> dict:
 
 
 def links(conn) -> set[tuple[str, str]]:
-    """(exit, site) for every exit a resource uses (as its exit or its standby) and every site one of its targets is on, but a
-    retired site's."""
-    rows = conn.execute('SELECT r.exit_host, r.standby_host, t.site FROM edge_resources r JOIN edge_targets t ON t.resource = r.name').fetchall()
+    """(exit, site) for every exit a resource lists (in any role: active, standby or drain, resourceexits.py) and every site one of
+    its targets is on, but a retired site's."""
+    rows = conn.execute('SELECT x.exit, t.site FROM edge_resource_exits x JOIN edge_targets t ON t.resource = x.resource').fetchall()
     retired = {r[0] for r in conn.execute("SELECT name FROM edge_sites WHERE state = 'retired'").fetchall()}
-    return {(e, site) for exit_, standby, site in rows for e in (exit_, standby) if e and site not in retired}
+    return {(e, site) for e, site in rows if e and site not in retired}
+
+
+def exit_mesh(network: dict) -> list[str]:
+    """The exits that peer with each other: every active exit that has enrolled (a bootstrap member has its one pair only)."""
+    return sorted(m['host'] for m in network['members'] if m.get('kind') == 'exit' and _active(m) and not m.get('boot'))
 
 
 def edges(network: dict, links_: set) -> set[tuple[str, str]]:
@@ -376,14 +383,19 @@ def edges(network: dict, links_: set) -> set[tuple[str, str]]:
         for name, m in act.items():
             if m.get('kind') == 'exit' and ctl_endpoint_of(network, m):
                 out.add(tuple(sorted((c['host'], name))))
+    mesh = exit_mesh(network)
+    for i, a in enumerate(mesh):            # the exits with each other: probes, certificate tokens, resources passed on to devices
+        for b in mesh[i + 1:]:
+            out.add((a, b))
     return out
 
 
 def desired_peers(network: dict, links_: set, name: str) -> list[dict]:
     """This member's peers: [{'name', 'public_key', 'allowed', 'endpoint', 'keepalive'}]. Every peer is trusted for its own /32,
     and only these for more: the controller's peer for an exit for the sites that exit relays, a site's peer for its relay exit for
-    the controller. An exit is never a route into a site but for the controller's API, and two sites never meet. Only the controller
-    (towards exits) and sites (towards exits) have endpoints and keepalives: they dial out, an exit never does."""
+    the controller. An exit is never a route into a site but for the controller's API, and two sites never meet. The controller
+    (towards exits), sites (towards exits) and exits (towards each other) have endpoints and keepalives: an exit never dials a site or
+    the controller."""
     me = sfnet.member(network, name)
     if not _active(me):
         return []
@@ -405,6 +417,11 @@ def desired_peers(network: dict, links_: set, name: str) -> list[dict]:
         if mine == 'controller' and theirs == 'exit':
             allowed += sorted(f'{x}/32' for x in relays.get(m['host'], []))
             endpoint, keepalive = ctl_endpoint_of(network, m), KEEPALIVE
+        elif mine == 'exit' and theirs == 'exit':
+            # both ends call each other at their public endpoints, and keep it up: either may start
+            if m.get('endpoint'):
+                endpoint = sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])
+            keepalive = KEEPALIVE
         elif mine == 'site' and theirs == 'exit':
             endpoint = sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port'])
             keepalive = KEEPALIVE

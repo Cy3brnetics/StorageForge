@@ -140,28 +140,9 @@
       <section id="ad-sec-users" class="stack" hidden>
         <div id="userscard" class="card stack" hidden>
           <h3>Accounts</h3>
+          <p class="muted small">Who has used the web UI, and the role their groups in the sign-in service give them. Accounts, passwords and second factors are the sign-in service's: add a person on the machine with <code>storageforge-index authelia user add NAME --role viewer</code>. Turning a person off here keeps them out of the web UI whatever the sign-in service says.</p>
           <ol id="userlist" class="list"></ol>
-          <form id="userform" class="row wrap">
-            <input id="newuser" type="text" autocomplete="off" placeholder="username" aria-label="New username" required>
-            <input id="newuserpw" type="password" autocomplete="new-password" placeholder="password" aria-label="New account password" required>
-            <select id="newuserrole" aria-label="Role"></select>
-            <button class="btn pri" type="submit">Add account</button><span id="usermsg" class="muted"></span>
-          </form>
-          <h3>Invite links</h3>
-          <p class="muted small">Someone opens the link and makes their own account with the role you pick. A link works once.</p>
-          <form id="inviteform" class="row wrap">
-            <select id="inviterole" aria-label="Role the invite gives"></select>
-            <select id="invitehours" aria-label="Link lasts"><option value="24">1 day</option><option value="72" selected>3 days</option><option value="168">7 days</option><option value="720">30 days</option></select>
-            <input id="invitenote" type="text" maxlength="200" autocomplete="off" placeholder="who it is for (optional)" aria-label="Who the invite is for">
-            <button class="btn" type="submit">Create link</button>
-          </form>
-          <div id="linkbox" class="linkbox" hidden>
-            <p id="linkwhat" class="small"></p>
-            <div class="row nowrap"><input id="linkurl" type="text" readonly aria-label="Link to send"><button id="linkcopy" type="button" class="btn sm">Copy</button></div>
-            <p class="muted small">It is shown only now. Send it over a channel you trust.</p>
-          </div>
-          <span id="invitemsg" class="muted"></span>
-          <ol id="invitelist" class="list"></ol>
+          <span id="usermsg" class="muted"></span>
         </div>
 
         <div id="rolescard" class="card stack" hidden>
@@ -174,6 +155,12 @@
             <div id="roleperms"></div>
             <p id="rolerisk" class="st-warn small" hidden>Editing plans and applying them together amounts to root on every enrolled host.</p>
             <div class="row"><button class="btn pri" type="submit">Save role</button><button id="rolecancel" type="button" class="btn ghost">Cancel</button><span id="rolemsg" class="muted"></span></div>
+          </form>
+          <h3>Sign-in groups</h3>
+          <p class="muted small">Which group in the sign-in service gives which role. A person in several gets the role that allows the most; a person in none is refused. One per line, as group=role.</p>
+          <form id="groupform" class="stack">
+            <textarea id="groupmap" rows="5" spellcheck="false" aria-label="Group to role, one per line"></textarea>
+            <div class="row"><button class="btn" type="submit">Save groups</button><span id="groupmsg" class="muted"></span></div>
           </form>
         </div>
       </section>
@@ -199,12 +186,9 @@
       </section>
       <section id="ad-sec-account" class="stack" hidden>
         <div class="card stack">
-          <h3>Your password</h3>
-          <form id="pwform" class="row wrap">
-            <input id="pwold" type="password" autocomplete="current-password" placeholder="current password" aria-label="Current password" required>
-            <input id="pwnew" type="password" autocomplete="new-password" placeholder="new password" aria-label="New password" required>
-            <button class="btn pri" type="submit">Change password</button><span id="pwmsg" class="muted"></span>
-          </form>
+          <h3>Your sign-in</h3>
+          <p class="muted small">Your password, authenticator app and security keys are kept by the sign-in service.</p>
+          <div class="row wrap"><a class="btn" href="/authelia/settings">Manage them there</a><button id="signoutbtn" type="button" class="btn ghost">Sign out</button></div>
         </div>
       </section>
     </div>

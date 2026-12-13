@@ -12,6 +12,7 @@ from unittest import mock
 import dbfactory
 from storageforge_index import alerts, hostlogs, loganomaly, logmonitor, notifications, server, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 HOUR, DAY, WEEK = 3600, 86400, 7 * 86400
 NOW = 2000000000.0 - 2000000000.0 % 300          # on a 5-minute edge, so an hour is twelve whole buckets
@@ -312,7 +313,7 @@ class Monitor(Db):
         got = {}
         for role in ('operator', 'viewer'):
             c = app.test_client()
-            self.assertEqual(c.post('/api/login', json={'username': role, 'password': 'correct horse battery staple'}).status_code, 200)
+            self.assertEqual(sign_in(c, role).status_code, 200)
             got[role] = c.get('/api/hostlogs/monitor')
         self.assertEqual((got['operator'].status_code, got['operator'].get_json()['hosts']), (200, []))
         self.assertEqual(got['viewer'].status_code, 403)

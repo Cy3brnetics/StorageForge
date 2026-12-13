@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -293,7 +294,7 @@ class FileMap(unittest.TestCase):
         self.file('pc', '/home/me/a', None)
         users.create(self.conn, 'admin', 'a long enough password', 'admin')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         built, real = [], folders.dir_index
 
         def counting(conn, host=None, mounts=None):

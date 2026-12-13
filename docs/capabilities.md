@@ -1068,7 +1068,7 @@
     - rule lists
     - acme certificates
     - crowdsec bans
-    - standby exit
+    - several active exits per resource, dns following their health
     - proxmox single-address forwards
     - sign-in in front of resources
   - remote devices

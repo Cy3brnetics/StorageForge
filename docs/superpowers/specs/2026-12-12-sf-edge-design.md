@@ -426,7 +426,8 @@ Where the exit departs from the sections below, and why ([docs/edge-exit.md](../
   checked by the pinned Authelia's `validate-config`, but nothing reads it yet. Authelia's rules cannot express countries, ASNs or
   hours, so they are stricter than nginx's, which decide first.
 - **The standby exit** gets the same resources and certificates and is served when DNS is pointed at it; it retries a failed
-  certificate every six hours. DNS failover itself is not built (post-1.0).
+  certificate every six hours. ~~DNS failover itself is not built (post-1.0).~~ Built since: see "As built: several exits per
+  resource".
 - **On the main controller**, `edge-route` asks the exit whether it serves a resource (the resource is defined on the edge
   controller), and `edge-cert` asks for its certificate now; the DNS check is the exit's, before it asks the authority. `edge-dnat`
   forwards 80, 443 and the WireGuard port(s) only, never 22 or 8006. The guest made by `pct` or `qm` and the exposure ratings are not
@@ -708,6 +709,56 @@ never on the internet. The user's guide is [docs/edge-dns.md](../../edge-dns.md)
 - **Crypto inventory**: `dns-dnssec`, `dns-tsig` and `dns-provider-tls` (exceptions when in use), `dns-primary-api` (hybrid),
   `dns-keys` (post-quantum); `dns.seal` and the primary's database are in the backup.
 
+### As built: several exits per resource
+
+The owner's request of 2026-12-12: several exits per resource, all active, with DNS following their health, and a device on any exit
+reaching every private resource it is allowed. The user's guides are [the exit](../../edge-exit.md#several-exits),
+[domains](../../edge-dns.md#records-that-follow-the-exits) and [remote devices](../../edge-devices.md#private-resources). Built, not
+lab-tested.
+
+- **Data** (`store.py`, migration 11): `edge_resource_exits` (resource, exit, position, role `active`/`standby`/`drain`, a weight
+  kept for display, the role a drain replaced), filled from `exit_host` (active, first) and `standby_host` (standby, second), which
+  stay in step for whatever still reads them; `edge_exit_health` (per exit and resource: up or down, since when, a pending change
+  and since when, why); `edge_probes` (each prober's last verdict per exit, resource and path, and when it last answered);
+  `edge_failover` (each resource's set in its records, its mode and why); `edge_node_traffic` (requests, refusals and bytes per
+  exit and hour); `edge_resources.relay_port` (39000 to 39999, unique) and `dns_pinned`.
+- **Plans**: `resource-exit` takes `exits` (a list of names or `{exit, role, weight}`, at most 16), or `exit` and `standby` as
+  before (the exit active, the standby standby), and `dns_pinned`; `exit-drain` (change) drains or undrains an exit for every
+  resource it serves; `failover-set` (settings) sets the TTL, the silence limit, the down and up delays and the probe interval. A
+  plan that changes exits follows the records within it (`dns-exits` in the audit, with the plan). `resource-add` refuses ports
+  8480 and 39000 to 39999.
+- **Every exit listed** gets the resource's nginx, ModSecurity and certificate request (`certs.json` role `exit`, `standby` or
+  `drain`) and its access rules; the sites peer with every exit of their resources (any role).
+- **Health** (`exithealth.py`): per exit and resource, from *heard* (the last pull or status within 150 s) and from *probes*: each
+  exit probes every other exit's public HTTP and TCP resources every 30 s (`exit/probes.json`; `exit.probe_once`), at the public
+  address with TLS and the resource's name (`GET /`) and at the edge address; up is any answer but 502, 503 and 504, including the
+  rules' 444; a prober's public verdict counts once it has answered in the last 24 hours, else its mesh verdict; with fresh probes,
+  more than half down is down; with none, heard decides. The results come back in the exits' status (`controller.take_logs`).
+  **Hysteresis**: down after 60 s, up after 180 s, judged every 15 s by a thread of `serve` (`STORAGEFORGE_EDGE_FAILOVER_EVERY`).
+  An exit with no health yet counts as up.
+- **The records** (`edgedns.managed_for`): `A` and `AAAA` of a public resource hold the healthy active exits' public addresses, else
+  the healthy standbys', else the last set (never empty, `exits-all-down` crit). The TTL is `failover.ttl` (60, 60 to 3600) raised
+  to the host's least (`effective_ttl`: deSEC 3600, Gandi 300, the others 60). A change is applied at once: `follow` writes the set,
+  `settle` writes and pushes only the domains touched, and `monitor.sync` sends the alerts (`dns-failover`, `exit-unhealthy`,
+  `exits-all-down`, `dns-pinned-down`). Pinned resources are skipped by `refresh` and by `follow`.
+- **The exit mesh** (`edgenet.exit_mesh`, `edges`): every pair of active exits peers, with a sealed preshared key, the endpoint of
+  the other and keepalive 25. Over it: HTTP-01 tokens (`compile_nginx.acme_conf` falls back to `@sfe_acme_peers`, the other exits'
+  `PEER_ACME_PORT` 8480, which answers the other exits only and never passes a question on); the probes; and the relays. The
+  exit's firewall lets the other exits' edge addresses in on 443, the stream ports, 8480 and the relay ports, and the gate opens the
+  public ports to their public addresses (for the probes; nginx's rules still decide).
+- **Devices across exits** (`edgeexits.relayed_on`, `relays_from`, `compile_nginx.relay_conf`): an exit with remote devices serves
+  every private (or both) resource it does not serve itself as a private resource on its client address, with the resource's
+  rules, WAF and devices' identities, and its targets are the serving exits' edge addresses at the resource's relay port. The
+  serving exit listens on that port (`stream/_relay.conf`, bytes only, `$sfe_verdict relay`, not counted again) for those exits'
+  addresses only and passes on to the resource's site targets. Each exit's client DNS answers every private name, and every
+  resource name of an internal domain (`exit/internal.json`), with its own client address.
+- **The page**: an Exits tab (health, role, health and DNS per resource, traffic over 24 hours, nameserver, drain and undrain, the
+  settings); a resource's Exits editor (a role per exit, pin); the Domains tab shows each domain's TTL. `GET /api/exits`. The
+  command line: `site exit RESOURCE [EXIT...] [--standby EXIT]... [--drain EXIT]...` (the whole list), `exits [--json]`,
+  `exits drain|undrain EXIT`, `exits check`.
+- **The wizards**: the main wizard's resource step gives each exit a role (all active by default) and `edge-configure` carries
+  `exits` (`name:role`); "Standby of" is gone from both wizards.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -889,6 +940,8 @@ given a target its site does not allow, so a person who manages resources cannot
 - **Site redundancy:** targets on two sites keep a resource up when one site's connector, host or uplink is down. The Sites page
   shows, per resource, how many sites it can lose.
 - **A target marked `backup`** gets traffic only when every other target is down (nginx's own `backup` flag).
+- **Several exits per resource** (built: "As built: several exits per resource"), each active, standby or drain; DNS spreads
+  visitors across the healthy active exits and follows their health. What follows was the plan for one standby exit.
 - **A standby exit** per resource: the same route, certificate request and rules are deployed to it, and it holds the site peers, so
   it can serve the moment DNS points at it. Its certificate comes from HTTP-01 too, which works only once DNS points at it; until then
   the standby is *ready except for the certificate*, and the page says so. Failover is changing the DNS record: by a person, or by a plan
@@ -1073,6 +1126,13 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    unasked; no secret in a plan, the audit log or the page; the real PowerDNS and the exit's NSD transferring and following a NOTIFY;
    acme.sh's `dns_pdns` against the API with Pebble. **Built, not lab-tested** (2026-12-12). See "As built: domains, DNS records and
    DNS-01 (edge-dns)".
+10. Several exits per resource: roles (active, standby, drain), migration of the exit and standby, health from pulls and probes
+   with hysteresis, the records that follow it (never empty, the providers' least TTL, pinning, audited and alerted without a plan),
+   the exit mesh (peers, HTTP-01 tokens, probes), devices across exits through relays, the Exits view, the wizards. Tests: the
+   migration; roles and drain; the set with its hysteresis and never empty; the TTL limits; pinning; the audit and the alerts; the
+   peers' configuration; each exit's DNS answering every private name; a device's rules at its own exit; Chromium for the editor;
+   two exits, a site and the real PowerDNS in Docker (an exit stopped leaves the answer, a device on one exit reaches a resource the
+   other serves). **Built, not lab-tested** (2026-12-12). See "As built: several exits per resource".
 
 ## Deviations and open items
 
@@ -1152,8 +1212,23 @@ Every place the code departs from this spec, from the "As built" sections and an
     refuses every address that is not private, whatever forwards it. Its keys are the edge's own (SHA-256 kept), not Authelia's.
 32. edge-dns: the hidden primary answers the LAN for internal domains on 53 of a private address of the controller's host; it does
     not filter by the asker's address itself (the address it is published on is what keeps it off the internet).
-33. edge-dns: a domain's resource records are the exit's public address only; the standby exit's address is not added (DNS failover
-    stays post-1.0).
+33. ~~edge-dns: a domain's resource records are the exit's public address only; the standby exit's address is not added (DNS failover
+    stays post-1.0).~~ Closed: the records hold every healthy active exit, else the healthy standbys ("As built: several exits per
+    resource").
+34. Several exits: a device's request for a resource its exit does not serve goes through the serving exit (device → its exit → the
+    edge network → the serving exit's relay port → the site), not through a "home exit" peering with the resource's sites: sites
+    peer only with their resources' exits. The rules, the WAF and the device's identity are applied at the device's own exit; the
+    serving exit passes bytes on. The firewall opens the relay ports to every other exit; nginx narrows each port to the exits that
+    pass that resource on. A compromised exit could reach a relayed resource's targets as far as its relay port goes.
+35. Several exits: health has no probe from the controller: the controller's API and the link are in other network namespaces than
+    the exits' public path. It uses the exits' own pulls and status and the other exits' probes (public path and edge network). A
+    UDP resource is not probed; heard decides for it.
+36. Several exits: the exits' weights are kept and shown, not used: DNS has no weights, and each resolver picks among the addresses.
+37. Several exits: a pin is per resource (`dns_pinned`), and it holds the records against plans as well as health.
+38. Several exits: with a sign-in, each exit has its own portal, second-factor database and sessions: a visitor moved to another exit
+    signs in again there. Sticky sessions are within an exit only (`ip_hash`, as built); none are added across exits.
+39. Several exits: an exit with no health row yet counts as up, and after a long controller outage every exit looks down until it is
+    heard again: the records keep their last set then (never empty), with a critical alert.
 
 **Open items**
 
@@ -1168,8 +1243,11 @@ Every place the code departs from this spec, from the "As built" sections and an
 4. The images must be pullable from a registry (`storageforge-edge/edgeproxy:<version>` by default, or the `edge.images` setting);
    no registry is published yet.
 5. Podman Quadlet for the site connector and the exit (Docker only).
-6. The home exit's peering to sites of resources on other exits, for devices.
-7. DNS failover to the standby exit (post-1.0), and the standby's certificates are retried every six hours.
+6. ~~The home exit's peering to sites of resources on other exits, for devices.~~ Closed another way: the device's exit passes the
+   resource on to the exit that serves it, over the exit mesh (deviation 34).
+7. ~~DNS failover to the standby exit (post-1.0), and the standby's certificates are retried every six hours.~~ Closed: the records
+   follow the exits' health, on the exits and at the providers ("As built: several exits per resource"). A standby still retries a
+   failed certificate every six hours.
 8. The host-quarantine reconciliation through `tbfeeds.py` (set for phase 7 in "As built in phases 5 and 6") is not built.
 9. Sign-in rules for the first resource are not offered by the wizard; they are set on the edge page.
 10. CRS's own regression payloads against `detect` and `block` are not in the lab tier.
@@ -1192,6 +1270,10 @@ Every place the code departs from this spec, from the "As built" sections and an
 16. edge-dns: DNSSEC key rollover is not automated (one key per zone, made once); turning DNSSEC off removes the key, and the DS
     at the registrar has to go first.
 17. edge-dns: IPv6 glue and an exit with only an IPv6 address are written as `AAAA`, but untested beyond unit tests.
+18. Several exits are not live-tested: two exits, a site and the hidden primary have run in Docker on one machine
+    (`test_edge_exit_smoke.SeveralExits`); never two exits on the internet, never a provider's real API following health, never
+    a real resolver's cache. Lab tier 30 has `edge-multi-*` checks for a second exit, failover and a device across exits, which have
+    not run.
 
 ## Open questions for the owner
 
@@ -1202,5 +1284,5 @@ Every place the code departs from this spec, from the "As built" sections and an
 
 ## Post-1.0
 
-IKEv2 devices through strongSwan (no app at all); full-tunnel internet egress for devices; a private zone other than `edge.internal`; single sign-on between the main controller and the edge controller; DNS failover through a DNS provider connection (the standby itself is in v1; DNS-01 and wildcard certificates are built, edge-dns); several active exits; Authentik,
+IKEv2 devices through strongSwan (no app at all); full-tunnel internet egress for devices; a private zone other than `edge.internal`; single sign-on between the main controller and the edge controller; ~~DNS failover through a DNS provider connection~~ and ~~several active exits~~ (both built: "As built: several exits per resource"; DNS-01 and wildcard certificates are built, edge-dns); weighted DNS across exits; Authentik,
 Keycloak or Pomerium as the login; the WAF's rule updates as a scheduled plan.

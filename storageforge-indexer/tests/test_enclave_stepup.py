@@ -14,8 +14,9 @@ from unittest import mock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
-from storageforge_index import cli, enclave, enclave_start, enclave_stepup, server, users, vault
+from storageforge_index import authelia, cli, enclave, enclave_start, enclave_stepup, server, users, vault
 from test_enclave import SECRET, Harness, build
+from signin import CODE, COOKIE_VALUE, sign_in
 
 PW, ANN = 'a long enough password', 'another long password'
 RP, ORIGIN = 'forge.example', 'https://forge.example:8443'
@@ -308,7 +309,7 @@ class StepUp(Base):
 
     def signed_in(self, web, name, password=PW):
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': password}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def audited(self, action):
@@ -317,7 +318,7 @@ class StepUp(Base):
     def test_the_page_is_asked_for_the_password_and_the_enclave_is_what_checks_it(self):
         web, c = self.web()
         self.assertEqual(c.post('/api/keys', json={'name': 'before'}).status_code, 201)
-        self.assertEqual(c.post('/api/enclave/stepup/enroll', json={'password': 'not my password at all'}).status_code, 403)
+        self.assertEqual(c.post('/api/enclave/stepup/enroll', json={'password': 'too short'}).status_code, 400)   # the enclave's own passphrase
         got = c.post('/api/enclave/stepup/enroll', json={'password': PW}).get_json()
         self.assertEqual((got['stepup']['required'], got['stepup']['enrolled'], got['stepup']['people'], got['stepup']['fresh']), (True, True, 1, False))
         r = c.post('/api/keys', json={'name': 'k'})
@@ -356,8 +357,11 @@ class StepUp(Base):
 
         def post(path, body):          # as a browser at this site's own name, which is what the token signs for
             return c.post(path, json=body, base_url=ORIGIN)
-        self.assertEqual(post('/api/login', {'username': 'root', 'password': PW}).status_code, 200)
-        self.assertEqual(post('/api/enclave/stepup/enroll', {'password': PW}).get_json()['stepup']['security_keys'], 1)
+        sign_in(c, 'root', fresh=False)
+        c.set_cookie(authelia.COOKIE, COOKIE_VALUE, domain=RP)     # the sign-in service's cookie, for this site's own name
+        self.assertEqual(post('/api/reauth', {'method': 'totp', 'code': CODE}).status_code, 200)
+        got = post('/api/enclave/stepup/enroll', {'password': PW})
+        self.assertEqual(got.get_json()['stepup']['security_keys'], 1, got.get_json())
         o = post('/api/enclave/stepup/begin', {}).get_json()
         self.assertEqual((o['rpId'], o['allowCredentials']), (RP, [{'type': 'public-key', 'id': cred}]))
         a = self.assertion(key, cred, o['challenge'])
@@ -367,14 +371,14 @@ class StepUp(Base):
         self.assertEqual(post('/api/keys', {'name': 'k'}).status_code, 201)
         self.assertEqual(post('/api/enclave/stepup', {'fido': {'id': cred}}).status_code, 400)
 
-    def test_changing_the_account_password_changes_the_one_the_enclave_checks(self):
+    def test_the_passphrase_is_the_enclaves_own_and_not_the_sign_in_password(self):
+        """The sign-in password is the sign-in service's, never seen here: what the enclave checks is a passphrase each person sets
+        for it, at least as long as a password."""
         web, c = self.web()
-        self.assertEqual(c.post('/api/enclave/stepup/enroll', json={'password': PW}).status_code, 200)
-        self.assertEqual(c.post('/api/me/password', json={'password': PW, 'new_password': ANN}).status_code, 200)
-        c = self.signed_in(web, 'root', ANN)
+        self.assertEqual(c.post('/api/enclave/stepup/enroll', json={'password': ANN}).status_code, 200)
         self.assertEqual(c.post('/api/enclave/stepup', json={'password': PW}).status_code, 403)
         self.assertEqual(c.post('/api/enclave/stepup', json={'password': ANN}).status_code, 200)
-        self.assertEqual(self.audited('enclave.stepup.enroll'), ['ok', 'ok'])
+        self.assertEqual(self.audited('enclave.stepup.enroll'), ['ok'])
 
     def test_the_command_enrolls_an_account_from_stdin_and_forgets_one(self):
         users.create(self.conn, 'root', PW, 'admin')
@@ -414,7 +418,7 @@ class ShortTokens(Base):
         users.create(self.conn, 'root', PW, 'admin')
         web = server.create_app(server.App(self.db), 's' * 48)
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         self.assertEqual(c.post('/api/enclave/stepup/enroll', json={'password': PW}).status_code, 200)
         self.assertEqual(c.post('/api/enclave/stepup', json={'password': PW}).status_code, 200)
         time.sleep(1.3)

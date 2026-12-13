@@ -1,28 +1,24 @@
-"""HTTP API and graph UI on Flask, with Flask-Login sessions for local accounts. Meant to sit behind a TLS
-reverse proxy or on loopback.
+"""HTTP API and graph UI on Flask. Who is asking is the sign-in service's answer (Authelia, in front through the reverse proxy):
+identity.py believes it only from the trusted proxy, and the app keeps no passwords and no sign-in of its own. Meant to sit behind
+the stack's TLS reverse proxy (docker/nginx-http.conf), which asks Authelia about every request.
 
 GET  /healthz                       liveness + readiness (no auth)
-GET  /login                         sign-in page (the only page served without a session)
-GET  /                              graph UI; without a valid session, a redirect to /login?next=/
+GET  /                              graph UI; without a sign-in, the proxy sends the browser to the sign-in portal
 GET  /planner                       storage planner UI; likewise
 GET  /manage                        management planner UI: devices, the network language, changes with a rollback; likewise
-POST /api/login  {"username", "password"}   start a session (cookie)
-POST /api/logout                    end it
-POST /api/reauth  {"password"}      confirm the password before commands run on hosts (good for REAUTH_WINDOW)
-GET|PUT /api/me                     the signed-in user; PUT {"session_minutes"} sets how long sessions last (30-480)
+POST /api/logout                    end this browser's session here; the answer says where the sign-in service signs out
+POST /api/reauth  {"method": "totp", "code"} | {"method": "webauthn", "credential"}   confirm it is you before commands run on
+                                    hosts: a fresh second factor, checked by the sign-in service (good for REAUTH_WINDOW)
+POST /api/reauth/webauthn           the sign-in service's security key challenge for the confirmation that follows
+GET  /api/me                        the signed-in user
 GET  /api/version                  this version, and the newest release in STORAGEFORGE_UPDATE_URL's repository (selfupdate.py)
-POST /api/me/password  {"password", "new_password"}   change your own password; every session of yours ends
-GET|POST /api/users                  accounts (password confirmed); POST {"username", "password", "role"}
-PUT|DELETE /api/users/<name>         {"role"}, {"disabled"}; the last admin stays. Nobody hands out or touches more than they hold
-POST /api/users/<name>/reset-link    a single-use link to set a new password (there is no email)
-GET|POST /api/invites                single-use sign-up links; POST {"role", "hours"?, "note"?} returns the token once
-DELETE /api/invites/<id>             revoke an open link
-GET /api/roles                       built-in and custom roles and the permission catalog
+GET  /api/users                      the people who have used the web UI, with their roles (accounts are the sign-in service's)
+PUT|DELETE /api/users/<name>         {"disabled"}: turn a person off here, whatever the sign-in service says; DELETE forgets the row
+GET /api/roles                       built-in and custom roles, the permission catalog, and which groups map to which role
 POST /api/roles  {"name", "description", "permissions"}   add a custom role
 PUT|DELETE /api/roles/<name>         change or remove one; built-in roles stay as they are
-GET  /enroll#<token>                 the page an invite or reset link opens (no session)
-POST /api/enroll/check  {"token"}    what the link gives (no session)
-POST /api/enroll  {"token", "username", "password"}   use the link: make the account, or set its new password (no session)
+PUT  /api/roles/groups  {"groups": {"group": "role"}}   which sign-in groups give which role
+GET  /login, POST /api/breakglass    only on the break-glass socket (breakglass.py): a one-time code from the machine's shell
 GET  /search                         the search-only page, where accounts that cannot see hosts land
 GET  /api/search/hosts               host names, for filtering a search
 PUT  /api/backups/target  {"host", "path"}   after each nightly backup, copy it to that host over its deploy binding
@@ -202,7 +198,7 @@ from flask import Flask, Response, abort, g, jsonify, redirect, request, send_fr
 from flask.json.provider import DefaultJSONProvider
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from flask_login import LoginManager, current_user, login_required, login_user, logout_user
+from flask_login import LoginManager, current_user, login_required
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -212,7 +208,7 @@ from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rot
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
-from . import features, routes_features
+from . import authelia, breakglass, features, identity, routes_features
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -263,13 +259,15 @@ BODY_LIMITS = {('PUT', '/api/planner/design'): MAX_BLUEPRINT, ('POST', '/api/pla
                ('POST', '/api/map/views'): MAX_LONG_TEXT, ('POST', '/api/map/designs'): MAX_LONG_TEXT,
                ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT, ('POST', '/api/cloudinit/render'): MAX_LONG_TEXT,
                ('POST', '/api/security/behavior/yara/rules'): MAX_LONG_TEXT, ('POST', '/api/security/behavior/falco'): MAX_LONG_TEXT}
-# Failed sign-ins allowed before /api/login answers 429; successful ones are not counted.
-LOGIN_LIMIT_PER_IP = '10 per minute; 50 per hour'
-LOGIN_LIMIT_PER_USER = '5 per minute; 20 per hour'     # per account and client network (/24, /64)
-LOGIN_LIMIT_PER_ACCOUNT = '100 per day'                # per account from anywhere: the backstop for spread-out guessing
+# Signing in is the sign-in service's, with its own limits (Authelia's regulation). Here: second factors it did not take when a person
+# confirms it is them, counted per person on top of Authelia's own count, and break-glass codes per client.
+REAUTH_LIMIT = '5 per minute; 20 per hour'
+BREAKGLASS_LIMIT = '10 per minute; 50 per hour'
 INSTALL_LIMIT = '10 per minute'     # each attempt is one password try on the target
-# Routes that run commands on hosts want the account password typed again within this many seconds.
+# Routes that run commands on hosts want a fresh second factor (POST /api/reauth) within this many seconds.
 REAUTH_WINDOW = 300
+SIGN_IN = '/authelia/'              # the sign-in portal, behind the same proxy (docker/nginx-http.conf)
+SIGN_OUT = '/authelia/logout'
 KEY_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 
 
@@ -741,6 +739,7 @@ class _FromProxy:
             # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
             # and only where it is the proxy that met the client
             environ[pqtls.TRUSTED] = pqtls.RELAYED_HERE if self.trusted and self._from_here(environ) else self.trusted
+            environ[identity.FROM_PROXY] = True          # and who is signed in: the proxy overwrites Remote-* from Authelia's answer
             return self.fixed(environ, start_response)
         return self.plain(environ, start_response)
 
@@ -828,23 +827,28 @@ def _finite(v, path: set):
 
 
 def create_app(core: App, session_secret: str, secure_cookies: bool = False, proxy_hops: int = 0,
-               proxy_host: str = '', proxy_tls_headers: bool = False) -> Flask:
+               proxy_host: str = '', proxy_tls_headers: bool = False, auth_trusted: str | None = None, breakglass_mode: bool = False) -> Flask:
+    """breakglass_mode: the copy of the web UI the break-glass socket serves (breakglass.py), where a one-time code from the machine's
+    shell signs in and no identity header is believed. auth_trusted: the addresses identity headers are believed from besides the named
+    proxy (identity.default_trusted)."""
     web = Flask(__name__, static_folder=None)
     web.json = StrictJSON(web)                # never NaN or Infinity in an answer
+    web.extensions['storageforge.core'] = core
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
         web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers)
     web.config.update(
         SECRET_KEY=session_secret, MAX_CONTENT_LENGTH=MAX_BODY,
         # __Host-: browsers only accept it over https, for Path=/ and without Domain, so no other site or subdomain can set it
-        SESSION_COOKIE_NAME=session_cookie_name(secure_cookies),
+        SESSION_COOKIE_NAME=session_cookie_name(secure_cookies) + ('_bg' if breakglass_mode else ''),
         SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict',
         SESSION_COOKIE_SECURE=secure_cookies,
-        # the cookie signature's age limit; each user's own (shorter) session length is checked in load_user
-        PERMANENT_SESSION_LIFETIME=timedelta(minutes=users.MAX_SESSION_MINUTES),
+        # the cookie only carries this browser's confirmation and route key: who it is comes with every request
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
     )
     db = core.db
+    trusted = identity.Trusted(identity.default_trusted(proxy_host) if auth_trusted is None else auth_trusted)
     login = LoginManager(web)
-    login.session_protection = 'strong'
+    login.session_protection = None           # nothing to protect: the session is not what says who is signed in
     limiter = Limiter(get_remote_address, app=web, storage_uri='memory://', headers_enabled=True)
 
     request_db = db.lean()                    # a request reads: a small page cache, so many at once don't each hold 256 MiB
@@ -874,28 +878,54 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if c is not None:
             c.close()
 
-    @login.user_loader
-    def load_user(session_id):
-        user = users.load(conn(), session_id)
-        if user and not users.session_alive(conn(), session.get('sid'), user.user_id):
-            return None                       # signed out (here or elsewhere): a copied cookie is dead too
-        if user and time.time() - session.get('login_at', 0) > user.session_minutes * 60:
-            users.end_session(conn(), session.get('sid'))
-            g.session_expired = True
+    @web.before_request
+    def refuse_spoofed_identity():
+        """Identity headers from anywhere but the trusted proxy: refused outright, whatever the route (identity.py). The break-glass
+        socket believes none at all."""
+        if identity.carries(request.headers) and (breakglass_mode or not identity.from_trusted(request.environ, trusted)):
+            errlog.say(f'refused: identity headers from {identity.peer(request.environ)} {request.method} {request.path}')
+            return jsonify(error='refused: identity headers from an address that is not the trusted proxy'), 403
+        return None
+
+    @login.request_loader
+    def signed_in(_req):
+        """Who this request is from: the person the sign-in service vouches for (identity.py), or on the break-glass socket the
+        break-glass admin while its code's time lasts. This browser's session here starts again when the person changes."""
+        if breakglass_mode:
+            until = session.get('bg_until', 0)
+            return breakglass.user(until) if until > time.time() else None
+        try:
+            who = identity.identity(request.environ, request.headers, trusted)
+            if who is None:
+                return None
+            user = identity.account(conn(), who)
+        except identity.IdentityError as exc:
+            g.refused = str(exc)
             return None
+        if session.get('who') != user.username or not users.session_alive(conn(), session.get('sid'), user.user_id):
+            session.clear()           # another person, or a session ended here (rotation.py): no confirmation, no route key
+            session.update(who=user.username, sid=users.start_session(conn(), user.user_id, request.remote_addr), login_at=int(time.time()))
+            conn().execute('UPDATE users SET last_login_at = :t WHERE user_id = :u', {'t': int(time.time()), 'u': user.user_id})
+            core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
+                       {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
         return user
 
     @login.unauthorized_handler
     def unauthorized():
-        if g.get('session_expired'):
-            session.clear()
-            return jsonify(error='your session ended: sign in again'), 401
-        return jsonify(error='sign in required'), 401
+        if g.get('refused'):
+            return jsonify(error=g.refused), 403
+        return jsonify(error='sign in required', signin=SIGN_IN), 401
+
+    def fresh() -> bool:
+        if breakglass.is_breakglass(current_user):
+            return True                            # its code came from root's shell on the machine, minutes ago (breakglass.py)
+        return session.get('who') == current_user.username and time.time() - session.get('auth_at', 0) <= REAUTH_WINDOW
 
     def password_stale():
-        """A 403 asking for the password again when it was last typed more than REAUTH_WINDOW ago, else None."""
-        if time.time() - session.get('auth_at', 0) > REAUTH_WINDOW:
-            return jsonify(error='confirm your password to run commands on hosts', reauth=True), 403
+        """A 403 asking the person to confirm it is them (a fresh second factor) when they last did more than REAUTH_WINDOW ago, else
+        None. The name is the one every route already calls."""
+        if not fresh():
+            return jsonify(error='confirm it is you to run commands on hosts: a code from your authenticator app, or your security key', reauth=True), 403
         return None
 
     def password_confirmed(view):
@@ -903,6 +933,32 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         def wrapped(*args, **kwargs):
             return password_stale() or view(*args, **kwargs)
         return wrapped
+
+    def elevation() -> authelia.Elevation:
+        where = authelia.folder()
+        s = authelia.site(where)
+        domain = os.environ.get('STORAGEFORGE_AUTH_DOMAIN') or s.get('domain') or request.host.split(':')[0]
+        port = int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or s.get('port') or 443)
+        ca = authelia.tls_folder(where) / 'authelia.crt'
+        return authelia.Elevation(public=authelia.public_url(domain, port) if authelia.DOMAIN.fullmatch(domain) else f'https://{request.host}',
+                                  send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
+
+    def handed_on(resp, el: authelia.Elevation):
+        """Authelia's new session cookie, to the browser: it gives the session a new id when it takes a second factor."""
+        for value in el.set_cookies:
+            resp.headers.add('Set-Cookie', value)
+        return resp
+
+    def second_factor(body: dict) -> tuple[bool | None, authelia.Elevation, str]:
+        """(taken, the elevation, the method) for {"method": "totp", "code"} or {"method": "webauthn", "credential"}; taken is None
+        when the body names neither."""
+        el, method = elevation(), body.get('method')
+        cookie = request.cookies.get(authelia.COOKIE, '')
+        if method == 'totp':
+            return el.totp(cookie, str(body.get('code') or ''), request.remote_addr or ''), el, method
+        if method == 'webauthn':
+            return el.webauthn(cookie, body.get('credential'), request.remote_addr or ''), el, method
+        return None, el, ''
 
     def same_host_and_port(origin: str, host: str) -> bool:
         """Plain HTTP gets no Sec-Fetch-Site, so this is all that tells a page on another port apart. A Host without a port
@@ -1038,11 +1094,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         return value if value and re.fullmatch(r'/(?![/\\])[^\s]*', value) else '/'
 
     def to_login():
-        args = {'next': request.full_path.rstrip('?')}
-        if g.get('session_expired'):
-            session.clear()
-            args['ended'] = '1'
-        return redirect('/login?' + urlencode(args))
+        """A page asked for without a sign-in. Through the proxy that does not happen (it sends the browser to the portal first); here it
+        is a request that came around it, or the break-glass socket's own sign-in page."""
+        if g.get('refused'):
+            return Response(g.refused, status=403, mimetype='text/plain')
+        if breakglass_mode:
+            return redirect('/login?' + urlencode({'next': request.full_path.rstrip('?')}))
+        return redirect(SIGN_IN + '?' + urlencode({'rd': request.url}))
 
     @web.get('/')
     @web.get('/index.html')
@@ -1135,18 +1193,17 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Content-Security-Policy'] = CONSOLE_CSP
         return resp
 
-    @web.get('/enroll')
-    def enroll_page():
-        return page('enroll.html')
-
     @web.get('/login')
     def login_page():
-        if current_user.is_authenticated:
+        """The break-glass socket's sign-in page (a one-time code). Elsewhere signing in is the portal's: an old bookmark goes home."""
+        if not breakglass_mode or current_user.is_authenticated:
             return redirect(safe_next(request.args.get('next')))
         return page('login.html')
 
-    @web.get('/<any("login.js", "enroll.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')
+    @web.get('/<any("login.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')
     def public_static(name):
+        if name == 'login.js' and not breakglass_mode:
+            abort(404)
         resp = send_from_directory(STATIC, name, max_age=0)
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
@@ -1155,6 +1212,28 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
+    def portal_name() -> str:
+        """What the sign-in portal is called: the operator's name, else the address browsers open (as Authelia's own config has it)."""
+        return branding.name(conn()) or authelia.site(authelia.folder()).get('domain') or request.host.split(':')[0]
+
+    @web.get('/sign-in/locales/<lang>/<ns>.json')
+    def portal_locale(lang, ns):
+        """The sign-in portal's text with no product name in it (authelia.portal_text): the proxy sends /authelia/locales/ here."""
+        ca = authelia.tls_folder(authelia.folder()) / 'authelia.crt'
+        got = authelia.portal_text(lang, ns, portal_name(), send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
+        if got is None:
+            abort(404)
+        resp = jsonify(got)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
+    @web.get('/sign-in/manifest.json')
+    def portal_manifest():
+        resp = jsonify(authelia.portal_manifest(portal_name()))
+        resp.headers['Content-Type'] = 'application/manifest+json'
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
@@ -1178,177 +1257,79 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(status='ok' if healthy else 'unhealthy'), code
         return jsonify(status='ok' if healthy else 'unhealthy', version=__version__, **checks), code
 
-    def login_username() -> str:
-        body = request.get_json(silent=True) if request.is_json else None
-        return 'user:' + (str(body.get('username', '')).lower()[:64] if isinstance(body, dict) else '')
-
-    def client_net() -> str:
-        try:
-            ip = ipaddress.ip_address(request.remote_addr or '')
-        except ValueError:
-            return request.remote_addr or ''
-        return str(ipaddress.ip_network(f'{ip}/{24 if ip.version == 4 else 64}', strict=False))
-
     def tls_seen() -> dict:
         """The TLS group and protocol of this request as the proxy negotiated them; 'unknown' unless it came through the proxy."""
         return pqtls.of_request(request.environ, request.headers)
 
-    def login_user_net() -> str:
-        # Someone guessing from elsewhere uses up this account's tries on *their* network, not the owner's.
-        return f'{login_username()}@{client_net()}'
-
-    def failed(resp: Response) -> bool:
-        return resp.status_code == 401
-
-    signed_in_from: set[tuple[str, str]] = set()      # (username, network) of sign-ins since the server started
-
-    def known_network() -> bool:
-        """This account signed in from this network before (a live session, or since the server started): its owner,
-        most likely. The per-account daily limit is for guessing spread over many networks, so it does not lock the
-        owner out from where they usually sign in."""
-        user, net = login_username()[5:], client_net()
-        if not user or (user, net) in signed_in_from:
-            return bool(user)
-        for (client,) in conn().all('SELECT s.client FROM web_sessions s JOIN users u ON u.user_id = s.user_id '
-                                    'WHERE lower(u.username) = :u', {'u': user}):
-            try:
-                ip = ipaddress.ip_address(client or '')
-            except ValueError:
-                continue
-            if str(ipaddress.ip_network(f'{ip}/{24 if ip.version == 4 else 64}', strict=False)) == net:
-                return True
-        return False
-
-    breaches: dict[tuple, float] = {}
-    breaches_lock = threading.Lock()
-
-    def limited(limit):
-        # every refused request is a breach: one audit row per limit and client every 5 minutes, not one per request
-        key = (str(limit.limit), login_username(), client_net())
-        now = time.time()
-        with breaches_lock:
-            if now - breaches.get(key, 0) < 300:
-                return
-            breaches[key] = now
-            for k in [k for k, t in breaches.items() if now - t >= 300]:
-                del breaches[k]
-        core.audit(conn(), f'web:{request.remote_addr}', 'web.login.limited', 'denied', None,
-                   {'username': login_username()[5:], 'limit': str(limit.limit)})
-
-    # session
-    @web.post('/api/login')
-    @limiter.limit(LOGIN_LIMIT_PER_IP, deduct_when=failed, on_breach=limited,
-                   error_message='too many failed sign-ins; try again later')
-    @limiter.limit(LOGIN_LIMIT_PER_USER, key_func=login_user_net, deduct_when=failed, on_breach=limited,
-                   error_message='too many failed sign-ins for this account; try again later')
-    @limiter.limit(LOGIN_LIMIT_PER_ACCOUNT, key_func=login_username, deduct_when=failed, on_breach=limited,
-                   exempt_when=known_network, error_message='too many failed sign-ins for this account today; try again later')
-    def api_login():
-        body = json_body()
-        name, password = str(body.get('username', '')), str(body.get('password', ''))
-        if not name or not password:     # nothing was guessed: no try used up, nothing for the audit log
-            return jsonify(error='enter a username and a password'), 400
-        user = users.authenticate(conn(), name, password)
-        core.audit(conn(), f'web:{request.remote_addr}', 'web.login', 'ok' if user else 'denied', None,
-                   {'username': name[:64], 'tls': f'signed in over {tls_seen()["text"]}' if user else tls_seen()['text']})
-        if not user:
-            return jsonify(error='wrong username or password'), 401
-        session.clear()
-        session['login_at'] = session['auth_at'] = int(time.time())
-        session['sid'] = users.start_session(conn(), user.user_id, request.remote_addr)
-        if len(signed_in_from) >= 10_000:       # forgetting only drops an exemption from the daily limit
-            signed_in_from.clear()
-        signed_in_from.add((user.username.lower(), client_net()))
-        login_user(user)
-        if body.get('route_code') is True:          # a browser that will send the code of the moment on sensitive requests (routecode.py)
-            session['rc'] = 1
-            return jsonify(username=user.username, **routecode.issued(session_secret, session))
-        return jsonify(username=user.username)
-
-    @web.post('/api/login/webauthn/begin')
-    @limiter.limit(LOGIN_LIMIT_PER_IP, deduct_when=lambda r: r.status_code == 401, error_message='too many failed sign-ins; try again later')
-    def api_login_webauthn_begin():
-        """FIDO2 sign-in challenge for a user who has enrolled a security key."""
-        from . import webauthn
-        name = str(json_body().get('username') or '').strip()
-        if not name:
-            return jsonify(error='enter a username'), 400
-        rows = conn().all('SELECT username FROM users WHERE lower(username) = lower(:n) AND disabled_at IS NULL', {'n': name})
-        keys = webauthn.keys_of(conn(), rows[0][0]) if rows else []
-        if not rows or not keys:
-            return jsonify(error='no security key enrolled for that account'), 401
-        host = request.host.split(':')[0].strip('[]')
-        options, challenge = webauthn.assert_options(host, [k['credential_id'] for k in keys], verify=True)
-        session['login_webauthn_user'] = rows[0][0]
-        session['login_webauthn_challenge'] = challenge
-        return jsonify(options)
-
-    @web.post('/api/login/webauthn/finish')
-    @limiter.limit(LOGIN_LIMIT_PER_IP, deduct_when=lambda r: r.status_code in (401, 403), error_message='too many failed sign-ins; try again later')
-    def api_login_webauthn_finish():
-        """Completes a FIDO2 sign-in assertion and opens a full session."""
-        from . import webauthn
-        body = json_body()
-        uname = session.pop('login_webauthn_user', '')
-        challenge = session.pop('login_webauthn_challenge', '')
-        if not uname or not challenge:
-            return jsonify(error='no pending security key sign-in challenge'), 401
-        rows = conn().all('SELECT user_id, username, session_version, session_minutes, role FROM users '
-                          'WHERE lower(username) = lower(:n) AND disabled_at IS NULL', {'n': uname})
-        if not rows:
-            return jsonify(error='unknown or disabled account'), 401
-        user = users.User(*rows[0], users.permissions_of(conn(), rows[0][4]))
-        key = next((k for k in webauthn.keys_of(conn(), user.username) if k['credential_id'] == body.get('id')), None)
-        if not key:
-            core.audit(conn(), f'web:{request.remote_addr}', 'web.login.webauthn', 'denied', None, {'username': user.username})
-            return jsonify(error='that is not a key on this account'), 403
-        host, origin = request.host.split(':')[0].strip('[]'), request.host_url.rstrip('/')
-        try:
-            count = webauthn.assert_finish(body, challenge, origin, host, key['public_key'], key['sign_count'], verified=True)
-        except (KeyError, ValueError, TypeError) as exc:
-            core.audit(conn(), f'web:{request.remote_addr}', 'web.login.webauthn', 'denied', None, {'username': user.username, 'why': str(exc)[:100]})
-            return jsonify(error=f'that did not check out: {exc}'), 403
-        conn().execute('UPDATE security_webauthn SET sign_count = :c WHERE id = :i', {'c': count, 'i': key['id']})
-        session.clear()
-        # signed in, but not a fresh password or a step-up: commands on hosts and other sensitive actions still ask for those,
-        # so a key that was taken, with its PIN watched, opens the UI and nothing that changes a host
-        session['login_at'] = int(time.time())
-        session['sid'] = users.start_session(conn(), user.user_id, request.remote_addr)
-        if len(signed_in_from) >= 10_000:
-            signed_in_from.clear()
-        signed_in_from.add((user.username.lower(), client_net()))
-        login_user(user)
-        core.audit(conn(), f'web:{request.remote_addr}', 'web.login.webauthn', 'ok', None,
-                   {'username': user.username, 'key': key['id'], 'tls': f'signed in over {tls_seen()["text"]}'})
-        if body.get('route_code') is True:
-            session['rc'] = 1
-            return jsonify(username=user.username, **routecode.issued(session_secret, session))
-        return jsonify(username=user.username)
-
+    # session: signing in and out is the sign-in service's; here, this browser's own confirmation
     @web.post('/api/logout')
     def api_logout():
+        """Ends this browser's session here (its confirmation and route key). The sign-in service's session is ended at SIGN_OUT."""
         users.end_session(conn(), session.get('sid'))
-        logout_user()
         session.clear()
-        return jsonify(ok=True)
+        return jsonify(ok=True, signout='/login' if breakglass_mode else SIGN_OUT)
+
+    def per_person() -> str:
+        return f'reauth:{current_user.username}' if current_user.is_authenticated else f'reauth:{request.remote_addr}'
+
+    def not_taken(resp: Response) -> bool:
+        return resp.status_code == 403
+
+    @web.post('/api/reauth/webauthn')
+    @login_required
+    @limiter.limit(REAUTH_LIMIT, key_func=per_person, error_message='too many tries; try again later')
+    def api_reauth_webauthn():
+        """The sign-in service's security key challenge, for the POST /api/reauth that follows."""
+        el = elevation()
+        try:
+            return handed_on(jsonify(el.webauthn_options(request.cookies.get(authelia.COOKIE, ''), request.remote_addr or '')), el)
+        except authelia.AutheliaError as exc:
+            return handed_on(jsonify(error=str(exc)), el), 409
 
     @web.post('/api/reauth')
     @login_required
-    @limiter.limit(LOGIN_LIMIT_PER_USER, key_func=lambda: f'reauth:{current_user.get_id()}',
-                   deduct_when=lambda resp: resp.status_code == 403, error_message='too many wrong passwords; try again later')
+    @limiter.limit(REAUTH_LIMIT, key_func=per_person, deduct_when=not_taken, error_message='too many failed confirmations; try again later')
     def api_reauth():
-        ok = users.confirm(conn(), current_user.user_id, str(json_body().get('password', '')))
-        core.audit(conn(), actor(), 'web.reauth', 'ok' if ok else 'denied', None, {})
-        if not ok:
-            return jsonify(error='wrong password'), 403     # not 401: the session itself is still good
+        """A fresh second factor, handed to the sign-in service with this person's session there (authelia.Elevation). Only its OK
+        counts; the password is never asked here. route_code: true also gives this browser its route key (routecode.py)."""
+        body = json_body()
+        if breakglass.is_breakglass(current_user):
+            taken, el, method = True, None, 'breakglass'
+        else:
+            taken, el, method = second_factor(body)
+        if taken is None:
+            return jsonify(error='confirm it is you: method totp with a code, or webauthn with a security key'), 400
+        core.audit(conn(), actor(), 'web.reauth', 'ok' if taken else 'denied', None, {'method': method})
+        if not taken:
+            resp = jsonify(error='the sign-in service did not take that: try a new code', reconfirm_failed=True)
+            return (handed_on(resp, el) if el else resp), 403
         session['auth_at'] = int(time.time())
-        return jsonify(ok=True, until=session['auth_at'] + REAUTH_WINDOW)
+        out = {'ok': True, 'username': current_user.username, 'role': current_user.role, 'until': session['auth_at'] + REAUTH_WINDOW}
+        if body.get('route_code') is True:          # a browser that will send the code of the moment on sensitive requests (routecode.py)
+            session['rc'] = 1
+            out.update(routecode.issued(session_secret, session))
+        resp = jsonify(out)
+        return handed_on(resp, el) if el else resp
+
+    if breakglass_mode:
+        @web.post('/api/breakglass')
+        @limiter.limit(BREAKGLASS_LIMIT, deduct_when=lambda r: r.status_code == 403, error_message='too many tries; try again later')
+        def api_breakglass():
+            """A one-time code from `storageforge-index breakglass` opens a session as the break-glass admin until the code's time is up."""
+            until = breakglass.redeem(conn(), str(json_body().get('code') or ''))
+            core.audit(conn(), 'web:' + breakglass.USERNAME, 'web.breakglass', 'ok' if until else 'denied', None, {'listener': 'socket'})
+            if not until:
+                return jsonify(error='that code is not valid: it may have run out or been used. Make a new one on the machine'), 403
+            session.clear()
+            session.update(bg_until=until, who=breakglass.USERNAME, sid=secrets.token_urlsafe(32), login_at=int(time.time()),
+                           auth_at=int(time.time()), rc=0)
+            return jsonify(username=breakglass.USERNAME, until=until)
 
     def me():
-        login_at = session.get('login_at', 0)
-        return dict(site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions), session_minutes=current_user.session_minutes,
-                    session_ends=login_at + current_user.session_minutes * 60, min_minutes=users.SESSION_MINUTES,
-                    max_minutes=users.MAX_SESSION_MINUTES, tls=tls_seen(), features_off=sorted(features.off(conn())))
+        bg = breakglass.is_breakglass(current_user)
+        return dict(site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions),
+                    session_ends=session.get('bg_until') if bg else None, breakglass=bg, signout='/login' if breakglass_mode else SIGN_OUT,
+                    confirmed_until=(session.get('auth_at', 0) + REAUTH_WINDOW) if fresh() and not bg else None, tls=tls_seen(), features_off=sorted(features.off(conn())))
 
     @web.get('/api/me')
     @login_required
@@ -1371,32 +1352,6 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         core.audit(conn(), actor(), 'version.check', 'ok', None, {'latest': after.get('latest'), 'error': bool(after.get('error'))})
         return jsonify(after)
 
-    @web.put('/api/me')
-    @login_required
-    @password_confirmed
-    def api_me_update():
-        try:
-            minutes = int(json_body().get('session_minutes'))
-        except (TypeError, ValueError):
-            raise ValueError('session_minutes must be a number') from None
-        current_user.session_minutes = users.set_session_minutes(conn(), current_user.user_id, minutes)
-        core.audit(conn(), actor(), 'web.session-length', 'ok', None, {'minutes': minutes})
-        return jsonify(me())
-
-    @web.post('/api/me/password')
-    @login_required
-    @limiter.limit(LOGIN_LIMIT_PER_USER, key_func=lambda: f'password:{current_user.get_id()}')
-    def api_me_password():
-        body = json_body()
-        ok = users.confirm(conn(), current_user.user_id, str(body.get('password') or ''))
-        core.audit(conn(), actor(), 'web.password', 'ok' if ok else 'denied', None, {})
-        if not ok:
-            return jsonify(error='that is not your current password'), 403
-        users.set_password(conn(), current_user.username, str(body.get('new_password') or ''))
-        routes_enclave.follow_password(conn(), core, actor(), current_user.username, str(body.get('password') or ''), str(body.get('new_password') or ''))
-        users.end_all_sessions(conn(), current_user.username)
-        return jsonify(signed_out=True)
-
     def audited(action: str, res: dict, **detail):
         """The answer to a host action that took a mode: audit what it did, wake the alert loop, 200 when it went well, else 409.
         Previews change nothing and run nothing, so they leave no row."""
@@ -1409,7 +1364,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         """A file the browser saves rather than shows: a script by default."""
         return Response(text, mimetype=mimetype, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
 
-    ctx = SimpleNamespace(login_limit=LOGIN_LIMIT_PER_IP, login_limit_user=LOGIN_LIMIT_PER_USER, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
+    ctx = SimpleNamespace(reauth_limit=REAUTH_LIMIT, second_factor=second_factor, handed_on=handed_on, breakglass_mode=breakglass_mode, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
                           arg_num=arg_num, password_stale=password_stale, password_confirmed=password_confirmed,
                           need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download)
     routes_accounts.register(web, ctx)
@@ -3747,8 +3702,11 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     conn = db.connect()
     try:
         site.ensure(conn)
-        if not users.count(conn):
-            print('warning: no web users yet; create one with: storageforge-index user add <name>', file=sys.stderr)
+        where = authelia.folder()
+        if not (where / 'configuration.yml').exists():
+            print('warning: the sign-in service has no configuration yet: storageforge-index authelia init --domain <name>', file=sys.stderr)
+        elif not authelia.list_users(where):
+            print('warning: nobody can sign in yet; add a person with: storageforge-index authelia user add <name> --role admin', file=sys.stderr)
         if why := pqpolicy.start_warning(conn):
             print(f'warning: {why}', file=sys.stderr)
     finally:
@@ -3790,7 +3748,13 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     if tls_headers and not (proxy_host and hops == 1):
         print('warning: STORAGEFORGE_PROXY_TLS_HEADERS takes STORAGEFORGE_PROXY_HOST and STORAGEFORGE_PROXY_HOPS=1: '
               'the TLS group of each session and host report shows as not known', file=sys.stderr)
-    web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers)
+    try:
+        auth_trusted = identity.default_trusted(proxy_host)
+        identity.Trusted(auth_trusted)
+    except identity.IdentityError as exc:
+        raise SystemExit(str(exc)) from None
+    web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, auth_trusted=auth_trusted)
+    breakglass_listener(web_core)
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731
     try:
@@ -3803,3 +3767,35 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     # by default and keeps an idle one 120 s, so the 101st browser tab waited, unanswered, for someone else to leave (tests/stress/hammer.py at
     # 128 clients): 500, and an idle connection closed after 30 s, which a browser reopens without anyone seeing
     waitress_serve(web, host=host, port=port, threads=14, connection_limit=500, channel_timeout=30, ident='StorageForge', _quiet=True)
+
+
+def breakglass_listener(web_core: App, path: str | None = None):
+    """The break-glass copy of the web UI on a Unix socket (breakglass.py), in a thread of its own, when STORAGEFORGE_BREAKGLASS_SOCKET
+    names one (the compose stack does) or path is given. Never TCP: nothing on a network can reach it. Its socket is 0600, this
+    process's own; its session secret is new at each start. Returns the server, or None."""
+    from waitress import create_server
+    path = path or os.environ.get('STORAGEFORGE_BREAKGLASS_SOCKET', '')
+    if not path:
+        return None
+    sock = Path(path)
+    if not sock.parent.is_dir():
+        errlog.say(f'break-glass: {sock.parent} is not there: no break-glass listener')
+        return None
+    if sock.is_socket():
+        sock.unlink()              # left by the last process: nothing else serves it
+    elif sock.exists():
+        errlog.say(f'break-glass: {sock} is there and is not a socket: no break-glass listener')
+        return None
+    web = create_app(web_core, secrets.token_urlsafe(48), secure_cookies=False, breakglass_mode=True)
+    inner = web.wsgi_app
+
+    def marked(environ, start_response):
+        environ[breakglass.ENV] = True
+        return inner(environ, start_response)
+    web.wsgi_app = marked
+    server = create_server(web, unix_socket=str(sock), unix_socket_perms='600', threads=4, connection_limit=20, channel_timeout=30,
+                           ident='')
+    threading.Thread(target=server.run, name='breakglass', daemon=True).start()
+    errlog.say(f'break-glass: the web UI for a one-time code is on {sock} (a Unix socket, no network)')
+    return server
+

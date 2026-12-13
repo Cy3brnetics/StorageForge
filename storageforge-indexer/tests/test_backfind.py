@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -374,7 +375,7 @@ class Routes(unittest.TestCase):
                      {'i': json.dumps({'backupjobs': backfind.parse('C\t/etc/cron.d/r\t1\t0 3 * * * root restic -r /srv/r backup /h')})})
         conn.close()
         self.c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(self.c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.c, 'admin').status_code, 200)
 
     def test_found_is_listed_and_a_probe_is_audited_without_a_value(self):
         self.assertEqual([j['key'] for j in self.c.get('/api/deploy/backupjobs').get_json()['found']], ['restic:/srv/r'])
