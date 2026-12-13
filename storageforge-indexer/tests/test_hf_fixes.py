@@ -34,6 +34,7 @@ from storageforge_index import (
     wlread,
 )
 from storageforge_index.db import Database
+from signin import sign_in
 
 
 class FreshDB(unittest.TestCase):
@@ -303,7 +304,7 @@ class Phase3And4Fixes(FreshDB):
         app.config['TESTING'] = True
         users.create(self.conn, 'admin', 'StrongPass123!', role='admin')
         c = app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': 'StrongPass123!'}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         r = c.get('/api/keys/nebula')
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()['cas'][0]['name'], 'home')

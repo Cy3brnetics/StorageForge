@@ -8,6 +8,7 @@ import unittest
 
 from storageforge_index import scheduler, server, users
 from storageforge_index.db import Database
+from signin import sign_in_page, CODE
 
 try:
     from playwright.sync_api import sync_playwright
@@ -61,10 +62,7 @@ class BrowserSmoke(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.errors = []
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', 'admin')
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_url(self.base + '/**')
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_load_state('load')                    # the markup is there before the last script has run: a test that asks for a global waits for it
@@ -208,13 +206,10 @@ class BrowserSmoke(unittest.TestCase):
         cdp = page.context.new_cdp_session(page)
         cdp.send('WebAuthn.enable')
         cdp.send('WebAuthn.addVirtualAuthenticator', {'options': {'protocol': 'ctap2', 'transport': 'usb', 'hasResidentKey': False, 'hasUserVerification': True, 'isUserVerified': True, 'automaticPresenceSimulation': True}})
-        page.goto(base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, base, 'admin')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('.tabs button')
-        self.assertEqual(page.request.post(base + '/api/reauth', data={'password': PW}).status, 200)
+        self.assertEqual(page.request.post(base + '/api/reauth', data={'method': 'totp', 'code': CODE}).status, 200)
         page.goto(base + '/security#/seckeys')
         page.wait_for_selector('#sec-subnav button')
         page.click('#sec-subnav button[data-sub="seckeys"]')
@@ -521,10 +516,10 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_a_password_with_a_slash_can_be_typed_into_the_confirm_dialog(self):               # UX-40
         self.page.evaluate('() => { window.__p = confirmPassword(); window.__p.catch(() => {}); }')
-        self.page.wait_for_selector('#reauthpw', state='visible')
-        self.page.focus('#reauthpw')
+        self.page.wait_for_selector('#reauthcode', state='visible')
+        self.page.focus('#reauthcode')
         self.page.keyboard.type('pa/ss')
-        self.assertEqual(self.page.input_value('#reauthpw'), 'pa/ss')
+        self.assertEqual(self.page.input_value('#reauthcode'), 'pa/ss')
         self.page.click('#reauthcancel')
 
     def test_the_menu_key_in_a_text_field_leaves_the_browsers_own_menu_alone(self):           # UX-41
@@ -1192,14 +1187,14 @@ class BrowserSmoke(unittest.TestCase):
         self.page.route(re.compile(r'/api/planner/hosts$'), hosts)
         self.page.goto(self.base + '/planner')
         try:
-            self.page.wait_for_selector('#reauthpw', state='visible', timeout=30000)
+            self.page.wait_for_selector('#reauthcode', state='visible', timeout=30000)
         except Exception as exc:                      # say what the page showed: this test has failed only inside the whole run
             raise AssertionError(f'no password dialog at {self.page.url}; requests to the host list: {len(seen)}; the page says: {self.page.inner_text("body")[:300]!r}; errors: {self.errors}') from exc
         self.assertIn('/planner', self.page.url)
-        self.page.fill('#reauthpw', PW)
+        self.page.fill('#reauthcode', CODE)
         self.page.keyboard.press('Enter')
         try:
-            self.page.wait_for_selector('#reauthpw', state='detached', timeout=30000)
+            self.page.wait_for_selector('#reauthcode', state='detached', timeout=30000)
         except Exception as exc:
             raise AssertionError(f'the dialog stayed: {self.page.inner_text("dialog.sf-dialog")[:300]!r}') from exc
         self.page.wait_for_selector('#hostpick option:has-text("nas")', state='attached')
@@ -1388,12 +1383,7 @@ class BrowserSmoke(unittest.TestCase):
             self.page.goto(self.base + path)
             self.page.wait_for_selector('.sf-user button')
             self.page.click('.sf-user button:has-text("Sign out")')
-            self.page.wait_for_url(self.base + '/login*')
-            self.page.goto(self.base + '/login')
-            self.page.fill('input[type=text], input[name=username], #username', 'admin')           # the next pass needs a session again
-            self.page.fill('input[type=password]', PW)
-            self.page.press('input[type=password]', 'Enter')
-            self.page.wait_for_selector('.tabs button')
+            self.page.wait_for_url(self.base + '/authelia/logout*')                                  # the sign-in service's sign-out
 
 
     # ── one place for shortcuts: UX-20, UX-40 and UX-41 ──────────────────────────────────────────────────────────────
@@ -1518,15 +1508,18 @@ class BrowserSmoke(unittest.TestCase):
         self.assertFalse(asks())
 
     def test_a_lost_session_says_what_was_kept_and_what_could_not_be(self):                  # UX-15
+        """The session here ends; the page empties and loads again, which through the proxy is the portal and back (here, with the
+        sign-in still in place, straight back), and then says once what it had."""
         self.page.evaluate("""() => { CH.dirty = true; TK.dirty = true; MP.draft.push({ type: 'net-mtu', host: 'nas', params: { iface: 'eth0', mtu: '1400', rollback: '10' } });
-                                      fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).then(() => sfSignedOut('ended')); }""")      # the session really is gone, so /login stays
-        self.page.wait_for_url(self.base + '/login*')
-        msg = self.page.inner_text('#loginmsg')
-        self.assertIn('Your session ended.', msg)
-        self.assertIn('Kept in this browser until you sign in again: the change plan you were editing, the steps staged on the map.', msg)
+                                      fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).then(() => sfSignedOut('ended')); }""")
+        self.page.wait_for_selector('dialog[open]:has-text("Your session ended")', timeout=30000)
+        msg = self.page.inner_text('dialog[open]')
+        self.assertIn('Kept in this browser: the change plan you were editing, the steps staged on the map.', msg)
         self.assertIn('Could not be kept: the task you were editing.', msg)
-        self.page.goto(self.base + '/login')                                                  # said once, then forgotten
-        self.assertNotIn('Kept in this browser', self.page.inner_text('#loginmsg'))
+        self.page.reload()                                                                     # said once, then forgotten
+        self.page.wait_for_selector('html[data-route-ready]', state='attached')
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.page.locator('dialog[open]:has-text("Your session ended")').count(), 0)
 
 
     # ── a router: UX-08 ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -1865,10 +1858,7 @@ class MapAtScale(unittest.TestCase):
                 page = browser.new_page(viewport={'width': 1500, 'height': 900})
                 errors = []
                 page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
-                page.goto(base + '/login')
-                page.fill('input[type=text], input[name=username], #username', 'admin')
-                page.fill('input[type=password]', PW)
-                page.press('input[type=password]', 'Enter')
+                sign_in_page(page, base, 'admin')
                 page.wait_for_url(base + '/**')
                 page.wait_for_selector('html[data-route-ready]', state='attached')
                 start = time.time()

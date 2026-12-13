@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in, confirm
 
 try:
     import dbfactory
@@ -53,12 +54,12 @@ class _BaseWeb(unittest.TestCase):
 
     def _login(self, name: str):
         c = self.web.test_client()
-        r = c.post('/api/login', json={'username': name, 'password': PW})
+        r = sign_in(c, name)
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         return c
 
     def _reauth(self, c):
-        r = c.post('/api/reauth', json={'password': PW})
+        r = confirm(c)
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
 
 

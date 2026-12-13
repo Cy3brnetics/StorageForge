@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -246,7 +247,7 @@ class TrashCheck(Index):
         self.file('pc', '/backup/x.iso', 'aa')
         users.create(self.conn, 'admin', 'a long enough password', 'admin')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         r = client.post('/api/changes/check', json={'name': 'check', 'tasks': [{'type': 'trash', 'host': 'nas', 'params': {'path': '/data/x.iso'}}]}).get_json()
         self.assertEqual([(it['level'], it['code']) for it in r['tasks'][0]['items'] if it.get('code')], [('warn', 'only-copy-left')])
         self.assertEqual(r['warn'], 1)
@@ -324,7 +325,7 @@ class AcrossHosts(Index):
         self.tree('pc', '/backup/2019', 4)
         users.create(self.conn, 'admin', 'a long enough password', 'admin')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         r = client.get('/api/dupes').get_json()
         self.assertEqual((r['reclaimable'], r['across_hosts'], r['total_groups']), (11 * MIB, {'groups': 2, 'bytes': 23 * MIB}, 3))
         self.assertEqual({g['sha256']: g['scope'] for g in r['groups']}, {'ss': 'same host', 'xx': 'across hosts', 'mm': 'across hosts'})
@@ -570,7 +571,7 @@ class KeepInSync(Index):
         client, reader = web.test_client(), web.test_client()
         self.assertEqual(client.get('/api/copies').status_code, 401)
         for c, name in ((client, 'admin'), (reader, 'reader')):
-            self.assertEqual(c.post('/api/login', json={'username': name, 'password': 'a long enough password'}).status_code, 200)
+            self.assertEqual(sign_in(c, name).status_code, 200)
         v = client.get('/api/copies').get_json()
         self.assertEqual([(s['key'], s['files'], s['bytes'], s['prepared']) for s in v['suggested']], [(['nas:/photos/2019', 'pc:/backup/2019-copy'], 4, 10 * MIB, None)])
         self.assertEqual((v['kept'], v['dismissed']), ([], []))
@@ -681,7 +682,7 @@ class Suggestions(Index):
         web = server.create_app(server.App(self.db), 's' * 48)
         client, reader = web.test_client(), web.test_client()
         for c, name in ((client, 'admin'), (reader, 'reader')):
-            self.assertEqual(c.post('/api/login', json={'username': name, 'password': 'a long enough password'}).status_code, 200)
+            self.assertEqual(sign_in(c, name).status_code, 200)
         self.assertEqual(len(client.get('/api/folders/duplicates').get_json()['groups']), 3)
         self.assertEqual(len(alerts.get_setting(self.conn, copies.REMEMBERED)['pairs']), 2, 'the comparison the Cleanup panel asks for is the one remembered')
         self.assertEqual(reader.post('/api/copies/dismiss', json={'copies': self.BIG}).status_code, 403)

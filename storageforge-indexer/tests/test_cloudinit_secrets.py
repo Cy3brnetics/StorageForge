@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from signin import sign_in
 
 try:
     import test_cloudinit_goldens as g
@@ -485,7 +486,7 @@ class NowhereElse(Base):
         places['preview'] = json.dumps(store.preview(self.conn, name='web-base', target='vm-create', vm={'name': 'web-01', 'ssh_key': KEY}))
         users.create(self.conn, 'root', 'a long enough password', 'admin')
         web = server.create_app(server.App(self.db), 's' * 48).test_client()
-        web.post('/api/login', json={'username': 'root', 'password': 'a long enough password'})
+        sign_in(web, 'root')
         r = web.post('/api/cloudinit/render', json={'name': 'web-base', 'target': 'vm-create', 'vm': {'name': 'web-01'}})
         self.assertEqual(r.status_code, 200, r.json)
         self.assertIn('@@SF:pwhash:web-admin-pw@@', r.json['files']['user-data'], 'the preview names the secret')

@@ -15,6 +15,7 @@ from pathlib import Path
 from test_tasks import Fleet
 
 from storageforge_index import blueprint, graph, oldshares, server, shares, users
+from signin import sign_in
 
 PW = 'a long enough password'
 EXPORTS = ('# the old NAS shares\n'
@@ -205,7 +206,7 @@ class Routes(Old):
 
     def client(self, who):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_list_queue_keep(self):

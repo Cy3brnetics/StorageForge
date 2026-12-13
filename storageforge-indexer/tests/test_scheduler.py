@@ -13,6 +13,7 @@ import time
 import unittest
 import zoneinfo
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -379,7 +380,7 @@ class SchedulerApiTests(SchedulerBaseTest):
 
         # Sign in
         users.create(self.conn, 'admin', 'a long enough password')
-        client.post('/api/login', json={'username': 'admin', 'password': 'a long enough password'})
+        sign_in(client, 'admin')
 
         # 1. Create schedule
         resp = client.post('/api/scheduler/schedules', json={
@@ -508,7 +509,7 @@ class SafetyCase(SchedulerBaseTest):
 
     def client(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': self.PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def schedule(self, c=None, **kw):
@@ -669,7 +670,7 @@ class SchedulerSafetyTests(SafetyCase):
         sid, token = self.created()
         self.assertEqual(self.report(sid, token, output='x' * (200 << 10)).status_code, 200)
         self.assertEqual(len(self.conn.scalar('SELECT output FROM schedule_runs WHERE schedule_id = :s', {'s': sid})), 200 << 10)
-        self.assertEqual(self.web.test_client().post('/api/enroll', data='x' * 8192, content_type='application/json').status_code, 413)   # others keep 4 KiB
+        self.assertEqual(self.boss.post('/api/scan', data='x' * 8192, content_type='application/json').status_code, 413)   # others keep 4 KiB
 
     def test_patterns_are_checked_and_cannot_lose_a_report(self):   # SF-32
         for pattern in ('output_must_match', 'output_must_not_match'):
@@ -1350,40 +1351,7 @@ class Step5Tests(SafetyCase):
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM schedule_runs WHERE schedule_id = :s', {'s': other}), 3)
         self.assertEqual(self.conn.scalar('SELECT min(started_at) FROM schedule_runs WHERE schedule_id = :s', {'s': sid}), 5)
 
-    def test_links_die_when_what_they_grant_changes(self):   # SF-36
-        u = self.users
-        u.save_role(self.conn, 'small', '', ['search.files'], 'boss', True)
-        u.create(self.conn, 't', self.PW, 'small')
-        _, reset = u.create_reset(self.conn, 't', 'boss')
-        _, invite = u.create_invite(self.conn, 'small', 'boss')
-        self.assertIsNotNone(u.open_invite(self.conn, reset))
-        self.assertIsNotNone(u.open_invite(self.conn, invite))
-        u.save_role(self.conn, 'small', '', ['search.files', 'keys.manage'], 'boss', False)
-        self.assertIsNone(u.open_invite(self.conn, reset))
-        self.assertIsNone(u.open_invite(self.conn, invite))
-        u.save_role(self.conn, 'small', '', [], 'boss', False)        # narrower is no threat
-        _, invite = u.create_invite(self.conn, 'small', 'boss')
-        u.save_role(self.conn, 'small', '', [], 'boss', False)
-        self.assertIsNotNone(u.open_invite(self.conn, invite))
-
-    def test_a_reset_link_is_for_one_account_as_it_was(self):      # SF-36
-        u = self.users
-        u.create(self.conn, 't', self.PW, 'viewer')
-        _, first = u.create_reset(self.conn, 't', 'boss')
-        _, second = u.create_reset(self.conn, 't', 'boss')
-        self.assertIsNone(u.open_invite(self.conn, first))          # a new link ends the last
-        self.assertIsNotNone(u.open_invite(self.conn, second))
-        u.remove(self.conn, 't')
-        u.create(self.conn, 't', self.PW, 'viewer')                 # same name and role: another person
-        self.assertIsNone(u.open_invite(self.conn, second))
-        _, third = u.create_reset(self.conn, 't', 'boss')
-        u.set_password(self.conn, 't', 'another long password')
-        self.assertIsNone(u.open_invite(self.conn, third))
-
-    def test_a_link_from_before_the_checks_is_dead(self):    # SF-36
-        _, token = self.users.create_invite(self.conn, 'viewer', 'boss')
-        self.conn.execute('UPDATE invites SET grants_json = NULL')
-        self.assertIsNone(self.users.open_invite(self.conn, token))
+    # SF-36's invite and reset links went with the web UI's own accounts (the sign-in service has them, authelia.py)
 
     def test_risky_permissions_say_so(self):                 # SF-37
         from storageforge_index import permissions

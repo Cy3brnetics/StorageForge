@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -213,7 +214,7 @@ class Api(Db):
 
     def client(self, who):
         c = self.app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_vm_details_networks_pools_and_the_copy_plan(self):

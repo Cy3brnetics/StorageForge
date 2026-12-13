@@ -10,6 +10,7 @@ import unittest
 
 from storageforge_index import apiconn, pvenode, secretstore, security, server, users, vault
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 try:
     from playwright.sync_api import sync_playwright
@@ -84,10 +85,7 @@ class BrowserWorkloads(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.errors = []
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', 'admin')
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_selector('.tabs button')
         self.page.goto(self.base + '/workloads')
         self.page.wait_for_selector('.wl-node')

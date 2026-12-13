@@ -1,5 +1,6 @@
 """Toolbox bundles, role profiles, per-host exclusions and custom dashboard tool tiles (roadmap 0.5.13)."""
 import time
+from signin import sign_in
 
 try:
     from test_toolbox import Base
@@ -24,7 +25,7 @@ class BundlesAndProfiles(Base):
 
     def client(self, who='admin'):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_builtin_bundles_and_dependency_ordering(self):

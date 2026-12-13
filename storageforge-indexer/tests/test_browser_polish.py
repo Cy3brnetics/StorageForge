@@ -7,6 +7,7 @@ import unittest
 
 from storageforge_index import server, users
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 try:
     from playwright.sync_api import sync_playwright
@@ -58,10 +59,7 @@ class BrowserPolish(unittest.TestCase):
         return self.page
 
     def login(self, base, user):
-        self.page.goto(base + '/login')
-        self.page.fill('#username', user)
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, base, user)
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_load_state('load')
         self.page.wait_for_selector('#host option[value="nas"], #firstrun:not([hidden]), .tnote:not([hidden])', state='attached')
@@ -81,7 +79,7 @@ class BrowserPolish(unittest.TestCase):
         page.route('**/api/graph', lambda route: pending.append(route))
         with page.expect_request('**/api/graph'):
             page.reload()
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         page.focus('#q')
         self.palette()                                                       # Ctrl+K works from inside a text field
         self.assertEqual(page.get_attribute('dialog.sf-palette input', 'aria-expanded'), 'true')
@@ -101,7 +99,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_palette_moves_with_arrows_and_closes_with_escape_to_where_focus_was(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         page.focus('#host')
         self.palette()
         first = self.labels()
@@ -122,7 +120,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_palette_lists_the_registered_shortcuts_and_the_help_shows_it(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         got = {s['id']: s for s in page.evaluate('sfShortcuts()')}
         self.assertIn('palette', got)
         self.assertIn('shortcut-help', got)
@@ -142,7 +140,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_palette_runs_a_shortcut_where_focus_was(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         before = page.evaluate("document.querySelector('#panel').classList.contains('collapsed')")
         self.palette()
         page.keyboard.type('show or hide the panel')
@@ -153,7 +151,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_palette_offers_only_what_the_account_may_use(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         self.palette()
         admin = self.labels()
         for want in ('Go to Host logs', 'Go to Admin & vault', 'Go to Security center', 'Go to Map', 'Preferences', 'Go to Storage planner'):
@@ -161,7 +159,7 @@ class BrowserPolish(unittest.TestCase):
         page.keyboard.press('Escape')
         page.close()
         page = self.open(self.full, user='viewer')
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         self.palette()
         viewer = self.labels()
         self.assertIn('Go to Schedule', viewer)
@@ -170,7 +168,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_palette_sets_every_label_as_text(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         page.evaluate("""() => sfPaletteSource(() => [{ label: '<img src=x onerror=window.__pwned=1>', hint: '<b>x</b>', run() {} }])""")
         self.palette()
         page.keyboard.type('img')
@@ -181,7 +179,7 @@ class BrowserPolish(unittest.TestCase):
     # ── preferences ──────────────────────────────────────────────────────────────────────────────────────────────────
     def test_preferences_apply_at_once_are_kept_per_account_and_come_back_on_reload(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         self.assertIsNone(page.evaluate('document.documentElement.dataset.theme || null'))
         page.click('#prefs')
         page.wait_for_selector('dialog.sf-prefs[open] fieldset')
@@ -201,17 +199,17 @@ class BrowserPolish(unittest.TestCase):
         self.assertEqual(root(), {'theme': 'dark', 'density': 'compact', 'motion': 'reduce'})
         # another account on the same browser starts from the defaults, and does not inherit these
         page.click('#lock')
-        page.wait_for_url(self.full + '/login*')
+        page.wait_for_url(self.full + '/authelia/logout*')                  # the sign-in service's sign-out
         self.login(self.full, 'viewer')
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         self.assertEqual(root(), {})
         self.assertIsNone(page.evaluate("localStorage.getItem('sf.prefs.viewer')"))
         self.assertEqual(self.errors, [])
 
     def test_a_request_still_open_at_sign_out_does_not_run_on_the_emptied_page(self):
-        # signing out empties the page before /login loads: a load that ends in that moment (the navigation aborts it) has nothing to draw on
+        # signing out empties the page before the sign-out page loads: a load that ends in that moment (the navigation aborts it) has nothing to draw on
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         held = []
         page.route('**/api/dupes*', lambda route: held.append(route))
         page.evaluate('void loadDupes()')
@@ -228,7 +226,7 @@ class BrowserPolish(unittest.TestCase):
     def test_an_answer_whose_body_is_still_being_read_at_sign_out_does_not_run_on_the_emptied_page(self):
         # the answer's headers came before sign-out, its body after: what reads the body must not draw either (found on GitHub CI)
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         page.evaluate("""() => {
             const read = Response.prototype.json;
             Response.prototype.json = function () { sfSignedOut.gone = true; document.body.replaceChildren(); return read.call(this); };
@@ -259,12 +257,9 @@ class BrowserPolish(unittest.TestCase):
             errors = []
             page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
             page.add_init_script(init)
-            page.goto(self.full + '/login')
+            sign_in_page(page, self.full, 'admin', path='/healthz')
             page.evaluate(f"sessionStorage.setItem('sf.test.signout_at', '{at}')")
-            page.fill('#username', 'admin')
-            page.fill('input[type=password]', PW)
-            page.press('input[type=password]', 'Enter')
-            page.wait_for_url(self.full + '/')
+            page.goto(self.full + '/')
             page.wait_for_timeout(800)
             for e in errors:
                 found.setdefault(e, []).append(at)
@@ -273,7 +268,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_theme_really_changes_the_colours_both_ways(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         colour = lambda: page.evaluate("getComputedStyle(document.body).backgroundColor")
         page.evaluate("sfPrefsApply({ theme: 'dark', density: 'comfortable', motion: 'system' })")
         dark = colour()
@@ -285,7 +280,7 @@ class BrowserPolish(unittest.TestCase):
 
     def test_preferences_open_from_the_palette_and_reset(self):
         page = self.open(self.full)
-        page.wait_for_selector('#sesslen')
+        page.wait_for_selector('#lock:has-text("Sign out ")')
         self.palette()
         page.keyboard.type('preferences')
         page.keyboard.press('Enter')
@@ -328,7 +323,7 @@ class BrowserPolish(unittest.TestCase):
         page.wait_for_timeout(400)
         self.assertTrue(page.is_hidden('#firstrun'))
         page.click('#lock')
-        page.wait_for_url(self.empty + '/login*')
+        page.wait_for_url(self.empty + '/authelia/logout*')
         self.login(self.empty, 'viewer')
         page.wait_for_selector('#firstrun:not([hidden])')                    # the viewer never dismissed it
 

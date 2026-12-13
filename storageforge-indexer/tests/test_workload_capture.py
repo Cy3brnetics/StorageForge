@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 import yaml
+from signin import sign_in
 
 try:
     import dbfactory
@@ -173,7 +174,7 @@ class Adopt(unittest.TestCase):
         from storageforge_index import server, users
         users.create(self.conn, 'root', 'a long enough password', 'admin')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         prev = c.get('/api/workloads/capture?host=nas&runtime=docker&name=wiki&format=quadlet').get_json()
         self.assertEqual(prev['format'], 'quadlet')
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM workload_captures'), 0)            # a preview saves nothing

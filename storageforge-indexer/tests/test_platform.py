@@ -13,13 +13,14 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+from signin import confirm, sign_in, sign_out
 
 try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
 from storageforge_index import blueprint, canvas, graph, vault
-from storageforge_index.db import Database, dir_id
+from storageforge_index.db import dir_id
 from storageforge_index.payloads import (apply_df, apply_fstab, apply_zpool_status, load_structured, node_from_blueprint,
                                          parse_df, parse_fstab, parse_zpool_status)
 
@@ -637,7 +638,7 @@ class ChangePlanTests(DBCase):
         from storageforge_index import server, users
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         self.assertIn('format', client.get('/api/changes/types').json['types'])
         body = {'name': 'Tidy', 'tasks': [{'type': 'dir', 'host': 'nas', 'params': {'path': '/mnt/pool/new'}}]}
         pid = client.post('/api/changes', json=body).json['id']
@@ -666,7 +667,7 @@ class ChangePlanTests(DBCase):
         from storageforge_index import blueprint, payloads, server, users
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         url = '/api/planner/design?host=nas&source=scan'
         with mock.patch.object(blueprint, 'from_index', wraps=blueprint.from_index) as built:
             first = client.get(url).json['blueprint']
@@ -1012,14 +1013,14 @@ class ServerTests(DBCase):
         self.client = self.web.test_client()
 
     def login(self, password='a long enough password', username='Alice'):
-        return self.client.post('/api/login', json={'username': username, 'password': password})
+        return sign_in(self.client, username)
 
     def test_health_auth_graph_canvas_ui(self):
         r = self.client.get('/healthz')
         self.assertEqual((r.status_code, r.json['status'], r.json['users']), (200, 'ok', 1))
         self.assertEqual(self.client.get('/api/graph').status_code, 401)
-        self.assertEqual(self.login('wrong password!!').status_code, 401)
-        self.assertEqual(self.login(username='nobody').status_code, 401)
+        self.assertEqual(sign_in(self.client, 'alice', groups=['nobody'], fresh=False).status_code, 403)     # in no group that gives a role
+        sign_out(self.client)
         r = self.login()
         self.assertEqual((r.status_code, r.json['username']), (200, 'alice'))
         cookie = r.headers['Set-Cookie']
@@ -1035,22 +1036,22 @@ class ServerTests(DBCase):
         self.assertIn(b'<canvas id="graph"', self.client.get('/').data)
         self.assertEqual(self.client.get('/app.js').status_code, 200)
         self.assertEqual(self.client.get('/server.py').status_code, 404)
-        self.client.post('/api/logout')
+        sign_out(self.client)
         self.assertEqual(self.client.get('/api/me').status_code, 401)
         actions = [(e['action'], e['outcome']) for e in vault.AuditLog(self.db, self.conn, None).tail(10)]
-        self.assertEqual(actions.count(('web.login', 'denied')), 2)
         self.assertIn(('web.login', 'ok'), actions)
+        self.assertIn(('web.reauth', 'ok'), actions)
 
-    def test_password_change_and_disable_end_sessions(self):
+    def test_turning_an_account_off_here_refuses_it_at_once(self):
+        """Passwords are the sign-in service's; what an admin can do here is turn a person off, whatever the service says."""
         from storageforge_index import users
         self.login()
-        users.set_password(self.conn, 'alice', 'another long password')
-        self.assertEqual(self.client.get('/api/me').status_code, 401)
-        self.assertEqual(self.login().status_code, 401)
-        self.assertEqual(self.login('another long password').status_code, 200)
         users.set_disabled(self.conn, 'alice', True)
-        self.assertEqual(self.client.get('/api/me').status_code, 401)
-        self.assertEqual(self.login('another long password').status_code, 401)
+        r = self.client.get('/api/me')
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('turned off here', r.json['error'])
+        users.set_disabled(self.conn, 'alice', False)
+        self.assertEqual(self.client.get('/api/me').status_code, 200)
 
     def test_scan_requires_json_and_session(self):
         self.assertEqual(self.client.post('/api/scan', json={'host': 'nas-02'}).status_code, 401)
@@ -1080,21 +1081,20 @@ class ServerTests(DBCase):
         queued = {j['job_id']: j['requested_by'] for j in self.client.get('/api/jobs').json['jobs']}
         self.assertEqual({queued[j] for j in r.json['jobs'].values()}, {'web:alice'})
 
-    def test_failed_logins_are_rate_limited(self):
+    def test_failed_confirmations_are_rate_limited(self):
+        """Signing in is the sign-in service's, with its own limits (authelia.py: regulation); the confirmations here have theirs."""
         from storageforge_index import users
         users.create(self.conn, 'bob', 'bob has a long password')
+        self.login()
         for _ in range(4):
-            self.assertEqual(self.login('wrong password!!').status_code, 401)
-        self.assertEqual(self.login().status_code, 200)              # successes are not counted
-        self.assertEqual(self.login('wrong password!!').status_code, 401)
-        r = self.login()                                              # 5 failures for alice: locked even with the right one
+            self.assertEqual(confirm(self.client, '000000').status_code, 403)
+        self.assertEqual(confirm(self.client).status_code, 200)               # successes are not counted
+        self.assertEqual(confirm(self.client, '000000').status_code, 403)
+        r = confirm(self.client)                                              # 5 failures for alice: held even with the right one
         self.assertEqual(r.status_code, 429)
-        self.assertIn('too many failed sign-ins', r.json['error'])
         self.assertIn('Retry-After', r.headers)
-        for _ in range(4):                                            # bob is still open: 9 failures from this IP
-            self.assertEqual(self.login('wrong password!!', 'bob').status_code, 401)
-        self.assertEqual(self.login('wrong password!!', 'carol').status_code, 401)   # 10th
-        self.assertEqual(self.login('bob has a long password', 'bob').status_code, 429)
+        bob = self.web.test_client()
+        self.assertEqual(sign_in(bob, 'bob').status_code, 200)                # bob is not held by alice's
 
     def test_key_generate_and_install_routes(self):
         import base64, hashlib
@@ -1370,7 +1370,7 @@ class ServerTests(DBCase):
         self.assertIn('loadRepoHistory', gitview_js)
 
     def test_planner_page_and_designs(self):
-        self.assertEqual(self.client.get('/planner').status_code, 302)          # signed out: to /login
+        self.assertEqual(self.client.get('/planner').status_code, 302)          # signed out: to the sign-in portal
         self.login()
         r = self.client.get('/planner')
         self.assertEqual(r.status_code, 200)
@@ -1379,7 +1379,7 @@ class ServerTests(DBCase):
         self.assertIn("script-src 'self'", csp)
         self.assertNotIn('unsafe-inline', csp.split('style-src-attr')[0])        # only style attributes are relaxed
         self.assertNotIn(b'<style', self.client.get('/planner.js').data)
-        self.client.post('/api/logout')
+        sign_out(self.client)
         self.assertEqual(self.client.get('/api/planner/hosts').status_code, 401)
         self.login()
         self.assertEqual(self.client.get('/api/planner/design?host=nowhere').status_code, 404)
@@ -1417,25 +1417,17 @@ class ServerTests(DBCase):
         from unittest import mock
         return mock.patch('storageforge_index.server.time.time', return_value=time.time() + seconds)
 
-    def test_session_ends_after_its_length(self):
+    def test_a_confirmation_lasts_five_minutes_and_the_sign_in_is_the_services(self):
         self.login()
         me = self.client.get('/api/me').json
-        self.assertEqual((me['session_minutes'], me['max_minutes']), (30, 480))
-        with self.later(29 * 60):
-            self.assertEqual(self.client.get('/api/me').status_code, 200)
-        with self.later(31 * 60):
+        self.assertIsNotNone(me['confirmed_until'])
+        with self.later(4 * 60):
+            self.assertIsNotNone(self.client.get('/api/me').json['confirmed_until'])
+        with self.later(6 * 60):
             r = self.client.get('/api/me')
-            self.assertEqual(r.status_code, 401)
-            self.assertIn('session ended', r.json['error'])
-        self.login()
-        for bad in (10, 481, 'x'):
-            self.assertEqual(self.client.put('/api/me', json={'session_minutes': bad}).status_code, 400)
-        self.assertEqual(self.client.put('/api/me', json={'session_minutes': 240}).json['session_minutes'], 240)
-        with self.later(3 * 3600):
-            self.assertEqual(self.client.get('/api/me').status_code, 200)
-        with self.later(4 * 3600 + 60):
-            self.assertEqual(self.client.get('/api/me').status_code, 401)
-        self.client.post('/api/logout')
+            self.assertEqual((r.status_code, r.json['confirmed_until']), (200, None))     # still signed in: that is the sign-in service's
+        self.assertEqual(self.client.put('/api/me', json={'session_minutes': 240}).status_code, 405)   # its length is the service's too
+        sign_out(self.client)
         self.assertEqual(self.client.get('/api/me').status_code, 401)
 
     def test_cli_catalog_includes_nested_commands_and_optional_subcommands(self):
@@ -1452,17 +1444,15 @@ class ServerTests(DBCase):
         self.assertTrue(all(c['group'] != 'Other' for c in commands.values()))
 
     def test_pages_need_a_session_and_send_strangers_to_login(self):
-        for path, nxt in (('/', '%2F'), ('/planner', '%2Fplanner'), ('/index.html?x=1', '%2Findex.html%3Fx%3D1')):
+        for path in ('/', '/planner', '/index.html?x=1'):
             r = self.client.get(path)
-            self.assertEqual((r.status_code, r.headers['Location']), (302, f'/login?next={nxt}'), path)
+            self.assertEqual(r.status_code, 302, path)
+            self.assertTrue(r.headers['Location'].startswith('/authelia/?rd=http'), r.headers['Location'])
         for name in ('session.js', 'app.js', 'topology.js', 'planner.js', 'planner.css'):
             self.assertEqual(self.client.get('/' + name).status_code, 401, name)
-        r = self.client.get('/login')
-        self.assertEqual(r.status_code, 200)
-        self.assertIn(b'/login.js', r.data)
-        self.assertIn(b'<form method="post" action="/api/login"', r.data)
-        self.assertEqual(r.headers['Cache-Control'], 'no-store')
-        for name in ('login.js', 'style.css', 'favicon.svg'):
+        self.assertEqual(self.client.get('/login').status_code, 302)                      # signing in is the portal's
+        self.assertEqual(self.client.get('/login.js').status_code, 404)                   # the break-glass page's script, served only there
+        for name in ('style.css', 'favicon.svg'):
             self.assertEqual(self.client.get('/' + name).status_code, 200, name)
         self.login()
         r = self.client.get('/')
@@ -1471,19 +1461,14 @@ class ServerTests(DBCase):
         for nxt, where in (('/planner#x', '/planner#x'), ('//evil.example/', '/'), ('/\\evil.example', '/'),
                            ('https://evil.example/', '/')):
             self.assertEqual(self.client.get('/login', query_string={'next': nxt}).headers['Location'], where, nxt)
-        with self.later(31 * 60):
-            r = self.client.get('/planner')
-            self.assertEqual(r.headers['Location'], '/login?next=%2Fplanner&ended=1')
 
     def test_every_route_needs_a_session_unless_listed(self):
         """A new route that forgets @login_required fails here, not in production."""
         import re
-        public = {('GET', '/login'), ('GET', '/healthz'), ('POST', '/api/logout'), ('POST', '/api/login'),
-                  ('POST', '/api/login/webauthn/begin'), ('POST', '/api/login/webauthn/finish'),
-                  ('GET', '/enroll'), ('POST', '/api/enroll'), ('POST', '/api/enroll/check'),
+        public = {('GET', '/login'), ('GET', '/healthz'), ('POST', '/api/logout'),
                   ('GET', '/sfnet/directory.json'),       # the signed SFNet directory a roaming peer pulls, and only once it was signed to be published
                   ('GET', '/api/branding'), ('GET', '/branding/<any("logo", "favicon"):kind>'),   # the operator's name and logo: the sign-in page shows them
-                  ('GET', '/<any("login.js", "enroll.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')}
+                  ('GET', '/<any("login.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')}
         answered = []
         for rule in self.web.url_map.iter_rules():
             path = re.sub(r'<int:\w+>', '1', rule.rule)
@@ -1501,10 +1486,10 @@ class ServerTests(DBCase):
         import re
         from storageforge_index import users
         users.create(self.conn, 'vera', 'x' * 16, 'viewer')
-        self.assertEqual(self.client.post('/api/login', json={'username': 'vera', 'password': 'x' * 16}).status_code, 200)
+        self.assertEqual(sign_in(self.client, 'vera').status_code, 200)
         self.assertEqual(self.client.get('/api/me').get_json()['role'], 'viewer')
         self.assertEqual(self.client.get('/api/hosts').status_code, 200)
-        allowed = {'/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/me/password', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
+        allowed = {'/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
                    '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
                    '/api/cloudinit/render', '/api/cloudinit/from-step', '/api/access-rules/evaluate',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, a packet tried against the access rules, read only
                    '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin',
@@ -1522,28 +1507,29 @@ class ServerTests(DBCase):
                     wrote.append((method, rule.rule, code))
         self.assertEqual(wrote, [])
 
-    def test_password_change_and_the_last_admin(self):
+    def test_the_last_admin_stays(self):
         self.login()
         name = self.client.get('/api/me').get_json()['username']
-        self.assertEqual(self.client.post('/api/me/password', json={'password': 'wrong', 'new_password': 'y' * 16}).status_code, 403)
-        self.assertEqual(self.client.post('/api/me/password', json={'password': 'a long enough password', 'new_password': 'y' * 16}).status_code, 200)
-        self.assertEqual(self.client.get('/api/me').status_code, 401)            # every session ended
-        self.assertEqual(self.client.post('/api/login', json={'username': name, 'password': 'y' * 16}).status_code, 200)
-        for r in (self.client.put(f'/api/users/{name}', json={'role': 'viewer'}), self.client.put(f'/api/users/{name}', json={'disabled': True}),
-                  self.client.delete(f'/api/users/{name}')):
+        self.assertEqual(self.client.post('/api/me/password', json={'password': 'x', 'new_password': 'y' * 16}).status_code, 404)   # the portal's
+        r = self.client.put(f'/api/users/{name}', json={'role': 'viewer'})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('groups', r.json['error'])                                        # a role is never set here
+        for r in (self.client.put(f'/api/users/{name}', json={'disabled': True}), self.client.delete(f'/api/users/{name}')):
             self.assertEqual(r.status_code, 400)
             self.assertIn('last admin', r.json['error'])
 
     def test_signing_out_kills_copies_of_the_cookie(self):
-        from storageforge_index import users
+        """A copy of this app's cookie, kept from before signing out, holds no confirmation (nor route key) afterwards."""
+        from storageforge_index import rotation
         self.login()
         copied = self.client.get_cookie('sf_session').value
-        self.client.post('/api/logout')
+        sign_out(self.client)
+        sign_in(self.client, 'alice', fresh=False)
         self.client.set_cookie('sf_session', copied)
-        self.assertEqual(self.client.get('/api/me').status_code, 401)
+        self.assertIsNone(self.client.get('/api/me').json['confirmed_until'])
         self.login()
-        users.end_all_sessions(self.conn, 'alice')                      # storageforge-index user signout alice
-        self.assertEqual(self.client.get('/api/me').status_code, 401)
+        rotation._end_other_sessions(self.conn, None)                    # what rotating the keys does to every session
+        self.assertIsNone(self.client.get('/api/me').json['confirmed_until'])
 
     def test_numbers_in_queries_are_held_to_their_range(self):
         self.login()
@@ -1554,43 +1540,28 @@ class ServerTests(DBCase):
         for bad in ('/api/folders/cold?years=nan', '/api/folders/cold?years=inf', '/api/audit?limit=abc'):
             self.assertEqual(self.client.get(bad).status_code, 400, bad)
 
-    def test_health_details_and_login_limits_by_network(self):
+    def test_health_details_by_network(self):
         far = {'REMOTE_ADDR': '10.0.0.8'}
         r = self.client.get('/healthz', environ_base=far)
         self.assertEqual((r.status_code, r.json), (200, {'status': 'ok'}))
         self.assertEqual(r.headers['Server'], 'StorageForge')
         self.assertIn('users', self.client.get('/healthz').json)                  # the container's own healthcheck
-        for _ in range(5):
-            self.client.post('/api/login', json={'username': 'alice', 'password': 'wrong password!!'}, environ_base=far)
-        r = self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'}, environ_base=far)
-        self.assertEqual(r.status_code, 429)
-        self.assertEqual(self.login().status_code, 200)                  # the owner, on another network, still gets in
-        actions = [e['action'] for e in vault.AuditLog(self.db, self.conn, None).tail(10)]
-        self.assertIn('web.login.limited', actions)
+        r = self.client.get('/api/me', environ_base=far, headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+        self.assertEqual(r.status_code, 403, 'identity headers from anywhere but the proxy are refused')
 
-    def test_guessing_elsewhere_does_not_lock_the_owner_out(self):
-        """GM-19: the per-account daily limit counts guesses from every network, so anyone could lock alice out for a
-        day; the networks she signs in from are exempt. Empty passwords cost nothing; breaches are audited sparingly."""
-        from unittest import mock
-        from storageforge_index import server
-        with mock.patch.object(server, 'LOGIN_LIMIT_PER_ACCOUNT', '3 per day'):
-            web = server.create_app(server.App(self.db), 's' * 48)
-        c = web.test_client()
-
-        def login(addr, password='wrong password!!'):
-            return c.post('/api/login', json={'username': 'alice', 'password': password}, environ_base={'REMOTE_ADDR': addr})
-        self.assertEqual(login('192.168.1.20', 'a long enough password').status_code, 200)
-        c.post('/api/logout')
-        for i in range(5):                                       # nothing guessed: no try used up
-            self.assertEqual(login(f'10.98.{i}.1', '').status_code, 400)
-        audited = len(vault.AuditLog(self.db, self.conn, None).tail(1000))
-        for i in range(3):                                       # guesses spread over networks use up the day
-            self.assertEqual(login(f'10.{i}.0.1').status_code, 401)
+    def test_guessing_codes_holds_only_the_one_guessing(self):
+        """The confirmation limit is per person: someone guessing at their own session's codes cannot hold another person out, and a
+        wrong code is audited as a refusal."""
+        from storageforge_index import users
+        users.create(self.conn, 'bob', 'bob has a long password')
+        bob = self.web.test_client()
+        sign_in(bob, 'bob', fresh=False)
         for _ in range(6):
-            self.assertEqual(login('10.99.0.1', 'a long enough password').status_code, 429)   # a new network: held
-        self.assertEqual(login('192.168.1.77', 'a long enough password').status_code, 200)   # her own network
-        added = vault.AuditLog(self.db, self.conn, None).tail(1000)[:-audited or None]
-        self.assertEqual(sum(e['action'] == 'web.login.limited' for e in added), 1)       # not one per refused request
+            confirm(bob, '000000')
+        self.assertEqual(confirm(bob).status_code, 429)
+        self.assertEqual(self.login().status_code, 200)
+        denied = [e for e in vault.AuditLog(self.db, self.conn, None).tail(50) if (e['action'], e['outcome']) == ('web.reauth', 'denied')]
+        self.assertEqual(len(denied), 5)
 
     def test_alert_urls_cannot_reach_this_container_or_metadata(self):
         from storageforge_index import alerts
@@ -1645,13 +1616,13 @@ class ServerTests(DBCase):
     def test_secure_cookie_behind_the_tls_proxy(self):
         from storageforge_index import server
         web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=1)
-        r = web.test_client().post('/api/login', json={'username': 'alice', 'password': 'a long enough password'},
-                                   base_url='https://storageforge.lan', headers={'X-Forwarded-For': '10.0.0.7'})
+        r = web.test_client().get('/api/me', base_url='https://storageforge.lan',
+                                  headers={'X-Forwarded-For': '10.0.0.7', 'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+        self.assertEqual(r.status_code, 200)
         cookie = r.headers['Set-Cookie']
         self.assertTrue(cookie.startswith('__Host-sf_session='), cookie)
         self.assertIn('Secure', cookie)
         self.assertNotIn('Domain=', cookie)
-        self.assertEqual(vault.AuditLog(self.db, self.conn, None).tail(1)[0]['actor'], 'web:10.0.0.7')
 
     def test_setup_script_download_needs_a_json_post(self):
         """GM-11: the download makes the deploy keys on first use, so no cross-site GET or form may trigger it."""
@@ -1737,16 +1708,13 @@ class ServerTests(DBCase):
         """GM-17: anything on a shared Docker network could reach the app directly and claim any client address; with a
         second proxy in front (PROXY_HOPS=2) the nearest one's single X-Forwarded-Proto was ignored."""
         from storageforge_index import server
-        actor = lambda: vault.AuditLog(self.db, self.conn, None).tail(1)[0]['actor']   # noqa: E731
-        web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=1, proxy_host='127.0.0.2')
-        body = {'username': 'alice', 'password': 'wrong password!!'}
-        web.test_client().post('/api/login', json=body, environ_base={'REMOTE_ADDR': '10.0.0.9'},
-                               headers={'X-Forwarded-For': '203.0.113.7'})
-        self.assertEqual(actor(), 'web:10.0.0.9')                             # not the proxy: its claim is ignored
-        web.test_client().post('/api/login', json=body, environ_base={'REMOTE_ADDR': '127.0.0.2'},
-                               headers={'X-Forwarded-For': '203.0.113.7'})
-        self.assertEqual(actor(), 'web:203.0.113.7')
         from flask import request
+        web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=1, proxy_host='127.0.0.2')
+        web.add_url_rule('/test-addr', 'test_addr', lambda: request.remote_addr)
+        r = web.test_client().get('/test-addr', environ_base={'REMOTE_ADDR': '10.0.0.9'}, headers={'X-Forwarded-For': '203.0.113.7'})
+        self.assertEqual(r.get_data(as_text=True), '10.0.0.9')                   # not the proxy: its claim is ignored
+        r = web.test_client().get('/test-addr', environ_base={'REMOTE_ADDR': '127.0.0.2'}, headers={'X-Forwarded-For': '203.0.113.7'})
+        self.assertEqual(r.get_data(as_text=True), '203.0.113.7')
         web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=2, proxy_host='127.0.0.2')
         web.add_url_rule('/test-scheme', 'test_scheme', lambda: f'{request.scheme} {request.remote_addr}')
         r = web.test_client().get('/test-scheme', base_url='http://storageforge:8080', environ_base={'REMOTE_ADDR': '127.0.0.2'},
@@ -1772,13 +1740,13 @@ class ServerTests(DBCase):
                                        ('post', '/api/deploy/jobs/p1-s1/restore', {}),
                                        ('post', '/api/keys/install', {}), ('post', '/api/access/grant', {}),
                                        ('post', '/api/deploy/access', {}), ('post', '/api/deploy/adopt', {}),
-                                       ('put', '/api/me', {'session_minutes': 60}), ('put', '/api/deploy/settings', {})):
+                                       ('put', '/api/deploy/settings', {})):
                 r = getattr(self.client, method)(path, json=body)
                 self.assertEqual((path, r.status_code, r.json.get('reauth')), (path, 403, True))
             self.assertEqual(self.client.post('/api/deploy/jobs/p1-s1/log').status_code, 404)   # reading needs no password
-            self.assertEqual(self.client.post('/api/reauth', json={'password': 'wrong password!!'}).status_code, 403)
+            self.assertEqual(confirm(self.client, '000000').status_code, 403)
             self.assertEqual(self.client.get('/api/me').status_code, 200)                       # still signed in
-            self.assertEqual(self.client.post('/api/reauth', json={'password': 'a long enough password'}).status_code, 200)
+            self.assertEqual(confirm(self.client).status_code, 200)
             r = self.client.post('/api/deploy/start', json={'kind': 'nothing'})
             self.assertEqual((r.status_code, r.json.get('reauth')), (400, None))
         actions = [(e['action'], e['outcome']) for e in vault.AuditLog(self.db, self.conn, None).tail(5)]

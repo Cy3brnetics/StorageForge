@@ -15,6 +15,7 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import __version__, alerts, selfupdate, server, users
+from signin import sign_in
 
 HERE = Path(__file__).resolve().parent.parent
 SCRIPT = HERE / 'docker' / 'update' / 'storageforge-update'
@@ -233,7 +234,7 @@ class Repository(unittest.TestCase):
         users.create(conn, 'viewer', PW, 'viewer')
         client = server.create_app(server.App(db), 's' * 48).test_client()
         self.assertIn(client.get('/api/version').status_code, (401, 302))
-        self.assertEqual(client.post('/api/login', json={'username': 'viewer', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'viewer').status_code, 200)
         answer = client.get('/api/version')
         got = answer.get_json()
         self.assertEqual(answer.status_code, 200, got)

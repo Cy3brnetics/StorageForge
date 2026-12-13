@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
+from signin import sign_in, sign_in_page
 try:
     from test_enclave_stepup import Base as EnclaveBase
 except ImportError:      # run as tests.test_x from the project folder
@@ -642,7 +643,7 @@ class Web(Db):
     def client(self, role):
         users.create(self.conn, role, PW, role)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def test_an_admin_makes_one_sees_it_once_and_lists_names_only(self):
@@ -725,10 +726,7 @@ class BrowserSecrets(Db):
         page, errors = browser.new_page(), []
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         base = f'http://127.0.0.1:{http.server_port}'
-        page.goto(base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, base, 'admin')
         page.wait_for_url(base + '/**')
         pagewait.ready(self, page, errors, 'the main page')
         page.goto(base + '/admin#/secrets')

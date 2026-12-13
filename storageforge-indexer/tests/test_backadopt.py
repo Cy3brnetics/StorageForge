@@ -14,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -429,7 +430,7 @@ class Routes(unittest.TestCase):
                      {'i': json.dumps({'backupjobs': backfind.parse(found_text())})})
         conn.close()
         self.c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(self.c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.c, 'admin').status_code, 200)
 
     def test_import_is_audited_and_retention_goes_to_the_import(self):
         r = self.c.post('/api/deploy/backupjobs/import', json={'host': 'nas01', 'key': f'borgmatic:{BM}'})

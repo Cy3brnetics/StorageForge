@@ -48,6 +48,7 @@ from storageforge_index import (
     users,
     vault,
 )
+from signin import sign_in
 
 try:
     from test_sfnet import key as wg_key
@@ -102,7 +103,7 @@ class NebulaWaveTests(unittest.TestCase):
 
     def _client(self, who='admin'):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_ca_constraints_enforced_and_roundtripped(self):
@@ -282,7 +283,7 @@ class ToolboxWaveTests(ToolboxBase):
 
     def _client(self):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         return c
 
     def test_operator_signature_no_strip_binding_decision(self):

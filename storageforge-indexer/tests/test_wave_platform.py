@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     from test_apiconn import TOKEN, Base
@@ -494,7 +495,7 @@ class WorkloadsCarryActions(Base):
         apiread.read(self.db, self.conn, apiconn.get(self.conn, row['conn_id']))
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         ws = {w.get('vmid'): w for w in client.get('/api/workloads').json['workloads'] if w.get('runtime') == 'proxmox'}
         self.assertEqual(ws[100]['api']['connection'], 'pve-lab')
         self.assertEqual(ws[100]['api']['platform'], 'pve')

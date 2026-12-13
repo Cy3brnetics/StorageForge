@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -314,7 +315,7 @@ class Api(unittest.TestCase):
         _host(self.conn, 'nas01', '10.0.0.5')
         users.create(self.conn, 'alice', 'a long enough password')
         self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(self.client, 'alice')
 
     def tearDown(self):
         self.conn.close()

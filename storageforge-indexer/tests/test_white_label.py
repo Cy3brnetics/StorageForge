@@ -13,6 +13,7 @@ from pathlib import Path
 
 from storageforge_index import branding, permissions, server, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / 'storageforge_index' / 'static'
@@ -204,7 +205,7 @@ class SvgAndPng(unittest.TestCase):
 PAGES = ('/', '/planner', '/manage', '/security', '/logs', '/datacenter', '/workloads', '/admin', '/search', '/console?host=x')
 TITLES = {'/': 'Topology', '/planner': 'Planner', '/manage': 'Network', '/security': 'Security Center', '/logs': 'Host Logs',
           '/datacenter': 'Datacenter', '/workloads': 'Workloads', '/admin': 'Admin &amp; Vault', '/search': 'Search', '/console?host=x': 'Console',
-          '/login': 'Sign in', '/enroll': 'Create account'}
+          '/login': 'Break-glass sign-in'}
 
 
 class Branding(unittest.TestCase):
@@ -217,12 +218,14 @@ class Branding(unittest.TestCase):
         self.db.migrate(self.conn)
         users.create(self.conn, 'root', PW, 'admin')
         self.web = server.create_app(server.App(self.db), 's' * 48)
+        # the one page of its own a browser sees before signing in: break-glass (the sign-in itself is the sign-in service's portal)
+        self.bg = server.create_app(server.App(self.db), 'b' * 48, breakglass_mode=True)
 
     def client(self, name='root', role=None):
         if role:
             users.create(self.conn, name, PW, role)
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def title(self, html: str) -> str:
@@ -230,8 +233,8 @@ class Branding(unittest.TestCase):
 
     def test_with_no_name_there_is_no_brand_and_the_title_is_the_page(self):
         anon, c = self.web.test_client(), self.client()
-        for path in ('/login', '/enroll'):
-            html = anon.get(path).get_data(as_text=True)
+        for path in ('/login',):
+            html = self.bg.test_client().get(path).get_data(as_text=True)
             self.assertEqual(self.title(html), TITLES[path])
             self.assertNotIn('class="brand"', html)
             self.assertNotIn('sf:brand', html)
@@ -257,8 +260,8 @@ class Branding(unittest.TestCase):
         self.assertRegex(pub['logo'], r'^/branding/logo\?v=[0-9a-f]{16}$')
         anon = self.web.test_client()
         self.assertEqual(anon.get('/api/branding').get_json(), pub)            # the sign-in page may read it, and only this
-        login = anon.get('/login').get_data(as_text=True)
-        self.assertEqual(self.title(login), 'Sign in · Acme &lt;Lab&gt;')
+        login = self.bg.test_client().get('/login').get_data(as_text=True)
+        self.assertEqual(self.title(login), 'Break-glass sign-in · Acme &lt;Lab&gt;')
         self.assertIn(f'<div class="brand"><img class="brand-logo" src="{pub["logo"]}" alt=""><b>Acme &lt;Lab&gt;</b></div>', login)
         self.assertIn(f'<link rel="icon" href="{pub["favicon"]}" type="image/png">', login)
         for path in PAGES:
@@ -277,8 +280,8 @@ class Branding(unittest.TestCase):
         self.assertEqual(anon.get('/branding/favicon').data, png())
         # cleared again: the name, the logo and the icon are gone, and so is the slot
         self.assertEqual(c.put('/api/settings/branding', json={'name': '', 'logo': None, 'favicon': None}).status_code, 200)
-        html = anon.get('/login').get_data(as_text=True)
-        self.assertEqual(self.title(html), 'Sign in')
+        html = self.bg.test_client().get('/login').get_data(as_text=True)
+        self.assertEqual(self.title(html), 'Break-glass sign-in')
         self.assertNotIn('class="brand"', html)
         self.assertEqual(anon.get('/branding/logo').status_code, 404)
 

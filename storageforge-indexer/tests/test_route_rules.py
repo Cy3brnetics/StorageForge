@@ -12,10 +12,12 @@ from flask_login import login_required
 
 from storageforge_index import deploy, server, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 PW = 'a long enough password'
 
-# Changes something, runs on a host or touches accounts and keys: asks for a password typed in the last 5 minutes.
+# Changes something, runs on a host or touches accounts and keys: asks for a second factor (a code from an authenticator app or a
+# security key, checked by the sign-in service) given in the last 5 minutes. The name is from when it was the password.
 FRESH_PASSWORD = {
     ('POST', '/api/console/sessions'),          # a shell on a host: the password again for each session
     ('POST', '/api/enclave/unlock'),            # the vault secret, typed by a person
@@ -69,8 +71,6 @@ FRESH_PASSWORD = {
     ('POST', '/api/clamav/detections/<int:did>/ignore'),
     ('POST', '/api/hostkey/confirm'),
     ('DELETE', '/api/hosts/<name>'),
-    ('POST', '/api/invites'),
-    ('DELETE', '/api/invites/<int:invite_id>'),
     ('DELETE', '/api/keys/<name>'),
     ('POST', '/api/keys/install'),
     ('PUT', '/api/agents/<host>'),                # the per-host switch of the optional agent
@@ -106,20 +106,18 @@ FRESH_PASSWORD = {
     ('POST', '/api/toolbox/catalog/update'),                 # an update of the official catalog, signed by the release key
     ('POST', '/api/toolbox/signers'),                        # whose signature makes a custom entry signed
     ('DELETE', '/api/toolbox/signers/<name>'),
-    ('PUT', '/api/me'),
     ('POST', '/api/roles'),
     ('DELETE', '/api/roles/<name>'),
     ('PUT', '/api/roles/<name>'),
+    ('PUT', '/api/roles/groups'),                # which sign-in groups give which role
     ('POST', '/api/scheduler/schedules'),
     ('DELETE', '/api/scheduler/schedules/<int:schedule_id>'),
     ('PUT', '/api/scheduler/schedules/<int:schedule_id>'),
     ('POST', '/api/scheduler/schedules/<int:schedule_id>/pause'),
     ('POST', '/api/scheduler/schedules/<int:schedule_id>/run'),
     ('POST', '/api/scheduler/schedules/<int:schedule_id>/token'),
-    ('POST', '/api/users'),
     ('DELETE', '/api/users/<name>'),
     ('PUT', '/api/users/<name>'),
-    ('POST', '/api/users/<name>/reset-link'),
     ('POST', '/api/security/events/<int:event_id>/ack'),
     ('POST', '/api/security/measure'),
     ('POST', '/api/security/webauthn/register/begin'),
@@ -315,8 +313,6 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/deploy/jobs/<jid>/restore-test'),     # saves a change plan with a restore test of the job, as a Toolbox action does
     ('POST', '/api/deploy/settings/test'),
     ('POST', '/api/deploy/setup-script'),
-    ('POST', '/api/enroll'),
-    ('POST', '/api/enroll/check'),
     ('PUT', '/api/files/ignore'),
     ('POST', '/api/git/commit'),
     ('POST', '/api/git/history'),
@@ -327,11 +323,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/jobs/report'),
     ('POST', '/api/jobs/state'),
     ('POST', '/api/keys'),
-    ('POST', '/api/login'),
-    ('POST', '/api/login/webauthn/begin'),
-    ('POST', '/api/login/webauthn/finish'),
     ('POST', '/api/logout'),
-    ('POST', '/api/me/password'),
     ('POST', '/api/copies/sync'),                # saves a Moves plan with one mirror step, as /api/moves does. Deploying it asks
     ('POST', '/api/copies/dismiss'),             # what is suggested, as PUT /api/files/ignore is what is shown: nothing on a host
     ('POST', '/api/moves'),
@@ -348,7 +340,8 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/planner/versions/compare'),
     ('POST', '/api/planner/versions/restore'),   # what a Save design does, and the design it replaces is kept first
     ('DELETE', '/api/planner/versions/<int:vid>'),
-    ('POST', '/api/reauth'),
+    ('POST', '/api/reauth'),                     # what makes a sign-in fresh: a second factor, checked by the sign-in service
+    ('POST', '/api/reauth/webauthn'),            # the sign-in service's challenge for a security key, for the line above
     ('POST', '/api/scan'),
     ('POST', '/api/scan/all'),
     ('POST', '/api/crypto/ssh/probe'),            # reads a server's key exchange offer before any login: it never logs in
@@ -392,10 +385,9 @@ NOT_AUDITED = {
     'api_dsl_whatif': 'reads only: rules against a copy of the facts',
     'api_accessrules_evaluate': 'reads only: a packet or request against the access rules',
     'api_falco_simulate': 'reads only: simulates Falco YAML rules against recorded events',
-    'api_login_webauthn_begin': 'issues a WebAuthn login challenge before sign-in',
     'api_map_whatif': 'reads only: a draft plan against a copy of the facts',
-    'api_logout': 'the session simply ends',
-    'api_enroll_check': 'reads one link and changes nothing',
+    'api_logout': 'the session simply ends (signed_in audits web.login; the sign-in service has its own log of sign-outs)',
+    'api_reauth_webauthn': 'asks the sign-in service for a challenge and changes nothing',
     'api_jobs_report': 'recorded as a job run',
     'api_jobs_state': 'a progress line that the next one replaces; the run itself is recorded',
     'api_scheduler_report': 'recorded as a schedule run',
@@ -449,7 +441,7 @@ class RouteRules(unittest.TestCase):
             path = re.sub(r'<any\(([^)]*)\):\w+>', lambda m: m[1].split(',')[0].strip(' "'), path)
             path = re.sub(r'<[^>]+>', 'x', path)
             c = self.web.test_client()
-            self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(c, 'root').status_code, 200)
             with c.session_transaction() as s:
                 s['auth_at'] = 0
             r = c.open(path, method=method, json={})
@@ -459,12 +451,12 @@ class RouteRules(unittest.TestCase):
     def test_reading_accounts_asks_no_fresh_password(self):
         """Opening Audit read these lists and asked for the password, and Cancel still showed the panel: reads now pass."""
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         with c.session_transaction() as s:
             s['auth_at'] = 0
-        for path in ('/api/users', '/api/invites', '/api/roles'):
+        for path in ('/api/users', '/api/roles'):
             self.assertEqual(c.get(path).status_code, 200, path)
-        self.assertTrue(c.post('/api/invites', json={'role': 'viewer'}).get_json().get('reauth'))
+        self.assertTrue(c.delete('/api/users/someone').get_json().get('reauth'))
 
     def test_every_write_is_audited_or_says_why_not(self):
         for method, rule in self.writes():
@@ -499,7 +491,7 @@ class RouteRules(unittest.TestCase):
             return {'run_id': 1, 'group_id': 'g', 'host': host, 'status': 'ok', 'exit_code': 0, 'output': ''}
         current = [None]
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         q = {'host': host, 'from': host, 'to': host, 'port': '445', 'src': 'x', 'dst': 'y', 'rel': 'z', 'path': '/', 'q': 'x'}
         with mock.patch.object(subprocess, 'Popen', Spy), mock.patch.object(deploy, 'run', signed), mock.patch.object(deploy, 'raw', signed):
             for rule in web.url_map.iter_rules():

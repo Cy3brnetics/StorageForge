@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -289,7 +290,7 @@ class SaveDesign(Case):
     def test_a_design_as_loaded_can_be_saved_with_jobs_deployed(self):
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         design = {'apiVersion': 'storageforge/v1', 'kind': 'StorageBlueprint', 'metadata': {'host': 'nas'}, 'devices': [], 'pools': [],
                   'protection': [{'node': 'n', 'dataset': 'd', 'sync': 'typed', 'hand': {'sync': 'typed'},
                                   'deployed': ['rsnapshot nas:/a -> b:/c'], 'backup': {'target': 'job'}}]}

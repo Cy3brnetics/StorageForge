@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -87,7 +88,7 @@ class Placement(unittest.TestCase):
         users.create(self.conn, 'root', 'a long enough password', 'admin')
         web = server.create_app(server.App(self.db), 's' * 48)
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         got = c.get('/api/workloads/placement?host=nas&path=/tank/db/pg&use=database').get_json()
         self.assertEqual(got['host'], 'nas')
         self.assertTrue(any('bulk pool' in a['text'] for a in got['advice']))
