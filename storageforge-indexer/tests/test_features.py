@@ -14,6 +14,7 @@ from unittest import mock
 from storageforge_index import cli, features, hostlogs, permissions, server, users
 from storageforge_index.db import Database
 from test_design_versions import design
+from signin import CODE, confirm, sign_in
 
 PW = 'a long enough password'
 STATIC = Path(server.__file__).with_name('static')
@@ -42,7 +43,7 @@ class Base(unittest.TestCase):
         if role:
             users.create(self.conn, name, PW, role)
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def turn_off(self, *names, c=None):
@@ -74,14 +75,18 @@ class Routes(Base):
         self.assertEqual((by['backups']['needs'], by['moves']['needed_by']), (['moves'], ['backups']))
         self.assertEqual((st['off'], st['saved'], st['default']), ([], False, 'all'))
 
-    def test_a_change_asks_for_the_password_again_and_every_change_is_audited(self):
+    def test_a_change_asks_to_confirm_it_is_you_and_every_change_is_audited(self):
         c = self.client()
         with c.session_transaction() as s:
             s['auth_at'] = 0
         r = c.put('/api/settings/features', json={'off': ['moves']})
         self.assertEqual((r.status_code, r.get_json().get('reauth')), (403, True))
         self.assertEqual(features.off(self.conn), set())
-        self.assertEqual(c.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(c.post('/api/reauth', json={'password': PW}).status_code, 400, 'a password is never the confirmation')
+        self.assertEqual(confirm(c, '000000').status_code, 403, 'a second factor the sign-in service does not take')
+        self.assertEqual(c.put('/api/settings/features', json={'off': ['moves']}).status_code, 403)
+        self.assertEqual(features.off(self.conn), set())
+        self.assertEqual(confirm(c, CODE).status_code, 200)
         self.assertEqual(c.put('/api/settings/features', json={'off': ['nope']}).status_code, 409)
         self.assertEqual(c.put('/api/settings/features', json={'off': 'moves'}).status_code, 409)
         got = c.put('/api/settings/features', json={'off': ['moves', 'backups']}).get_json()
@@ -232,7 +237,7 @@ class Rules(Base):
             for page in f['pages']:
                 self.assertIn(page, [r.rule for r in self.web.url_map.iter_rules()])
         for core in ('/api/planner/design', '/api/planner/hosts', '/api/security/posture', '/api/security/webauthn', '/api/backups', '/api/deploy',
-                     '/api/deploy/jobs', '/api/me', '/api/login', '/api/settings/features', '/api/hosts', '/api/jobs/report'):
+                     '/api/deploy/jobs', '/api/me', '/api/reauth', '/api/settings/features', '/api/hosts', '/api/jobs/report'):
             self.assertIsNone(features.route_feature(core), core)
         self.assertIsNone(features.page_feature('/security'))
 

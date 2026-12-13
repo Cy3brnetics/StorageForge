@@ -13,6 +13,7 @@ from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+from signin import sign_in
 
 try:
     import dbfactory
@@ -239,14 +240,14 @@ class Routes(Base):
 
     def test_the_routes_need_a_session_and_a_fresh_password(self):
         self.assertEqual(self.web.post('/api/remote/nodes', json={'name': 'a'}).status_code, 401)
-        self.assertEqual(self.web.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.web, 'root').status_code, 200)
         with self.web.session_transaction() as s:
             s['auth_at'] = 0
         self.assertTrue(self.web.post('/api/remote/nodes', json={'name': 'a'}).get_json().get('reauth'))
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM remote_nodes'), 0)
 
     def test_add_list_and_revoke(self):
-        self.web.post('/api/login', json={'username': 'root', 'password': PW})
+        sign_in(self.web, 'root')
         r = self.web.post('/api/remote/nodes', json={'name': 'cabin', 'endpoint': 'forge.example.com'})
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         self.assertIn('--apply', r.get_json()['script'])

@@ -18,6 +18,7 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -202,8 +203,8 @@ class RestoreTestOfAJob(bj.Base):
         users.create(self.conn, 'bob', PW, role='looker')
         web = server.create_app(server.App(self.db), 's' * 48)
         bob, alice = web.test_client(), web.test_client()
-        bob.post('/api/login', json={'username': 'bob', 'password': PW})
-        alice.post('/api/login', json={'username': 'alice', 'password': PW})
+        sign_in(bob, 'bob')
+        sign_in(alice, 'alice')
         self.assertEqual(bob.post(f'/api/deploy/jobs/{jid}/restore-test', json={'scratch': '/srv/restore-test'}).status_code, 403)
         r = alice.post(f'/api/deploy/jobs/{jid}/restore-test', json={'scratch': '/srv/restore-test', 'schedule': 'weekly'})
         self.assertEqual(r.status_code, 201, r.get_json())

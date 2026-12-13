@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from signin import sign_in
 
 try:
     import test_routers
@@ -476,7 +477,7 @@ class PskNotRotated(pqnet.PskBase):
         ss = pqnet.secretstore
         users.create(self.conn, 'admin', pqnet.PW, 'admin')
         c = server.create_app(server.App(self.db), pqnet.SECRET).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': pqnet.PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         before, kind = self.value(self.name, 'nas'), ss.meta(self.conn, self.name)
         r = c.post('/api/keys/secrets', json={'name': self.name, 'value': 'D' * 43 + '='})
         self.assertEqual(r.status_code, 400, r.get_json())
@@ -510,7 +511,8 @@ def nginx_group_header(port: int) -> str:
                     seen[var] = seen.get(value, value)
         else:
             seen[m[3]] = seen.get(m[4], m[4])
-    var = dict(re.findall(r'proxy_set_header\s+(X-SF-TLS-[A-Za-z]+)\s+(\S+);', server))['X-SF-TLS-Group']
+    hop = re.sub(r'#[^\n]*', '', (pqnet.DOCKER / 'nginx-app-hop.conf').read_text())      # the headers every location to the app sets
+    var = dict(re.findall(r'proxy_set_header\s+(X-SF-TLS-[A-Za-z]+)\s+(\S+);', server + hop))['X-SF-TLS-Group']
     return seen.get(var, var)
 
 
@@ -520,7 +522,8 @@ class TlsHeadersTrusted(pqnet.VisibleBase):
 
     def test_with_no_proxy_named_a_spoofed_header_is_not_believed(self):
         for tls_headers in (False, True):
-            client, r, last = self.login(self.app(hops=1, proxy='', tls_headers=tls_headers), '10.0.0.9')
+            # the sign-in's identity headers are trusted from 10.0.0.9 here (STORAGEFORGE_AUTH_TRUSTED): what is checked is the TLS headers
+            client, r, last = self.login(self.app(hops=1, proxy='', tls_headers=tls_headers, auth_trusted='10.0.0.9'), '10.0.0.9')
             self.assertEqual(r.status_code, 200)
             self.assertEqual(last['detail']['tls'], 'signed in over not known (not through the proxy)')
             self.assertEqual(self.me(client, '10.0.0.9')['kind'], 'unknown')
@@ -600,7 +603,7 @@ class WinBoxPsk(unittest.TestCase):
 
     def client(self, who='admin', fresh=True):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': pqnet.PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         if not fresh:
             with c.session_transaction() as sess:
                 sess['auth_at'] = 0

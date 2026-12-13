@@ -6,7 +6,7 @@ from __future__ import annotations
 from flask import Response, abort, jsonify, request
 from flask_login import login_required
 
-from . import branding
+from . import authelia, branding, errlog, identity
 
 SAVE = '/api/settings/branding'
 
@@ -43,9 +43,22 @@ def register(web, ctx):
         except ValueError as exc:
             core.audit(conn(), actor(), 'settings.branding', 'denied', None, {'why': str(exc)})
             return jsonify(error=str(exc)), 400
+        portal(conn())
         core.audit(conn(), actor(), 'settings.branding', 'ok', None,
                    {'name': got['name'], 'logo': bool(got['logo']), 'favicon': bool(got['favicon']), 'changed': sorted(body)})
         return jsonify(got)
+
+    def portal(c):
+        """The sign-in service's portal shows the same logo and icon, and its authenticator apps the same name (white label): written into
+        its folder when init has made one. The logo shows at once; the name from the service's next start."""
+        where = authelia.folder()
+        if not authelia.site(where):
+            return
+        try:
+            authelia.write_assets(where, c)
+            authelia.rewrite(where, identity.mapping(c), branding.name(c) or '')
+        except (OSError, ValueError) as exc:
+            errlog.say(f'branding: the sign-in portal kept its old logo and name: {exc}')
 
     @web.get('/api/licences')
     @login_required

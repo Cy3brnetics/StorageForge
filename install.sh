@@ -13,7 +13,7 @@
 # and timer (storageforge-update) that install each new signed release of the installation's branch.
 #
 # Run with no options in a terminal (also through `curl … | sh`, which reads the answers from /dev/tty), it asks: where to
-# install, which branch, the database, the network, a display name and logo, the first admin, automatic updates and which
+# install, which branch, the database, the network, a display name and logo, the sign-in name and the first admin, automatic updates and which
 # features to turn on. It shows a summary and the command that installs the same way without questions, and changes nothing
 # until you confirm. It uses whiptail or dialog when one is installed, and plain numbered questions otherwise (or with --plain,
 # which also suits a screen reader). Give any option, or --non-interactive, and it asks nothing, as before.
@@ -68,6 +68,8 @@ Usage: install.sh [options]
   --postgres           use PostgreSQL instead of SQLite (adds a PostgreSQL container)
   --localhost          publish the web UI on 127.0.0.1 only, for a reverse proxy in front
   --port PORT          publish the web UI on this port (default 8443)
+  --auth-domain NAME   the name browsers open the web UI by, with a dot in it (such as sf.home.lan): people sign in at
+                       https://NAME:PORT. Default: this machine's full name when it has a dot. Also added to the certificate
   --no-start           clone and configure, but do not build or start
   --auto-update        also install a systemd timer that installs each new signed release of this branch
                        (main, or the --branch you name), checked against the release key in the repository
@@ -114,8 +116,8 @@ q() {
 
 main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
+    features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''
     edge=0; bind=''; domain=''; edge_public=0
-    features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''
     interactive=''; plain=0; nopts=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -131,6 +133,7 @@ main() {
             --postgres) postgres=1; shift ;;
             --localhost) localhost=1; shift ;;
             --port) [ $# -ge 2 ] || die "--port needs a value"; port=$2; shift 2 ;;
+            --auth-domain) [ $# -ge 2 ] || die "--auth-domain needs a value"; auth_domain=$(domain_check "$2") || exit 1; shift 2 ;;
             --no-start) start=0; shift ;;
             --auto-update) auto=1; shift ;;
             --features) [ $# -ge 2 ] || die "--features needs a value"; features=$(features_check "$2") || exit 1; shift 2 ;;
@@ -157,7 +160,7 @@ main() {
         [ "$auto" -eq 0 ] || die "--auto-update is for the StorageForge stack: upgrade SF Edge by running this again with --edge"
         [ -z "$features$display_name$logo$site_name$admin_user$admin_email" ] || \
             die "--features, --display-name, --logo, --site-name, --admin-user and --admin-email are for the StorageForge stack: SF Edge's first admin is made after (the last steps say how)"
-        [ -z "$domain" ] || domain_check "$domain" || exit 1
+        [ -z "$domain" ] || domain=$(domain_check "$domain") || exit 1
         if [ -n "$bind" ]; then
             bind_check "$bind" || exit 1
             if why=$(bind_public "$bind"); then
@@ -220,6 +223,7 @@ main() {
     fi
 
     # ── the code ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+    upgrading=0; [ ! -d "$dir/.git" ] || upgrading=1       # an installation already there
     if [ -d "$dir/.git" ]; then
         say "Updating $dir"
         git -C "$dir" fetch --tags --prune origin
@@ -275,6 +279,27 @@ main() {
     # the features that are on until an admin changes them in the web UI (features.py reads it while nothing is saved)
     [ -z "$features" ] || set_env STORAGEFORGE_FEATURES "$(features_csv "$features")"
 
+    # ── the sign-in name ─────────────────────────────────────────────────────────────────────────────────────────────────
+    # A version that signs in at the sign-in service (Authelia) does not start without STORAGEFORGE_AUTH_DOMAIN: the name given, or
+    # the one .env has, or this machine's full name when it has a dot. It goes into the certificate's names too.
+    needs_auth=0
+    auth_in "$app/docker-compose.yml" && needs_auth=1
+    auth_given=$auth_domain
+    [ -n "$auth_domain" ] || auth_domain=$(env_get STORAGEFORGE_AUTH_DOMAIN "$env")
+    [ -n "$auth_domain" ] || auth_domain=$(default_domain)
+    if [ "$needs_auth" -eq 1 ] && [ -z "$auth_domain" ]; then
+        die "$target signs in at a sign-in service, which needs the name browsers open the web UI by, with a dot in it (such as sf.home.lan), and this machine's own name has none. Run this again with --auth-domain NAME. Nothing was started."
+    fi
+    if [ -n "$auth_domain" ] && { [ "$needs_auth" -eq 1 ] || [ -n "$auth_given" ]; }; then
+        set_env STORAGEFORGE_AUTH_DOMAIN "$auth_domain"
+        names=$(env_get STORAGEFORGE_TLS_NAMES "$env")
+        case ",$(printf '%s' "$names" | tr ' ' ','),"  in
+            *",$auth_domain,"*) ;;
+            *) set_env STORAGEFORGE_TLS_NAMES "${names:+$names,}$auth_domain" ;;
+        esac
+        [ "$needs_auth" -eq 0 ] || say "People sign in at https://$auth_domain (STORAGEFORGE_AUTH_DOMAIN)"
+    fi
+
     auto_note=''
     [ "$auto" -eq 0 ] || auto_update
 
@@ -299,14 +324,50 @@ main() {
 
     addr=$(hostname -I 2>/dev/null | awk '{print $1}')
     [ "$localhost" -eq 1 ] && addr=127.0.0.1
-    url="https://${addr:-<this machine>}:$(grep '^STORAGEFORGE_HTTPS_PORT=' "$env" | tail -n 1 | cut -d= -f2 | grep . || echo 8443)"
+    https_port=$(env_get STORAGEFORGE_HTTPS_PORT "$env"); https_port=${https_port:-8443}
+    url="https://${addr:-<this machine>}:$https_port"
     sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
+    # An upgrade into the sign-in service: while it has no accounts, the web UI's are moved in (and a run that stopped half way
+    # is caught up, whatever the version checked out before)
+    moved_in=0
+    if [ "$needs_auth" -eq 1 ] && [ "$upgrading" -eq 1 ] && [ "$(sfx authelia user list --json 2>/dev/null | tr -d ' \n')" = '[]' ]; then
+        moved_in=1
+    fi
+    open_step="3. Open $url"
+    if [ "$needs_auth" -eq 1 ]; then
+        url="https://$auth_domain"; [ "$https_port" = 443 ] || url="$url:$https_port"
+        open_step="3. Open $url
+   Your DNS, or the hosts file of each computer you browse from, must point $auth_domain at this machine${addr:+ ($addr)}.
+   Sign in, then register a second factor: an authenticator app or a security key. The portal asks for a one-time code
+   to confirm it is you, which it writes on this machine. Read it with:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia codes
+"
+        if [ "$moved_in" -eq 1 ]; then
+            open_step="$open_step
+   The certificate was made before and does not name $auth_domain, so browsers warn about the name. To make a new
+   one that does (docs/operations.md, Certificates):
+
+     cd $app && ${sudo_prefix}docker compose run --rm --no-deps --entrypoint sh init-secrets -c 'rm -f /secrets/proxy/tls_cert /secrets/proxy/tls_key'
+     cd $app && ${sudo_prefix}docker compose up -d
+"
+        fi
+    fi
 
     # ── what was chosen that the running app has to be told ──────────────────────────────────────────────────────────────
-    admin_step="2. Make the first admin:
+    if [ "$needs_auth" -eq 0 ]; then
+        admin_step="2. Make the first admin:
 
      cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index user add admin"
+    elif [ "$upgrading" -eq 1 ] && [ "$moved_in" -eq 0 ]; then
+        admin_step="2. The accounts in the sign-in service are kept."
+    else
+        admin_step="2. Make the first admin, in the sign-in service:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org"
+    fi
     first_run
+    [ "$moved_in" -eq 0 ] || move_accounts
 
     cat <<EOF
 
@@ -319,7 +380,7 @@ StorageForge $target is running in $app
 
 $admin_step
 
-3. Open $url
+$open_step
    The certificate is self-signed. Before you accept it, compare its fingerprint with:
 
      cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint
@@ -523,17 +584,29 @@ email_check() {
 password_check() {
     [ ${#1} -ge 12 ] || { printf 'error: the admin password needs 12 characters or more\n' >&2; return 1; }
 }
-# domain_check NAME: SF Edge's domain, a name with a dot in it and not an address (the sign-in cookie is for it)
+# domain_check NAME: NAME in lower case without a final dot, on stdout, when it is a domain name with a dot in it (the sign-in
+# cookie's domain: storageforge_index/authelia.py DOMAIN), not an address
 domain_check() {
-    case $1 in
-        *[!a-zA-Z0-9.-]*|*.|.*|'') printf 'error: --domain takes a name such as edge.example.net\n' >&2; return 1 ;;
-        *.*) ;;
-        *) printf 'error: --domain takes a name with a dot in it, such as edge.example.net\n' >&2; return 1 ;;
-    esac
-    case ${1##*.} in
-        [a-zA-Z]*) ;;
-        *) printf 'error: --domain takes a name, not an address: such as edge.example.net\n' >&2; return 1 ;;
-    esac
+    d=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
+    if [ ${#d} -le 253 ] && printf '%s\n' "$d" | grep -Eqx '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?'; then
+        printf '%s\n' "$d"
+        return 0
+    fi
+    printf 'error: %s is not a name with a dot in it, such as sf.home.lan (an address will not do: the sign-in is for a name)\n' "${1:-an empty name}" >&2
+    return 1
+}
+# default_domain: this machine's full name, when it is one domain_check takes; else nothing
+default_domain() {
+    domain_check "$(hostname -f 2>/dev/null || true)" 2>/dev/null || true
+}
+# env_get KEY FILE: the last value of KEY in an .env file, or nothing
+env_get() {
+    [ -f "$2" ] || return 0
+    grep "^$1=" "$2" 2>/dev/null | tail -n 1 | cut -d= -f2- || true
+}
+# auth_in COMPOSE_FILE: true when that version of the stack signs in at the sign-in service (it needs STORAGEFORGE_AUTH_DOMAIN)
+auth_in() {
+    grep -q 'STORAGEFORGE_AUTH_DOMAIN' "$1" 2>/dev/null
 }
 # ipv4_ok ADDR: true for a dotted IPv4 address, each part 0 to 255
 ipv4_ok() {
@@ -633,12 +706,20 @@ first_run() {
     [ -z "$display_name$logo" ] || brand_site
     [ -z "$admin_user" ] && return 0
     if [ -z "$admin_pw" ]; then
-        admin_step="2. Make the first admin:
+        if [ "$needs_auth" -eq 1 ]; then
+            admin_step="2. Make the first admin, in the sign-in service:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia user add $admin_user --role admin${admin_email:+ --email $admin_email}"
+        else
+            admin_step="2. Make the first admin:
 
      cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index user add $admin_user"
+        fi
         return 0
     fi
-    if ! authelia_hook; then
+    if [ "$needs_auth" -eq 1 ]; then
+        authelia_hook
+    else
         say "Making the first admin, $admin_user"
         if printf '%s\n' "$admin_pw" | sfx user add "$admin_user" --role admin >/dev/null; then
             admin_step="2. Sign in as $admin_user, with the password you chose."
@@ -650,24 +731,55 @@ first_run() {
 }
 
 # ── HOOK: Authelia sign-in ───────────────────────────────────────────────────────────────────────────────────────────────
-# When the installed version signs in through Authelia, it has `storageforge-index authelia init` (sets up the sign-in service)
-# and `storageforge-index authelia user add NAME` (a user of it, the password read as one line from stdin, as `user add` does).
-# Found with --help, so this runs only where they exist: return 1 means "no Authelia here", and the caller makes a local account.
+# A version that signs in at the sign-in service (its docker-compose.yml needs STORAGEFORGE_AUTH_DOMAIN: auth_in) has no other
+# sign-in, so the first admin is made there and nowhere else. The container's entrypoint runs `authelia init` at each start, so by
+# the time the app is healthy the service's files are written. The password goes in on stdin, never on a command line.
 authelia_hook() {
-    sfx authelia --help >/dev/null 2>&1 || return 1
-    say "Setting up the sign-in service (Authelia)"
-    sfx authelia init || die "the sign-in service could not be set up. See: cd $app && docker compose logs"
-    help=$(sfx authelia user add --help 2>&1 || true)
-    set -- "$admin_user"
-    case $help in *--role*) set -- "$@" --role admin ;; esac
-    case $help in *--email*) [ -z "$admin_email" ] || set -- "$@" --email "$admin_email" ;; esac
+    set -- "$admin_user" --role admin
+    [ -z "$admin_email" ] || set -- "$@" --email "$admin_email"
     say "Making the first admin, $admin_user, in the sign-in service"
-    if printf '%s\n' "$admin_pw" | sfx authelia user add "$@" >/dev/null; then
+    if printf '%s\n' "$admin_pw" | sfx authelia user add "$@" --password-stdin >/dev/null; then
         admin_step="2. Sign in as $admin_user, with the password you chose."
     else
         warn "the admin $admin_user could not be made in the sign-in service (is there one already?)"
     fi
-    return 0
+}
+
+# move_accounts: an upgrade from a version with the web UI's own sign-in moves its accounts into the sign-in service (authelia
+# migrate), then restarts the service. The web UI kept scrypt hashes, which the sign-in service cannot read: those accounts get a
+# password nothing matches until an admin sets one, and they are listed with the command for it. Security keys cannot move.
+move_accounts() {
+    say "Moving the accounts into the sign-in service (authelia migrate)"
+    if ! got=$(sfx authelia migrate --json); then
+        warn "the accounts could not be moved. Move them yourself: cd $app && docker compose exec storageforge storageforge-index authelia migrate"
+        return 0
+    fi
+    moved=$(printf '%s\n' "$got" | json_list moved)
+    relock=$(printf '%s\n' "$got" | json_list needs_password)
+    nogroup=$(printf '%s\n' "$got" | awk '/"no_group":/ { on = 1 } on && /"username":/ { gsub(/[ ",]/, ""); sub(/username:/, ""); print } on && /^  \]/ { exit }' | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+    $DOCKER compose restart authelia >/dev/null || warn "the sign-in service could not be restarted: cd $app && docker compose restart authelia"
+    admin_step="2. The accounts moved into the sign-in service: ${moved:-none}."
+    if [ -n "$relock" ]; then
+        admin_step="$admin_step
+   Their passwords could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read):
+   $relock
+   Give each a new one; until then they cannot sign in:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia user passwd NAME
+"
+    fi
+    [ -z "$nogroup" ] || admin_step="$admin_step
+   Not moved, as no group gives their role: $nogroup. Map one (authelia groups --set GROUP=ROLE), then run authelia migrate again.
+"
+    admin_step="$admin_step
+   Security keys registered with the old sign-in cannot move: everyone registers a second factor again at their first
+   sign-in (an authenticator app or a security key)."
+}
+
+# json_list KEY: the strings of the list KEY in `--json` output (indented, one item a line), separated by a comma and a space
+json_list() {
+    awk -v k="\"$1\":" 'index($0, k) { if ($0 ~ /\[\]/) exit; on = 1; next } on && /\]/ { exit } on { gsub(/[ ",]/, ""); if ($0 != "") print }' \
+        | tr '\n' ' ' | sed 's/ $//; s/ /, /g'
 }
 
 # site init with the display name and logo. The logo goes into the container's /tmp (a tmpfs) through stdin, as it is read-only.
@@ -797,7 +909,8 @@ ask_input() {
         return 0
     fi
     out '' "== $1 ==" "$2"
-    if [ -z "$3" ]; then printf 'Answer (Enter for none): ' >"$TTY"
+    if [ -z "$3" ] && [ "${4:-}" = required ]; then printf 'Answer: ' >"$TTY"
+    elif [ -z "$3" ]; then printf 'Answer (Enter for none): ' >"$TTY"
     elif [ "${4:-}" = optional ]; then printf 'Answer (Enter for %s, a dash for none): ' "$3" >"$TTY"
     else printf 'Answer (Enter for %s): ' "$3" >"$TTY"; fi
     read -r ans <"$TTY" || die "no answer: the terminal closed"
@@ -883,6 +996,7 @@ prefill() {
     v=$(grep '^STORAGEFORGE_HTTPS_PORT=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || port=$v
     grep -q '^STORAGEFORGE_HTTPS_BIND=127.0.0.1$' "$e" && localhost=1
     grep -q '^COMPOSE_FILE=.*postgres' "$e" && postgres=1
+    v=$(env_get STORAGEFORGE_AUTH_DOMAIN "$e"); [ -z "$v" ] || [ -n "$auth_domain" ] || auth_domain=$v
     v=$(grep '^STORAGEFORGE_FEATURES=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || features=$(features_check "$v" 2>/dev/null || true)
     v=$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true)
     case $v in main|mcp|proxy|mcp-proxy) branch=$v ;; esac
@@ -927,7 +1041,7 @@ step_edge() {
     while :; do
         ask_input 'Edge domain' "The name browsers reach SF Edge's page by, such as edge.example.net: a DNS record or a line in the hosts file has to lead it to this machine. The sign-in cookie is for it, so it is a name, not an address." "$def"
         if [ -z "$ans" ]; then tell 'Edge domain' 'SF Edge needs a name with a dot in it, such as edge.example.net.'; continue; fi
-        if err=$(domain_check "$ans" 2>&1); then domain=$ans; def=$ans; break; fi
+        if err=$(domain_check "$ans" 2>&1); then domain=$err; def=$err; break; fi
         tell 'Edge domain' "${err#error: }"
     done
     lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
@@ -994,6 +1108,14 @@ step_brand() {
 
 step_signin() {
     [ "$edge" -eq 0 ] || return 0                    # the StorageForge stack's, not SF Edge's
+    # the name people sign in at: asked of an upgrade too, as a version before the sign-in service had none
+    def=$auth_domain; [ -n "$def" ] || def=$(default_domain)
+    while :; do
+        ask_input 'Sign-in name' "The name browsers open the web UI by, with a dot in it, such as sf.home.lan. People sign in at https://NAME:${port:-8443}, so your DNS, or the hosts file of each computer you browse from, must point it at this machine. It is put in the certificate too.${def:+ The default is the full name of this machine.}" "$def" required
+        if [ -z "$ans" ]; then tell 'Sign-in name' "A name is needed: this machine's own name has no dot in it. Pick one your DNS or hosts files will give this machine, such as sf.home.lan."; continue; fi
+        if got=$(domain_check "$ans" 2>&1); then auth_domain=$got; def=$got; break; fi
+        tell 'Sign-in name' "${got#error: }"
+    done
     if [ -n "$upgrade_dir" ]; then return 0; fi       # an installation has its accounts
     while :; do
         ask_input 'First admin' 'The name of the first admin account, such as admin. Leave it empty to make the admin yourself after.' "$admin_user" optional
@@ -1002,7 +1124,7 @@ step_signin() {
         tell 'First admin' "${err#error: }"
     done
     while :; do
-        ask_input 'Email' 'The admin'"'"'s email, for the sign-in service when this version has one (Authelia). Optional.' "$admin_email" optional
+        ask_input 'Email' 'The admin'"'"'s email, for the sign-in service. Optional.' "$admin_email" optional
         if [ -z "$ans" ]; then admin_email=''; break; fi
         if err=$(email_check "$ans" 2>&1); then admin_email=$ans; break; fi
         tell 'Email' "${err#error: }"
@@ -1052,6 +1174,7 @@ reproduce() {
     [ -z "$domain" ] || printf ' --domain %s' "$(q "$domain")"
     [ -z "$bind" ] || printf ' --bind %s' "$(q "$bind")"
     [ "$edge_public" -eq 0 ] || printf ' --edge-public'
+    [ -z "$auth_domain" ] || printf ' --auth-domain %s' "$(q "$auth_domain")"
     [ -z "$display_name" ] || printf ' --display-name %s' "$(q "$display_name")"
     [ -z "$logo" ] || printf ' --logo %s' "$(q "$logo")"
     [ -z "$site_name" ] || printf ' --site-name %s' "$(q "$site_name")"
@@ -1101,6 +1224,7 @@ $what into:     $dir
 Edition:        $edition
 Database:       $db
 Web UI:         port ${port:-8443}, $reach
+Sign-in name:   ${auth_domain:-none}
 Display name:   ${display_name:-none}${logo:+, logo $logo}
 First admin:    $admin
 Auto updates:   $upd

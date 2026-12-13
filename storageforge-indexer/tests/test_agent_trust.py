@@ -17,6 +17,7 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import agenttunnel, agentwatch, alerts, notifications, server, sfagent, users, vault
+from signin import sign_in
 
 PW = 'a long enough password'
 SECRET = b'correct horse battery staple, but longer than 32'
@@ -156,7 +157,7 @@ class Routes(Base):
 
     def client(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def audit(self):

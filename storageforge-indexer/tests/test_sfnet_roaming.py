@@ -14,6 +14,7 @@ from unittest import mock
 import dbfactory
 from storageforge_index import alerts, changes, deploy, pqsign, server, sfcontroller, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
+from signin import sign_in
 
 PW = 'correct horse battery staple 9'
 
@@ -126,7 +127,7 @@ printf '%s\\n' "$*" >> {sysctl_log}
         users.create(self.conn, 'admin', PW, 'admin')
         web = server.create_app(server.App(self.db), 's' * 48)
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         got = c.get('/api/sfnet/directory')
         self.assertEqual(got.status_code, 200)
         self.assertTrue(got.get_json()['signed'])

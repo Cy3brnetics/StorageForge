@@ -11,6 +11,7 @@ try:
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_toolbox import CUSTOM, Base
 from storageforge_index import security, server, toolbox, users
+from signin import sign_in_page
 
 try:
     from playwright.sync_api import sync_playwright
@@ -38,10 +39,7 @@ class BrowserToolbox(Base):
         page, errors = browser.new_page(), []
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         base = f'http://127.0.0.1:{http.server_port}'
-        page.goto(base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, base, 'admin')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
         page.goto(base + '/#host=box&tab=toolbox&tool=uptime-kuma')

@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -378,7 +379,7 @@ class OldEnclaveImage(unittest.TestCase):
         db, conn = migrated(self, self.tmp)
         users.create(conn, 'admin', 'pw-long-enough-123!', 'admin')
         client = server.create_app(server.App(db), 's' * 48).test_client()
-        r = client.post('/api/login', json={'username': 'admin', 'password': 'pw-long-enough-123!'})
+        r = sign_in(client, 'admin')
         self.assertEqual(r.status_code, 200, r.get_json())
         self.assertEqual(r.get_json()['username'], 'admin')
         self.assertIn('web.login', [a for (a,) in conn.all('SELECT action FROM audit_log')])

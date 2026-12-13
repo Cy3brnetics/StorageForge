@@ -348,7 +348,7 @@ class Cli(Base):
         rc, out, err = self.inventory()
         self.assertEqual(rc, 0, err)
         first = out.splitlines()[0]
-        self.assertRegex(first, r'^Crypto inventory: \d+ pq · \d+ hybrid · 1 classical-exception · \d+ classical-no-pq · \d+ needs-action$')
+        self.assertRegex(first, r'^Crypto inventory: \d+ pq · \d+ hybrid · 2 classical-exception · \d+ classical-no-pq · \d+ needs-action$')
         for title in ('Our channels', 'Signatures', 'SSH', 'TLS', 'WireGuard', 'Other public-key crypto', 'Symmetric crypto'):
             self.assertIn(f'\n{title}\n', out)
         self.assertRegex(out, r'needs-action\s+host nas: SSH key exchange: curve25519-sha256\n.*refuses it.*\n\s+to do: Upgrade OpenSSH')

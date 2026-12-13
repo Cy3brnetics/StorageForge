@@ -20,6 +20,7 @@ from unittest import mock
 import dbfactory
 import test_agent_trust as trust
 from storageforge_index import agentaction, agentguard, agentnetwork, agentplugins, agentwatch, cli, deploy, sfagent, traffic, users, vault
+from signin import sign_in
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
 
@@ -324,7 +325,7 @@ class Routes(trust.Base):
 
     def client(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': trust.PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def ready(self, state='on', wiped=False):

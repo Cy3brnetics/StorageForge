@@ -16,6 +16,7 @@ from pathlib import Path
 
 from storageforge_index import changes, server, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 STATIC = Path(server.__file__).parent / 'static'
 PW = 'a very secure password for tests'
@@ -249,7 +250,7 @@ class StaticAllowlistAndPages(unittest.TestCase):
 
     def test_shared_modules_are_loaded_and_served(self):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         wl_html = c.get('/workloads').data.decode()
         idx_html = (STATIC / 'index.html').read_text()
         for mod in ('wlcapture.js', 'vmcopy.js', 'wlactions.js'):

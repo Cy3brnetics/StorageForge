@@ -17,6 +17,7 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -275,7 +276,7 @@ class Retention(Base):
         users.create(self.conn, role, PW, role)
         web = server.create_app(server.App(self.db), 's' * 48)
         c = web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def test_deploying_retention_takes_deploy_destructive(self):

@@ -478,52 +478,78 @@ sfShortcut({ id: 'shortcut-help', key: '?', label: 'Show the keyboard shortcuts'
 const sfOff = new Set(String(document.documentElement?.dataset?.off || '').split(/\s+/).filter(Boolean));
 const sfFeatureOn = (name) => !name || !sfOff.has(name);
 
-/* ── password again before commands run on hosts ─────────────────── */
+/* ── confirm it is you before commands run on hosts ────────────────── */
+/* The password is typed only at the sign-in portal. Where the server wants the person again (a 403 with `reauth`), they give a fresh
+   second factor, a code from their authenticator app or a touch of their security key, which the server hands to the sign-in service
+   (POST /api/reauth); it stays confirmed for 5 minutes. The first confirmation also gives this browser its route key (routecode.py). */
 let sfMePromise = null;
 function sfMe() {                 // who is signed in and what they may do, asked once for the page
   if (!sfMePromise) sfMePromise = getJSON('/api/me').catch((err) => { sfMePromise = null; throw err; });
   return sfMePromise;
 }
-async function sfKnowUser() {     // so a password manager can offer the right password; asked only when a password is wanted
+async function sfKnowUser() {     // so a password manager can offer the right step-up passphrase; asked only when one is wanted
   if (sfUserName) return;
   try { sfUserName = (await sfMe()).username || ''; } catch { /* the hint is optional */ }
 }
-let sfReauth = null;
-function confirmPassword() {      // one dialog however many calls are waiting on it
-  if (sfReauth) return sfReauth;
-  sfReauth = sfKnowUser().then(() => new Promise((resolve, reject) => {
-    const pw = sfNode('input', { id: 'reauthpw', type: 'password', autocomplete: 'current-password', required: true });
-    const msg = sfNode('p', { id: 'reauthmsg', class: 'sf-err', role: 'alert', hidden: true });
-    const cancel = sfNode('button', { id: 'reauthcancel', type: 'button', class: 'sf-btn ghost' }, 'Cancel');
-    const form = sfNode('form', { id: 'reauthform', method: 'dialog' },
-      sfNode('h2', { id: 'reauthtitle' }, 'Confirm your password'),
-      sfNode('p', { class: 'muted' }, 'Running commands on your hosts (and changing how long sessions last) needs your password again. It stays confirmed for 5 minutes.'),
-      sfUserName ? sfNode('input', { type: 'text', autocomplete: 'username', value: sfUserName, hidden: true }) : null,
-      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Password'), pw), msg,
-      sfNode('div', { class: 'sf-actions' }, cancel, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Confirm')));
-    const dlg = sfModal(form, 'reauthtitle');
+const sfUnb64u = (t) => Uint8Array.from(atob(String(t).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function sfTouchKey(options) {         // the sign-in service's challenge → the assertion it checks
+  const pk = options.publicKey || options;
+  const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: sfUnb64u(pk.challenge),
+    allowCredentials: (pk.allowCredentials || []).map((c) => ({ ...c, id: sfUnb64u(c.id) })) } });
+  const r = cred.response;
+  return { id: cred.id, rawId: sfB64u(cred.rawId), type: cred.type, clientExtensionResults: cred.getClientExtensionResults(),
+    authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    response: { clientDataJSON: sfB64u(r.clientDataJSON), authenticatorData: sfB64u(r.authenticatorData), signature: sfB64u(r.signature),
+      userHandle: r.userHandle ? sfB64u(r.userHandle) : undefined } };
+}
+function sfSecondFactor(ids, title, text, url, extra) {    // one dialog: a code, or a security key; resolves with the server's answer
+  return new Promise((resolve, reject) => {
+    const code = sfNode('input', { id: ids.code, type: 'text', inputmode: 'numeric', pattern: '[0-9]{6,8}', maxlength: '8', autocomplete: 'one-time-code', required: true });
+    const msg = sfNode('p', { id: ids.msg, class: 'sf-err', role: 'alert', hidden: true });
+    const cancel = sfNode('button', { id: ids.cancel, type: 'button', class: 'sf-btn ghost' }, 'Cancel');
+    const key = sfNode('button', { id: ids.key, type: 'button', class: 'sf-btn' }, 'Use a security key');
+    const form = sfNode('form', { id: ids.form, method: 'dialog' },
+      sfNode('h2', { id: ids.title }, title), sfNode('p', { class: 'muted' }, text),
+      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Code from your authenticator app'), code), msg,
+      sfNode('div', { class: 'sf-actions' }, cancel, navigator.credentials ? key : null, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Confirm')));
+    const dlg = sfModal(form, ids.title);
     let settled = false;
     const finish = (fn, arg) => { if (settled) return; settled = true; fn(arg); };
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const password = pw.value;
-      pw.value = '';
-      const res = await fetch('/api/reauth', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+    const say = (t) => { msg.textContent = t; msg.hidden = !t; };
+    const send = async (body) => {
+      const res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, ...extra }) });
       if (res.status === 401) { dlg.close(); finish(reject, new Error('Sign in required')); sfSignedOut(); return; }
-      if (!res.ok) { msg.textContent = (await res.json().catch(() => ({}))).error || res.statusText; msg.hidden = false; pw.focus(); return; }
-      finish(resolve); dlg.close();
+      if (!res.ok) { say((await res.json().catch(() => ({}))).error || res.statusText); code.focus(); return; }
+      finish(resolve, await res.json().catch(() => ({}))); dlg.close();
+    };
+    form.addEventListener('submit', (ev) => { ev.preventDefault(); const c = code.value.trim(); code.value = ''; send({ method: 'totp', code: c }); });
+    key.addEventListener('click', async () => {
+      try {
+        const opt = await fetch('/api/reauth/webauthn', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        if (!opt.ok) { say((await opt.json().catch(() => ({}))).error || opt.statusText); return; }
+        await send({ method: 'webauthn', credential: await sfTouchKey(await opt.json()) });
+      } catch (err) { say(err.message); }
     });
     cancel.addEventListener('click', () => dlg.close());
-    dlg.addEventListener('close', () => finish(reject, new Error('Password not confirmed: nothing was run')));
-    pw.focus();
-  })).finally(() => { sfReauth = null; });
+    dlg.addEventListener('close', () => finish(reject, new Error('Not confirmed: nothing was run')));
+    code.focus();
+  });
+}
+let sfReauth = null;
+function confirmPassword() {      // one dialog however many calls are waiting on it (the name every page already calls)
+  if (sfReauth) return sfReauth;
+  sfReauth = sfSecondFactor({ code: 'reauthcode', msg: 'reauthmsg', cancel: 'reauthcancel', key: 'reauthkey', form: 'reauthform', title: 'reauthtitle' },
+    'Confirm it is you', 'Running commands on your hosts needs a fresh code from your authenticator app, or your security key. It stays confirmed for 5 minutes.',
+    '/api/reauth', { route_code: true })
+    .then((got) => { if (got && got.route_key) sfRouteKeep({ key: got.route_key, skew: got.now - Date.now() / 1000 }); return got; })
+    .finally(() => { sfReauth = null; });
   return sfReauth;
 }
 
 /* ── a step-up the key enclave checks itself (routes_enclave.py) ──── */
 /* Making or rotating a key and releasing a sensitive secret answer 403 with `stepup` once someone has enrolled: the enclave wants this
-   person's own proof, and the web app's word for it is not enough. The password, or a security key's answer to a challenge the enclave
-   made, goes to /api/enclave/stepup; it counts for five minutes. */
+   person's own proof, and the web app's word for it is not enough. Their step-up passphrase (the enclave's, not a sign-in password), or a
+   security key's answer to a challenge the enclave made, goes to /api/enclave/stepup; it counts for five minutes. */
 const sfB64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const sfUnB64u = (t) => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 let sfStepUp = null;
@@ -537,9 +563,9 @@ function confirmEnclave() {
     key.hidden = !window.PublicKeyCredential;
     const form = sfNode('form', { method: 'dialog' },
       sfNode('h2', { id: 'stepuptitle' }, 'The key enclave asks who you are'),
-      sfNode('p', { class: 'muted' }, 'Making or changing a key, and releasing a secret marked sensitive, need your password checked by the key enclave itself. It stays checked for 5 minutes.'),
+      sfNode('p', { class: 'muted' }, 'Making or changing a key, and releasing a secret marked sensitive, need your step-up passphrase checked by the key enclave itself. It stays checked for 5 minutes.'),
       sfUserName ? sfNode('input', { type: 'text', autocomplete: 'username', value: sfUserName, hidden: true }) : null,
-      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Password'), pw), msg,
+      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Step-up passphrase'), pw), msg,
       sfNode('div', { class: 'sf-actions' }, cancel, key, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Confirm')));
     const dlg = sfModal(form, 'stepuptitle');
     let settled = false;
@@ -599,7 +625,7 @@ function confirmHostKey(hk) {
 /* ── the code of the moment on sensitive requests (routecode.py) ──── */
 /* A request that changes keys, the enclave, deploys, consoles or host access carries a code that changes every 30 seconds, in its path:
    POST /api/keys goes out as POST /api/~1a2b3c4d/keys. The code is HMAC-SHA256 of the method, the route and the half minute under this
-   session's route key, which the sign-in gave this browser. SHA-256 is written out here because crypto.subtle is only there over https. */
+   session's route key, which the first confirmation gave this browser. SHA-256 is written out here because crypto.subtle is only there over https. */
 const SF_SENSITIVE = /^\/api\/(keys|bindings|enclave|deploy|console|access|agents|security\/webauthn)(\/.*)?$/;
 const sfPrimes = (n) => { const out = []; for (let c = 2; out.length < n; c++) if (out.every((p) => c % p)) out.push(c); return out; };
 const SF_K = Uint32Array.from(sfPrimes(64), (p) => Math.floor((Math.cbrt(p) % 1) * 4294967296));
@@ -639,34 +665,12 @@ function sfRoute(method, path) {    // the path as it is sent: with the code of 
   return `/api/~${sfHmacHex(st.key, `${m} ${bare}|${half}`).slice(0, 8)}${String(path).slice(4)}`;
 }
 let sfRouteAsk = null;
-function sfRouteKeyAgain() {       // the route key again, behind the password: one dialog however many calls are waiting on it
+function sfRouteKeyAgain() {       // the route key again, behind a fresh second factor: one dialog however many calls are waiting on it
   if (sfRouteAsk) return sfRouteAsk;
-  sfRouteAsk = sfKnowUser().then(() => new Promise((resolve, reject) => {
-    const pw = sfNode('input', { id: 'routepw', type: 'password', autocomplete: 'current-password', required: true });
-    const msg = sfNode('p', { id: 'routemsg', class: 'sf-err', role: 'alert', hidden: true });
-    const cancel = sfNode('button', { id: 'routecancel', type: 'button', class: 'sf-btn ghost' }, 'Cancel');
-    const form = sfNode('form', { id: 'routeform', method: 'dialog' },
-      sfNode('h2', { id: 'routetitle' }, 'Confirm your password'),
-      sfNode('p', { class: 'muted' }, 'This browser has lost the key that signs sensitive requests for this session. Your password gives it back.'),
-      sfUserName ? sfNode('input', { type: 'text', autocomplete: 'username', value: sfUserName, hidden: true }) : null,
-      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Password'), pw), msg,
-      sfNode('div', { class: 'sf-actions' }, cancel, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Confirm')));
-    const dlg = sfModal(form, 'routetitle');
-    let settled = false;
-    const finish = (fn, arg) => { if (settled) return; settled = true; fn(arg); };
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const password = pw.value;
-      pw.value = '';
-      const res = await fetch('/api/routecode', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
-      if (res.status === 401) { dlg.close(); finish(reject, new Error('Sign in required')); sfSignedOut(); return; }
-      if (!res.ok) { msg.textContent = (await res.json().catch(() => ({}))).error || res.statusText; msg.hidden = false; pw.focus(); return; }
-      finish(resolve, await res.json()); dlg.close();
-    });
-    cancel.addEventListener('click', () => dlg.close());
-    dlg.addEventListener('close', () => finish(reject, new Error('Password not confirmed: the request was not sent')));
-    pw.focus();
-  })).finally(() => { sfRouteAsk = null; });
+  sfRouteAsk = sfSecondFactor({ code: 'routecodein', msg: 'routemsg', cancel: 'routecancel', key: 'routekey', form: 'routeform', title: 'routetitle' },
+    'Confirm it is you', 'This browser has lost the key that signs sensitive requests for this session. A code from your authenticator app, or your security key, gives it back.',
+    '/api/routecode', {})
+    .finally(() => { sfRouteAsk = null; });
   return sfRouteAsk;
 }
 async function sfCodedFetch(path, init, again = false) {
@@ -685,8 +689,8 @@ async function sfCodedFetch(path, init, again = false) {
 
 /* ── the one api() ───────────────────────────────────────────────── */
 /* Returns the Response of a request that worked, and throws an Error (with .status and .body) for one that did not. It handles, in one
-   place, what every page used to do for itself: a 401 empties the page and goes to /login; a 403 that asks for the password again opens
-   the password dialog and retries once; a 409 that carries a host key shows it to the person and retries. `busy: element` shows the busy
+   place, what every page used to do for itself: a 401 empties the page and loads it again (the proxy sends it to the sign-in portal); a
+   403 that asks the person to confirm it is them opens the second-factor dialog and retries once; a 409 that carries a host key shows it to the person and retries. `busy: element` shows the busy
    state on that element for as long as the call takes. */
 function api(path, opts = {}) {
   const { busy: el, ...init } = opts;
@@ -694,7 +698,7 @@ function api(path, opts = {}) {
 }
 const sfNever = () => new Promise(() => {});
 async function sfFetch(path, init, confirmed, busyTries = 0, steppedUp = false) {
-  // Once the page is signed out its body is empty until /login loads, and that navigation aborts what is still open: a request that
+  // Once the page is signed out its body is empty until the sign-in portal loads, and that navigation aborts what is still open: a request that
   // settles then never settles for its caller, whose handler would only draw on (or fail to find) what is no longer there.
   let res;
   try {
@@ -704,12 +708,12 @@ async function sfFetch(path, init, confirmed, busyTries = 0, steppedUp = false) 
     throw err;
   }
   if (sfSignedOut.gone) return sfNever();
-  if (res.status === 401) {          // the session is gone: session.js empties the page and goes to /login
+  if (res.status === 401) {          // the sign-in is gone: session.js empties the page and loads it again
     const msg = (await res.json().catch(() => ({}))).error || '';
     sfSignedOut(/ended/.test(msg) ? 'ended' : ''); return sfNever();
   }
   if (res.status === 403 && !confirmed && (await res.clone().json().catch(() => ({}))).reauth) {
-    await confirmPassword();                     // commands on hosts: type the password again, then retry once
+    await confirmPassword();                     // commands on hosts: a fresh second factor, then retry once
     return sfFetch(path, init, true, busyTries, steppedUp);
   }
   if (res.status === 403 && !steppedUp && (await res.clone().json().catch(() => ({}))).stepup) {
@@ -758,4 +762,15 @@ sfMe().then((me) => {
   if (!me || !me.username) return;
   try { localStorage.setItem('sf.prefs.who', me.username); } catch { /* storage blocked */ }
   sfPrefsApply(sfPrefsRead(me.username));
-}).catch(() => { /* a 401 has already sent the page to /login */ });
+}).catch(() => { /* a 401 has already sent the page to the sign-in portal */ });
+
+/* Back from the sign-in portal after a session ended: what the page held then, said once (sfLostWork wrote it). The break-glass page
+   says it on its own sign-in page instead (login.js). */
+sfMe().then((me) => {
+  if (!me || !me.username || me.breakglass) return;
+  let lost = null;
+  try { lost = JSON.parse(localStorage.getItem('sf.lostwork') || 'null'); localStorage.removeItem('sf.lostwork'); } catch { return; }
+  if (!lost || Date.now() - lost.at > 3600000) return;
+  const parts = [lost.kept.length ? `Kept in this browser: ${lost.kept.join(', ')}.` : '', lost.lost.length ? `Could not be kept: ${lost.lost.join(', ')}.` : ''];
+  if (parts.some(Boolean)) noticeDialog({ title: 'Your session ended', body: parts.filter(Boolean).join('\n\n') });
+}).catch(() => {});

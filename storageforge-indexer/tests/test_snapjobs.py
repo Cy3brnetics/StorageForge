@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -401,7 +402,7 @@ class Maps(unittest.TestCase):
         self.conn = conn
         self.web = server.create_app(server.App(self.db), 'x' * 32)
         self.c = self.web.test_client()
-        self.assertEqual(self.c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        self.assertEqual(sign_in(self.c, 'root').status_code, 200)
 
     def lines(self):
         r = self.c.get('/api/filemap')

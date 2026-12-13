@@ -63,8 +63,8 @@ CATALOG = (
         ('access.manage', 'Confirm host keys and grant scan or deploy access', True),
         ('hosts.retire', 'Retire hosts', False),)),
     ('Administration', (
-        ('users.manage', 'Add and change accounts, create invite links', False),
-        ('roles.manage', 'Create and change custom roles', False),
+        ('users.manage', 'See who has used the web UI, and turn a person off here', False),
+        ('roles.manage', 'Create and change custom roles, and say which sign-in groups give which role', False),
         ('settings.manage', 'Change report URL, alert channels and the example host', True),
         ('backups.view', 'See backups', False),
         ('backups.manage', 'Make backups and set where they are copied', True),)),
@@ -83,10 +83,12 @@ BUILTIN = {
     'admin': ('Everything, including keys, accounts and settings', ALL),
 }
 
-ANYONE = ('/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/version', '/api/me/password', '/api/enroll', '/api/enroll/check',
+# Routes every signed-in person may reach: their own session, confirmation, route key and page settings. Signing in is the sign-in
+# service's (identity.py); /api/breakglass exists only on the break-glass socket (breakglass.py).
+ANYONE = ('/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/version', '/api/breakglass',
           '/api/branding', '/api/licences')
-# An account's own hardware keys: any signed-in account lists, enrolls, touches and removes its own, and so can sign in with
-# one. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh password and, once a
+# An account's own hardware keys (the vault's step-up, not a sign-in): any signed-in account lists, enrolls, touches and removes
+# its own. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh confirmation and, once a
 # key is there, a touch on it. What a touch unlocks (holds, the offline key, the airgap) keeps its own permission below.
 OWN_KEYS = ((('GET', 'HEAD'), re.compile(r'/api/security/webauthn')),
             (('POST',), re.compile(r'/api/security/webauthn/(register|assert)/(begin|finish)')),
@@ -96,7 +98,7 @@ _ANY = ('GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH')
 _WRITE = ('POST', 'PUT', 'DELETE', 'PATCH')
 # First match wins. See required() for a route that matches nothing.
 _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm in (
-    (_ANY, r'/api/(users|invites)(/.*)?', 'users.manage'),
+    (_ANY, r'/api/users(/.*)?', 'users.manage'),
     (READ, r'/api/roles', 'users.manage'),                             # who manages users or roles needs to list them (see _ALSO_ALLOW below)
     (_ANY, r'/api/roles(/.*)?', 'roles.manage'),
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),

@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -307,7 +308,7 @@ class Api(Db):
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
         self.assertEqual(client.post('/api/clone/preview', json={}).status_code, 401)
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         body = {'source': 'web-01', 'target': 'web-copy', 'files': 'all'}
         pre = client.post('/api/clone/preview', json=body).json
         ids = sorted({r['id'] for r in pre['risks'] if r['level'] in ('crit', 'warn')})
@@ -385,7 +386,7 @@ complete
         from storageforge_index import server, users
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         # Add services to web-01 inventory so cutover can plan timers=True
         hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'web-01'")
         inv = loads(self.conn.scalar("SELECT inventory_json FROM hosts WHERE host_id = :h", {'h': hid}))      # PostgreSQL gives the dict

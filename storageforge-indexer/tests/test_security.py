@@ -18,6 +18,7 @@ from unittest import mock
 
 from storageforge_index import alerts, backup, db as dbmod, deploy, permissions, retire, secplus, secscripts as sx, security, server, users
 from storageforge_index.db import Database
+from signin import sign_in
 
 PW = 'a very secure password for tests'
 DAY = 86400
@@ -106,7 +107,7 @@ class Base(unittest.TestCase):
 
     def login(self, name='admin1'):
         self.client = self.web.test_client()
-        self.assertEqual(self.client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.client, name).status_code, 200)
 
     def solo(self):
         self.conn.execute("DELETE FROM users WHERE username = 'admin2'")
@@ -1651,7 +1652,7 @@ class Section9Depth(unittest.TestCase):
         users.create(self.conn, 'root', PW, 'admin')
         self.web = server.create_app(server.App(self.db), 's' * 48)
         self.client = self.web.test_client()
-        self.client.post('/api/login', json={'username': 'root', 'password': PW})
+        sign_in(self.client, 'root')
 
     def test_incident_workloads_and_clean_room_boot_script(self):
         self.conn.execute("INSERT INTO security_events (uuid, host, kind, severity, occurred_at, received_at, via, summary) VALUES ('u1', 'nas', 'canary_tripped', 'crit', 1000, 1000, 'sentinel', 'decoy touched')")
@@ -1715,33 +1716,11 @@ class Section9Depth(unittest.TestCase):
         self.assertEqual(view2['offhours_reads'][0]['source'], 'agent')
         self.assertEqual(view2['offhours_reads'][0]['reads'], 42)
 
-    def test_fido2_login_and_sms_channel(self):
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from storageforge_index import webauthn
-        sk = ec.generate_private_key(ec.SECP256R1())
-        pub = sk.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-        cred_id = webauthn.b64u(b'cred-login-1')
-        webauthn.add_key(self.conn, 'root', {'credential_id': cred_id, 'public_key': webauthn.b64u(pub), 'sign_count': 1}, 'YubiKey')
-
+    def test_no_fido2_sign_in_here_and_sms_channel(self):
+        """Signing in with a key is the sign-in service's now (two factors at its portal): the routes that did it here are gone."""
         c = self.web.test_client()
-
-        def sign_in(flags, counter):
-            b = c.post('/api/login/webauthn/begin', json={'username': 'root'})
-            self.assertEqual(b.status_code, 200)
-            opts = b.get_json()
-            self.assertEqual(opts['userVerification'], 'required')          # a key alone signs in only with its PIN or fingerprint
-            cdj = json.dumps({'type': 'webauthn.get', 'challenge': opts['challenge'], 'origin': 'http://localhost'}).encode()
-            auth_data = __import__('hashlib').sha256(b'localhost').digest() + bytes([flags]) + counter.to_bytes(4, 'big')
-            sig = sk.sign(auth_data + __import__('hashlib').sha256(cdj).digest(), ec.ECDSA(hashes.SHA256()))
-            return c.post('/api/login/webauthn/finish', json={'id': cred_id, 'clientDataJSON': webauthn.b64u(cdj),
-                                                              'authenticatorData': webauthn.b64u(auth_data), 'signature': webauthn.b64u(sig)})
-        self.assertEqual(sign_in(0x01, 2).status_code, 403, 'a touch with no PIN check is one factor')
-        f = sign_in(0x05, 3)
-        self.assertEqual((f.status_code, f.get_json()['username']), (200, 'root'))
-        self.assertEqual(c.get('/api/me').status_code, 200)
-        r = c.put('/api/me', json={'session_minutes': 60})
-        self.assertEqual((r.status_code, r.get_json().get('reauth')), (403, True), 'signed in by key, not a fresh password')
+        for path in ('/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/login'):
+            self.assertEqual(c.post(path, json={'username': 'root'}).status_code, 404, path)
 
         # SMS alert channel validation and delivery
         with mock.patch.object(alerts, '_check_target'):

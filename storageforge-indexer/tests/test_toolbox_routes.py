@@ -4,6 +4,7 @@ the editor's validate and dry run, signing on the operator's machine with the co
 exposure, and what lands in the audit log."""
 import json
 import time
+from signin import sign_in
 
 try:
     from test_toolbox import CUSTOM, Base, keypair, sign
@@ -27,7 +28,7 @@ class Routes(Base):
 
     def client(self, who='admin', fresh=True):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         if not fresh:
             with c.session_transaction() as s:
                 s['auth_at'] = 0
@@ -169,6 +170,6 @@ class Routes(Base):
         self.assertEqual(self.audited('toolbox.override')[0]['keys'], ['ports'])
         viewer = self.web.test_client()
         users.create(self.conn, 'v', PW, 'viewer')
-        viewer.post('/api/login', json={'username': 'v', 'password': PW})
+        sign_in(viewer, 'v')
         self.assertEqual(viewer.get('/api/toolbox/catalog').status_code, 200)
         self.assertEqual(viewer.post('/api/toolbox/stage', json={'host': 'box', 'tool': 'cockpit'}).status_code, 403)

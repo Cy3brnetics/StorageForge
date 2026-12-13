@@ -48,6 +48,13 @@ RELEASE_TAGS_EXCEPTION = ('Exception recorded on 2026-12-12 at the owner\'s dire
                           'Why: git signs a tag with OpenPGP, X.509 or SSH, none of them post-quantum, and storageforge-update checks it '
                           'on the Docker host with git and ssh-keygen alone, before any code of the release is trusted. The signed tag '
                           'must also name the release it is stored as, so an old signed release pushed under a newer name is refused.')
+# The sign-in service (authelia.py) sits beside the app on the compose network; the proxy asks it about every request over TLS 1.3.
+AUTHELIA_HOP_EXCEPTION = ('Exception recorded on 2026-12-12, when Authelia became the sign-in service at the owner\'s direction. The key '
+                          'exchange on the hop from the proxy to it is hybrid (X25519MLKEM768 first, as the proxy offers its clients); the '
+                          'internal certificate that hop checks is ECDSA on P-256, made by storageforge-index authelia init and trusted '
+                          'by name on that one hop alone, because Authelia\'s TLS (Go) has no post-quantum signature for a certificate yet. '
+                          'Until it has: the hop never leaves the compose network, and a forged certificate would need the key in the '
+                          'sf-authelia-tls volume.')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange the controller allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -757,6 +764,8 @@ def _other(conn) -> list[dict]:
     return [
         row('webauthn', 'Accounts', 'Hardware keys (WebAuthn, FIDO2)', 'ES256: ECDSA on P-256', 'classical-no-pq',
             f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
+        row('authelia-hop', 'Accounts', 'The proxy to the sign-in service', 'TLS 1.3, hybrid key exchange; an internal ECDSA P-256 certificate',
+            'classical-exception', AUTHELIA_HOP_EXCEPTION),
         row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
             f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s){rot_note} in the vault.'),
         row('third-party-tools', 'Tools', 'Tools the controller installs, reads or plans', 'their own: age X25519, OpenVPN\'s easy-rsa RSA, SOPS and OpenBao OpenPGP, '
@@ -780,7 +789,10 @@ def _symmetric(conn) -> list[dict]:
     return [
         row('vault-sealing', 'Vault', 'Vault sealing', 'AES-256-GCM, a key per row, wrapped by a key from Argon2id of the vault secret', 'pq',
             'Every private key and secret at rest. A quantum computer halves AES\'s strength at best, which leaves 128 bits.'),
-        row('web-passwords', 'Accounts', 'Account passwords', 'scrypt (Werkzeug)', 'pq', 'A memory-hard hash; nothing in it is public-key crypto.'),
+        row('web-passwords', 'Accounts', 'Account passwords', 'argon2id, in the sign-in service\'s users file', 'pq',
+            'A memory-hard hash; nothing in it is public-key crypto. The break-glass codes are SHA-256 of 256 random bits.'),
+        row('sign-in-codes', 'Accounts', 'Second factor: authenticator app codes', 'TOTP (RFC 6238, HMAC)', 'pq',
+            'A shared secret and a hash: symmetric only. Hardware keys as a second factor are the WebAuthn row.'),
         row('audit-chain', 'Audit', 'Audit log chain', 'HMAC-SHA-256', 'pq', 'Each entry is chained to the one before with a key from the vault.'),
         row('backup-files', 'Backups', 'This server\'s own backups', 'AES-256-GCM, a key from the vault secret', 'pq', 'Database backups, chunk by chunk.'),
         row('backup-tools', 'Backups', 'Backup jobs (restic, Borg, Kopia)', 'Their repository keys: AES-256 or ChaCha20-Poly1305 from a password', 'pq',
@@ -853,6 +865,7 @@ ACCOUNTED = {
     'storageforge_index/agentreceiver.py': {'ed25519': ('noise-static-keys', 'agent-batch-signatures'), 'x25519': 'agent-tunnel'},
     'storageforge_index/agenttunnel.py': {'ed25519': 'noise-static-keys', 'x25519': 'agent-tunnel'},
     'storageforge_index/alerts.py': {'nebula': 'nebula'},
+    'storageforge_index/authelia.py': {'ecdsa': 'authelia-hop', 'nist-curve': 'authelia-hop', 'x25519': 'authelia-hop', 'webauthn': 'webauthn'},
     'storageforge_index/backup.py': {'webauthn': 'webauthn'},                                   # security_webauthn is kept in an essentials backup
     'storageforge_index/catalog/age.yaml': {'age': 'third-party-tools'},
     'storageforge_index/catalog/beszel.yaml': {'ed25519': 'third-party-tools'},
@@ -922,8 +935,6 @@ ACCOUNTED = {
     'storageforge_index/static/cloudinitwiz.js': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/static/enclaveview.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/kernel.js': {'ed25519': 'ssh-host-keys', 'webauthn': 'webauthn'},
-    'storageforge_index/static/login.html': {'webauthn': 'webauthn'},
-    'storageforge_index/static/login.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/osinstallview.js': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/static/planner.js': {'x25519': 'third-party-tools'},                  # a design's backup labelled "age X25519"
     'storageforge_index/static/pqsshview.js': {'x25519': 'ssh-kex-policy', 'webauthn': 'webauthn'},

@@ -1,0 +1,834 @@
+"""The sign-in service (the owner's decision of 2026-12-12: Authelia in place of the web UI's own sign-in; authelia.py, identity.py,
+breakglass.py). What must hold: identity headers count only from the trusted proxy, and the proxy always sets them itself; every role
+comes from a group, and a person in no mapped group gets nothing; whatever asked for the password again asks for a second factor the
+sign-in service takes; `authelia init` writes a configuration that denies by default and asks two factors, with secrets only its owner
+reads; `authelia migrate` moves the accounts, their passwords where the hash can move, and says who needs a new one; break-glass is a
+Unix socket and nothing on a network; the portal shows the operator's logo and name and no product's. With docker and the pinned image
+here, Authelia itself checks the configuration; STORAGEFORGE_TEST_LIVE_AUTH=1 also runs the stack's proxy, Authelia and the app together
+on a throwaway network (it builds the proxy image)."""
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+from signin import CODE, COOKIE_VALUE, KEY_ID, confirm, sign_in
+from storageforge_index import authelia, branding, breakglass, cli, identity, permissions, server, users
+from storageforge_index.db import Database
+
+ROOT = Path(__file__).resolve().parent.parent
+DOCKER = ROOT / 'docker'
+PW = 'a long enough password'
+IMAGE = re.search(r'image: (docker\.io/authelia/authelia:[^\s]+)', (ROOT / 'docker-compose.yml').read_text())[1]
+
+
+def png(w=2, h=2) -> bytes:
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', __import__('zlib').crc32(kind + data))
+    raw = b''.join(b'\x00' + b'\xff\x00\x00\xff' * w for _ in range(h))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', __import__('zlib').compress(raw)) + chunk(b'IEND', b''))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sfauth-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.where = self.tmp / 'authelia'
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(self.where), 'STORAGEFORGE_DATA_DIR': str(self.tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ('STORAGEFORGE_AUTH_TRUSTED', 'STORAGEFORGE_AUTHELIA_TLS_DIR', 'STORAGEFORGE_AUTH_DOMAIN', 'STORAGEFORGE_BREAKGLASS_SOCKET'):
+            os.environ.pop(k, None)
+        self.db = Database(f'sqlite:///{self.tmp}/idx.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        self.web = server.create_app(server.App(self.db), 's' * 48)
+
+    def cli(self, *args, stdin: str | None = None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch('sys.stdin', io.StringIO(stdin or '')):
+            code = cli.main(['--db', self.db.url, *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def init(self, domain='sf.home.lan', port=8443):
+        code, out, err = self.cli('authelia', 'init', '--domain', domain, '--port', str(port))
+        self.assertEqual(code, 0, err)
+        return out
+
+
+# ── identity headers ────────────────────────────────────────────────
+class Spoofing(Base):
+    HEADERS = {'Remote-User': 'mallory', 'Remote-Groups': 'admins'}
+
+    def test_identity_headers_from_anywhere_but_the_proxy_are_refused_on_every_kind_of_route(self):
+        users.create(self.conn, 'mallory', PW, 'admin')
+        c = self.web.test_client()
+        for path in ('/api/me', '/api/hosts', '/', '/planner', '/app.js', '/healthz', '/api/jobs/report'):
+            r = c.get(path, headers=self.HEADERS, environ_base={'REMOTE_ADDR': '192.0.2.5'})
+            self.assertEqual(r.status_code, 403, path)
+        r = c.post('/api/scan', json={'host': 'x'}, headers=self.HEADERS, environ_base={'REMOTE_ADDR': '192.0.2.5'})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('not the trusted proxy', r.get_json()['error'])
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'web.login'"), 0, 'nobody was signed in')
+
+    def test_behind_a_named_proxy_only_the_proxy_is_believed_not_this_containers_loopback(self):
+        """The tailscale sidecar shares the app's network namespace: with the proxy named, 127.0.0.1 is not trusted."""
+        web = server.create_app(server.App(self.db), 's' * 48, proxy_hops=1, proxy_host='127.0.0.2')
+        c = web.test_client()
+        self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.1'}).status_code, 403)
+        self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 200)
+
+    def test_what_the_proxy_sends_is_checked_too(self):
+        c = self.web.test_client()
+        for headers in ({'Remote-User': 'a b', 'Remote-Groups': 'admins'}, {'Remote-User': '~breakglass', 'Remote-Groups': 'admins'},
+                        {'Remote-User': 'ok', 'Remote-Groups': 'admins,<script>'}, {'Remote-Groups': 'admins'}):
+            self.assertEqual(c.get('/api/me', headers=headers).status_code, 403, headers)
+        self.assertEqual(c.get('/api/me').status_code, 401, 'no headers at all: not signed in')
+
+    def test_a_set_of_trusted_addresses_is_checked_when_it_starts(self):
+        self.assertIn('10.0.0.0/8', [str(n) for n in identity.Trusted('10.0.0.0/8 ::1').nets])
+        with self.assertRaises(identity.IdentityError):
+            identity.Trusted('proxy')                       # a name is never looked up inside a request
+        self.assertEqual(identity.default_trusted('proxy'), '')
+        self.assertEqual(identity.default_trusted(''), '127.0.0.1 ::1')
+
+    def test_the_proxy_sets_every_identity_header_itself_in_every_location_that_reaches_the_app(self):
+        text = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-http.conf').read_text())
+        locations = re.findall(r'location\s+([^{]+)\{(.*?)\n        \}', text, re.S)
+        reaching = [(where.strip(), body) for where, body in locations if 'nginx-app-hop.conf' in body]
+        self.assertGreaterEqual(len(reaching), 4)
+        for where, body in reaching:
+            for h in ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email'):
+                self.assertRegex(body, rf'proxy_set_header {h} (""|\$authelia_\w+);', f'{where}: {h}')
+            if '""' not in body:
+                self.assertIn('auth_request /_authz;', body, where)
+        open_ones = sorted(w for w, b in reaching if 'auth_request' not in b)
+        self.assertEqual(open_ones, ['= /authelia/manifest.json', '~ ^/(healthz|sfnet/directory\\.json)$',
+                                     '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report)$',
+                                     '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$'],
+                         'only the bearer reports, the health check, the signed directory and the portal\'s text go past the sign-in')
+        self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
+        self.assertIn('proxy_ssl_verify on;', (DOCKER / 'nginx-authelia-hop.conf').read_text())
+        self.assertIn('TLSv1.3', (DOCKER / 'nginx-authelia-hop.conf').read_text())
+
+    def test_the_break_glass_copy_believes_no_identity_header(self):
+        bg = server.create_app(server.App(self.db), 'b' * 48, breakglass_mode=True)
+        users.create(self.conn, 'mallory', PW, 'admin')
+        self.assertEqual(bg.test_client().get('/api/me', headers=self.HEADERS).status_code, 403)
+
+
+# ── groups give roles ───────────────────────────────────────────────
+class Mapping(Base):
+    def test_every_role_comes_from_its_group(self):
+        users.save_role(self.conn, 'scanner', '', ['scans.view', 'hosts.view'], 'test', True)
+        identity.set_mapping(self.conn, {**identity.DEFAULT_GROUPS, 'scanners': 'scanner'}, 'test')
+        roles = {**{r: g for g, r in identity.DEFAULT_GROUPS.items()}, 'scanner': 'scanners'}
+        self.assertEqual(set(roles), set(permissions.BUILTIN) | {'scanner'}, 'every built-in role, and a custom one')
+        for role, group in roles.items():
+            c = self.web.test_client()
+            me = sign_in(c, f'u-{role}', groups=[group], fresh=False)
+            self.assertEqual(me.status_code, 200, role)
+            self.assertEqual(me.get_json()['role'], role)
+            self.assertEqual(set(me.get_json()['permissions']), set(users.permissions_of(self.conn, role)), role)
+
+    def test_several_groups_give_the_role_that_allows_most_and_none_gives_nothing(self):
+        c = self.web.test_client()
+        self.assertEqual(sign_in(c, 'pat', groups=['viewers', 'operators', 'unrelated'], fresh=False).get_json()['role'], 'operator')
+        for groups in (['unrelated'], []):
+            r = sign_in(self.web.test_client(), 'nina', groups=groups, fresh=False)
+            self.assertEqual(r.status_code, 403, groups)
+            self.assertIn('no group', r.get_json()['error'])
+
+    def test_a_group_changed_at_the_sign_in_service_counts_at_the_next_request(self):
+        c = self.web.test_client()
+        sign_in(c, 'olga', groups=['operators'])
+        self.assertEqual(c.post('/api/scan', json={'host': 'nas'}).status_code, 202)
+        c.environ_base['HTTP_REMOTE_GROUPS'] = 'viewers'
+        r = c.post('/api/scan', json={'host': 'nas'})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('viewer', r.get_json()['error'])
+        self.assertEqual(users.role_of(self.conn, 'olga'), 'viewer')
+
+    def test_the_mapping_keeps_an_admin_group_and_writes_the_services_access_rules_again(self):
+        self.init()
+        with self.assertRaises(identity.IdentityError):
+            identity.set_mapping(self.conn, {'ops': 'operator'}, 'test')
+        with self.assertRaises(identity.IdentityError):
+            identity.set_mapping(self.conn, {'admins': 'admin', 'x': 'no-such-role'}, 'test')
+        c = self.web.test_client()
+        users.create(self.conn, 'root', PW, 'admin')
+        sign_in(c, 'root')
+        r = c.put('/api/roles/groups', json={'groups': {'it-admins': 'admin', 'helpdesk': 'viewer'}})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertTrue(r.get_json()['sign_in_config'])
+        rule = yaml.safe_load((self.where / 'configuration.yml').read_text())['access_control']['rules'][0]
+        self.assertEqual(rule['subject'], ['group:helpdesk', 'group:it-admins'])
+        self.assertEqual(rule['policy'], 'two_factor')
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'role.groups'"), 1)
+
+
+# ── a second factor where the password was asked again ─────────────
+class Reconfirm(Base):
+    def setUp(self):
+        super().setUp()
+        users.create(self.conn, 'root', PW, 'admin')
+        self.c = self.web.test_client()
+        sign_in(self.c, 'root', fresh=False)
+
+    def test_a_route_that_asked_for_the_password_asks_for_a_second_factor(self):
+        import test_route_rules
+        for method, rule in sorted(test_route_rules.FRESH_PASSWORD)[:12]:
+            path = re.sub(r'<int:\w+>', '1', rule)
+            path = re.sub(r'<any\(([^)]*)\):\w+>', lambda m: m[1].split(',')[0].strip(' "'), path)
+            path = re.sub(r'<[^>]+>', 'x', path)
+            r = self.c.open(path, method=method, json={})
+            self.assertEqual((rule, r.status_code, r.get_json().get('reauth')), (rule, 403, True))
+            self.assertIn('authenticator app', r.get_json()['error'])
+
+    def test_only_what_the_sign_in_service_takes_confirms(self):
+        self.assertEqual(self.c.post('/api/reauth', json={'password': PW}).status_code, 400, 'a password is not a second factor')
+        self.assertEqual(confirm(self.c, '135790').status_code, 403)
+        self.assertIsNone(self.c.get('/api/me').get_json()['confirmed_until'])
+        r = confirm(self.c)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(f'{authelia.COOKIE}={COOKIE_VALUE}', r.headers.get('Set-Cookie', ''), 'the service\'s renewed cookie is handed back')
+        self.assertIsNotNone(self.c.get('/api/me').get_json()['confirmed_until'])
+        self.assertNotEqual(self.c.delete('/api/keys/nothing').get_json().get('reauth'), True)
+        self.assertEqual([r[0] for r in self.conn.all("SELECT outcome FROM audit_log WHERE action = 'web.reauth' ORDER BY audit_id")], ['denied', 'ok'])
+
+    def test_without_the_sign_in_services_cookie_nothing_confirms(self):
+        self.c.delete_cookie(authelia.COOKIE)
+        self.assertEqual(confirm(self.c).status_code, 403)
+
+    def test_a_security_key_confirms_through_the_service(self):
+        o = self.c.post('/api/reauth/webauthn')
+        self.assertEqual(o.status_code, 200)
+        self.assertEqual(o.get_json()['publicKey']['allowCredentials'][0]['id'], KEY_ID)
+        self.assertEqual(self.c.post('/api/reauth', json={'method': 'webauthn', 'credential': {'id': 'another-key'}}).status_code, 403)
+        self.assertEqual(self.c.post('/api/reauth', json={'method': 'webauthn', 'credential': {'id': KEY_ID}}).status_code, 200)
+
+    def test_a_confirmation_is_the_persons_and_not_the_browsers(self):
+        users.create(self.conn, 'eve', PW, 'admin')
+        self.assertEqual(confirm(self.c).status_code, 200)
+        self.c.environ_base['HTTP_REMOTE_USER'] = 'eve'           # another person through the same browser
+        self.assertIsNone(self.c.get('/api/me').get_json()['confirmed_until'])
+        self.assertEqual(self.c.delete('/api/keys/nothing').get_json().get('reauth'), True)
+
+    def test_the_route_key_takes_a_second_factor_each_time(self):
+        self.assertEqual(self.c.post('/api/routecode', json={}).status_code, 403)
+        r = self.c.post('/api/routecode', json={'method': 'totp', 'code': CODE})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('route_key', r.get_json())
+
+    def test_the_elevation_asks_the_services_second_factor_api_with_the_persons_cookie(self):
+        seen = []
+
+        def send(method, url, headers, body):
+            seen.append((method, url, headers, body))
+            return 200, {'status': 'OK'}, ['sf_auth=new; Path=/']
+        el = authelia.Elevation(base='https://authelia:9091/authelia', public='https://sf.home.lan:8443', send=send)
+        self.assertTrue(el.totp('cookie-value', '123456', '10.0.0.5'))
+        method, url, headers, body = seen[0]
+        self.assertEqual((method, url, body), ('POST', 'https://authelia:9091/authelia/api/secondfactor/totp', {'token': '123456'}))
+        self.assertEqual(headers['Cookie'], 'sf_auth=cookie-value')
+        self.assertEqual(headers['X-Forwarded-For'], '10.0.0.5')
+        self.assertFalse(el.totp('', '123456', '10.0.0.5'), 'no session there: nothing is sent')
+        self.assertEqual(len(seen), 1)
+
+
+# ── init, users, groups ─────────────────────────────────────────────
+class Init(Base):
+    def test_init_writes_a_configuration_that_denies_by_default_with_secrets_only_its_owner_reads(self):
+        out = self.init()
+        self.assertIn('https://sf.home.lan:8443', out)
+        self.assertIn('nobody can sign in yet', out)
+        cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertEqual(cfg['access_control']['default_policy'], 'deny')
+        self.assertEqual([r['policy'] for r in cfg['access_control']['rules']], ['two_factor'])
+        self.assertEqual(cfg['session']['cookies'][0]['domain'], 'sf.home.lan')
+        self.assertEqual(cfg['session']['cookies'][0]['authelia_url'], 'https://sf.home.lan:8443/authelia')
+        self.assertEqual(cfg['session']['name'], authelia.COOKIE)
+        self.assertTrue(cfg['authentication_backend']['password_reset']['disable'])
+        self.assertEqual(cfg['authentication_backend']['file']['password']['argon2']['variant'], 'argon2id')
+        self.assertEqual(cfg['server']['asset_path'], '/config/assets/')
+        self.assertIn('tls', cfg['server'])
+        self.assertEqual(cfg['storage'], {'local': {'path': '/config/db.sqlite3'}})
+        self.assertEqual(stat.S_IMODE(self.where.stat().st_mode), 0o700)
+        for name in authelia.SECRETS:
+            f = self.where / 'secrets' / name
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, name)
+            self.assertRegex(f.read_text(), r'^[0-9a-f]{64}$')
+        for name in ('configuration.yml', 'users_database.yml', 'tls/authelia.key'):
+            self.assertEqual(stat.S_IMODE((self.where / name).stat().st_mode), 0o600, name)
+        self.assertEqual(stat.S_IMODE((self.where / 'tls' / 'authelia.crt').stat().st_mode), 0o644, 'the proxy checks it')
+        kept = {n: (self.where / 'secrets' / n).read_text() for n in authelia.SECRETS}
+        self.init(domain='forge.example.org', port=443)
+        self.assertEqual({n: (self.where / 'secrets' / n).read_text() for n in authelia.SECRETS}, kept, 'init again keeps its secrets')
+        cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertEqual(cfg['session']['cookies'][0]['default_redirection_url'], 'https://forge.example.org/')
+
+    def test_a_name_the_cookie_cannot_be_set_for_is_refused(self):
+        for bad in ('localhost', '192.168.1.10', 'nas', 'Bad_Name.lan'):
+            code, _, err = self.cli('authelia', 'init', '--domain', bad)
+            self.assertEqual(code, 2, bad)
+        self.assertFalse((self.where / 'configuration.yml').exists())
+
+    def test_users_are_added_with_the_group_of_their_role_and_an_argon2id_hash(self):
+        self.init()
+        code, out, err = self.cli('authelia', 'user', 'add', 'alice', '--role', 'admin', '--email', 'alice@example.org', '--password-stdin', stdin=PW + '\n')
+        self.assertEqual(code, 0, err)
+        code, _, err = self.cli('authelia', 'user', 'add', 'bob', '--role', 'viewer', '--password-stdin', stdin='short\n')
+        self.assertEqual(code, 2, 'a password of fewer than 12 characters')
+        self.assertEqual(self.cli('user', 'add', 'carl', '--role', 'operator', '--password-stdin', stdin=PW + '\n')[0], 0, 'the old command still works')
+        got = {u['username']: u for u in authelia.list_users(self.where)}
+        self.assertEqual((got['alice']['groups'], got['alice']['email']), (['admins'], 'alice@example.org'))
+        self.assertEqual(got['carl']['groups'], ['operators'])
+        stored = yaml.safe_load((self.where / 'users_database.yml').read_text())['users']
+        self.assertTrue(stored['alice']['password'].startswith('$argon2id$v=19$m=65536,t=3,p=4$'))
+        self.assertTrue(authelia.check_hash(PW, stored['alice']['password']))
+        self.assertNotIn(PW, (self.where / 'users_database.yml').read_text())
+        self.assertEqual(self.cli('authelia', 'user', 'passwd', 'alice', '--password-stdin', stdin='another long password\n')[0], 0)
+        self.assertTrue(authelia.check_hash('another long password', yaml.safe_load((self.where / 'users_database.yml').read_text())['users']['alice']['password']))
+        self.assertEqual(self.cli('authelia', 'user', 'groups', 'carl', '--role', 'viewer')[0], 0)
+        self.assertEqual(self.cli('authelia', 'user', 'disable', 'carl')[0], 0)
+        self.assertEqual({u['username']: (u['groups'], u['disabled']) for u in authelia.list_users(self.where)}['carl'], (['viewers'], True))
+        self.assertEqual(self.cli('authelia', 'user', 'remove', 'carl')[0], 0)
+        self.assertEqual([u['username'] for u in authelia.list_users(self.where)], ['alice'])
+        self.assertEqual(self.cli('user', 'role', 'alice', 'viewer')[0], 2, 'a role comes from groups')
+        self.assertGreaterEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'authelia.%'"), 5)
+
+    def test_the_groups_command_shows_and_changes_the_mapping(self):
+        self.init()
+        code, out, _ = self.cli('authelia', 'groups', '--json')
+        self.assertEqual(json.loads(out), identity.DEFAULT_GROUPS)
+        self.assertEqual(self.cli('authelia', 'groups', '--set', 'ops=operator')[0], 2, 'no group would give admin')
+        code, out, err = self.cli('authelia', 'groups', '--set', 'it=admin,ops=operator')
+        self.assertEqual(code, 0, err)
+        self.assertIn('restart it', out)
+        self.assertEqual(identity.mapping(self.conn), {'it': 'admin', 'ops': 'operator'})
+        self.assertEqual(self.cli('authelia', 'groups', '--reset')[0], 0)
+        self.assertEqual(identity.mapping(self.conn), identity.DEFAULT_GROUPS)
+
+
+# ── the accounts the web UI had ─────────────────────────────────────
+class Migrate(Base):
+    def setUp(self):
+        super().setUp()
+        self.init()
+        users.create(self.conn, 'alice', PW, 'admin')                                  # Werkzeug scrypt: cannot move
+        users.create(self.conn, 'bob', PW, 'viewer')
+        self.conn.execute("UPDATE users SET password_hash = :h WHERE username = 'bob'", {'h': authelia.hash_password('bobs own password')})
+        users.create(self.conn, 'carol', PW, 'operator')
+        self.sha512 = '$6$rounds=5000$saltsalt$' + 'a' * 86
+        self.conn.execute("UPDATE users SET password_hash = :h WHERE username = 'carol'", {'h': self.sha512})
+        users.save_role(self.conn, 'auditor', '', ['audit.view'], 'test', True)
+        users.create(self.conn, 'dave', PW, 'auditor')
+        identity.set_mapping(self.conn, identity.DEFAULT_GROUPS, 'test')               # the harness gave auditor a group: take it away
+        users.create(self.conn, 'erin', PW, 'search')
+        users.set_disabled(self.conn, 'erin', True)
+        self.conn.execute("INSERT INTO security_webauthn (username, credential_id, public_key, sign_count, name, created_at) "
+                          "VALUES ('alice', 'cred', 'pk', 0, 'yubikey', 1)")
+
+    def test_a_dry_run_writes_nothing(self):
+        code, out, err = self.cli('authelia', 'migrate', '--dry-run', '--json')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['moved'], ['alice', 'bob', 'carol', 'erin'])
+        self.assertEqual(authelia.list_users(self.where), [])
+
+    def test_names_roles_and_the_hashes_that_can_move_move(self):
+        code, out, err = self.cli('authelia', 'migrate')
+        self.assertEqual(code, 0, err)
+        self.assertIn('moved 4 account(s)', out)
+        self.assertIn('could not carry over', out)
+        self.assertIn('authelia user passwd NAME', out)
+        self.assertIn('security keys cannot move', out)
+        self.assertIn('dave (auditor)', out)
+        stored = yaml.safe_load((self.where / 'users_database.yml').read_text())['users']
+        self.assertEqual({n: u['groups'] for n, u in stored.items()}, {'alice': ['admins'], 'bob': ['viewers'], 'carol': ['operators'], 'erin': ['searchers']})
+        self.assertTrue(authelia.check_hash('bobs own password', stored['bob']['password']), 'argon2id carries over')
+        self.assertEqual(stored['carol']['password'], self.sha512, 'SHA-512 crypt carries over')
+        self.assertFalse(authelia.check_hash(PW, stored['alice']['password']), 'scrypt cannot: a hash nothing matches until a new password')
+        self.assertTrue(stored['alice']['password'].startswith('$argon2id$'))
+        self.assertTrue(stored['erin']['disabled'])
+        code, out, _ = self.cli('authelia', 'migrate', '--json')
+        got = json.loads(out)
+        self.assertEqual((got['moved'], sorted(got['skipped'])), ([], ['alice', 'bob', 'carol', 'erin']), 'a second run moves nothing again')
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'authelia.migrate'"), 2)
+
+    def test_the_report_names_whose_keys_must_be_registered_again(self):
+        got = authelia.migrate(self.where, self.conn, identity.groups_of_role(self.conn), dry_run=True)
+        self.assertEqual(got['security_keys'], {'alice': 1})
+        self.assertEqual(sorted(got['needs_password']), ['alice', 'erin'])
+        self.assertEqual(sorted(got['kept_hash']), ['bob', 'carol'])
+        self.assertEqual(got['no_group'], [{'username': 'dave', 'role': 'auditor'}])
+
+
+# ── break-glass ─────────────────────────────────────────────────────
+class _UnixHTTP:
+    """HTTP/1.1 over a Unix socket, one request per connection, as ssh -L hands a browser's requests to it."""
+
+    def __init__(self, path):
+        self.path, self.cookie = path, ''
+
+    def request(self, method, target, body=None, headers=None):
+        import http.client
+
+        class Conn(http.client.HTTPConnection):
+            def connect(inner):
+                inner.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                inner.sock.settimeout(10)
+                inner.sock.connect(str(self.path))
+        c = Conn('localhost')
+        h = {'Host': 'localhost:8442', **({'Cookie': self.cookie} if self.cookie else {}), **(headers or {})}
+        data = None
+        if body is not None:
+            data, h['Content-Type'] = json.dumps(body).encode(), 'application/json'
+        c.request(method, target, body=data, headers=h)
+        r = c.getresponse()
+        got = r.read()
+        set_cookie = r.getheader('Set-Cookie')
+        if set_cookie:
+            self.cookie = set_cookie.split(';')[0]
+        c.close()
+        return r.status, (json.loads(got) if got[:1] in (b'{', b'[') else got)
+
+
+class BreakGlass(Base):
+    def test_the_web_ui_has_no_break_glass_route_and_no_password_sign_in(self):
+        c = self.web.test_client()
+        for path in ('/api/breakglass', '/api/login', '/api/enroll', '/api/me/password'):
+            self.assertEqual(c.post(path, json={'code': 'x'}).status_code, 404, path)
+        self.assertEqual(c.get('/login').status_code, 302)
+
+    def test_codes_last_their_minutes_and_work_once(self):
+        for bad in (0, 61):
+            self.assertEqual(self.cli('breakglass', '--minutes', str(bad))[0], 2, bad)
+        code, until = breakglass.make(self.conn, 1)
+        self.assertNotIn(code, json.dumps(breakglass._live(self.conn)), 'only its hash is kept')
+        self.assertIsNone(breakglass.redeem(self.conn, 'not a code'))
+        self.assertEqual(breakglass.redeem(self.conn, code), until)
+        self.assertIsNone(breakglass.redeem(self.conn, code), 'once')
+        old, _ = breakglass.make(self.conn, 1)
+        with mock.patch.object(breakglass.time, 'time', return_value=time.time() + 61):
+            self.assertIsNone(breakglass.redeem(self.conn, old), 'and not after its time')
+        u = breakglass.user(until)
+        self.assertEqual((u.username, u.role, u.user_id), (breakglass.USERNAME, 'admin', 0))
+        self.assertEqual(u.permissions, permissions.ALL)
+        self.assertIsNone(self.conn.scalar("SELECT user_id FROM users WHERE username = :n", {'n': breakglass.USERNAME}),
+                          'not an account: it counts toward no quorum of admins')
+
+    def test_it_is_served_on_a_socket_only_its_owner_opens_and_on_no_network(self):
+        sock_dir = Path(tempfile.mkdtemp(prefix='sfbg-', dir='/tmp'))          # AF_UNIX paths are short
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock = sock_dir / 'breakglass.sock'
+        srv = server.breakglass_listener(server.App(self.db), str(sock))
+        self.addCleanup(srv.close)
+        st = sock.stat()
+        self.assertTrue(stat.S_ISSOCK(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(st.st_uid, os.getuid())
+        self.assertEqual(srv.socket.family, socket.AF_UNIX, 'no TCP listener')
+        h = _UnixHTTP(sock)
+        status, got = h.request('GET', '/api/me')
+        self.assertEqual(status, 401)
+        status, got = h.request('GET', '/api/me', headers={'Remote-User': 'root', 'Remote-Groups': 'admins'})
+        self.assertEqual(status, 403, 'identity headers mean nothing here')
+        status, page = h.request('GET', '/login')
+        self.assertEqual(status, 200)
+        self.assertIn(b'Break-glass sign-in', page)
+        self.assertNotIn(b'storageforge', page.lower())
+        self.assertEqual(h.request('POST', '/api/breakglass', {'code': 'guess'})[0], 403)
+        code, out, err = self.cli('breakglass', '--minutes', '5')
+        self.assertEqual(code, 0, err)
+        one_time = re.search(r'^    (\S+)$', out, re.M)[1]
+        self.assertIn('ssh -L 8442:', out)
+        status, got = h.request('POST', '/api/breakglass', {'code': one_time})
+        self.assertEqual((status, got['username']), (200, breakglass.USERNAME))
+        status, me = h.request('GET', '/api/me')
+        self.assertEqual((status, me['username'], me['breakglass'], me['role']), (200, breakglass.USERNAME, True, 'admin'))
+        self.assertEqual(set(me['permissions']), set(permissions.ALL))
+        status, got = h.request('DELETE', '/api/keys/nothing')
+        self.assertFalse(isinstance(got, dict) and got.get('reauth'), 'its code was made by root on the machine minutes ago: no further confirmation')
+        other = _UnixHTTP(sock)
+        self.assertEqual(other.request('POST', '/api/breakglass', {'code': one_time})[0], 403, 'once')
+        actions = [r[0] for r in self.conn.all("SELECT outcome FROM audit_log WHERE action = 'web.breakglass' ORDER BY audit_id")]
+        self.assertEqual(actions, ['denied', 'ok', 'denied'])
+
+    def test_no_network_path_reaches_it(self):
+        compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())
+        mounting = sorted(n for n, s in compose['services'].items() if any(str(v).startswith('sf-breakglass:') for v in s.get('volumes', [])))
+        self.assertEqual(mounting, ['init-secrets', 'storageforge'], 'only the app (and the one-shot that owns its folder) mounts it')
+        app = compose['services']['storageforge']
+        self.assertEqual(app['environment']['STORAGEFORGE_BREAKGLASS_SOCKET'], '/run/sf-breakglass/breakglass.sock')
+        self.assertNotIn('ports', app)
+        for f in DOCKER.glob('nginx*.conf'):
+            self.assertNotIn('breakglass', f.read_text(), f.name)
+        src = (ROOT / 'storageforge_index' / 'server.py').read_text()
+        body = src[src.index('def breakglass_listener'):]
+        self.assertIn('unix_socket=str(sock)', body)
+        self.assertNotRegex(body.split('\ndef ')[0], r"\b(host|port|listen)\s*=")
+
+
+# ── the portal: the operator's logo and name, no product's ─────────
+class Portal(Base):
+    def test_no_brand_means_transparent_images_and_the_address_as_the_name(self):
+        self.init(domain='lab.example.org')
+        self.assertEqual((self.where / 'assets' / 'logo.png').read_bytes(), authelia.transparent_png(1))
+        self.assertEqual((self.where / 'assets' / 'favicon.ico').read_bytes()[:4], b'\x00\x00\x01\x00')
+        cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertEqual((cfg['totp']['issuer'], cfg['webauthn']['display_name']), ('lab.example.org', 'lab.example.org'))
+        self.assertNotIn('storageforge', json.dumps(cfg).lower())
+
+    def test_the_operators_png_logo_name_and_icon_are_the_portals(self):
+        users.create(self.conn, 'root', PW, 'admin')
+        self.init()
+        c = self.web.test_client()
+        sign_in(c, 'root')
+        logo, icon = png(3, 2), png(16, 16)
+        r = c.put('/api/settings/branding', json={'name': 'Acme Lab', 'logo': {'type': 'image/png', 'data': base64.b64encode(logo).decode()},
+                                                  'favicon': {'type': 'image/png', 'data': base64.b64encode(icon).decode()}})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual((self.where / 'assets' / 'logo.png').read_bytes(), base64.b64decode(branding.get(self.conn)['logo']['data']))
+        ico = (self.where / 'assets' / 'favicon.ico').read_bytes()
+        self.assertEqual(ico[:4], b'\x00\x00\x01\x00')
+        self.assertIn(b'\x89PNG', ico)
+        cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertEqual((cfg['totp']['issuer'], cfg['webauthn']['display_name']), ('Acme Lab', 'Acme Lab'))
+
+    SAMPLE = {'Powered by {{authelia}}': 'Bereitgestellt von {{authelia}}', 'Login - {{authelia}}': 'Anmelden - {{authelia}}',
+              'Sign in': 'Anmelden', 'nested': {'x': 'Authelia says hi'}}
+
+    def test_the_portals_text_names_the_operator_and_no_product(self):
+        got = authelia.white_label_text(self.SAMPLE, 'Acme Lab')
+        self.assertEqual(got, {'Powered by {{authelia}}': '', 'Login - {{authelia}}': 'Anmelden - Acme Lab', 'Sign in': 'Anmelden',
+                               'nested': {'x': 'Acme Lab says hi'}})
+        authelia._portal_cache.clear()
+        self.addCleanup(authelia._portal_cache.clear)
+        asked = []
+
+        def send(method, url, headers, body):
+            asked.append(url)
+            return 200, self.SAMPLE, []
+        self.web.config['SF_AUTHELIA_SEND'] = send
+        self.init(domain='lab.example.org')
+        c = self.web.test_client()
+        r = c.get('/sign-in/locales/de/portal.json')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(asked, ['https://authelia:9091/authelia/locales/de/portal.json'])
+        values = json.dumps(list(r.get_json().values()))
+        self.assertNotIn('authelia', values.lower())
+        self.assertIn('Anmelden - lab.example.org', values, 'no name set: the address')
+        c.get('/sign-in/locales/de/portal.json')
+        self.assertEqual(len(asked), 1, 'asked once an hour')
+        for bad in ('/sign-in/locales/de/other.json', '/sign-in/locales/..%2f..%2fetc/portal.json', '/sign-in/locales/x_y/portal.json'):
+            self.assertEqual(c.get(bad).status_code, 404, bad)
+        self.assertEqual(len(asked), 1)
+        m = c.get('/sign-in/manifest.json')
+        self.assertEqual((m.status_code, m.get_json()['name']), (200, 'lab.example.org'))
+        self.assertNotIn('authelia', m.get_data(as_text=True).lower())
+        self.web.config['SF_AUTHELIA_SEND'] = lambda *a: (0, {}, [])
+        authelia._portal_cache.clear()
+        self.assertEqual(c.get('/sign-in/locales/fr/portal.json').status_code, 404, 'Authelia not answering: nothing, not its own text')
+
+    def test_an_svg_logo_leaves_the_portal_without_one(self):
+        self.init()
+        users.create(self.conn, 'root', PW, 'admin')
+        c = self.web.test_client()
+        sign_in(c, 'root')
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4"/></svg>'
+        self.assertEqual(c.put('/api/settings/branding', json={'logo': {'type': 'image/svg+xml', 'data': base64.b64encode(svg).decode()}}).status_code, 200)
+        self.assertEqual((self.where / 'assets' / 'logo.png').read_bytes(), authelia.transparent_png(1))
+        self.assertIn('an SVG logo', self.cli('authelia', 'assets')[1])
+
+
+# ── Authelia itself ─────────────────────────────────────────────────
+def _docker_image_here() -> bool:
+    if not shutil.which('docker'):
+        return False
+    r = subprocess.run(['docker', 'image', 'inspect', IMAGE], capture_output=True, timeout=30)
+    return r.returncode == 0
+
+
+def _env(storage='sqlite'):
+    out = []
+    for k, v in authelia.env_for_container(storage).items():
+        out += ['-e', f'{k}={v}']
+    return out
+
+
+@unittest.skipUnless(_docker_image_here(), f'needs docker and {IMAGE} here')
+class AutheliaChecksTheConfiguration(Base):
+    def test_validate_config_takes_what_init_writes(self):
+        self.init()
+        authelia.add_user(self.where, 'alice', PW, ['admins'])
+        name = f'sf-auth-test-validate-{os.getpid()}'
+        r = subprocess.run(['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only', '--user', f'{os.getuid()}:{os.getgid()}',
+                            '-v', f'{self.where}:/config:ro', '-v', f'{self.where / "tls"}:/tls:ro', *_env(), IMAGE,
+                            'authelia', 'validate-config', '--config', '/config/configuration.yml'],
+                           capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Configuration parsed and loaded successfully without errors', r.stdout + r.stderr)
+
+
+# ── the three together: the stack's proxy, Authelia and the app on a throwaway network ─
+LIVE_CLIENT = r"""
+import base64, hashlib, hmac, http.cookiejar, json, os, ssl, struct, sys, time, urllib.error, urllib.request
+BASE = os.environ['BASE']
+ctx = ssl.create_default_context(cafile='/live/proxy.crt')
+out = {}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def browser():
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(jar), NoRedirect()), jar
+
+
+def call(op, method, path, body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers={**({'Content-Type': 'application/json'} if data else {}),
+                                                                                 'Origin': BASE, **(headers or {})})
+    try:
+        r = op.open(req, timeout=20)
+    except urllib.error.HTTPError as e:
+        r = e
+    raw = r.read()
+    try:
+        got = json.loads(raw)
+    except ValueError:
+        got = raw[:200].decode(errors='replace')
+    return {'status': r.status, 'location': r.headers.get('Location', ''), 'body': got}
+
+
+def totp(secret, step):
+    key = base64.b32decode(secret + '=' * (-len(secret) % 8))
+    h = hmac.new(key, struct.pack('>Q', step), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return '%06d' % ((struct.unpack('>I', h[o:o + 4])[0] & 0x7fffffff) % 1000000)
+
+
+def sign_in(user, step):
+    op, jar = browser()
+    a = call(op, 'POST', '/authelia/api/firstfactor', {'username': user, 'password': os.environ['PW'], 'keepMeLoggedIn': False})
+    b = call(op, 'POST', '/authelia/api/secondfactor/totp', {'token': totp(os.environ['SECRET_' + user], step)})
+    return op, jar, a['status'], b['status']
+
+
+now = int(time.time()) // 30
+anon, _ = browser()
+out['portal_text'] = {f'{lang}/{ns}': call(anon, 'GET', f'/authelia/locales/{lang}/{ns}.json') for lang in ('en', 'de', 'fr')
+                      for ns in ('portal', 'settings', 'consent')}
+out['portal_manifest'] = call(anon, 'GET', '/authelia/manifest.json')
+out['page'] = call(anon, 'GET', '/planner')
+out['api'] = call(anon, 'GET', '/api/me')
+out['spoof_anon'] = call(anon, 'GET', '/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+out['report'] = call(anon, 'POST', '/api/jobs/report', {'x': 1}, headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+out['health'] = call(anon, 'GET', '/healthz')
+op, jar, out['alice_first'], out['alice_second'] = sign_in('alice', now)
+out['alice_me'] = call(op, 'GET', '/api/me')
+out['alice_page'] = call(op, 'GET', '/planner')
+out['alice_needs'] = call(op, 'DELETE', '/api/keys/nothing')
+out['alice_same_code'] = call(op, 'POST', '/api/reauth', {'method': 'totp', 'code': totp(os.environ['SECRET_alice'], now)})
+out['alice_wrong'] = call(op, 'POST', '/api/reauth', {'method': 'totp', 'code': '000000' if totp(os.environ['SECRET_alice'], now + 1) != '000000' else '111111'})
+out['alice_fresh'] = call(op, 'POST', '/api/reauth', {'method': 'totp', 'code': totp(os.environ['SECRET_alice'], now + 1)})
+out['alice_after'] = call(op, 'DELETE', '/api/keys/nothing')
+op2, _, out['victor_first'], out['victor_second'] = sign_in('victor', now)
+out['victor_me'] = call(op2, 'GET', '/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+out['victor_post'] = call(op2, 'POST', '/api/scan', {'host': 'nas'})
+direct = urllib.request.build_opener(NoRedirect())
+try:
+    r = direct.open(urllib.request.Request('http://127.0.0.1:8080/api/me', headers={'Remote-User': 'alice', 'Remote-Groups': 'admins'}), timeout=10)
+    out['direct'] = r.status
+except urllib.error.HTTPError as e:
+    out['direct'] = e.code
+print(json.dumps(out))
+"""
+
+
+def _strings(data) -> list[str]:
+    if isinstance(data, dict):
+        return [s for v in data.values() for s in _strings(v)]
+    return [data] if isinstance(data, str) else []
+
+
+def _site_packages() -> str:
+    import waitress
+    return str(Path(waitress.__file__).resolve().parent.parent)
+
+
+@unittest.skipUnless(os.environ.get('STORAGEFORGE_TEST_LIVE_AUTH') == '1' and _docker_image_here(),
+                     'STORAGEFORGE_TEST_LIVE_AUTH=1 and docker with the pinned Authelia image')
+class LiveStack(unittest.TestCase):
+    """nginx (the stack's proxy image, built here: sf-auth-smoke-proxy:test), Authelia and the app on an internal network of their own.
+    Every object is made by name and removed by that name at the end, the proxy image included."""
+    DOMAIN, PORT = 'sf.live.test', 8443
+    PROXY_IMAGE = 'sf-auth-smoke-proxy:test'
+    PY_IMAGE = 'python:3.13-slim'
+
+    def docker(self, *args, check=True, timeout=300):
+        r = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=timeout)
+        if check and r.returncode:
+            self.fail(f'docker {" ".join(args[:3])}: {r.stdout}{r.stderr}')
+        return r
+
+    def setUp(self):
+        n = f'sf-auth-live-{os.getpid()}'
+        self.net, self.app, self.auth, self.proxy = n, f'{n}-app', f'{n}-authelia', f'{n}-proxy'
+        self.made: list[tuple[str, str]] = []
+        self.tmp = Path(tempfile.mkdtemp(prefix='sfauthlive-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(self.remove)
+        if self.docker('image', 'inspect', self.PY_IMAGE, check=False).returncode:
+            self.skipTest(f'{self.PY_IMAGE} is not here')
+        built = self.docker('image', 'inspect', self.PROXY_IMAGE, check=False).returncode == 0
+        if not built:                                   # built here, so removed here; one that was here already stays
+            self.made.append(('image', self.PROXY_IMAGE))
+            self.docker('build', '--target', 'proxy', '-t', self.PROXY_IMAGE, str(ROOT), timeout=1800)
+
+    def remove(self):
+        for kind, name in reversed(self.made):
+            subprocess.run(['docker', *(['rm', '-f'] if kind == 'container' else [kind, 'rm']), name], capture_output=True, timeout=120)
+        print('\nremoved docker objects:', ', '.join(f'{k} {n}' for k, n in self.made))
+
+    def run_container(self, name, *args):
+        self.made.append(('container', name))
+        self.docker('run', '-d', '--name', name, '--network', self.net, *args)
+
+    def test_signed_out_redirect_signed_in_200_viewer_refused_and_a_fresh_code_to_confirm(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        import datetime
+        uid = f'{os.getuid()}:{os.getgid()}'
+        where, data, live = self.tmp / 'authelia', self.tmp / 'data', self.tmp / 'live'
+        data.mkdir()
+        live.mkdir()
+        for d in (self.tmp, data, live):
+            d.chmod(0o755)
+        # the proxy's own certificate, for the name the client opens
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, self.DOMAIN)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(self.DOMAIN)]), False)
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), True).sign(key, hashes.SHA256()))
+        (live / 'proxy.crt').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        (live / 'proxy.key').write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        (live / 'proxy.key').chmod(0o644)               # the proxy's uid 101 reads it; a throwaway key
+        (live / 'client.py').write_text(LIVE_CLIENT)
+        # the sign-in service's files, as `authelia init` and `authelia user add` write them
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where)}):
+            os.environ.pop('STORAGEFORGE_AUTHELIA_TLS_DIR', None)
+            authelia.write(where, self.DOMAIN, self.PORT, identity.DEFAULT_GROUPS)
+            authelia.add_user(where, 'alice', PW, ['admins'])
+            authelia.add_user(where, 'victor', PW, ['viewers'])
+            db = Database(f'sqlite:///{self.tmp}/branding.db')
+            conn = db.connect()
+            db.migrate(conn)
+            authelia.write_assets(where, conn)
+            conn.close()
+        (where / 'tls').chmod(0o755)
+        (where / 'tls' / 'authelia.crt').chmod(0o644)
+        self.made.append(('network', self.net))
+        self.docker('network', 'create', '--internal', self.net)
+        cfg = ['-v', f'{where}:/config', '-v', f'{where / "tls"}:/tls:ro', *_env()]
+        secrets_ = {}
+        self.docker('run', '--rm', '--name', f'{self.auth}-migrate', '--network', 'none', '--user', uid, *cfg, IMAGE,
+                    'authelia', 'storage', 'migrate', 'up', '--config', '/config/configuration.yml')
+        for user in ('alice', 'victor'):
+            secrets_[user] = base64.b32encode(os.urandom(20)).decode().rstrip('=')
+            r = self.docker('run', '--rm', '--name', f'{self.auth}-totp', '--network', 'none', '--user', uid, *cfg, IMAGE,
+                            'authelia', 'storage', 'user', 'totp', 'generate', user, '--secret', secrets_[user], '--config', '/config/configuration.yml')
+            self.assertIn('Successfully generated', r.stdout + r.stderr)
+        self.run_container(self.auth, '--network-alias', 'authelia', '--user', uid, '--read-only', '--tmpfs', '/tmp', *cfg, IMAGE,
+                           'authelia', '--config', '/config/configuration.yml')
+        src = ROOT
+        self.run_container(self.app, '--network-alias', 'storageforge', '--user', uid, '--read-only', '--tmpfs', '/tmp',
+                           '-v', f'{src}:/src:ro', '-v', f'{_site_packages()}:/sp:ro', '-v', f'{data}:/data', '-v', f'{where}:/auth:ro',
+                           '-v', f'{live}:/live:ro', '-e', 'PYTHONPATH=/src:/sp', '-e', 'HOME=/data', '-e', 'STORAGEFORGE_DATA_DIR=/data',
+                           '-e', 'STORAGEFORGE_PROXY_HOST=proxy', '-e', 'STORAGEFORGE_PROXY_HOPS=1', '-e', f'STORAGEFORGE_AUTH_DOMAIN={self.DOMAIN}',
+                           '-e', f'STORAGEFORGE_HTTPS_PORT={self.PORT}', '-e', 'STORAGEFORGE_AUTHELIA_DIR=/auth',
+                           '-e', 'STORAGEFORGE_SESSION_SECRET=' + 'l' * 48, self.PY_IMAGE, 'python', '-c',
+                           'import sys; from storageforge_index.cli import main; '
+                           'main(["--db", "sqlite:////data/idx.db", "migrate"]); '
+                           'sys.exit(main(["--db", "sqlite:////data/idx.db", "serve", "--listen", "0.0.0.0", "--port", "8080"]))')
+        self.run_container(self.proxy, '--network-alias', 'proxy', '--network-alias', self.DOMAIN, '--read-only', '--tmpfs', '/tmp:uid=101,gid=101',
+                           '-v', f'{live / "proxy.crt"}:/run/secrets/tls_cert:ro', '-v', f'{live / "proxy.key"}:/run/secrets/tls_key:ro',
+                           '-v', f'{where / "tls"}:/run/authelia-tls:ro', self.PROXY_IMAGE, '-c', '/etc/nginx/nginx.conf')
+        for _ in range(90):
+            r = self.docker('exec', self.app, 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2)', check=False)
+            if r.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            self.fail('the app did not start: ' + self.docker('logs', self.app, check=False).stderr[-3000:])
+        time.sleep(2)                                    # Authelia is up within a second or two of its container
+        # far enough from a 30-second edge that the codes the client works out are still the window's
+        if time.time() % 30 > 22:
+            time.sleep(31 - time.time() % 30)
+        r = self.docker('exec', '-e', f'BASE=https://{self.DOMAIN}:{self.PORT}', '-e', f'PW={PW}', *[x for u, s in secrets_.items() for x in ('-e', f'SECRET_{u}={s}')],
+                        self.app, 'python', '/live/client.py', check=False, timeout=120)
+        if r.returncode:
+            self.fail(f'client: {r.stdout}{r.stderr}\nauthelia: {self.docker("logs", self.auth, check=False).stderr[-3000:]}'
+                      f'\nproxy: {self.docker("logs", self.proxy, check=False).stderr[-2000:]}')
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        def logs():
+            a = self.docker('logs', self.auth, check=False)
+            return f'\n{json.dumps(got, indent=1)}\nauthelia: {(a.stdout + a.stderr)[-4000:]}'
+        # not signed in: a page goes to the portal, an API call is a 401, identity headers from the client change nothing
+        self.assertEqual(got['page']['status'], 302, logs())
+        self.assertIn(f'https://{self.DOMAIN}:{self.PORT}/authelia/', got['page']['location'])
+        self.assertEqual((got['api']['status'], got['api']['body'].get('signin')), (401, '/authelia/'))
+        self.assertEqual(got['spoof_anon']['status'], 401)
+        self.assertEqual(got['report']['status'], 401, 'the report route reaches the app, which wants its bearer token, not a person')
+        self.assertEqual(got['health']['status'], 200)
+        # the portal's text and manifest, through the proxy: Authelia's own, with no product's name in anything a person reads
+        for where, r in got['portal_text'].items():
+            self.assertEqual(r['status'], 200, where)
+            self.assertGreater(len(r['body']), 20, where)
+            self.assertEqual([v for v in _strings(r['body']) if 'authelia' in v.lower()], [], where)     # what is shown; keys are not
+        self.assertEqual(got['portal_text']['en/portal']['body']['Powered by {{authelia}}'], '')
+        self.assertEqual(got['portal_text']['en/portal']['body']['Login - {{authelia}}'], f'Login - {self.DOMAIN}')
+        self.assertNotIn('authelia', json.dumps(got['portal_manifest']['body']).lower())
+        # signed in with a password and a TOTP code: 200, as the person and role Authelia says
+        self.assertEqual((got['alice_first'], got['alice_second']), (200, 200), logs())
+        self.assertEqual((got['alice_me']['status'], got['alice_me']['body']['username'], got['alice_me']['body']['role']), (200, 'alice', 'admin'))
+        self.assertEqual(got['alice_page']['status'], 200)
+        # what asked for the password again asks for a fresh second factor: not the code just used, not a wrong one
+        self.assertEqual((got['alice_needs']['status'], got['alice_needs']['body'].get('reauth')), (403, True), logs())
+        self.assertEqual(got['alice_same_code']['status'], 403, 'a code Authelia has seen is not taken again')
+        self.assertEqual(got['alice_wrong']['status'], 403)
+        self.assertEqual(got['alice_fresh']['status'], 200, logs())
+        self.assertNotEqual(got['alice_after']['body'].get('reauth') if isinstance(got['alice_after']['body'], dict) else None, True)
+        # a viewer is refused a change, and the identity headers a browser sends are replaced by the proxy's
+        self.assertEqual((got['victor_first'], got['victor_second']), (200, 200))
+        self.assertEqual((got['victor_me']['body']['username'], got['victor_me']['body']['role']), ('victor', 'viewer'))
+        self.assertEqual(got['victor_post']['status'], 403)
+        # past the proxy, straight to the app (from inside its own container, loopback): the headers are not believed
+        self.assertEqual(got['direct'], 403)
+
+
+if __name__ == '__main__':
+    unittest.main()

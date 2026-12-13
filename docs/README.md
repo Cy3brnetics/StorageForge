@@ -22,7 +22,7 @@ The code lives in [`storageforge-indexer/`](../storageforge-indexer). Its [READM
 | [SF Edge: monitoring](edge-monitoring.md) | What exits and sites ship to the edge controller (no bodies, no query strings), the Monitoring and Visitors tabs with the bundled map, bans, alerts by webhook and email. Built, not lab-tested |
 | [SF Edge: domains and DNS](edge-dns.md) | Domains on the edge controller (on the `proxy` branch): external and internal, the exits as nameservers with a hidden primary, DNS providers, the zone editor with drift, import and export, DNS-01 and wildcard certificates, internal names on the LAN, and the PowerDNS-compatible API for Proxmox VE and ACME clients with scoped keys. Built, not lab-tested |
 | [SF Edge: remote devices](edge-devices.md) | Phones and laptops on an always-on, zero-trust WireGuard tunnel to an exit, with the WireGuard app they have: keys pasted or made once (QR code), private resources under `edge.internal`, `device` and `user` rules, revoking, and each platform's always-on. Built, not lab-tested |
-| [Getting started](getting-started.md) | Install with Docker or pip, create an account, add a key, scan your first host, run the demo |
+| [Getting started](getting-started.md) | Install with Docker or pip, create an account at the sign-in service, add a key, scan your first host, run the demo |
 | [Concepts](concepts.md) | How the parts fit together, and the rules every feature follows |
 
 ## Every feature
@@ -54,9 +54,9 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 
 | Page | What it covers |
 | :--- | :--- |
-| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions, host identity, container hardening |
+| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions at the sign-in service (Authelia), re-confirmation, break-glass, host identity, container hardening |
 | [Ransomware defense](ransomware-defense.md) | The Security panel: decoys, retention holds, the host-side brake, quarantine, playbooks, evidence and what has and has not been tested |
-| [Operations](operations.md) | Configuration, backups, certificates, retention, logs, upgrades, dependency updates |
+| [Operations](operations.md) | Configuration, the sign-in service and moving accounts into it, backups, certificates, retention, logs, upgrades, dependency updates |
 | [Disaster recovery](disaster-recovery.md) | What to keep elsewhere, and rebuilding on a new machine |
 | [Console](console.md) | A terminal on a host or VM in the browser: SSH over LAN or Tailscale, or a VM's serial console, with every session audited and optionally recorded in full |
 | [VMs on libvirt](vms.md) | The VM panel, disk-only snapshots with filesystems frozen by the guest agent, revert and delete, scheduled VM snapshots and backups, changing a VM, libvirt networks and pools, and copying a VM as it is to another libvirt host |

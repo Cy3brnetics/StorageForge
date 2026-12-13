@@ -1,10 +1,10 @@
 """install.sh's questions and the options they stand for: the options checked before anything happens; a whole install with the new
 options against a local repository and a stand-in docker (the features, the name and logo, the first admin and its password on stdin,
-the Authelia hook); the plain numbered questions and whiptail and dialog (stand-ins that answer from a list), each driven through a
+the Authelia hook: the sign-in name, the admin made in the sign-in service, the accounts moved on an upgrade); the plain numbered questions and whiptail and dialog (stand-ins that answer from a list), each driven through a
 pseudo-terminal as a person would; the install location checks; and the command that installs the same way without questions.
 
-Nothing here reaches the real home, Docker or systemd: every run has a temporary HOME, a stand-in docker, df and systemctl on its
-PATH, and clones a repository made in a temporary folder."""
+Nothing here reaches the real home, Docker or systemd: every run has a temporary HOME, a stand-in docker, df, hostname and systemctl
+on its PATH, and clones a repository made in a temporary folder."""
 import json
 import os
 import pty
@@ -35,10 +35,18 @@ case "$*" in
   "compose exec -T storageforge storageforge-index authelia user add --help") echo "usage: authelia user add NAME [--role ROLE] [--email EMAIL]" ;;
   "compose exec -T storageforge storageforge-index site show") echo "(no name)  0123abcd" ;;
   *"storageforge-index user add"*|*"authelia user add"*) cat > "$T/password" ;;
+  "compose exec -T storageforge storageforge-index authelia migrate --json") cat "$T/migrate.json" ;;
+  "compose exec -T storageforge storageforge-index authelia user list --json") if [ -e "$T/authelia-users" ]; then cat "$T/authelia-users"; else echo '[]'; fi ;;
   "compose exec -T storageforge sh -c"*) cat > "$T/logo" ;;
   "info --format"*) [ -z "$DOCKER_ROOT" ] || echo "$DOCKER_ROOT" ;;
 esac
 '''
+# a stand-in for hostname: this machine's full name is $FQDN (sf.home.lan unless the test says), its address 192.0.2.10
+FAKE_HOSTNAME = '#!/bin/sh\ncase "$1" in -f) echo "${FQDN-sf.home.lan}" ;; -I) echo "192.0.2.10 " ;; *) echo sf ;; esac\n'
+# a sign-in service release's compose file: what install.sh looks for to know the version signs in there
+AUTH_COMPOSE = 'services:\n  storageforge:\n    environment:\n      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set it}\n'
+MIGRATED = {'moved': ['alice', 'bob', 'carol'], 'kept_hash': ['alice'], 'needs_password': ['bob', 'carol'], 'skipped': [],
+            'no_group': [{'username': 'dave', 'role': 'auditor'}], 'security_keys': {'bob': 1}}
 # a stand-in for df: as much free space as $FREE_KB says, or plenty
 FAKE_DF = '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/x 999999999 1 ${FREE_KB:-99999999} 1% /"\n'
 # a stand-in for whiptail and dialog: logs its arguments, answers the next line of $T/answers whose title matches (TITLE|ANSWER),
@@ -65,6 +73,10 @@ if answer == '<esc>':
     sys.exit(255)
 sys.stderr.write(answer.replace(' ', '\n') if '--checklist' in args else answer)
 '''
+
+
+def by_title(calls, title):
+    return next(c for c in calls if c[c.index('--title') + 1] == title)
 
 
 def git(cwd, *args):
@@ -155,13 +167,22 @@ class Base(unittest.TestCase):
         git(self.upstream, 'add', '-A')
         git(self.upstream, 'commit', '-q', '-m', '0.7.0')
         git(self.upstream, 'tag', '-a', '-m', '0.7.0', 'v0.7.0')
-        for name, body in (('docker', FAKE_DOCKER), ('df', FAKE_DF), ('systemctl', f'#!/bin/sh\necho "systemctl $*" >> {self.tmp}/calls\n'),
+        for name, body in (('docker', FAKE_DOCKER), ('df', FAKE_DF), ('hostname', FAKE_HOSTNAME), ('systemctl', f'#!/bin/sh\necho "systemctl $*" >> {self.tmp}/calls\n'),
                            ('sudo', '#!/bin/sh\nexit 1\n'), ('sleep', '#!/bin/sh\n')):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.logo = self.tmp / 'logo.svg'
         self.logo.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>')
         self.dir = self.home / 'storageforge'
+
+    def authelia_release(self, version):
+        """A release of the upstream repository that signs in at the sign-in service (its compose file needs STORAGEFORGE_AUTH_DOMAIN)."""
+        compose = self.upstream / 'storageforge-indexer' / 'docker-compose.yml'
+        compose.write_text(AUTH_COMPOSE)
+        (self.upstream / 'storageforge-indexer' / 'storageforge_index' / '__init__.py').write_text(f"__version__ = '{version}'\n")
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', version)
+        git(self.upstream, 'tag', '-a', '-m', version, f'v{version}')
 
     def env(self, **more):
         return {'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.home), 'T': str(self.tmp), 'TERM': 'dumb',
@@ -196,7 +217,9 @@ class Options(Base):
                           (('--display-name', 'x' * 65), 'at most 64'),
                           (('--port', '70000'), '1 to 65535'),
                           (('--port', 'web'), 'takes a number'),
-                          (('--branch', 'edge'), 'unknown branch')):
+                          (('--branch', 'edge'), 'unknown branch'),
+                          (('--auth-domain', '10.0.0.1'), 'not a name with a dot'),
+                          (('--auth-domain', 'forge'), 'not a name with a dot')):
             got = self.install('--dir', str(self.dir), *args)
             self.assertEqual(got.returncode, 1, args)
             self.assertIn(why, got.stderr, args)
@@ -236,7 +259,7 @@ class Options(Base):
 
     def test_help_names_every_option(self):
         text = self.install('--help').stdout
-        for opt in ('--dir', '--branch', '--ref', '--postgres', '--localhost', '--port', '--no-start', '--auto-update', '--features',
+        for opt in ('--dir', '--branch', '--ref', '--postgres', '--localhost', '--port', '--auth-domain', '--no-start', '--auto-update', '--features',
                     '--display-name', '--logo', '--site-name', '--admin-user', '--admin-email', '--interactive', '--non-interactive', '--plain',
                     '--edge', '--domain', '--bind', '--edge-public'):
             self.assertIn(opt, text)
@@ -279,7 +302,7 @@ class NonInteractive(Base):
         self.assertEqual(self.sf_calls(), [
             'features --help', 'features set backups,moves,workloads,toolbox,hostlogs', 'site show',
             "site init --name Bob's Lab --display-name Bob's Lab --logo /tmp/sf-logo.svg",
-            'authelia --help', 'user add alice --role admin'])
+            'user add alice --role admin'])
         self.assertIn('compose exec -T storageforge sh -c cat > "$1" sh /tmp/sf-logo.svg', self.calls())
         self.assertEqual((self.tmp / 'logo').read_text(), self.logo.read_text(), 'the logo went in on stdin')
         self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n', 'the password on stdin')
@@ -296,14 +319,123 @@ class NonInteractive(Base):
         self.assertIn('STORAGEFORGE_FEATURES=' + ','.join(ALL), self.dotenv())
 
     def test_the_authelia_hook_makes_the_admin_there_when_the_version_has_it(self):
-        (self.tmp / 'authelia').touch()
+        self.authelia_release('0.8.0')
         got = self.install('--dir', str(self.dir), '--admin-user', 'alice', '--admin-email', 'alice@example.org',
                            STORAGEFORGE_ADMIN_PASSWORD='correct horse battery')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), ['authelia --help', 'authelia init', 'authelia user add --help',
-                                           'authelia user add alice --role admin --email alice@example.org'])
-        self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n')
-        self.assertIn('sign-in service (Authelia)', got.stdout)
+        self.assertEqual(self.sf_calls(), ['authelia user add alice --role admin --email alice@example.org --password-stdin'],
+                         'exactly that: no init (the entrypoint runs it) and no local user add')
+        self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n', 'the password on stdin')
+        self.assertNotIn('correct horse', '\n'.join(self.calls()) + got.stdout + got.stderr)
+        env = self.dotenv()
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=sf.home.lan', env, "the machine's full name, as it has a dot")
+        self.assertIn('STORAGEFORGE_TLS_NAMES=sf.home.lan', env, 'and in the certificate')
+        self.assertIn('compose up -d --build', self.calls())
+        self.assertIn('2. Sign in as alice', got.stdout)
+        self.assertIn('3. Open https://sf.home.lan:8443', got.stdout)
+        self.assertIn('register a second factor', got.stdout)
+        self.assertIn('storageforge-index authelia codes', got.stdout)
+        self.assertNotIn('authelia migrate', '\n'.join(self.calls()), 'a new installation has no accounts to move')
+
+    def test_with_the_sign_in_service_and_no_password_the_admin_is_left_to_make_there(self):
+        self.authelia_release('0.8.0')
+        got = self.install('--dir', str(self.dir), '--port', '9443')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), [])
+        self.assertIn('storageforge-index authelia user add admin --role admin --email you@example.org', got.stdout)
+        self.assertNotIn('storageforge-index user add', got.stdout, 'the old sign-in is gone in this version')
+        self.assertIn('3. Open https://sf.home.lan:9443', got.stdout)
+
+    def test_the_auth_domain_option_is_written_and_added_to_the_certificate_s_names(self):
+        self.authelia_release('0.8.0')
+        got = self.install('--dir', str(self.dir), '--auth-domain', 'Forge.Home.Arpa.', '--no-start')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.dotenv()
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=forge.home.arpa', env, 'in lower case, without the last dot')
+        self.assertIn('STORAGEFORGE_TLS_NAMES=forge.home.arpa', env)
+        env_file = self.dir / 'storageforge-indexer' / '.env'
+        env_file.write_text(env_file.read_text().replace('STORAGEFORGE_TLS_NAMES=forge.home.arpa', 'STORAGEFORGE_TLS_NAMES=nas.lan,10.0.0.9'))
+        got = self.install('--dir', str(self.dir), '--no-start', FQDN='other.example.org')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.dotenv()
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=forge.home.arpa', env, 'the name .env has is kept over the machine\'s')
+        self.assertIn('STORAGEFORGE_TLS_NAMES=nas.lan,10.0.0.9,forge.home.arpa', env, 'added to the names there')
+        self.install('--dir', str(self.dir), '--no-start')
+        self.assertEqual([line for line in self.dotenv() if line.startswith('STORAGEFORGE_TLS_NAMES=')], ['STORAGEFORGE_TLS_NAMES=nas.lan,10.0.0.9,forge.home.arpa'],
+                         'once, however often it runs')
+
+    def test_without_a_name_with_a_dot_it_stops_before_starting(self):
+        self.authelia_release('0.8.0')
+        got = self.install('--dir', str(self.dir), FQDN='sf')
+        self.assertEqual(got.returncode, 1, got.stdout)
+        self.assertIn('--auth-domain NAME', got.stderr)
+        self.assertNotIn('compose up -d --build', self.calls())
+        self.assertNotIn('STORAGEFORGE_AUTH_DOMAIN', '\n'.join(self.dotenv()))
+        got = self.install('--dir', str(self.dir), '--auth-domain', 'sf.home.arpa', FQDN='sf')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=sf.home.arpa', self.dotenv())
+
+    def test_a_version_before_the_sign_in_service_is_installed_as_before(self):
+        got = self.install('--dir', str(self.dir), '--admin-user', 'alice', STORAGEFORGE_ADMIN_PASSWORD='correct horse battery')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['user add alice --role admin'])
+        self.assertNotIn('STORAGEFORGE_AUTH_DOMAIN', '\n'.join(self.dotenv()), 'nothing it would not read, unless given')
+        self.assertIn('3. Open https://192.0.2.10:8443', got.stdout)
+
+    def test_an_upgrade_into_the_sign_in_service_moves_the_accounts(self):
+        self.assertEqual(self.install('--dir', str(self.dir)).returncode, 0)
+        (self.tmp / 'calls').unlink()
+        self.authelia_release('0.8.0')
+        (self.tmp / 'migrate.json').write_text(json.dumps(MIGRATED, indent=2) + '\n')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['authelia user list --json', 'authelia migrate --json'], 'the sign-in service has no accounts: moved')
+        calls = self.calls()
+        self.assertLess(calls.index('compose up -d --build'), calls.index('compose exec -T storageforge storageforge-index authelia migrate --json'))
+        self.assertLess(calls.index('compose exec -T storageforge storageforge-index authelia migrate --json'), calls.index('compose restart authelia'),
+                        'migrate, then the sign-in service restarted')
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=sf.home.lan', self.dotenv())
+        out = got.stdout
+        self.assertIn('The accounts moved into the sign-in service: alice, bob, carol.', out)
+        self.assertRegex(out, r'could not carry over[^\n]*\n\s+bob, carol\n')
+        self.assertIn('storageforge-index authelia user passwd NAME', out)
+        self.assertIn('Not moved, as no group gives their role: dave.', out)
+        self.assertIn('Security keys registered with the old sign-in cannot move', out)
+        self.assertIn('does not name sf.home.lan', out, 'the certificate from before')
+        self.assertIn('3. Open https://sf.home.lan:8443', out)
+        # an upgrade from a version that already signs in there, with its accounts, moves nothing
+        (self.tmp / 'calls').unlink()
+        (self.tmp / 'authelia-users').write_text('[\n  {\n    "username": "alice"\n  }\n]\n')
+        self.authelia_release('0.8.1')
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['authelia user list --json'])
+        self.assertNotIn('compose restart authelia', self.calls())
+        self.assertIn('2. The accounts in the sign-in service are kept.', got.stdout)
+        self.assertNotIn('does not name', got.stdout)
+
+    def test_an_upgrade_that_stopped_half_way_still_moves_the_accounts(self):
+        """The first run stopped after the new release was checked out (here: no sign-in name), so the next one starts from a
+        checkout that already signs in at the sign-in service: the accounts are moved all the same, as it has none."""
+        self.assertEqual(self.install('--dir', str(self.dir)).returncode, 0)
+        self.authelia_release('0.8.0')
+        stopped = self.install('--dir', str(self.dir), FQDN='sf')
+        self.assertEqual(stopped.returncode, 1)
+        self.assertIn('--auth-domain NAME', stopped.stderr)
+        (self.tmp / 'calls').unlink()
+        (self.tmp / 'migrate.json').write_text(json.dumps(MIGRATED, indent=2) + '\n')
+        got = self.install('--dir', str(self.dir), '--auth-domain', 'sf.home.arpa', FQDN='sf')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('authelia migrate --json', self.sf_calls())
+        self.assertIn('compose restart authelia', self.calls())
+
+    def test_a_move_that_fails_says_how_to_do_it_by_hand(self):
+        self.assertEqual(self.install('--dir', str(self.dir)).returncode, 0)
+        self.authelia_release('0.8.0')
+        got = self.install('--dir', str(self.dir))           # no migrate.json: the stand-in's cat fails
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('the accounts could not be moved', got.stderr)
+        self.assertIn('authelia migrate', got.stderr)
 
     def test_an_admin_without_a_password_is_left_to_do_by_hand(self):
         got = self.install('--dir', str(self.dir), '--admin-user', 'alice')
@@ -333,6 +465,7 @@ class PlainQuestions(Base):
             (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
             (r'== Display name ==[\s\S]*Answer \(Enter for none\): ', 'Acme Lab'),
             (r'== Logo ==[\s\S]*Answer \(Enter for none\): ', str(self.logo)),
+            (r'== Sign-in name ==[\s\S]*https://NAME:9443[\s\S]*Answer \(Enter for sf\.home\.lan\): ', 'Lab.Example.ORG'),
             (r'== First admin ==[\s\S]*Answer \(Enter for none\): ', 'alice'),
             (r'== Email ==[\s\S]*Answer \(Enter for none\): ', 'alice@example.org'),
             (r'== Password ==[\s\S]*not shown as you type\): ', 'short'),
@@ -356,17 +489,19 @@ class PlainQuestions(Base):
         self.assertEqual(git(self.dir, 'describe', '--tags', '--exact-match', 'HEAD').strip(), 'v0.7.0', 'the latest release')
         self.assertEqual(self.sf_calls(), [
             'features --help', 'features set backups,moves,schedule,planner,network,hostlogs,agent', 'site show',
-            'site init --name Acme Lab --display-name Acme Lab --logo /tmp/sf-logo.svg', 'authelia --help', 'user add alice --role admin'])
+            'site init --name Acme Lab --display-name Acme Lab --logo /tmp/sf-logo.svg', 'user add alice --role admin'])
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN=lab.example.org', env, 'given, so written for the next version')
         self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n')
         self.assertEqual([c for c in self.calls() if c.startswith('systemctl')], [], 'automatic updates were left off')
         summary = shown[shown.index('== Summary =='):]
         for text in (f'Install into:     {self.dir}', 'Edition:        the latest release of main', 'Database:       PostgreSQL',
-                     'Web UI:         port 9443, this machine only (127.0.0.1)', f'Display name:   Acme Lab, logo {self.logo}',
+                     'Web UI:         port 9443, this machine only (127.0.0.1)', 'Sign-in name:   lab.example.org',
+                     f'Display name:   Acme Lab, logo {self.logo}',
                      'First admin:    alice (alice@example.org)', 'Auto updates:   off',
                      'Features on:    Backup jobs, Moves, Schedule, Planner, Network devices, Host logs, Agent'):
             self.assertIn(text, summary)
         again = (f"curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir {self.dir} "
-                 f"--postgres --localhost --port 9443 --display-name 'Acme Lab' --logo {self.logo} --admin-user alice --admin-email alice@example.org "
+                 f"--postgres --localhost --port 9443 --auth-domain lab.example.org --display-name 'Acme Lab' --logo {self.logo} --admin-user alice --admin-email alice@example.org "
                  "--features backups,moves,schedule,planner,network,hostlogs,agent")
         self.assertIn(again, summary)
         self.assertIn('STORAGEFORGE_ADMIN_PASSWORD', summary)
@@ -375,7 +510,7 @@ class PlainQuestions(Base):
     def test_stopping_at_the_summary_changes_nothing(self):
         steps = [(r'Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
-                 (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm'), steps)
         self.assertEqual(code, 1, shown)
@@ -445,6 +580,7 @@ class PlainQuestions(Base):
                  (r'== Branch ==[\s\S]*Choose 1 to 6 \(Enter for 2\): ', ''),          # it follows main's head: that is the default
                  (r'== Port ==[\s\S]*Answer \(Enter for 9000\): ', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for sf\.home\.lan\): ', ''),
                  (r'== Automatic updates ==[\s\S]*Choose', ''),
                  (r'== Features ==[\s\S]*press Enter to keep these: ', ''),
                  (r'== Summary ==[\s\S]*Choose 1 to 3', '')]
@@ -456,6 +592,20 @@ class PlainQuestions(Base):
         self.assertIn('Database:       PostgreSQL (kept)', shown)
         self.assertIn('Updating', shown)
         self.assertIn('STORAGEFORGE_HTTPS_PORT=9000', self.dotenv())
+        self.assertIn('Sign-in name:   sf.home.lan', shown, 'asked of an upgrade too')
+
+    def test_without_a_name_with_a_dot_the_sign_in_name_must_be_typed(self):
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
+                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer: ', ''),
+                 (r'A name is needed[\s\S]*== Sign-in name ==[\s\S]*Answer: ', '192.168.1.5'),
+                 (r'not a name with a dot[\s\S]*== Sign-in name ==[\s\S]*Answer: ', 'nas.home.arpa'),
+                 (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''),
+                 (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm', FQDN='nas'), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertIn('Sign-in name:   nas.home.arpa', shown)
+        self.assertIn('--auth-domain nas.home.arpa', shown)
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('sh') and os.uname().sysname == 'Linux', 'needs git, sh and Linux')
@@ -475,11 +625,12 @@ class Dialogs(Base):
     def test_whiptail_asks_each_question_and_installs_what_it_was_told(self):
         self.fake('whiptail', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|main', 'Database|sqlite', 'Port|8443', 'Network|all', 'Display name|',
-                     'Logo|', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|')
+                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
         calls = self.tui_calls()
-        self.assertEqual([c[0] for c in calls], ['whiptail'] * 11)
+        self.assertEqual([c[0] for c in calls], ['whiptail'] * 12)
+        self.assertEqual(by_title(calls, 'Sign-in name')[-1], 'sf.home.lan', "the machine's name is the default")
         by = {c[c.index('--title') + 1]: c for c in calls}
         menu = by['Branch']
         self.assertEqual(menu[menu.index('--default-item') + 1], 'release')
@@ -493,12 +644,12 @@ class Dialogs(Base):
         self.assertIn('STORAGEFORGE_FEATURES=backups,moves,workloads,toolbox', self.dotenv())
         self.assertIn('STORAGEFORGE_UPDATE_CHANNEL=main', self.dotenv())
         self.assertEqual(git(self.dir, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'main', 'the newest commit of main')
-        self.assertIn('--branch main --features backups,moves,workloads,toolbox', shown, 'the command to do it again')
+        self.assertIn('--branch main --auth-domain sf.home.lan --features backups,moves,workloads,toolbox', shown, 'the command to do it again')
 
     def test_a_feature_without_what_it_needs_is_asked_again(self):
         self.fake('whiptail', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Display name|',
-                     'Logo|', 'First admin|', 'Automatic updates|off', 'Features|toolbox', 'Features|',   # the message, then the list again
+                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|toolbox', 'Features|',   # the message, then the list again
                      'Features|', 'Summary|')
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-start'], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
@@ -524,7 +675,7 @@ class Dialogs(Base):
                 (tools / name).symlink_to(shutil.which(name))
         self.fake('dialog', self.bin)
         self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|localhost',
-                     'Display name|', 'Logo|', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|')
+                     'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm', PATH=f'{self.bin}:{tools}'), [])
         self.assertEqual(code, 0, shown)
         calls = self.tui_calls()
@@ -598,7 +749,7 @@ class Location(Base):
 @unittest.skipUnless(shutil.which('sh'), 'needs sh')
 class Reproduce(unittest.TestCase):
     def reproduce(self, **values):
-        base = {'dir': '/opt/storageforge', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'display_name': '',
+        base = {'dir': '/opt/storageforge', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'auth_domain': '', 'display_name': '',
                 'logo': '', 'site_name': '', 'admin_user': '', 'admin_email': '', 'auto': '0', 'features': '', 'start': '1',
                 'edge': '0', 'domain': '', 'bind': '', 'edge_public': '0', **values}
         script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in base.items()) + '\nreproduce\n'
@@ -607,13 +758,13 @@ class Reproduce(unittest.TestCase):
         return got.stdout.strip()
 
     def test_the_command_says_every_choice_and_reads_back_as_them(self):
-        line = self.reproduce(dir='/srv/my lab', branch='proxy', postgres='1', localhost='1', port='9443', display_name="Bob's Lab",
+        line = self.reproduce(dir='/srv/my lab', branch='proxy', postgres='1', localhost='1', port='9443', auth_domain='forge.home.arpa', display_name="Bob's Lab",
                               logo='/home/b/logo.svg', admin_user='bob', admin_email='bob@example.org', auto='1', features='backups moves workloads toolbox')
         head = 'curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- '
         self.assertTrue(line.startswith(head), line)
         self.assertEqual(shlex.split(line[len(head):]), [
             '--non-interactive', '--dir', '/srv/my lab', '--branch', 'proxy', '--postgres', '--localhost', '--port', '9443',
-            '--display-name', "Bob's Lab", '--logo', '/home/b/logo.svg', '--admin-user', 'bob', '--admin-email', 'bob@example.org',
+            '--auth-domain', 'forge.home.arpa', '--display-name', "Bob's Lab", '--logo', '/home/b/logo.svg', '--admin-user', 'bob', '--admin-email', 'bob@example.org',
             '--auto-update', '--features', 'backups,moves,workloads,toolbox'])
 
     def test_the_edge_controller_alone(self):

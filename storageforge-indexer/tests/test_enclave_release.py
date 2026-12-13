@@ -11,6 +11,7 @@ from unittest import mock
 from storageforge_index import cli, enclave, enclave_stepup, server, users, vault
 from test_enclave import SECRET
 from test_enclave_stepup import PW, Base
+from signin import sign_in
 
 
 class Release(Base):
@@ -239,7 +240,7 @@ class Release(Base):
     def test_verifying_the_chain_says_whether_the_log_ends_where_the_enclave_signed_it(self):
         users.create(self.conn, 'root', PW, 'admin')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
         for i in range(4):
             self.assertEqual(c.post('/api/keys', json={'name': f'k{i}'}).status_code, 201)          # each is an entry the server wrote through the enclave
         got = c.get('/api/audit/verify').get_json()

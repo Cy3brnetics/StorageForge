@@ -13,6 +13,7 @@ from unittest import mock
 from storageforge_index import exposure, firewall, inframeasure, netfacts, server, users, workloads
 from storageforge_index.db import Database
 from storageforge_index.runtimes import docker, guests
+from signin import sign_in
 
 NS = ['unshare', '--user', '--map-root-user', '--net']
 HAS_NS = bool(shutil.which('unshare') and subprocess.run(NS + ['true'], capture_output=True).returncode == 0)
@@ -417,7 +418,7 @@ class ThroughTheRoutes(unittest.TestCase):
         self.conn.execute("""INSERT INTO host_network (host_id, data_json, updated_at) VALUES (:h, :d, 1)""",
                           {'h': hid, 'd': json.dumps({**NET, 'listeners': [{**LISTEN, 'port': 22}, {**LISTEN, 'port': 8000}], 'unreadable': [], 'routes': [], 'neighbours': [], 'dns': {'nameservers': [], 'search': []}})})
         self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(self.client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.client, 'admin').status_code, 200)
 
     def run_for_real(self, db, host, script, args, **kw):
         # ufw would refuse a namespace's fake root and make the reading unreadable, which is right on a real host
@@ -465,7 +466,7 @@ class ThroughTheRoutes(unittest.TestCase):
         users.save_role(self.conn, 'mapper', 'x', ['map.view', 'workloads.view'], 'test', True)
         users.create(self.conn, 'm', PW, 'mapper')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        c.post('/api/login', json={'username': 'm', 'password': PW})
+        sign_in(c, 'm')
         self.assertEqual(c.get('/api/network?host=nas').status_code, 200)
         self.assertEqual(c.get('/api/firewall?host=nas').status_code, 403)
         self.assertEqual(c.get('/api/exposure').status_code, 403)
@@ -494,7 +495,7 @@ class TheMap(unittest.TestCase):
             'listeners': [{'proto': 'tcp', 'addr': '0.0.0.0', 'port': 22, 'scope': 'any'}], 'dns': {'nameservers': ['192.168.1.1'], 'search': []}, 'unreadable': []}
         self.put_net()
         self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(self.client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.client, 'admin').status_code, 200)
 
     def put_net(self):
         hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas-01'")
@@ -577,7 +578,7 @@ class TheMap(unittest.TestCase):
         users.save_role(self.conn, 'mapper', 'x', ['map.view'], 'test', True)
         users.create(self.conn, 'm', PW, 'mapper')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        c.post('/api/login', json={'username': 'm', 'password': PW})
+        sign_in(c, 'm')
         g = c.get('/api/map').get_json()
         self.assertTrue(g['nodes'])
         self.assertFalse([n for n in g['nodes'] if n['kind'] == 'FirewallPolicy' or 'exposure' in n['props']])

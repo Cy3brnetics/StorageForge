@@ -46,6 +46,15 @@ services:
       STORAGEFORGE_DB: "postgresql://${POSTGRES_USER:-storageforge}@postgres:5432/${POSTGRES_DB:-storageforge}"
       PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
 
+  # The sign-in service keeps its second factors in a database of its own (authelia) on the same server, which
+  # storageforge-index authelia init makes; the password is in its secrets, as the server has it.
+  authelia:
+    depends_on:
+      storageforge: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    environment:
+      AUTHELIA_STORAGE_POSTGRES_PASSWORD_FILE: /config/secrets/postgres_password
+
   # The admin service has no network of its own (network_mode: none in docker-compose.yml). Here it shares the postgres
   # container's, and reaches it on 127.0.0.1, which reaches nothing else of the stack's.
   admin:

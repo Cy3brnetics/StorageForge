@@ -19,6 +19,10 @@ from unittest import mock
 import dbfactory
 from edgefake import Edge
 from storageforge_edge import admin, backup as edgebackup, plans as edgeplans
+try:
+    from signin import sign_in
+except ImportError:      # run as tests.test_x from the project folder
+    from tests.signin import sign_in
 from storageforge_index import alerts, cryptoinventory, edgeconnection as ec, server, users, vault
 
 SECRET = 's' * 48
@@ -304,7 +308,7 @@ class Routes(Base):
 
     def as_user(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def test_the_view_names_no_product_and_a_viewer_reads_it(self):

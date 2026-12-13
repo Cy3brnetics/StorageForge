@@ -16,6 +16,7 @@ from pathlib import Path
 import dbfactory
 from storageforge_index import accessrules as ar, alerts, changes, firewall, server, steps_infra, steps_sfnetrules, users
 from storageforge_index.db import MIGRATIONS
+from signin import sign_in
 
 PW = 'correct horse battery staple 9'
 NET = {'range': '10.203.0.0/20', 'range6': 'fd53:466e:7400::/64', 'port': 51903, 'topology': 'mesh', 'controller': 'ctl', 'members': [
@@ -395,7 +396,7 @@ class Routes(unittest.TestCase):
 
     def client(self, who='admin'):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, who).status_code, 200)
         return c
 
     def test_lists_rules_evaluate_preview_plan_and_traffic(self):

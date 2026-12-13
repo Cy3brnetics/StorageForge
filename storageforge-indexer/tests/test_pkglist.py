@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -295,7 +296,7 @@ class Routes(unittest.TestCase):
 
     def test_routes(self):
         self.assertEqual(self.client.get('/api/hostconfigs/packages?host=a').status_code, 401)
-        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(self.client, 'alice')
         self.assertEqual(self.client.get('/api/hostconfigs/packages?host=a').json['packages'], ['git', 'vim'])
         diff = self.client.get('/api/hostconfigs/packages?host=a&against=b').json
         self.assertEqual((diff['only_a'], diff['only_b'], diff['a'], diff['b']), (['vim'], [], 'a', 'b'))

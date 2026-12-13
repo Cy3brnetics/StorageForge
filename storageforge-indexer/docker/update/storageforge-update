@@ -19,6 +19,11 @@
 # release it is stored as: a signed old release pushed again under a newer name is refused. Without a signers file apply refuses,
 # unless STORAGEFORGE_UPDATE_TRUST_REMOTE=1 says, for this run, that the remote alone is trusted. check needs neither.
 #
+# A release whose compose files need a setting this installation does not have (a ${NAME:?...} that .env and the environment leave
+# empty, as STORAGEFORGE_AUTH_DOMAIN since the sign-in service) is refused before anything is checked out, with exit status 3, the
+# reason in the clone's .git/storageforge-update.refused (check shows it), and a line at priority err in the system log. Compose
+# would refuse to start it anyway, and going back each hour would not set it.
+#
 # The web application has no part in this and cannot start it. docs/operations.md "Updates".
 set -euo pipefail
 
@@ -41,7 +46,8 @@ git rev-parse --git-dir >/dev/null 2>&1 || die "$dir is not a git clone: this in
 
 # One at a time: a timer and a person, or two timers
 # The lock is in the clone's git folder, which only the installation's account writes: a name in /tmp anyone could make first
-exec 9>"$(git rev-parse --absolute-git-dir)/storageforge-update.lock"
+gitdir=$(git rev-parse --absolute-git-dir)
+exec 9>"$gitdir/storageforge-update.lock"
 flock -n 9 || die "another update is running"
 
 # A version as one string that compares in order: 0.5.4 is 0.5.4.0, and 0.5.10 comes after 0.5.4.1. A channel's suffix is not read.
@@ -94,6 +100,10 @@ if [ -z "$newest" ] || [ "$(key "$newest")" \< "$(key "$this")" ] || { [ "$movin
   exit 0
 fi
 say "this is ${this#v}; ${newest#v} is released on $remote"
+refused_file="$gitdir/storageforge-update.refused"
+if [ -s "$refused_file" ] && [ "$mode" = check ]; then
+  say "the last apply refused it: $(cat "$refused_file")"
+fi
 [ "$mode" = apply ] || exit 10
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "files of this clone were changed by hand (git status): not installing over them"
@@ -135,6 +145,33 @@ start() {       # build what is checked out and start it; true once it is health
   done
   return 1
 }
+
+# The settings the release's compose files require (${NAME:?...}) that this installation's .env and environment leave empty
+missing_settings() {
+  local files f n v
+  files=$(sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr ':' ' ')
+  [ -n "$files" ] || files=docker-compose.yml
+  for f in $files; do
+    git show "refs/tags/$newest:./$f" 2>/dev/null || true
+  done | { grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*:\?' || true; } | sed 's/^\${//; s/:?$//' | sort -u | while read -r n; do
+    [ -z "${!n:-}" ] || continue
+    v=$(sed -n "s/^$n=//p" .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr -d '[:space:]')
+    [ -n "$v" ] || printf '%s\n' "$n"
+  done
+}
+missing=$(missing_settings | tr '\n' ' ' | sed 's/ $//')
+if [ -n "$missing" ]; then
+  why="${newest#v} needs ${missing// /, } set in $dir/.env, which this installation does not have: not installed, and ${this#v} keeps running."
+  case " $missing " in *" STORAGEFORGE_AUTH_DOMAIN "*)
+    why="$why STORAGEFORGE_AUTH_DOMAIN is the name browsers open the web UI by, with a dot in it (such as sf.home.lan): people sign in at the sign-in service from that release on. Set it, move the accounts after the update (docs/install.md, Upgrading to the sign-in service), or run install.sh again, which asks for it and does both." ;;
+  esac
+  why="$why Read the release's Upgrade notes (CHANGELOG.md)."
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$why" > "$refused_file"
+  command -v logger >/dev/null 2>&1 && logger -t storageforge-update -p user.err -- "$why" 2>/dev/null || true
+  say "$why" >&2
+  exit 3
+fi
+rm -f "$refused_file"
 
 git checkout --quiet --detach "$newest" || die "could not check out $newest"
 say "building and starting ${newest#v}"

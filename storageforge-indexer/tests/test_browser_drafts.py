@@ -7,6 +7,7 @@ import unittest
 
 from storageforge_index import server, users
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 try:
     from playwright.sync_api import sync_playwright
@@ -50,16 +51,13 @@ class BrowserDrafts(unittest.TestCase):
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
 
     def sign_in(self, name):
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', name)
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, name)
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_load_state('load')
 
     def sign_out(self):
         self.page.evaluate('sfSignOut()')
-        self.page.wait_for_url(self.base + '/login*')
+        self.page.wait_for_url(self.base + '/authelia/logout*')         # the sign-in service's sign-out
 
     def open_planner(self):
         self.page.goto(self.base + '/planner')
@@ -97,7 +95,7 @@ class BrowserDrafts(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_a_draft_from_before_the_stamp_is_dropped_and_shown_to_nobody(self):
-        self.page.goto(self.base + '/login')
+        self.page.goto(self.base + '/healthz')                         # this site's localStorage, before anyone signs in
         self.page.evaluate(f"""() => {{
             localStorage.setItem('sf.changes.draft', JSON.stringify({{ name: '{PLAN}', tasks: [{{ id: 't1', type: 'dir', host: 'nas', params: {{ path: '/srv/x' }} }}], dirty: true }}));
             localStorage.setItem('storageforge.v1:nas', JSON.stringify({{ disks: [] }}));

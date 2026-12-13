@@ -9,11 +9,12 @@ and it rides in the path, as a 2FA code does: POST /api/keys is sent as POST /ap
 path before anything routes, so every rule that names a route still names it. A URL that was recorded, or guessed, is dead half a
 minute later, and a code for one route is no code for another.
 
-The route key is given to a browser once, in the answer to its sign-in, and kept in that browser. A session that asked for it at
-sign-in (the sign-in page does) must send the code from then on: the mark is in the signed session cookie and cannot be taken off.
-A browser that lost its key gets it again from POST /api/routecode, which takes the password in its body (a recent sign-in is not enough, and
-wrong passwords are limited the way POST /api/reauth limits them). So a session cookie alone, copied to
-another machine, changes nothing on a sensitive route: it has no route key, and getting one takes the password.
+The route key is given to a browser once, in the answer to the first confirmation it asks it with (POST /api/reauth with route_code:
+true, which the page sends: a fresh second factor checked by the sign-in service), and kept in that browser. A session that asked for it
+must send the code from then on: the mark is in the signed session cookie and cannot be taken off. A browser that lost its key gets it
+again from POST /api/routecode, which takes a fresh second factor in its body as well (a confirmation a minute ago is not enough, and the
+ones the sign-in service does not take are limited the way POST /api/reauth limits them). So cookies alone, copied to another machine,
+change nothing on a sensitive route of a session that asked: they hold no route key, and getting one takes the person's second factor.
 
 What it is worth: it binds a sensitive request to a live session, a browser that holds that session's key, and a moment, on top of
 the cookie, the same-origin check and the fresh-password rule. What it is not: a defence against someone who runs code in the page
@@ -32,7 +33,6 @@ import time
 from flask import jsonify, request, session
 from flask_login import current_user, login_required
 
-from . import users
 
 WINDOW = 30
 SENSITIVE = re.compile(r'/api/(keys|bindings|enclave|deploy|console|access|agents|security/webauthn)(/.*)?')
@@ -88,20 +88,27 @@ def register(web, ctx, master: str) -> None:
         given = request.environ.get(ENV) or request.headers.get('X-SF-Code', '')
         if given and good(key_for(master, session.get('sid'), session.get('login_at')), request.method, request.path, given):
             return None
-        return jsonify(error='this request needs the code of the moment, which this browser makes from its route key: reload the page, or sign in again',
+        return jsonify(error='this request needs the code of the moment, which this browser makes from its route key: reload the page, or confirm it is you again',
                        routecode=True, now=time.time()), 403
 
     @web.post('/api/routecode')
     @login_required
-    @limiter.limit(ctx.login_limit_user, key_func=lambda: f'routecode:{current_user.get_id()}',
-                   deduct_when=lambda resp: resp.status_code == 403, error_message='too many wrong passwords; try again later')
+    @limiter.limit(ctx.reauth_limit, key_func=lambda: f'routecode:{current_user.username}',
+                   deduct_when=lambda resp: resp.status_code == 403, error_message='too many failed confirmations; try again later')
     def api_routecode():
-        """The route key again, for a browser that lost it: the request carries the password, which is checked here every time. A cookie
-        that was copied, even one whose owner typed the password a minute ago, cannot ask without it."""
-        ok = users.confirm(conn(), current_user.user_id, str(json_body().get('password', '')))
-        if not ok:
+        """The route key again, for a browser that lost it: the request carries a fresh second factor, handed to the sign-in service
+        every time. Cookies that were copied, even of a person who confirmed a minute ago, cannot ask without it."""
+        body = json_body()
+        if ctx.breakglass_mode:
+            taken, el = True, None
+        else:
+            taken, el, _method = ctx.second_factor(body)
+        if not taken:                  # nothing given is refused as a wrong code is, and counts toward the limit the same way
             core.audit(conn(), actor(), 'web.routecode', 'denied', None, {})
-            return jsonify(error='wrong password'), 403     # not 401: the session itself is still good
+            resp = jsonify(error='confirm it is you: a code from your authenticator app, or your security key' if taken is None
+                           else 'the sign-in service did not take that: try a new code')
+            return (ctx.handed_on(resp, el) if el and taken is not None else resp), 403
         session['rc'] = 1
         core.audit(conn(), actor(), 'web.routecode', 'ok', None, {})
-        return jsonify(issued(master, session))
+        resp = jsonify(issued(master, session))
+        return ctx.handed_on(resp, el) if el else resp

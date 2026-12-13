@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in</title>
+<title>Break-glass sign-in</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="loginpage">
 <main>
-  <form method="post" action="/api/login" id="loginform" class="logincard">
+  <!-- Served only on the break-glass socket (breakglass.py). Everywhere else signing in is the sign-in service's portal. -->
+  <form method="post" action="/api/breakglass" id="loginform" class="logincard">
     <!--sf:brand-->
-    <h1>Sign in</h1>
+    <h1>Break-glass sign-in</h1>
     <p id="loginmsg" class="st-failed" hidden></p>
-    <label class="field col"><span>Username</span><input id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus></label>
-    <label class="field col"><span>Password</span><input id="password" name="password" type="password" autocomplete="current-password" required></label>
-    <button id="login-submit" disabled type="submit" class="btn pri">Sign in</button>
-    <button type="button" id="loginwebauthn" class="btn ghost">Sign in with security key</button>
-    <p class="muted small">Need an account? Ask an admin for an invite link.</p>
+    <p class="muted small">For when the sign-in service is down. Make a one-time code with the break-glass command on the machine
+      itself, as root (the operations guide, “Break-glass sign-in”).</p>
+    <label class="field col"><span>One-time code</span><input id="code" name="code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required autofocus></label>
+    <button id="login-submit" disabled type="submit" class="btn pri">Sign in as the break-glass admin</button>
     <noscript>Enable JavaScript to sign in.</noscript>
     <p class="muted small">This software is open source under the Apache License 2.0 and comes with no warranty. It runs commands as root on the hosts you connect.</p>
   </form>

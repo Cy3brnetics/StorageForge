@@ -10,6 +10,10 @@ try:
     from test_edge_deploy import Base
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_edge_deploy import Base
+try:
+    from signin import sign_in_page
+except ImportError:
+    from tests.signin import sign_in_page
 from storageforge_index import changes, server, users
 
 try:
@@ -36,11 +40,7 @@ class Wizard(Base):
         page, errors = browser.new_page(), []
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         base = f'http://127.0.0.1:{http.server_port}'
-        page.goto(base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
-        page.wait_for_url(base + '/**')
+        sign_in_page(page, base, 'admin')
         page.wait_for_selector('html[data-route-ready]', state='attached')
         return page, errors
 

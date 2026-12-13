@@ -14,6 +14,7 @@ from unittest import mock
 
 from storageforge_index import enclave, enclave_start, server, users, vault
 from test_enclave import ROOT, SECRET, Harness
+from signin import sign_in
 
 PW = 'a long enough password'
 ENTRYPOINT = ROOT / 'docker' / 'entrypoint.sh'
@@ -179,7 +180,7 @@ class Unlock(Harness):
         users.create(self.conn, 'root', PW, 'admin')
         app = server.App(self.db)
         client = server.create_app(app, 's' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'root').status_code, 200)
         return app, client
 
     def audited(self, action):
@@ -220,7 +221,7 @@ class Unlock(Harness):
         self.assertTrue(c.post('/api/enclave/unlock', json={'secret': SECRET.decode()}).get_json()['reauth'])
         users.create(self.conn, 'reader', PW, 'viewer')
         viewer = server.create_app(app, 's' * 48).test_client()
-        self.assertEqual(viewer.post('/api/login', json={'username': 'reader', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(viewer, 'reader').status_code, 200)
         self.assertEqual(viewer.get('/api/enclave').status_code, 200)
         self.assertEqual(viewer.post('/api/enclave/unlock', json={'secret': SECRET.decode()}).status_code, 403)
         self.assertEqual(self.state(), 'locked')

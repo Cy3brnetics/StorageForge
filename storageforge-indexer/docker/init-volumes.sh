@@ -5,6 +5,7 @@
 #   /secrets/app    uid 10001: vault_secret, session_secret, tls_cert
 #   /secrets/proxy  uid 101:   tls_cert, tls_key
 #   /secrets/vault  uid 10001: vault_secret, only with docker-compose.enclave.yml (then it is not in /secrets/app)
+#   /secrets/authelia, /secrets/authelia-tls, /secrets/breakglass  uid 10001: owned here, filled by the app
 # Existing files are never overwritten. A missing one comes from /seed (./secrets, made by docker/init-secrets.sh) when
 # it is there, and is generated otherwise.
 set -eu
@@ -23,6 +24,12 @@ fi
 if [ -d /secrets/sfnet-want ]; then
   chown 10001:10001 /secrets/sfnet-want; chmod 0755 /secrets/sfnet-want
   chown 0:0 /secrets/sfnet-state /secrets/sfnet-keys; chmod 0755 /secrets/sfnet-state; chmod 0700 /secrets/sfnet-keys
+fi
+# the sign-in service's volumes: written by the app (uid 10001, authelia init), read by the authelia container (the same uid) and,
+# for the internal certificate alone, by the proxy; the break-glass socket's folder, the app's alone
+if [ -d /secrets/authelia ]; then
+  chown 10001:10001 /secrets/authelia /secrets/authelia-tls /secrets/breakglass
+  chmod 0700 /secrets/authelia /secrets/breakglass; chmod 0755 /secrets/authelia-tls
 fi
 new_secret() { openssl rand -base64 48 | tr -d '\n'; }
 
@@ -66,7 +73,8 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
     sans="DNS:localhost,IP:127.0.0.1,IP:::1,DNS:$short,DNS:$short.local,DNS:$short.lan"
     # the address of the default route; connecting a UDP socket sends nothing
     addr=$(python -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])' 2>/dev/null || true)
-    for n in $addr ${STORAGEFORGE_TLS_NAMES:-}; do
+    # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
+    for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
       case $n in
         *:*) sans="$sans,IP:$n" ;;                     # IPv6
         *[!0-9.]*) sans="$sans,DNS:$n" ;;              # a name

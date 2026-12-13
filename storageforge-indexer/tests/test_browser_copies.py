@@ -12,6 +12,7 @@ except ImportError:
 
 from storageforge_index import server, users
 from storageforge_index.db import Database
+from signin import sign_in_page
 
 try:
     from test_copies import MIB, Builder
@@ -75,10 +76,7 @@ class BrowserCopies(unittest.TestCase):
         self.errors = []
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
         self.page.on('console', lambda m: self.errors.append(m.text) if 'Content Security Policy' in m.text else None)
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', 'admin')
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_url(self.base + '/**')
         self.page.wait_for_selector('.tabs button')
         self.page.wait_for_selector('html[data-route-ready]', state='attached')
