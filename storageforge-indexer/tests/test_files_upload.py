@@ -207,3 +207,45 @@ class UploadRoute(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SavesScanned(Base):
+    """A save from the page is content entering a host from outside too (the owner's answers 10 and 12 (c); the security review H2):
+    non-text content always goes through the scanner, and every save when an admin says so."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = Files(hosts={'nas': {'/srv': ('dir', 0, T, None), '/srv/a.bin': ('file', None, T, b'old')}}, rules=[allow(ops=('read', 'write'))])
+        self.addCleanup(self.f.close)
+        self.stage = staging.Staging(self.tmp / 'stage')
+        self.app = create_app(self.f.data, self.f.library, authn.trusted('127.0.0.1 ::1'), staging=self.stage, scanner=scanner.Clamd(self.sock))
+        self.ed = Browser(self.app, 'erin', ['files-editors'])
+
+    def save(self, content: bytes, browser=None):
+        return (browser or self.ed).post('/api/write', {'host': 'nas', 'p': paths.b64(b'/srv/a.bin'), 'sha256': hashlib.sha256(b'old').hexdigest(),
+                                                        'content': base64.b64encode(content).decode()})
+
+    def test_binary_content_is_scanned_and_eicar_is_quarantined_not_written(self):
+        r = self.save(b'\x00' + EICAR)
+        self.assertEqual(r.status_code, 422, r.get_json())
+        self.assertEqual(r.get_json()['verdict']['state'], 'flagged')
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.bin'][3], b'old')
+        self.assertEqual(self.save(b'\x00\x01clean').status_code, 200)
+        self.assertEqual(self.clamd.scans, 2)
+
+    def test_text_is_not_scanned_unless_every_save_is(self):
+        self.assertEqual(self.save(b'plain text\n').status_code, 200)
+        self.assertEqual(self.clamd.scans, 0)
+        from storageforge_files import store
+        with self.f.conn() as c:
+            store.set_setting(c, 'scan_saves', 'all')
+        self.f.transport.files['nas'][b'/srv/a.bin'] = ('file', None, T, b'old')
+        self.assertEqual(self.save(EICAR).status_code, 422)
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.bin'][3], b'old')
+
+    def test_without_a_scanner_binary_content_is_refused(self):
+        r = self.f.browser('erin', 'editor').post('/api/write', {'host': 'nas', 'p': paths.b64(b'/srv/a.bin'),
+                                                               'sha256': hashlib.sha256(b'old').hexdigest(),
+                                                               'content': base64.b64encode(b'\x00bin').decode()})
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.bin'][3], b'old')

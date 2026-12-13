@@ -14,6 +14,7 @@
     storageforge-files index set --url https://controller:8443 --token-file FILE (--pin SHA256 | --cafile FILE)
     storageforge-files index show | index test
     storageforge-files ca show                   the SSH CA's public key and the authorized_keys line a host gets
+    storageforge-files scan-saves binary|all     which saves from the page are virus-scanned: non-text ones (the default), or all
     storageforge-files audit verify | audit tail
     storageforge-files authelia user add NAME --role viewer|editor|admin | user passwd NAME | user remove NAME | user list
 """
@@ -334,6 +335,15 @@ def _index(args) -> int:
     return 0
 
 
+def _scan_saves(args) -> int:
+    data = _data(args)
+    with _Conn(data) as c:
+        store.set_setting(c, 'scan_saves', args.which)
+        store.audit(c, data.audit_key(), _actor(), 'setting.scan_saves', 'ok', None, {'which': args.which})
+    print(f'saves scanned: {"every one" if args.which == "all" else "those that are not text"}')
+    return 0
+
+
 def _ca(args) -> int:
     ca = sshcert.CA.load(_data(args).ca_key_path)
     print(ca.public_line)
@@ -432,6 +442,7 @@ def parser() -> argparse.ArgumentParser:
     xset.add_argument('--cafile')
     xs.add_parser('show')
     xs.add_parser('test')
+    sub.add_parser('scan-saves').add_argument('which', choices=('binary', 'all'))
     c = sub.add_parser('ca')
     c.add_subparsers(dest='sub', required=True).add_parser('show')
     a = sub.add_parser('audit')
@@ -452,7 +463,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {'init': _init, 'serve': _serve, 'healthcheck': _healthcheck, 'host': _host, 'inventory': _inventory, 'host-script': _host_script,
-            'rule': _rule, 'index': _index, 'ca': _ca, 'audit': _audit, 'authelia': _authelia}
+            'rule': _rule, 'index': _index, 'ca': _ca, 'scan-saves': _scan_saves, 'audit': _audit, 'authelia': _authelia}
 
 
 def main(argv=None) -> int:

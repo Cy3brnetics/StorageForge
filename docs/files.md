@@ -23,7 +23,8 @@ Authelia sign-in. Phase 1 is a **read-only explorer**:
 (the page gets the hash it has now); it writes a temporary file in the same folder, flushes it, gives it the old file's owner and
 mode, copies the old file to `<root>/.storageforge-trash/<date>/<its whole path>`, and renames the new one over it in one step. A file
 StorageForge manages (its deploys wrote it) is warned about first: a change there is drift. Writing over someone else's change
-needs a fresh second factor, which SF Files cannot ask for yet, so it is refused. Every save is in the audit log with both digests.
+needs a fresh second factor, which SF Files cannot ask for yet, so it is refused. Every save is in the audit log with both digests. A save that is not text (not UTF-8, or holding a NUL byte) is virus-scanned first, as an upload is, and
+quarantined instead of saved when it is not clean; `storageforge-files scan-saves all` scans every save.
 Otherwise the rules of a read hold: the roots, the deny list, no symlinks, no hard link to another owner's file.
 
 **Editing (phase 2).** An editor or an admin opens a text file and presses **Edit**: the editor engine of our own takes over the view

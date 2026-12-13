@@ -266,6 +266,42 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                                  **extra})
 
     # ── one file, written (phase 2) ──────────────────────────────────
+    def needs_scan(content: bytes) -> bool:
+        """A save is content entering a host from outside (the owner's answers 10 and 12 (c)): anything that is not text is scanned,
+        and every save when an admin sets scan_saves to all."""
+        if store.get_setting(conn(), 'scan_saves') == 'all':
+            return True
+        if b'\0' in content:
+            return True
+        try:
+            content.decode('utf-8')
+            return False
+        except UnicodeDecodeError:
+            return True
+
+    def scan_save(host: str, path: bytes, content: bytes):
+        """None for a save that needs no scan; the clean verdict otherwise. Refused (422, quarantined) when not clean, and 503 when
+        this SF Files has no scanner: a save that must be scanned is never written unscanned."""
+        if not needs_scan(content):
+            return None
+        if staging is None or scanner is None:
+            raise Refused(503, 'this content must be virus-scanned before it is saved, and this SF Files has no scanner')
+        from . import staging as staging_mod
+        import io
+        try:
+            part = staging.receive(g.user['username'], io.BytesIO(content), len(content))
+        except staging_mod.StagingError as exc:
+            raise Refused(exc.status, str(exc)) from None
+        verdict = scanner.scan(part['path'])
+        if verdict.clean:
+            staging.drop(part['id'])
+            return verdict
+        about = {'host': host, 'path': paths.display(path), 'name': paths.display(paths.basename(path)), 'via': 'save'}
+        qid = staging.quarantine_part(part, g.user['username'], verdict.wire(), about)
+        store.audit(conn(), audit_key, actor(), 'file.write', f'quarantined: {verdict.state}', f'{host}:{about["path"]}',
+                    about | {'size': len(content), 'sha256': part['sha256'], 'verdict': verdict.state, 'why': verdict.why, 'quarantine': qid})
+        raise Refused(422, f'not saved: {verdict.why}', quarantined=qid, verdict=verdict.wire())
+
     @route('/api/write', 'edit', ('POST',))
     def api_write():
         b = request.get_json(silent=True)
@@ -287,11 +323,13 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         if b.get('force'):
             authn.require_fresh_second_factor(g.user, 'writing over a file someone else changed', b.get('proof'))
         library.may_write(conn(), g.user, host, path)
+        verdict = scan_save(host, path, content)
         managed = library.managed(g.user, host, path)
         if managed and b.get('managed_ok') is not True:
             raise Refused(409, 'StorageForge manages this file: a change here is drift, and its next deploy may put the file back. '
                                'Save again to change it anyway.', managed=True)
-        detail = {'host': host, 'path': paths.display(path), 'size': len(content), 'old_sha256': loaded, 'managed': managed}
+        detail = {'host': host, 'path': paths.display(path), 'size': len(content), 'old_sha256': loaded, 'managed': managed,
+                  **({'verdict': verdict.state, 'signatures': verdict.signatures} if verdict else {})}
         try:
             done = library.transport.write(host, path, content, len(content), loaded, actor=g.user['username'])
         except TransportError as exc:
