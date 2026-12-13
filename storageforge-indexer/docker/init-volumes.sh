@@ -73,7 +73,8 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
     sans="DNS:localhost,IP:127.0.0.1,IP:::1,DNS:$short,DNS:$short.local,DNS:$short.lan"
     # the address of the default route; connecting a UDP socket sends nothing
     addr=$(python -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])' 2>/dev/null || true)
-    for n in $addr ${STORAGEFORGE_TLS_NAMES:-}; do
+    # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
+    for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
       case $n in
         *:*) sans="$sans,IP:$n" ;;                     # IPv6
         *[!0-9.]*) sans="$sans,DNS:$n" ;;              # a name
