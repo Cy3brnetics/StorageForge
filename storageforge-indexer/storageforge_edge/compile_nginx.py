@@ -1013,8 +1013,10 @@ def nft_ruleset(cfg: dict) -> str:
                  when it is reached over it, and echo requests (the path probe); the rest counted, logged and dropped. Elsewhere out is open: certificates, DB-IP,
                  CrowdSec's hub and the controller over the internet all need it
         forward  nothing, but one flow when the controller is on the edge network: the sites this exit relays (relay) to the
-                 controller's API (controller_net), and its answers, on the edge interface only. The exit proxies, it never routes
-                 anything else
+                 controller's API (controller_net), and its answers, on the edge interface only; and, for a relay of the edge
+                 network's paths (relay_udp, edgepath.relay_nft), each allocation's one flow: UDP to its port rewritten to the
+                 callee's endpoint and from the exit's own address, passed under a rate per source, with its replies. The exit
+                 proxies, it never routes anything else
 
     With the controller on the edge network and no other way to it in use (api_only, its API port), the controller's API is reached
     on the edge interface alone: that port is dropped on every other interface.
@@ -1043,7 +1045,8 @@ def nft_ruleset(cfg: dict) -> str:
           dns_public: the remote devices' encrypted DNS is published (devicedns.py): 853 from anyone, and 443 from anyone too, since a
           device asks from wherever it is and nftables cannot tell its DoH from a resource on 443 (the resources there stay gated by
           their nginx rules); the stream ports keep their gate,
-          workers: {exit, worker} or None: the workers network's two addresses (compile_workers.py), when the exit runs workers}
+          workers: {exit, worker} or None: the workers network's two addresses (compile_workers.py), when the exit runs workers,
+          relay_udp: [allocation] from a verified exit/relay-udp.json (edgepath.py), or none}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
     if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
@@ -1064,7 +1067,14 @@ def nft_ruleset(cfg: dict) -> str:
          *(['\tcounter dropped_devices { comment "in from a remote device: not the proxy or its DNS" }',
             '\tcounter device_egress { comment "through, from a remote device: never" }'] if cl else []),
          '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines(),
-         edgepath.echo_set_line()]
+         edgepath.echo_set_line(), edgepath.echo_set_line(edgepath.PUB_ECHO_SET)]
+    w = cfg.get('workers')
+    from . import compile_workers as cw
+    worker = str(ipaddress.IPv4Address(w['worker'])) if isinstance(w, dict) else cw.DEFAULT_WORKER_ADDR
+    # relayed: from the internet only, never from a remote device's interface or the worker container, and never from a banned source
+    relay = edgepath.relay_nft(cfg.get('relay_udp'), iface, (c_if,) if cl else (), (worker,),
+                               (('ip', 'banned_v4'), ('ip6', 'banned_v6'), ('ip', 'crowdsec_v4'), ('ip6', 'crowdsec_v6')))
+    L += relay['decl']
     banned = [ipaddress.ip_network(str(b), strict=False) for b in cfg.get('banned') or []]
     for fam in (4, 6):
         els = [str(n) for n in ipaddress.collapse_addresses(n for n in banned if n.version == fam)]
@@ -1096,7 +1106,11 @@ def nft_ruleset(cfg: dict) -> str:
           '\t\tip saddr @banned_v4 counter name "banned_dropped" drop', '\t\tip6 saddr @banned_v6 counter name "banned_dropped" drop',
           '\t\tip saddr @crowdsec_v4 counter name "crowdsec_dropped" drop', '\t\tip6 saddr @crowdsec_v6 counter name "crowdsec_dropped" drop',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept',
-          '\t\ticmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept',
+          # echo from each source under its own limit, so no one sender (or flood) can use up the pings a caller sends before it
+          # tries its direct path again (edgepath: the underlay ping)
+          f'\t\ticmp type echo-request update @{edgepath.PUB_ECHO_SET} {{ ip saddr limit rate {edgepath.ECHO_RATE} }} counter accept '
+          'comment "echo, 10 a second from each source"',
+          '\t\ticmp type { destination-unreachable, time-exceeded } limit rate 10/second accept',
           '\t\ttcp dport 80 counter accept comment "http: certificates and the redirect to https"']
     ports = [('tcp', 443)] + sorted(set((p, int(n)) for p, n in cfg.get('stream') or []))
     for proto, port in ports:
@@ -1141,8 +1155,9 @@ def nft_ruleset(cfg: dict) -> str:
              f'\t\tiifname "{c_if}" ip daddr != {c_addr} counter name "device_egress" drop comment "a remote device reaches the proxy only: '
              'no egress, whether or not this namespace forwards"',
              f'\t\tiifname "{c_if}" meta nfproto ipv6 counter name "device_egress" drop', '\t}'] if cl else []),
+          *relay['chains'],
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
-          *_relay_lines(iface, cfg),
+          *_relay_lines(iface, cfg), *relay['forward'],
           *([f'\t\tiifname "{c_if}" limit rate {LOG_RATE} log prefix "edge-exit device egress: " level warn',
              f'\t\tiifname "{c_if}" counter name "device_egress" drop comment "a remote device reaches services, never networks: no egress"']
             if cl else []),

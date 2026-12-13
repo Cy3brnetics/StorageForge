@@ -41,6 +41,15 @@ class EdgePaths(SiteCase):
         self.add_site()
         self.plan('target-add', resource='files', site='home', address='192.168.1.10', port=443)
         self.plan('resource-exit', name='files', exits=[{'exit': 'exit1', 'role': 'active'}, {'exit': 'exit2', 'role': 'active'}])
+        self.publishes('exit1', 'exit2')
+
+    def publishes(self, *exits, ports=16):
+        """The exits say they publish relay ports, as an exit's status does (exit.relay_status): only then may they relay."""
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            for x in exits:
+                raw = json.loads(conn.execute('SELECT status_json FROM edge_nodes WHERE name = ?', (x,)).fetchone()[0] or '{}')
+                raw['relay'] = {'forwards': 0, 'ports': [], 'note': None, 'published': ports}
+                conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (json.dumps(raw), x))
 
     def cfg(self, node):
         f = next(f for f in self.files_of(node)['files'] if f['path'] == edgenet.NET_FILE)
@@ -51,7 +60,9 @@ class EdgePaths(SiteCase):
 
     def report(self, node, state):
         with self.e.ctl.connect() as conn, store.tx(conn):
-            conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (json.dumps({'paths': state}), node))
+            raw = json.loads(conn.execute('SELECT status_json FROM edge_nodes WHERE name = ?', (node,)).fetchone()[0] or '{}')
+            raw = {'paths': state, **({'relay': raw['relay']} if isinstance(raw, dict) and raw.get('relay') else {})}
+            conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (json.dumps(raw), node))
 
     def paths(self, now=T0):
         with self.e.ctl.connect() as conn:

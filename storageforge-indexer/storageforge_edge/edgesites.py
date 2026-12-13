@@ -384,7 +384,8 @@ def _dns_lines(iface: str, dns: dict, udp_meter: bool = False) -> list[str]:
     return out
 
 
-def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns: dict | None = None) -> str:
+def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns: dict | None = None, paths: dict | None = None,
+                relay: list | None = None) -> str:
     """The connector's nftables table from a parsed targets.conf: deny by default in, out and through, every rule counted, every
     drop logged at a rate limit and counted. tunnel: (address, port) of the edge controller's API on the edge network, let out on
     the edge interface only (where bundles come from once the controller is on the network); controller: [(address, port)] of its
@@ -392,16 +393,20 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
     through); resolvers: DNS servers outside the container (Docker's own, on loopback, needs nothing); peers: [(name, address,
     port)] of the exits the set's net.json dials besides those of targets.conf (the exit it reaches the controller through, which may
     serve none of its resources); dns: the site's DNS for its LAN (dns_part), when it is on: in from the LAN side only, out to its
-    DoT upstreams. Loaded as one transaction that replaces the table whole."""
+    DoT upstreams; paths: the site's verified signed paths (edgepath.py): out to its relays' 41000-41999 from its WireGuard port,
+    and echo requests to the direct addresses of the exits it steers for (edgepath.egress_lines); relay: a verified
+    site/relay-udp.json's allocations, for a site the operator made a relay (edgepath.relay_nft: DNAT, masquerade and the one flow
+    each in forward; the connector's container needs ip_forward for it). Loaded as one transaction that replaces the table whole."""
     iface, me, wg = t['iface'], t['address'], t['listen']
     dial = {name: e['endpoint'] for name, e in t['exits'].items() if e['endpoint']}
     for name, addr, port in peers:
         dial.setdefault(name, (addr, port))
+    ring = edgepath.relay_nft(relay, iface)
     L = [f'# written by the site connector from targets.conf (site {t["site"]}): deny by default, both ways',
          f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }',
          '\tcounter dropped_out { comment "out: nothing allowed it" }',
-         '\tcounter dropped_forward { comment "through: the connector never routes" }', *drops.set_lines(),
+         '\tcounter dropped_forward { comment "through: the connector never routes" }', *drops.set_lines(), *ring['decl'],
          *(['\tcounter dns_limited { comment "DNS: over the rate from one source" }',
             *[f'\tset dns_rate_v{b} {{ type ipv{b}_addr; size 65535; flags dynamic,timeout; timeout 1m; }}' for b in (4, 6)]] if dns else []),
          '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
@@ -424,6 +429,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {wg} counter accept comment {_q("WireGuard to exit " + name)}')
     L.append(edgepath.echo_out_line(iface))
+    L += edgepath.egress_lines(paths, wg, t['site'], {name: addr for name, addr, _ in peers})
     for f in t['forwards']:
         L.append(f'\t\t{_fam(f["address"])} daddr {f["address"]} {f["proto"]} dport {f["target_port"]} counter accept '
                  f'comment {_q(f["resource"] + ": its target")}')
@@ -440,7 +446,8 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
         addr = str(ipaddress.ip_address(addr))
         L.append(f'\t\t{_fam(addr)} daddr {addr} tcp dport {int(port)} counter accept comment "the LAN\'s DNS: its upstream, over TLS"')
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop out: " level warn', *drops.update_lines('out'), '\t\tcounter name "dropped_out" drop', '\t}',
-          '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
+          *ring['chains'],
+          '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;', *ring['forward'],
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}',
           '}']
     return '\n'.join(L) + '\n'

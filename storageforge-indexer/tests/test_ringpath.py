@@ -286,10 +286,15 @@ class Vectors(unittest.TestCase):
                 got.append((state, misses, since))
             self.assertEqual(got, want, name)
 
-    def test_the_probe_observes_only(self):
-        for verb in ('wg set', 'ip route', 'nft ', 'iptables'):
+    def test_the_probe_changes_an_endpoint_only_and_the_storage_network_observes(self):
+        # phase 3 lets the edge network's probe steer (test_edge_relays); it never touches a route, a rule or allowed addresses,
+        # and its one change to WireGuard is in set_ep. The storage network's configuration is observe mode, which steers nothing.
+        for verb in ('ip route', 'nft ', 'iptables', 'allowed-ips', 'wg setconf', 'wg syncconf'):
             self.assertNotIn(verb, rp.AGENT)
-        self.assertIn('"mode":"observe"', rp.AGENT)
+        self.assertEqual(rp.AGENT.count('wg set "$IFACE"'), 1)
+        conf = rp.agent_conf(rp.sfnet_ring(NET, sfcontroller.NAME), 'pi', 'sf0', '/tmp/s.json')
+        self.assertIn('mode observe', conf.splitlines())
+        self.assertFalse([line for line in conf.splitlines() if line.split(' ', 1)[0] in ('path', 'via')])
 
 
 class State(unittest.TestCase):

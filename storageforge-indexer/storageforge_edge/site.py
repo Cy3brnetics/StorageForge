@@ -217,9 +217,21 @@ def render(text: str, state: Path, folder: Path | None = None) -> tuple[dict, st
             dns = edgesites.dns_part(dns_of(folder, t['site']), dns_ports())
         except sitedns.SiteDnsError:
             dns = None                    # check() refuses such a set; one in use anyway lets no DNS in
-        ruleset = edgesites.nft_ruleset(t, urls, resolvers(), tunnel, (net or {}).get('peers', ()), dns)
+        ring_paths, relay = ring_of(folder, state, t['site'])
+        ruleset = edgesites.nft_ruleset(t, urls, resolvers(), tunnel, (net or {}).get('peers', ()), dns, ring_paths, relay)
     conf = nginx_conf(t)
     return t, ruleset, conf
+
+
+def ring_of(folder: Path | None, state: Path, site: str) -> tuple[dict | None, list]:
+    """(the set's signed paths, its forwards as a relay), each taken only when the controller key this connector pinned signed it
+    (edgepath.verify_doc). A paths file that does not verify leaves the last one that did, as the probe does; a relay file that does
+    not verify forwards nothing. Past its expiry each is still used."""
+    public = edgepath.controller_public(state)
+    # the paths as the probe takes them (the last that verified, when a new one does not), so its egress matches what it steers
+    paths, _ = edgepath.signed_kept(folder, run_dir(), edgepath.PATHS_FILE, public, site, 'paths')
+    relay, _ = edgepath.read_signed(folder, edgepath.RELAY_FILE['site'], public, site, 'relay-udp')
+    return paths, (relay or {}).get('allocations') or []
 
 
 def nginx_conf(t: dict | None) -> str:
@@ -640,7 +652,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
 
     def ship():
         dns.sync(Path(n.state['root']) / 'current', n.name)
-        probe.sync(Path(n.state['root']) / 'current', n.name, 'site')
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'site', n.state.get('controller_public'))
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
@@ -671,7 +683,8 @@ def ship_status(state: Path, dns: SiteDns | None = None) -> dict:
     except (OSError, ValueError):
         iface = None
     return {**drops.read(_tool('nft'), edgesites.TABLE), 'handshakes': handshakes(iface), 'applied': n.state.get('last_applied'),
-            **({sitedns.STATUS: dns.status()} if dns is not None else {}), 'paths': edgepath.read_state(run_dir()), 'at': int(time.time())}
+            **({sitedns.STATUS: dns.status()} if dns is not None else {}), 'paths': edgepath.read_state(run_dir()),
+            'paths_file': edgepath.read_file_status(run_dir()), 'at': int(time.time())}
 
 
 def status(state: Path) -> dict:

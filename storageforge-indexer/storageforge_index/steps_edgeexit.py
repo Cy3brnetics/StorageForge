@@ -44,7 +44,7 @@ DNAT_ARGS = ('state', 'rollback')
 
 # The compose file and the forwards are pure text, shared with the edge controller's own wizard (storageforge_edge/composefiles.py,
 # which needs no main controller): one source for both.
-from storageforge_edge.composefiles import (CROWDSEC_IMAGE, DNAT_TABLE, IFACE, NEVER, TCP_PORTS, DnatError, dnat_ruleset,  # noqa: E402,F401
+from storageforge_edge.composefiles import (CROWDSEC_IMAGE, DNAT_TABLE, IFACE, NEVER, RELAY_FIRST, RELAY_PORTS_DEFAULT, TCP_PORTS, DnatError, dnat_ruleset,  # noqa: E402,F401
                                             exit_compose, parse_udp_ports, worker_image)
 
 
@@ -174,10 +174,25 @@ def _exit_args(conn, t) -> list[str]:
     try:
         dev = p.get('devices_port')
         text = exit_compose(str(p.get('url') or ''), str(p.get('image') or ''), int(p.get('wg_port') or 0),
-                            devices_port=int(dev) if dev not in (None, '') else None, dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes')
+                            devices_port=int(dev) if dev not in (None, '') else None, dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes',
+                            relay_ports=relay_ports_of(p))
     except (ValueError, TypeError):
         return ['']
     return [base64.b64encode(text.encode()).decode()]
+
+
+RELAY_CHOICES = [str(RELAY_PORTS_DEFAULT), '0', '8', '32', '64', '128', '256']
+
+
+def relay_ports_of(p: dict) -> int:
+    """The step's relay ports: the default when not given, else the number (exit_compose and dnat_ruleset refuse one out of 0-1000)."""
+    v = p.get('relay_ports')
+    if v in (None, ''):
+        return RELAY_PORTS_DEFAULT
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return -1
 
 
 def _check_exit(conn, c, h, p, say):
@@ -210,6 +225,15 @@ def _check_exit(conn, c, h, p, say):
             say('crit', 'the remote devices\' port is the one the edge controller\'s Devices tab shows, 1024 to 65535, not the edge network\'s')
         else:
             say('warn', f'also publishes {dev}/udp, for remote devices: WireGuard answers only devices whose key the edge controller added')
+    rp = relay_ports_of(p)
+    if not 0 <= rp <= 1000:
+        say('crit', 'the relay ports published are 0 to 1000')
+    elif rp:
+        say('warn', f'also publishes {RELAY_FIRST}-{RELAY_FIRST + rp - 1}/udp, the edge network\'s relay ports: the exit passes sealed WireGuard '
+                    'packets on between two other nodes of the edge network, only for the pairs the edge controller signed. With Docker\'s '
+                    f'default userland proxy that is {2 * rp} small docker-proxy processes on the host (none with "userland-proxy": false)')
+    else:
+        say('note', 'publishes no relay ports: this exit relays nothing for the other nodes')
     say('note', f'the enrolment token is read on {h["name"]} from {SECRET_DIR}/{p["secret"]}: before running, storageforge-index vault send-secret {p["secret"]} --host {h["name"]}. '
                 'It is put in a file only root reads and handed to the container as a secret, never on a command line. CrowdSec\'s bouncer key is made on the host')
     say('warn', f'publishes 80 and 443 (tcp) and {port or "the WireGuard port"}/udp of {h["name"]} to the internet. Every resource is deny by default: '
@@ -246,7 +270,7 @@ def dnat_of(p: dict) -> str:
         raise DnatError('the edge controller\'s port is never forwarded to an exit: its nodes reach it over the edge network, through its '
                         'link. Take the port out of this plan')
     return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''),
-                        dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes')
+                        dns=p.get('dns') == 'yes', dot=p.get('dot') == 'yes', relay_ports=relay_ports_of({**p, 'relay_ports': p.get('relay_ports') or 0}))
 
 
 def _dnat_what(p: dict) -> str:
@@ -255,7 +279,9 @@ def _dnat_what(p: dict) -> str:
     except DnatError:
         udp = []
     return f'tcp 80 and 443 and udp {", ".join(map(str, udp)) or "?"}' + (' and 53 (udp and tcp: its nameserver)' if p.get('dns') == 'yes' else '') \
-        + (' and tcp 853 (the remote devices\' DNS over TLS)' if p.get('dot') == 'yes' else '') + f' on {p.get("iface")} to {p.get("exit")}'
+        + (' and tcp 853 (the remote devices\' DNS over TLS)' if p.get('dot') == 'yes' else '') \
+        + (f' and udp {RELAY_FIRST}-{RELAY_FIRST + int(p["relay_ports"]) - 1} (relay ports)' if str(p.get('relay_ports') or '0').isdigit() and int(p.get('relay_ports') or 0) else '') \
+        + f' on {p.get("iface")} to {p.get("exit")}'
 
 
 def _dnat_args(conn, t) -> list[str]:
@@ -322,9 +348,11 @@ changes.register('edge-exit', {'group': 'Network', 'label': 'Run an edge exit (n
     F('devices_port', 'number', 'Remote devices\' WireGuard port (only with devices)', placeholder='51821'),
     F('dns', 'choice', 'Nameserver of a domain (publishes 53)', options=['no', 'yes'], default='no'),
     F('dot', 'choice', 'Remote devices\' DNS over TLS published (publishes tcp 853)', options=['no', 'yes'], default='no'),
+    F('relay_ports', 'choice', f'Relay ports published, udp from {RELAY_FIRST} (0: it relays nothing)', options=RELAY_CHOICES,
+      default=str(RELAY_PORTS_DEFAULT)),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
     'help': 'Runs the exit as a compose service with CrowdSec beside it: it enrols with the one-time token the edge controller showed, pulls signed '
-            'bundles and serves the resources it is given, deny by default and behind a WAF. Publishes 80, 443 and the WireGuard port only (and the remote devices\' port, when given). The token '
+            'bundles and serves the resources it is given, deny by default and behind a WAF. Publishes 80, 443, the WireGuard port and its relay ports only (and the remote devices\' port, when given). The token '
             'reaches the host with vault send-secret. Removing it keeps its keys and certificates; edge-exit-purge removes them.'},
     EXIT_ARGS, lambda p: 'Stop the edge exit' if p['state'] == 'absent' else f'Run an edge exit for {p.get("url") or "an edge controller"}',
     _check_exit, _ansible('t_edge_exit', EXIT_ARGS, _exit_args), args_of=_exit_args)
@@ -352,9 +380,11 @@ changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge
     F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
     F('dns', 'choice', 'The exit is a nameserver: forward 53 (udp and tcp)', options=['no', 'yes'], default='no'),
     F('dot', 'choice', 'Remote devices\' DNS over TLS is published: forward tcp 853', options=['no', 'yes'], default='no'),
+    F('relay_ports', 'choice', f'Relay ports to forward, udp from {RELAY_FIRST}: as many as the exit publishes (0: none)',
+      options=['0', *[o for o in RELAY_CHOICES if o != '0']], default='0'),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
-            'else (22, 8006 and the edge controller\'s 8470 never: its nodes reach it over the edge network). With the exit a nameserver of a domain, 53 too (udp and tcp). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
+            'else (22, 8006 and the edge controller\'s 8470 never: its nodes reach it over the edge network). With relay ports, as many as the exit publishes. With the exit a nameserver of a domain, 53 too (udp and tcp). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
             'With the devices\' encrypted DNS published on the exit\'s public address, tcp 853 too (DNS over HTTPS is on 443). Needs a rollback timer.'},
     DNAT_ARGS, lambda p: _when(p['state'], f'Forward 80, 443 and WireGuard to the edge exit {p.get("exit") or ""}'.rstrip()),
     _check_dnat, _ansible_dnat, args_of=_dnat_args)

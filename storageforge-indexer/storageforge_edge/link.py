@@ -136,7 +136,7 @@ def resolve(host: str) -> str:
     return sorted({i[4][0] for i in infos}, key=lambda a: (':' in a, a))[0]
 
 
-def read_set(folder) -> dict:
+def read_set(folder, state: Path | None = None) -> dict:
     """{node, iface, address, port, peers: [(name, address, port)], api: (address, port)} from a set's net.json and controller.json."""
     folder = Path(folder)
     try:
@@ -157,13 +157,18 @@ def read_set(folder) -> dict:
     except OSError:
         text = None
     page, dns = parse_link(text), parse_dns(text)
+    # the signed relay paths (edgepath.py), taken only when the controller key this link pinned signed them
+    # (state: the link's own node state, whose controller key it pinned; the last file that verified when a new one does not, as
+    # the probe takes it, so the egress below matches what the probe steers)
+    paths, _ = edgepath.signed_kept(folder, _site().run_dir(), edgepath.PATHS_FILE,
+                                    edgepath.controller_public(Path(state) if state else _site().state_path()), cfg['node'], 'paths')
     peers = []
     for p in cfg['peers']:
         if p['endpoint']:
             addr, port = edgenet.parse_endpoint(p['endpoint'])
             peers.append((p['name'], addr, port))
     return {'node': cfg['node'], 'iface': cfg['iface'], 'address': cfg['address'], 'port': cfg['port'], 'peers': peers, 'api': ctl,
-            'page': page, 'dns': dns}
+            'page': page, 'dns': dns, 'paths': paths}
 
 
 def _fam(addr: str) -> str:
@@ -215,6 +220,7 @@ def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tupl
         for name, addr, port in sorted(s['peers']):
             L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {s["port"]} counter accept comment "WireGuard to exit {name}"')
         L.append(edgepath.echo_out_line(s['iface']))
+        L += edgepath.egress_lines(s.get('paths'), s['port'], s['node'], {name: addr for name, addr, _ in s['peers']})
     if zones:
         for addr in zones['from']:
             L.append(f'\t\toifname "{s["iface"]}" {_fam(addr)} daddr {addr} udp dport {DNS_PORT} counter accept comment "NOTIFY to a nameserver exit"')
@@ -281,9 +287,10 @@ def _page_up() -> tuple[str, int] | None:
         return None
 
 
-def render(folder, up_addr: str | None = None, listen: str | None = None, page_addr: str | None = None) -> tuple[dict | None, str, str]:
+def render(folder, up_addr: str | None = None, listen: str | None = None, page_addr: str | None = None,
+           state: Path | None = None) -> tuple[dict | None, str, str]:
     site = _site()
-    s = read_set(folder) if folder is not None else None
+    s = read_set(folder, state) if folder is not None else None
     host, port = upstream()
     up = (up_addr or resolve(host), port)
     page_up = ((page_addr, page_upstream()[1]) if page_addr else _page_up()) if s and s.get('page') else None
@@ -331,7 +338,7 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
         root = Path(edgenode.Node(state).state['root'])
     current = Path(root) / 'current'
     try:
-        s, ruleset, conf = render(current if (current / edgenet.CTL_FILE).exists() else None)
+        s, ruleset, conf = render(current if (current / edgenet.CTL_FILE).exists() else None, state=state)
     except (LinkError, edgenet.NetError) as exc:
         return False, str(exc)
     ok, said = site.load_firewall(ruleset)
@@ -366,7 +373,7 @@ def ship_status(state: Path) -> dict:
     except (OSError, ValueError):
         iface = None
     return {**drops.read(site._tool('nft'), TABLE), 'handshakes': site.handshakes(iface), 'applied': n.state.get('last_applied'),
-            'paths': edgepath.read_state(site.run_dir()), 'at': int(time.time())}
+            'paths': edgepath.read_state(site.run_dir()), 'paths_file': edgepath.read_file_status(site.run_dir()), 'at': int(time.time())}
 
 
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
@@ -414,14 +421,14 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
             moved = False
         if _RENDERED['page'] is not None or (Path(n.state['root']) / 'current' / LINK_FILE).exists():
             try:
-                cur = read_set(Path(n.state['root']) / 'current')
+                cur = read_set(Path(n.state['root']) / 'current', state)
             except (LinkError, edgenet.NetError):
                 cur = None
             if cur and cur.get('page'):
                 moved = moved or (_page_up() or (None,))[0] != _RENDERED['page']
         if moved and (Path(n.state['root']) / 'current').exists():
             print(f'edge link: the controller beside it moved: {reload(state, Path(n.state["root"]))[1]}', file=out)
-        probe.sync(Path(n.state['root']) / 'current', n.name, 'controller')
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'controller', n.state.get('controller_public'))
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)

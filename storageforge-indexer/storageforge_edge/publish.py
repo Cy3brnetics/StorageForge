@@ -17,6 +17,11 @@ bundle had them (a file put there with `storageforge-edge bundle new`, say):
     sfedge/controller.json
                       every node, once the controller is on the network: its address there and its API port, which the node calls
                       from then on instead of the controller's URL (edgenet.controller_text)
+    sfedge/paths.json every end of a pair with relays staged by the ring-policy plan (edgepath.py): the pair's relays, primary
+                      first, which its caller steers through; signed on its own with the controller's hybrid key, with a seq and
+                      an expiry, so the node's probe takes nothing it did not make
+    exit/relay-udp.json, site/relay-udp.json
+                      a relay's forwards, signed the same way: per allocation a port in 41000-41999 and the callee's own endpoint
     link              the controller's own link (kind controller): its net.json and controller.json, checked and reloaded by the
                       link (link.CHECK, RELOAD), and sfedge/link.json: the exits that pass the controller's page on from remote
                       devices (edgedevices.ADMIN), which the link lets in to the page's port and nothing else
@@ -30,7 +35,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import access, authelia, edgedevices, edgeexits, edgelogin, edgenet, edgesites, link, sitedns, store
+from . import access, authelia, edgedevices, edgeexits, edgelogin, edgenet, edgepath, edgesites, link, sitedns, store
 
 
 def _last(conn, node: str) -> dict | None:
@@ -83,10 +88,14 @@ def desired(ctl, conn, now: int | None = None) -> dict:
             ctl.audit(conn, 'system', 'net-psk', 'ok', ' and '.join(m['pair']), {'gen': m['gen'], 'sealed_to': m['pair']})
     psks = edgenet.psk_state(conn)['pairs']
     people = staff(ctl, conn)
+    now = int(now if now is not None else time.time())
+    ring_made = edgepath.bodies(conn, network, now) if network else {'nodes': {}, 'policy': {}}
+    cache = edgepath.signing_cache(conn)
     out = {}
     for name, kind in conn.execute('SELECT name, kind FROM edge_nodes ORDER BY name').fetchall():
         last = _last(conn, name)
         files = {f['path']: (f['mode'], f['content']) for f in (last or {}).get('files', [])}
+        had_paths = set(files)
         check, reload = (last or {}).get('check'), (last or {}).get('reload')
         cfg = edgenet.node_config(network, lk, psks, name) if network else None
         if cfg is not None and (cfg['peers'] or edgenet.NET_FILE in files or kind == 'controller'):
@@ -120,6 +129,13 @@ def desired(ctl, conn, now: int | None = None) -> dict:
                 for p, mode, content in exit_files or [(f'exit/{k}', 0o644, v) for k, v in edgeexits.empty_files().items()]:
                     files[p] = (mode, content)
                 check, reload = list(edgeexits.CHECK), list(edgeexits.RELOAD)
+        # the relay paths (edgepath.py), each file signed on its own: an exit's forwards only beside its exit files, a site's
+        # beside its targets.conf, the paths for any end of a pair with relays staged
+        signed = edgepath.files_for(ctl, conn, ring_made, name, kind, had_paths, now, cache) if network else {}
+        for p, v in signed.items():
+            if p == edgepath.PATHS_FILE or (kind == 'exit' and any(q.startswith('exit/') and q != p for q in files)) \
+                    or (kind == 'site' and edgesites.TARGETS_FILE in files):
+                files[p] = v
         if not files:
             continue
         want = sorted((p, m, c) for p, (m, c) in files.items())
@@ -127,6 +143,7 @@ def desired(ctl, conn, now: int | None = None) -> dict:
                 and check == last['check'] and reload == last['reload']:
             continue
         out[name] = {'files': want, 'check': check, 'reload': reload}
+    edgepath.save_cache(conn, cache)
     return out
 
 

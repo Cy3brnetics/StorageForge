@@ -34,6 +34,7 @@
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="domains" class="tab">Domains <span id="dnsbadge" class="badge" hidden></span></button>
       <button data-tab="network" class="tab">Network</button>
+      <button data-tab="relays" class="tab">Relays</button>
       <button data-tab="setup" class="tab" data-need="change">Set up hosts</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
       <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
@@ -512,16 +513,45 @@
     <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th>Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
     <h2>Pairs</h2>
     <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
-    <h2>Paths</h2>
-    <p class="muted">Measured only: each node pings the peers it would steer for every few seconds, and this shows what it saw and
-      which pairs would go through a relay if their direct path failed. Nothing is switched yet.</p>
+  </section>
+
+  <section id="tab-relays" class="tab-body" hidden>
+    <p class="muted">When a node cannot reach a peer directly, a third node that reaches both can pass its traffic on: one hop, the
+      tunnel's own encryption end to end, the relay copying sealed packets it cannot read. Each node pings the peers it steers for every
+      few seconds; when the direct path is down it points that peer at a relay staged here, walks on to the next one when that one
+      fails too, and tries the direct path again later. Only the less reachable end of a pair steers, and a node takes relays only from
+      the signed paths this controller sends it. Exits relay; a site only when it is given an address the internet reaches and relay on.</p>
     <p id="netpathsmsg" class="msg" hidden></p>
+    <dl id="relayinfo" class="facts"></dl>
+    <form id="ringform" class="card stack" data-need="settings">
+      <b>Relay policy</b>
+      <label class="check"><input type="checkbox" name="exits_eligible"> exits relay</label>
+      <div class="row wrap">
+        <label class="field">Probe every (s) <input name="probe_every" type="number" min="1" max="60"></label>
+        <label class="field">Down after misses <input name="misses" type="number" min="1" max="20"></label>
+        <label class="field">Relayed after (s) <input name="down_after" type="number" min="0" max="3600"></label>
+        <label class="field">Back after (s) <input name="up_after" type="number" min="0" max="86400"></label>
+        <label class="field">Another relay when faster by (%) <input name="better_by" type="number" min="0" max="100"></label>
+        <label class="field">Backups per pair <input name="backups" type="number" min="0" max="4"></label>
+        <label class="field">Try direct again after (s) <input name="trial_backoff" placeholder="60, 120, 300, 900"></label>
+      </div>
+      <table id="ringnodes"><thead><tr><th>Node</th><th>Kind</th><th>Relays</th><th>Failure domain</th><th>Relays at (a site)</th></tr></thead><tbody></tbody></table>
+      <p class="muted small">Planning stages a port in 41000-41999 on each relay of every pair a relay could carry, as they rank now; the
+        plan's diff lists them. An exit relaying for others publishes those UDP ports.</p>
+      <span class="row"><button class="btn pri">Plan it</button></span>
+    </form>
+    <h2>Pairs</h2>
+    <table id="netrelays"><thead><tr><th>Pair</th><th>Steered by</th><th>Path now</th><th>Chosen</th><th>Relay</th><th>Backups</th><th>Why</th></tr></thead><tbody></tbody></table>
+    <h2>Staged relays</h2>
+    <table id="ringstaged"><thead><tr><th>Pair</th><th>Relay</th><th>Port</th><th>Steered by</th></tr></thead><tbody></tbody></table>
+    <h2>Signed paths on the nodes</h2>
+    <table id="ringsigned"><thead><tr><th>Node</th><th>Made</th><th>In use</th><th>Pairs it steers</th><th>Forwards it carries</th><th>State</th></tr></thead><tbody></tbody></table>
+    <h2>Switches</h2>
+    <table id="ringswitches"><thead><tr><th>When</th><th>Node</th><th>Peer</th><th>From</th><th>To</th><th>Why</th></tr></thead><tbody></tbody></table>
     <h3>Probes</h3>
     <table id="netprobes"><thead><tr><th>Node</th><th>Kind</th><th>May relay</th><th>Pings</th><th>Last report</th></tr></thead><tbody></tbody></table>
     <h3>Matrix</h3>
     <table id="netmatrix"><thead><tr><th>From</th><th>To</th><th>State</th><th>Since</th><th>Round trip</th><th>Handshake</th></tr></thead><tbody></tbody></table>
-    <h3>Would-be relays</h3>
-    <table id="netrelays"><thead><tr><th>Pair</th><th>Steered by</th><th>Would use</th><th>Relay</th><th>Backups</th><th>Why</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-setup" class="tab-body" hidden>

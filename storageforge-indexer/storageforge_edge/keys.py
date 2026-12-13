@@ -43,6 +43,7 @@ NS_BUNDLE = 'storageforge-edge-bundle'
 NS_REQUEST = 'storageforge-edge-request'
 NS_ENROL = 'storageforge-edge-enrol'
 NS_TLS = 'storageforge-edge-tls'           # the statement that names the controller's TLS certificate (tls.py)
+NS_PATHS = 'storageforge-edge-paths'       # the relay paths and a relay's forwards (edgepath.py)
 
 
 class EdgeSignError(ValueError):
