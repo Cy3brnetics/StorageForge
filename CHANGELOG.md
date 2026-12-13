@@ -1,8 +1,12 @@
 # Changelog
 
-Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
+Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
 ## Unreleased
+
+### Added
+
+- **A fifth branch, `sf-files`:** `main` plus a file browser and editor for every managed host. The installer offers it (`--branch sf-files`, or the Branch question), and it has its own release channel and signed tags, `vX.Y.Z-sf-files` (`STORAGEFORGE_UPDATE_CHANNEL=sf-files`).
 
 ### Security
 - **Fixed: without Docker, any program on the machine could sign in to the web UI as anyone, an admin too.** In 0.6.12, a server with no `STORAGEFORGE_PROXY_HOST` believed `Remote-User` and `Remote-Groups` from loopback, which is how `serve --listen 127.0.0.1` from [Install, Without Docker](docs/install.md#5-without-docker) ran. Any local user or process, or any local service that could be made to send a request (a server-side request forgery), could send `Remote-User: x` and `Remote-Groups: admins` to port 8080 and be an admin, and an admin can reach every managed host over SSH. **The Docker stack was not open to it**: nginx overwrites those headers, the app's port is not published, and the app trusted only the proxy's address there, not loopback (checked against `docker-compose.yml` and `nginx-http.conf`). Now the app **trusts no proxy by default**, and believes identity headers only from a trusted peer that also sends the **proxy's secret** in `X-SF-Proxy-Auth`, when `STORAGEFORGE_AUTH_PROXY_SECRET_FILE` names one (32 random bytes or more, a file only the app's account reads, compared in constant time, and taken out of the request before anything logs it). A trusted set that holds loopback, or a `STORAGEFORGE_PROXY_HOST` that resolves to it, **stops `serve` at start** without the secret, with what to set; `serve --listen unix:PATH`, a Unix socket only the proxy can open, is the other way. A request with identity headers and no secret or a wrong one gets a 403 and a line in the server's log, as one from an untrusted address does. Tested with unit tests (forged headers from loopback, the wrong and the right secret, startup refused, the socket) and a live run of the stack (`STORAGEFORGE_TEST_LIVE_AUTH=1`); the nginx and Caddy examples in the install guide were not run. [The sign-in proxy](docs/security.md#the-sign-in-proxy)

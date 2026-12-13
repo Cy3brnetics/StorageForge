@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | Step | What it asks | Option |
 | :--- | :--- | :--- |
 | Install location | The folder, `~/storageforge` or `/opt/storageforge` as root. It checks you may write there and that there is room: about 1 GiB for the folder, and 5 GiB where Docker keeps its images. A folder that already holds an installation is offered as an upgrade, with its settings as the answers. A folder of something else is refused. | `--dir` |
-| Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge) or `mcp-proxy` (both) | `--branch`, `--ref` |
+| Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge), `mcp-proxy` (both) or `sf-files` (a file browser and editor) | `--branch`, `--ref` |
 | Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
 | Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
 | Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
@@ -77,7 +77,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
 
 | Option | What it does |
 | :--- | :--- |
-| `--branch NAME` | Run `main`, `mcp`, `proxy` or `mcp-proxy` instead of the latest release |
+| `--branch NAME` | Run `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files` instead of the latest release |
 | `--ref REF` | Run this tag or commit |
 | `--dir DIR` | Clone into this folder |
 | `--postgres` | Use PostgreSQL: makes a `POSTGRES_PASSWORD` and sets `COMPOSE_FILE` in `.env`, so later `docker compose` commands take both files |
@@ -157,7 +157,7 @@ Nothing is needed on the host for this, so a stack manager such as Portainer or 
 | Field | Value |
 |---|---|
 | Repository | `https://github.com/Cy3brnetics/StorageForge` |
-| Branch | a release tag of the branch you want to run (`refs/tags/v0.7.0`, `refs/tags/v0.7.0-mcp`…) where the tool takes a tag, or the branch itself (`main`, `mcp`, `proxy`, `mcp-proxy`) to run what is being developed |
+| Branch | a release tag of the branch you want to run (`refs/tags/v0.7.0`, `refs/tags/v0.7.0-mcp`…) where the tool takes a tag, or the branch itself (`main`, `mcp`, `proxy`, `mcp-proxy`, `sf-files`) to run what is being developed |
 | Compose file path | `storageforge-indexer/docker-compose.yml` |
 | Context directory | `./storageforge-indexer/` |
 | Build images on deploy | on (`--build`): the images are built from the repository, not pulled |

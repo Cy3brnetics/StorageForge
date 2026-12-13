@@ -63,7 +63,7 @@ Everything is set with environment variables. In Docker, put them in `.env` next
 | `STORAGEFORGE_DISK_WARN_PCT`, `STORAGEFORGE_DISK_CRIT_PCT` | `90`, `95` | How full a filesystem is before it raises an alert |
 | `STORAGEFORGE_ACCESS_LOG` | `changes` | `all`, `changes` (writes, 429s and 5xx) or `off` |
 | `STORAGEFORGE_UPDATE_URL` | unset | The http(s) address of the git repository releases are tagged in. Set: the server reads its tags every six hours and says when a newer release is there. Unset: it asks nothing. See [Updates](#updates) |
-| `STORAGEFORGE_UPDATE_CHANNEL` | `main` | Which branch's releases this installation follows: `main`, `mcp`, `proxy` or `mcp-proxy`. The installer sets it to the branch it installed. See [Updates](#updates) |
+| `STORAGEFORGE_UPDATE_CHANNEL` | `main` | Which branch's releases this installation follows: `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files`. The installer sets it to the branch it installed. See [Updates](#updates) |
 | `STORAGEFORGE_REPORT_CA_FILE` | `/run/sf-secrets/tls_cert` in compose | Certificate deployed jobs trust for an `https` report URL |
 
 ### Container and scripts
@@ -360,7 +360,7 @@ Read the release's *Upgrade notes* first: the one that brings the [sign-in servi
 
 ## Updates
 
-A release is a signed tag in the git repository StorageForge is published in. Each of the four maintained branches has its own series of release tags, its *channel*:
+A release is a signed tag in the git repository StorageForge is published in. Each of the five maintained branches has its own series of release tags, its *channel*:
 
 | Channel | Release tags |
 | :--- | :--- |
@@ -368,6 +368,7 @@ A release is a signed tag in the git repository StorageForge is published in. Ea
 | `mcp` | `vX.Y.Z-mcp` (and `vX.Y.Z.N-mcp`) |
 | `proxy` | `vX.Y.Z-proxy` |
 | `mcp-proxy` | `vX.Y.Z-mcp-proxy` |
+| `sf-files` | `vX.Y.Z-sf-files` |
 
 `X.Y.Z` is the version in the code of that branch, so `v0.7.0` and `v0.7.0-mcp` are the same release of the core, the second with the MCP server on top. An installation follows one channel, `STORAGEFORGE_UPDATE_CHANNEL` (`main` when unset; [the installer](install.md#in-one-line) sets it to the branch it installed), and is offered only that channel's releases. Any other tag, such as `v0.7.0-rc1` or `nightly`, is never offered. Two separate things watch for a release.
 

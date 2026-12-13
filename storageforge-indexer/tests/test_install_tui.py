@@ -429,7 +429,7 @@ class PlainQuestions(Base):
     def test_a_whole_install_answered_at_the_terminal(self):
         steps = [
             (r'== Install location ==[\s\S]*Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''),
-            (r'== Branch ==[\s\S]*Choose 1 to 5 \(Enter for 1\): ', ''),
+            (r'== Branch ==[\s\S]*Choose 1 to 6 \(Enter for 1\): ', ''),
             (r'== Database ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '3'),        # not a choice: asked again
             (r'Not one of the choices[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
             (r'== Port ==[\s\S]*Answer \(Enter for 8443\): ', '9443'),
@@ -479,7 +479,7 @@ class PlainQuestions(Base):
         self.assertIn('2. Sign in as alice', shown)
 
     def test_stopping_at_the_summary_changes_nothing(self):
-        steps = [(r'Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''), (r'Choose 1 to 5', ''), (r'Choose 1 to 2', ''),
+        steps = [(r'Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
@@ -497,7 +497,7 @@ class PlainQuestions(Base):
         (self.tmp / 'calls').unlink()
         steps = [(r'== Install location ==[\s\S]*Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''),
                  (r'already holds an installation[\s\S]*1\) Upgrade it[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
-                 (r'== Branch ==[\s\S]*Choose 1 to 5 \(Enter for 2\): ', ''),          # it follows main's head: that is the default
+                 (r'== Branch ==[\s\S]*Choose 1 to 6 \(Enter for 2\): ', ''),          # it follows main's head: that is the default
                  (r'== Port ==[\s\S]*Answer \(Enter for 9000\): ', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
                  (r'== Sign-in name ==[\s\S]*Answer \(Enter for sf\.home\.lan\): ', ''),
@@ -515,7 +515,7 @@ class PlainQuestions(Base):
         self.assertIn('Sign-in name:   sf.home.lan', shown, 'asked of an upgrade too')
 
     def test_without_a_name_with_a_dot_the_sign_in_name_must_be_typed(self):
-        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 5', ''), (r'Choose 1 to 2', ''),
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer: ', ''),
                  (r'A name is needed[\s\S]*== Sign-in name ==[\s\S]*Answer: ', '192.168.1.5'),
