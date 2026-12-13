@@ -40,6 +40,11 @@
                                [--memory-mb N] | detach RESOURCE | remove NAME | logs [--resource R] [--exit E]
                                                               edge functions (edgeworkers.py, docs/edge-workers.md): each change a
                                                               plan, shown with its code diff, applied with --apply or plan apply
+    storageforge-edge dns-client show [--json] | set EXIT [--on|--off] [--publish|--no-publish] [--zone Z] [--auth token|tunnel]
+                     [--log-names|--no-log-names] [--keep-days N] [--upstream ADDR#NAME]... [--apply] | token DEVICE [--mobileconfig FILE]
+                     [--apply] | names [--device D] [--json]
+                                                              the remote devices' encrypted DNS (devicedns.py, docs/edge-devices.md):
+                                                              set and token are plans; token's answer is shown once
     storageforge-edge plan new KIND [--set KEY=VALUE]... [--apply] | list [--json] | apply ID | discard ID
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
@@ -474,7 +479,7 @@ def _show_plan(plan: dict) -> None:
             print(f'      {k}: {a}' if a == b else f'    - {k}: {b}\n    + {k}: {a}' if c['before'] else f'    + {k}: {a}')
 
 
-def _applied(done: dict) -> int:
+def _applied(done: dict, mobileconfig: str | None = None) -> int:
     _show_plan(done['plan'])
     if done['shown_once'].get('token'):
         print('One-time token, shown only now:', file=sys.stderr)
@@ -484,6 +489,18 @@ def _applied(done: dict) -> int:
         print(f'The device\'s configuration ({dev["filename"]}), shown only now'
               + (': it holds its private key, kept nowhere else' if dev['private_key_included'] else '') + ':', file=sys.stderr)
         print(dev['conf'], end='')
+    dns = done['shown_once'].get('device_dns') or (dev or {}).get('dns')
+    if dns:
+        print('Its encrypted DNS' + (', with its token, shown only now' if dns['token_included'] else '') + ':', file=sys.stderr)
+        print(f'DNS over HTTPS: {dns["doh_url"]}')
+        print(f'DNS over TLS:   {dns["dot_host"]} (port {dns["dot_port"]})')
+        if mobileconfig:
+            with open(os.open(mobileconfig, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+                f.write(dns['mobileconfig'])
+            print(f'the Apple profile is in {mobileconfig} (0600)', file=sys.stderr)
+        else:
+            print('Android:', file=sys.stderr)
+            print(dns['android'], end='')
     if done.get('published'):
         made = done['published'].get('made') or {}
         print(f'published: {", ".join(f"{n} bundle {s}" for n, s in sorted(made.items())) or "no bundle changed"}', file=sys.stderr)
@@ -580,6 +597,54 @@ def _worker(args, ctl: Controller) -> int:
             return 0
         for r in reversed(rows):
             print(f'{time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["at"]))} {r["exit"]:<16} {r["resource"]:<20} {r["level"]:<7} {r["msg"]}')
+        return 0
+
+
+def _dns_client(args, ctl: Controller) -> int:
+    """storageforge-edge dns-client ...: the remote devices' encrypted DNS (devicedns.py). set and token are plans, shown with their
+    diff; --apply applies them at once as cli. token's answer holds the device's token, shown once."""
+    from . import devicedns
+
+    def planned(kind, params):
+        with ctl.connect() as conn:
+            plan = plans.make(ctl, conn, kind, params, _actor(), ALL)
+            if not args.apply:
+                _show_plan(plan)
+                print(f'apply it with: storageforge-edge plan apply {plan["id"]}', file=sys.stderr)
+                return 0
+            return _applied(plans.apply(ctl, conn, plan['id'], _actor(), ALL, reconfirm='cli'), getattr(args, 'mobileconfig', None))
+    if args.sub == 'set':
+        p = {'exit': args.exit}
+        for k in ('on', 'publish', 'log_names', 'auth', 'zone', 'keep_days'):
+            if getattr(args, k) is not None:
+                p[k] = getattr(args, k)
+        if args.upstream is not None:
+            p['upstream'] = [] if args.upstream == ['none'] else args.upstream
+        return planned('dns-client-set', p)
+    if args.sub == 'token':
+        return planned('dns-client-token', {'device': args.device})
+    with ctl.connect() as conn:
+        if args.sub == 'names':
+            rows = devicedns.names(conn, args.device, args.limit)
+            if args.json:
+                print(json.dumps(rows, indent=1))
+                return 0
+            for r in reversed(rows):
+                print(f'{time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["at"]))} {r["exit"]:<16} {r["device"]:<20} {r["type"]:<5} {r["rcode"]:<3} {r["name"]}')
+            return 0
+        data = devicedns.listing(conn)
+        if args.json:
+            print(json.dumps(data, indent=1))
+            return 0
+        if not data['exits']:
+            print('no exit has a client network yet: add a device first')
+        for x in data['exits']:
+            print(f'exit {x["exit"]}')
+            for k, v in x['text'].items():
+                print(f'  {k}: {v}')
+        for c in data['counts']:
+            print(f'  {c["exit"]:<16} {c["device"]:<20} {c["queries"]} questions, {c["nxdomain"]} NXDOMAIN, {c["refused"]} refused, '
+                  f'{c["servfail"]} failed')
         return 0
 
 
@@ -1080,6 +1145,30 @@ def build_parser() -> argparse.ArgumentParser:
     wl.add_argument('--exit')
     wl.add_argument('--limit', type=int, default=100)
     wl.add_argument('--json', action='store_true')
+    dc = sub.add_parser('dns-client', help='the remote devices\' encrypted DNS (DNS over HTTPS and over TLS): show, set, token, names')
+    dcs = dc.add_subparsers(dest='sub', required=True)
+    dcs.add_parser('show', help='each exit\'s setting and the counts').add_argument('--json', action='store_true')
+    dset = dcs.add_parser('set', help='turn it on or off on an exit, publish it, its name, who, logging (a plan)')
+    dset.add_argument('exit')
+    dset.add_argument('--on', dest='on', action='store_const', const=True, help='on, on the exit\'s client address')
+    dset.add_argument('--off', dest='on', action='store_const', const=False)
+    dset.add_argument('--publish', dest='publish', action='store_const', const=True, help='also on its public address (needs auth token)')
+    dset.add_argument('--no-publish', dest='publish', action='store_const', const=False)
+    dset.add_argument('--zone', help='the name is dns.ZONE: edge.internal (the default) or a domain kept here')
+    dset.add_argument('--auth', choices=('token', 'tunnel'), help='a device\'s token (the default), or the tunnel only (client address)')
+    dset.add_argument('--log-names', dest='log_names', action='store_const', const=True, help='log every name asked, not only counts')
+    dset.add_argument('--no-log-names', dest='log_names', action='store_const', const=False)
+    dset.add_argument('--keep-days', type=int, help='how long its log is kept, 1 to 14 days')
+    dset.add_argument('--upstream', action='append', help='ADDRESS#NAME: other names over DNS over TLS (repeat, up to 3; none to clear)')
+    dset.add_argument('--apply', action='store_true')
+    dtok = dcs.add_parser('token', help='a device\'s new token and its setup, shown once (a plan)')
+    dtok.add_argument('device')
+    dtok.add_argument('--mobileconfig', help='write the Apple profile to this file (0600) instead of printing the Android line')
+    dtok.add_argument('--apply', action='store_true')
+    dnm = dcs.add_parser('names', help='the names asked, where an exit logs them, newest last')
+    dnm.add_argument('--device')
+    dnm.add_argument('--limit', type=int, default=200)
+    dnm.add_argument('--json', action='store_true')
     pl = sub.add_parser('plan', help='the page\'s plans, from the host').add_subparsers(dest='sub', required=True)
     pn = pl.add_parser('new', help='make a plan (and with --apply, apply it at once)')
     pn.add_argument('kind', choices=plans.KINDS)
@@ -1188,7 +1277,7 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'worker': _worker, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
+                'plan': _plan_cmd, 'worker': _worker, 'dns-client': _dns_client, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:
