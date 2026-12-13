@@ -135,6 +135,19 @@ class HelperBash(_Tree):
             self.fail('the helper hung on a FIFO')
         self.assertFalse(out.startswith(b'OK'), out)
 
+    def test_the_open_watchdog_leaves_no_sleeper_behind(self):
+        unique = '13.57913'
+        h = self.tmp / 'watched'
+        h.write_text(self.helper.read_text().replace('OPEN_WAIT=10', f'OPEN_WAIT={unique}'))
+        out = subprocess.run(['bash', str(h)], input=transport.request('read', os.fsencode(self.root / 'a.txt'), 0, 3),
+                             capture_output=True, timeout=30).stdout
+        self.assertTrue(out.startswith(b'OK read'))
+        time.sleep(0.3)
+        left = subprocess.run(['pgrep', '-f', f'sleep {unique}'], capture_output=True, text=True).stdout.split()
+        for pid in left:
+            subprocess.run(['kill', pid], capture_output=True)
+        self.assertEqual(left, [], 'a sleep of the watchdog outlived the helper')
+
     def test_it_passes_shellcheck(self):
         try:
             from shellcheck_py import shellcheck   # noqa: F401
