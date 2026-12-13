@@ -53,6 +53,7 @@ On btrfs a walk also enters subvolumes nested inside the mount, which `-xdev` al
 | Subtree scans | `--path /srv/data` diffs only that subtree; deletions are scoped to it |
 | Load on the target | `find` and `sha256sum` run under `nice -n 10` and `ionice -c3` when available (`--no-nice` turns it off) |
 | A host claiming another's name | A host is pinned to the SSH host keys verified at its address. A different machine reporting an indexed name is refused and audited; the real host's data is untouched. After reinstalling a host: `storageforge-index hosts rekey <name>`, then scan it |
+| One address down | A scan at another address that proves the same pinned keys adds it as one of the host's [paths](security.md#host-paths). When the first path cannot be connected to, the next is tried, and the scan's log says so. A host key or login refusal is never retried elsewhere |
 
 ### Incremental sync
 

@@ -162,6 +162,8 @@ class Transport:
     strict: bool = False               # only a host key already in known_hosts (password flows); else trust on first use
     signing: object = None             # scansign.Signing: every payload signed on the host and checked before it is used
     via: str | None = None             # the address the connection is made to instead (a private network carries it); host is still what is checked
+    via_port: int | None = None        # the port at via, when it is not port (hostpaths: a path of its own)
+    direct: bool = False               # hostpaths chose the path: PATH_OF is not asked
     kex: list[str] | None = None       # ['-o', 'KexAlgorithms=...'] a caller decided; None: pqpolicy decides for host (the bound database)
     kex_extra: tuple = ()              # classical algorithms beyond pqpolicy.CLASSICAL_KEX this destination may use in prefer mode
     subject_type: str | None = None    # host or device: the machine this is, when the caller knows it, so its own exception decides
@@ -170,7 +172,7 @@ class Transport:
     def __post_init__(self):
         ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
         self._ctl_dir = None if self.local else tempfile.mkdtemp(prefix='sfidx-ssh-', dir=ctl_base)
-        if PATH_OF is not None and not self.local and self.via is None and self.known_hosts:
+        if PATH_OF is not None and not self.local and self.via is None and not self.direct and self.known_hosts:
             try:
                 via = PATH_OF(self.host, self.port)
                 # only for a host whose key is pinned: over another path nothing is trusted on first use
@@ -183,7 +185,8 @@ class Transport:
         return f'{self.user}@{self.host}' if self.user else self.host
 
     def _base(self) -> list[str]:
-        return ['ssh', '-p', str(self.port), '-o', f'ControlPath={self._ctl_dir}/%C']
+        port = self.via_port if self.via and self.via_port else self.port         # another path may listen on a port of its own
+        return ['ssh', '-p', str(port), '-o', f'ControlPath={self._ctl_dir}/%C']
 
     def kex_opts(self) -> list[str]:
         """The key exchange this connection may use, decided once per Transport by pqpolicy (strict: post-quantum only, unless host has
@@ -200,7 +203,8 @@ class Transport:
         argv = self._base() + self.kex_opts() + ([] if self.isolated else NO_HOP) + [
             '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={self.connect_timeout}',
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
-            '-o', 'StrictHostKeyChecking=' + ('yes' if self.strict else 'accept-new'),
+            # ssh keeps the first value it is given: over another address only the pinned key, never one taken on first use
+            '-o', 'StrictHostKeyChecking=' + ('yes' if self.strict or self.via else 'accept-new'),
             '-o', 'ControlMaster=auto', '-o', 'ControlPersist=120',
         ]
         if self.isolated:
@@ -219,6 +223,27 @@ class Transport:
             argv += ['-o', opt]
         # The login shell might be fish or csh; always hand the script to POSIX sh.
         return argv + ['--', self.target, 'sh -c ' + shlex.quote(script)]      # --: a target is never an option
+
+    def open(self, timeout: int | None = None) -> None:
+        """The master connection alone (-N: no command), which every command after it rides on. Raises RemoteError as run() does,
+        before anything ran on the host: what hostpaths tries one path after another with."""
+        if self.local:
+            return
+        argv = self.argv('true')
+        i = argv.index('--')
+        argv = argv[:i] + ['-N', '-f'] + argv[i:i + 2]        # -f: into the background once logged in, as the master
+        with tempfile.TemporaryFile() as err:                  # a file, not a pipe: the master keeps it open
+            try:
+                rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, env=self.env(),
+                                    timeout=timeout or self.connect_timeout + 20).returncode
+            except subprocess.TimeoutExpired:
+                raise RemoteError(f'ssh {self.target}: Connection timed out before logging in') from None
+            err.seek(0)
+            said = ' '.join(err.read().decode('utf-8', 'replace').strip().splitlines()[-5:]).strip()
+        if rc != 0:
+            from . import pqpolicy
+            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port, subject_type=self.subject_type, subject=self.subject)
+                              or f'ssh {self.target}: {said or "connection failed"}')
 
     def host_keys(self) -> list[str]:
         """SHA-256 fingerprints of the host keys ssh verified for this address (known_hosts): what the machine
@@ -289,7 +314,11 @@ class Transport:
 
     def close(self):
         if self._ctl_dir:
-            subprocess.run(self._base() + ['-O', 'exit', self.target], capture_output=True, env=child_env())
+            # %C hashes the HostName: the master over another path is found only with the options it was opened with
+            argv = self._base() + (['-o', f'HostName={self.via}'] if self.via else []) + ['-O', 'exit', self.target]
+            if self.isolated:
+                argv[1:1] = ['-F', '/dev/null']
+            subprocess.run(argv, capture_output=True, env=child_env())
             shutil.rmtree(self._ctl_dir, ignore_errors=True)
             self._ctl_dir = None
 

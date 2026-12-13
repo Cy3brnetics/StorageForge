@@ -14,7 +14,7 @@ import re
 import shlex
 import threading
 
-from . import pqpolicy
+from . import errlog, pqpolicy
 from .db import Conn
 from .scanner import _raw_names
 from .scriptkit import GIT_SSH_BODY
@@ -252,14 +252,15 @@ def open_host_transport(db, conn: Conn, host_name: str, action: str = 'scan'):
     if host_name.lower() in LOOPBACK and not conn.scalar('SELECT 1 FROM key_bindings WHERE lower(host_pattern) = lower(:h)', {'h': host_name}):
         raise LookupError(f'{host_name} is not an enrolled host')
 
+    from . import hostpaths
     from .runner import connect_address, ephemeral_agent, known_hosts_path
-    from .vault import Vault
+    from .vault import AuditLog, Vault
     addr = connect_address(conn, host_name)
     with Vault(db, conn).unlock() as vault:
         b = vault.resolve(addr, action)
         with ephemeral_agent(vault.decrypt_key(b.key_id, 'git')) as sock:
-            t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock,
-                          known_hosts=str(known_hosts_path()), isolated=True)
+            t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='git', audit=AuditLog(db, conn, vault.audit_key), log=errlog.say,
+                                         user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True)
             try:
                 yield t
             finally:

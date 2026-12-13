@@ -13,6 +13,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,10 @@ ALL = 'backups moves schedule planner workloads toolbox network sfnet hostlogs a
 # a stand-in for docker: records each call (and what came on stdin for the calls that take it), answers what install.sh reads
 FAKE_DOCKER = r'''#!/bin/sh
 echo "$*" >> "$T/calls"
+env >> "$T/docker-env"
 case "$*" in
+  "compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock status --json --peers=false") cat "$T/ts-status" ;;
+  "compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock serve status --json") cat "$T/ts-serve" ;;
   "compose exec -T storageforge storageforge-index authelia --help") [ -e "$T/authelia" ] ;;
   "compose exec -T storageforge storageforge-index authelia user add --help") echo "usage: authelia user add NAME [--role ROLE] [--email EMAIL]" ;;
   "compose exec -T storageforge storageforge-index site show") echo "(no name)  0123abcd" ;;
@@ -47,6 +51,12 @@ FAKE_HOSTNAME = '#!/bin/sh\ncase "$1" in -f) echo "${FQDN-sf.home.lan}" ;; -I) e
 AUTH_COMPOSE = 'services:\n  storageforge:\n    environment:\n      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set it}\n'
 MIGRATED = {'moved': ['alice', 'bob', 'carol'], 'kept_hash': ['alice'], 'needs_password': ['bob', 'carol'], 'skipped': [],
             'no_group': [{'username': 'dave', 'role': 'auditor'}], 'security_keys': {'bob': 1}}
+# a release's compose file with the tailscale container (docker-compose.yml, service tailscale)
+TS_COMPOSE = 'services:\n  storageforge: {}\n  tailscale: {}\n'
+TS_KEY = 'tskey-auth-kAbCdEf1CNTRL-0123456789abcdefXYZ'
+# what `tailscale status --json --peers=false` and `serve status --json` say once the node has joined and serves the web UI
+TS_STATUS = '{\n  "BackendState": "Running",\n  "Self": {\n    "HostName": "lab",\n    "DNSName": "lab.tail1234.ts.net.",\n    "TailscaleIPs": ["100.101.102.103"]\n  }\n}\n'
+TS_SERVE = '{"TCP": {"443": {"HTTPS": true}}, "Web": {"lab.tail1234.ts.net:443": {"Handlers": {"/": {"Proxy": "https+insecure://proxy:8444"}}}}}\n'
 # a stand-in for df: as much free space as $FREE_KB says, or plenty
 FAKE_DF = '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/x 999999999 1 ${FREE_KB:-99999999} 1% /"\n'
 # a stand-in for whiptail and dialog: logs its arguments, answers the next line of $T/answers whose title matches (TITLE|ANSWER),
@@ -183,6 +193,32 @@ class Base(unittest.TestCase):
         git(self.upstream, 'add', '-A')
         git(self.upstream, 'commit', '-q', '-m', version)
         git(self.upstream, 'tag', '-a', '-m', version, f'v{version}')
+
+    def tailscale_release(self, version):
+        """A release whose compose file has the tailscale container."""
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.yml').write_text(TS_COMPOSE)
+        (self.upstream / 'storageforge-indexer' / 'storageforge_index' / '__init__.py').write_text(f"__version__ = '{version}'\n")
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', version)
+        git(self.upstream, 'tag', '-a', '-m', version, f'v{version}')
+
+    def secret_file(self, name, text, mode=0o600):
+        f = self.tmp / name
+        f.write_text(text + '\n')
+        f.chmod(mode)
+        return f
+
+    def sudo_logs(self):
+        """sudo as a stand-in that only says what it was asked (the key file stays the test's own)"""
+        (self.bin / 'sudo').write_text(f'#!/bin/sh\necho "sudo $*" >> {self.tmp}/calls\n')
+
+    def everything_said(self, got=None):
+        """every command line docker was given, the environment it ran in, and what the installer printed"""
+        parts = [str(got.stdout) + str(got.stderr)] if got else []
+        for name in ('calls', 'docker-env'):
+            if (self.tmp / name).exists():
+                parts.append((self.tmp / name).read_text())
+        return '\n'.join(parts)
 
     def env(self, **more):
         return {'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.home), 'T': str(self.tmp), 'TERM': 'dumb',
@@ -434,6 +470,7 @@ class PlainQuestions(Base):
             (r'Not one of the choices[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
             (r'== Port ==[\s\S]*Answer \(Enter for 8443\): ', '9443'),
             (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
+            (r'== Tailscale ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
             (r'== Display name ==[\s\S]*Answer \(Enter for none\): ', 'Acme Lab'),
             (r'== Logo ==[\s\S]*Answer \(Enter for none\): ', str(self.logo)),
             (r'== Sign-in name ==[\s\S]*https://NAME:9443[\s\S]*Answer \(Enter for sf\.home\.lan\): ', 'Lab.Example.ORG'),
@@ -448,10 +485,19 @@ class PlainQuestions(Base):
             (r'toolbox needs workloads[\s\S]*press Enter to keep these: ', '6'),
             (r'6\) \[off\] Toolbox[\s\S]*press Enter to keep these: ', ''),
             (r'== Summary ==[\s\S]*Choose 1 to 3 \(Enter for 1\): ', ''),
+            (r'== Answers file ==[\s\S]*Answer \(Enter for none\): ', str(self.tmp / 'answers.txt')),
         ]
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
         self.assertEqual(code, 0, shown)
         self.assertNotIn('correct horse', shown, 'the password is never shown, not even as it is typed')
+        written = (self.tmp / 'answers.txt').read_text()
+        self.assertNotIn('correct horse', written, 'nor written to the answers file')
+        self.assertEqual(stat.S_IMODE((self.tmp / 'answers.txt').stat().st_mode), 0o600)
+        for line in (f'dir={self.dir}', 'branch=release', 'postgres=yes', 'localhost=yes', 'port=9443', 'auth_domain=lab.example.org',
+                     'display_name=Acme Lab', f'logo={self.logo}', 'admin_user=alice', 'admin_email=alice@example.org', '#admin_password_file=/root/storageforge-admin-password',
+                     'features=backups,moves,schedule,planner,network,hostlogs,agent', 'auto_update=no', 'tailscale=no'):
+            self.assertIn(line, written.splitlines())
+        self.assertIn(f'--answers {self.tmp}/answers.txt --non-interactive', shown)
         env = self.dotenv()
         for line in ('STORAGEFORGE_HTTPS_PORT=9443', 'STORAGEFORGE_HTTPS_BIND=127.0.0.1', 'STORAGEFORGE_UPDATE_CHANNEL=main',
                      'COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml',
@@ -466,7 +512,7 @@ class PlainQuestions(Base):
         self.assertEqual([c for c in self.calls() if c.startswith('systemctl')], [], 'automatic updates were left off')
         summary = shown[shown.index('== Summary =='):]
         for text in (f'Install into:     {self.dir}', 'Edition:        the latest release of main', 'Database:       PostgreSQL',
-                     'Web UI:         port 9443, this machine only (127.0.0.1)', 'Sign-in name:   lab.example.org',
+                     'Web UI:         port 9443, this machine only (127.0.0.1)', 'Tailscale:      no', 'Sign-in name:   lab.example.org',
                      f'Display name:   Acme Lab, logo {self.logo}',
                      'First admin:    alice (alice@example.org)', 'Auto updates:   off',
                      'Features on:    Backup jobs, Moves, Schedule, Planner, Network devices, Host logs, Agent'):
@@ -480,7 +526,8 @@ class PlainQuestions(Base):
 
     def test_stopping_at_the_summary_changes_nothing(self):
         steps = [(r'Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
-                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
+                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', '2'),
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm'), steps)
@@ -500,10 +547,12 @@ class PlainQuestions(Base):
                  (r'== Branch ==[\s\S]*Choose 1 to 6 \(Enter for 2\): ', ''),          # it follows main's head: that is the default
                  (r'== Port ==[\s\S]*Answer \(Enter for 9000\): ', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
+                 (r'== Tailscale ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
                  (r'== Sign-in name ==[\s\S]*Answer \(Enter for sf\.home\.lan\): ', ''),
                  (r'== Automatic updates ==[\s\S]*Choose', ''),
                  (r'== Features ==[\s\S]*press Enter to keep these: ', ''),
-                 (r'== Summary ==[\s\S]*Choose 1 to 3', '')]
+                 (r'== Summary ==[\s\S]*Choose 1 to 3', ''),
+                 (r'== Answers file ==[\s\S]*Answer', '')]
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
         self.assertEqual(code, 0, shown)
         for asked in ('== Database ==', '== Display name ==', '== First admin =='):
@@ -516,7 +565,8 @@ class PlainQuestions(Base):
 
     def test_without_a_name_with_a_dot_the_sign_in_name_must_be_typed(self):
         steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
-                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
+                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer: ', ''),
                  (r'A name is needed[\s\S]*== Sign-in name ==[\s\S]*Answer: ', '192.168.1.5'),
                  (r'not a name with a dot[\s\S]*== Sign-in name ==[\s\S]*Answer: ', 'nas.home.arpa'),
@@ -544,12 +594,13 @@ class Dialogs(Base):
 
     def test_whiptail_asks_each_question_and_installs_what_it_was_told(self):
         self.fake('whiptail', self.bin)
-        self.answers('Install location|' + str(self.dir), 'Branch|main', 'Database|sqlite', 'Port|8443', 'Network|all', 'Display name|',
-                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|')
+        self.answers('Install location|' + str(self.dir), 'Branch|main', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no', 'Display name|',
+                     'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|backups moves workloads toolbox', 'Summary|',
+                     'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
         calls = self.tui_calls()
-        self.assertEqual([c[0] for c in calls], ['whiptail'] * 12)
+        self.assertEqual([c[0] for c in calls], ['whiptail'] * 14)
         self.assertEqual(by_title(calls, 'Sign-in name')[-1], 'sf.home.lan', "the machine's name is the default")
         by = {c[c.index('--title') + 1]: c for c in calls}
         menu = by['Branch']
@@ -568,9 +619,9 @@ class Dialogs(Base):
 
     def test_a_feature_without_what_it_needs_is_asked_again(self):
         self.fake('whiptail', self.bin)
-        self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Display name|',
+        self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no', 'Display name|',
                      'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|toolbox', 'Features|',   # the message, then the list again
-                     'Features|', 'Summary|')
+                     'Features|', 'Summary|', 'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-start'], self.env(TERM='xterm'), [])
         self.assertEqual(code, 0, shown)
         boxes = [c for c in self.tui_calls() if '--msgbox' in c]
@@ -586,6 +637,20 @@ class Dialogs(Base):
         self.assertIn('nothing was installed or changed', shown)
         self.assertFalse(self.dir.exists())
 
+    def test_cancel_at_the_answers_file_question_still_installs(self):
+        # asked after Install was chosen: Cancel or Escape there means no file
+        for key in ('<no>', '<esc>'):
+            shutil.rmtree(self.dir, True)
+            self.fake('whiptail', self.bin)
+            self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|all', 'Tailscale|no',
+                         'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
+                         'Answers file|' + key)
+            code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm'), [])
+            self.assertEqual(code, 0, shown)
+            self.assertNotIn('nothing was installed or changed', shown, key)
+            self.assertIn('STORAGEFORGE_FEATURES=planner', self.dotenv())
+            self.assertIn('is running in', shown)
+
     def test_dialog_when_there_is_no_whiptail(self):
         tools = self.tmp / 'tools'                     # what install.sh runs, and no whiptail
         tools.mkdir()
@@ -594,8 +659,9 @@ class Dialogs(Base):
             if shutil.which(name):
                 (tools / name).symlink_to(shutil.which(name))
         self.fake('dialog', self.bin)
-        self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|localhost',
-                     'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|')
+        self.answers('Install location|' + str(self.dir), 'Branch|release', 'Database|sqlite', 'Port|8443', 'Network|localhost', 'Tailscale|no',
+                     'Display name|', 'Logo|', 'Sign-in name|sf.home.lan', 'First admin|', 'Automatic updates|off', 'Features|planner', 'Summary|',
+                     'Answers file|')
         code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TERM='xterm', PATH=f'{self.bin}:{tools}'), [])
         self.assertEqual(code, 0, shown)
         calls = self.tui_calls()
@@ -605,6 +671,368 @@ class Dialogs(Base):
         self.assertIn('--yes-label', next(c for c in calls if '--yesno' in c))
         self.assertIn('STORAGEFORGE_HTTPS_BIND=127.0.0.1', self.dotenv())
         self.assertIn('STORAGEFORGE_FEATURES=planner', self.dotenv())
+
+
+@unittest.skipUnless(shutil.which('git') and shutil.which('sh') and shutil.which('stty') and os.uname().sysname == 'Linux', 'needs git, sh, stty and Linux')
+class Tailscale(Base):
+    """The tailnet: the key into a 0600 file that .env names (never the key itself), the stack's tailscale container waited for, and
+    its address there in the last steps; an upgrade keeps the join."""
+
+    def setUp(self):
+        super().setUp()
+        self.tailscale_release('0.7.1')
+        self.sudo_logs()
+        self.keyfile = self.dir / 'secrets' / 'ts-authkey'
+
+    def joined(self):
+        (self.tmp / 'ts-status').write_text(TS_STATUS)
+        (self.tmp / 'ts-serve').write_text(TS_SERVE)
+
+    def check_the_key_went_only_into_its_file(self, got):
+        self.assertEqual(self.keyfile.read_text(), TS_KEY + '\n')
+        self.assertEqual(stat.S_IMODE(self.keyfile.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.keyfile.parent.stat().st_mode), 0o700)
+        env = self.dotenv()
+        self.assertIn(f'STORAGEFORGE_TS_AUTHKEY_FILE={self.keyfile}', env)
+        self.assertNotIn(TS_KEY, '\n'.join(env), 'never the key in .env')
+        self.assertNotIn(TS_KEY, self.everything_said(got), 'nor on a command line, in what docker ran with or in what was printed')
+        self.assertFalse([line for line in env if line.startswith('STORAGEFORGE_TS_AUTHKEY=')])
+        if os.geteuid() != 0:
+            self.assertIn(f'sudo chown 0:0 {self.keyfile}', self.calls(), "made root's: the container reads it as root with no capabilities")
+
+    def test_a_key_file_joins_and_the_last_steps_give_the_tailnet_address(self):
+        given = self.secret_file('my-key', TS_KEY)
+        self.joined()
+        got = self.install('--dir', str(self.dir), '--tailscale-authkey-file', str(given), '--tailscale-hostname', 'lab')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.check_the_key_went_only_into_its_file(got)
+        self.assertIn('STORAGEFORGE_TS_HOSTNAME=lab', self.dotenv())
+        calls = self.calls()
+        self.assertLess(calls.index('compose up -d --build'), calls.index('compose exec -T tailscale tailscale --socket=/tmp/tailscaled.sock status --json --peers=false'))
+        self.assertIn('On your tailnet it is also at https://lab.tail1234.ts.net', got.stdout)
+        self.assertIn('4. Add your first host', got.stdout)
+        self.assertIn('Tailscale (100.x) address', got.stdout)
+
+    def test_the_key_from_the_environment_does_not_reach_docker_s(self):
+        got = self.install('--dir', str(self.dir), '--admin-user', 'alice', STORAGEFORGE_TS_AUTHKEY=TS_KEY, STORAGEFORGE_ADMIN_PASSWORD='correct horse battery')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.check_the_key_went_only_into_its_file(got)
+        self.assertIn('STORAGEFORGE_TS_HOSTNAME=storageforge', self.dotenv())
+        said = self.everything_said(got)
+        self.assertNotIn('STORAGEFORGE_TS_AUTHKEY=', (self.tmp / 'docker-env').read_text(), 'compose would hand it to the container')
+        self.assertNotIn('correct horse', said, 'nor the admin password, which goes in on stdin')
+        self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n')
+        self.assertIn('did not join your tailnet within 2 minutes', got.stderr, 'the stand-in never joins')
+        self.assertIn('It is not on your tailnet yet', got.stdout)
+
+    def test_a_key_root_cannot_be_given_says_how_to_finish(self):
+        if os.geteuid() == 0:
+            self.skipTest('root needs no sudo')
+        (self.bin / 'sudo').write_text('#!/bin/sh\nexit 1\n')
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn(f'sudo chown root:root {self.keyfile}', got.stderr)
+        self.assertNotIn('status --json', '\n'.join(self.calls()), 'not waited for: it cannot read the key')
+        self.assertNotIn(TS_KEY, self.everything_said(got))
+
+    def test_the_last_step_says_how_to_finish_when_root_cannot_be_given_the_key(self):
+        if os.geteuid() == 0:
+            self.skipTest('root needs no sudo')
+        (self.bin / 'sudo').write_text('#!/bin/sh\nexit 1\n')
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        steps = got.stdout[got.stdout.index('From here to the first working connection'):]
+        self.assertIn(f'sudo chown root:root {self.keyfile}', steps)
+        self.assertIn('docker compose up -d', steps)
+        self.assertNotIn('The reason is in', steps, 'the logs only say there is no key')
+
+    def sudo_docker(self, chown_works):
+        """an account that reaches Docker only through sudo"""
+        real = self.bin / 'docker-real'
+        (self.bin / 'docker').rename(real)
+        (self.bin / 'docker').write_text(f'#!/bin/sh\n[ "$1" != info ] || [ -n "${{VIA_SUDO:-}}" ] || [ "$2" = --format ] || exit 1\nexec {real} "$@"\n')
+        (self.bin / 'docker').chmod(0o755)
+        (self.bin / 'sudo').write_text(f'#!/bin/sh\necho "sudo $*" >> {self.tmp}/calls\n'
+                                       f'case $1 in docker) shift; VIA_SUDO=1 exec docker "$@" ;; chown) exit {0 if chown_works else 1} ;; esac\nexit 1\n')
+
+    def test_with_docker_through_sudo_the_tailscale_hints_say_sudo(self):
+        if os.geteuid() == 0:
+            self.skipTest('root needs no sudo')
+        self.sudo_docker(chown_works=True)
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("can't reach Docker", got.stderr)
+        self.assertIn('did not join your tailnet within 2 minutes', got.stderr)
+        self.assertIn('&& sudo docker compose logs tailscale', got.stderr)
+        self.assertNotIn('&& docker compose', got.stdout + got.stderr)
+        shutil.rmtree(self.dir)
+        (self.bin / 'docker-real').rename(self.bin / 'docker')
+        self.sudo_docker(chown_works=False)
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('then cd ' + str(self.dir / 'storageforge-indexer') + ' && sudo docker compose up -d', got.stderr)
+        self.assertNotIn('&& docker compose', got.stdout + got.stderr)
+
+    def test_a_name_without_a_key_joins_nothing_and_is_not_taken_as_joined(self):
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale_hostname=lab\n')
+        for args in (('--non-interactive', '--dir', str(self.dir), '--tailscale-hostname', 'lab'), ('--answers', str(f), '--non-interactive')):
+            got = self.install(*args)
+            self.assertEqual(got.returncode, 1, args)
+            self.assertIn('a tailnet name needs the key', got.stderr, args)
+        self.assertFalse(self.dir.exists())
+        # an installation whose .env holds a name alone (as this installer wrote one before) is not on a tailnet
+        self.assertEqual(self.install('--dir', str(self.dir)).returncode, 0)
+        with open(self.dir / 'storageforge-indexer' / '.env', 'a') as e:
+            e.write('STORAGEFORGE_TS_HOSTNAME=lab\n')
+        (self.tmp / 'calls').unlink()
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('status --json', '\n'.join(self.calls()), 'no two-minute wait for a node that was never told to join')
+        self.assertNotIn('tailnet', got.stdout.split('From here')[1].split('4. Add')[0])
+        # the name of an installation that joined may be changed alone
+        shutil.rmtree(self.dir)
+        self.joined()
+        self.assertEqual(self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY).returncode, 0)
+        got = self.install('--dir', str(self.dir), '--tailscale-hostname', 'lab2')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_TS_HOSTNAME=lab2', self.dotenv())
+
+    def test_the_environment_key_wins_over_the_answers_file_and_an_option_over_both(self):
+        old = 'tskey-auth-kOLDOLD1CNTRL-0123456789abcdefOLD'
+        oldfile = self.secret_file('old-key', old)
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale=yes\ntailscale_authkey_file={oldfile}\n')
+        got = self.install('--answers', str(f), '--non-interactive', STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.keyfile.read_text(), TS_KEY + '\n', 'the environment key, as docs/install.md says')
+        newer = 'tskey-auth-kNEWNEW1CNTRL-0123456789abcdefNEW'
+        got = self.install('--answers', str(f), '--non-interactive', '--tailscale-authkey-file', str(self.secret_file('new', newer)),
+                           STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.keyfile.read_text(), newer + '\n', 'the option wins over both')
+
+    def test_an_option_wins_over_tailscale_no_in_the_answers_file(self):
+        f = self.tmp / 'answers.txt'
+        f.write_text(f'dir={self.dir}\ntailscale=no\n')
+        got = self.install('--answers', str(f), '--non-interactive', '--tailscale-authkey-file', str(self.secret_file('k', TS_KEY)))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.check_the_key_went_only_into_its_file(got)
+
+    def test_no_tailscale_on_an_installation_that_joined_keeps_it_and_says_so(self):
+        self.joined()
+        self.assertEqual(self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY).returncode, 0)
+        got = self.install('--dir', str(self.dir), '--no-tailscale')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('stays on it', got.stdout)
+        self.assertIn('https://lab.tail1234.ts.net', got.stdout, 'the last steps still give the address')
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
+                 (r'== Branch ==[\s\S]*Choose 1 to 6', ''), (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
+                 (r'== Features ==[\s\S]*press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--no-tailscale', '--dir', str(self.dir)], self.env(), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertNotIn('== Tailscale ==', shown)
+        self.assertIn('Tailscale:      kept: it joined before', shown)
+
+    def test_with_the_sign_in_service_the_tailnet_address_is_not_offered_as_a_way_in(self):
+        compose = self.upstream / 'storageforge-indexer' / 'docker-compose.yml'
+        compose.write_text(AUTH_COMPOSE + '  tailscale: {}\n')
+        git(self.upstream, 'commit', '-q', '-am', 'both')
+        git(self.upstream, 'tag', '-a', '-m', '0.7.3', 'v0.7.3')
+        self.joined()
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('nobody can sign in at that address yet', got.stdout)
+        self.assertIn('Sign in from your LAN\n   at https://sf.home.lan:8443', got.stdout)
+        self.assertNotIn('a certificate browsers trust', got.stdout)
+
+    def test_wrong_keys_names_and_files_stop_before_anything_happens(self):
+        loose = self.secret_file('loose-key', TS_KEY, 0o644)
+        bad = self.secret_file('bad-key', 'hunter2-is-not-a-key')
+        for args, env, why in ((('--tailscale-authkey-file', str(loose)), {}, 'may be read or written by others'),
+                               (('--tailscale-authkey-file', str(bad)), {}, 'not a Tailscale auth key'),
+                               (('--tailscale-authkey-file', str(self.tmp / 'none')), {}, 'cannot read'),
+                               ((), {'STORAGEFORGE_TS_AUTHKEY': 'tskey-auth-has space'}, 'not a Tailscale auth key'),
+                               (('--tailscale-hostname', 'my_lab'), {}, 'letters, digits and hyphens'),
+                               (('--tailscale-hostname', '-lab'), {}, 'letters, digits and hyphens'),
+                               (('--no-tailscale', '--tailscale-authkey-file', str(self.secret_file('k', TS_KEY))), {}, 'not both')):
+            got = self.install('--dir', str(self.dir), *args, **env)
+            self.assertEqual(got.returncode, 1, args)
+            self.assertIn(why, got.stderr, args)
+            self.assertNotIn('hunter2', got.stderr, 'what the file holds is never repeated')
+            self.assertNotIn('has space', got.stderr)
+        self.assertFalse(self.dir.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_a_release_without_the_tailscale_container_stops_before_starting(self):
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.yml').unlink()
+        git(self.upstream, 'commit', '-q', '-am', 'no tailscale')
+        git(self.upstream, 'tag', '-a', '-m', '0.7.2', 'v0.7.2')
+        got = self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('has no Tailscale container', got.stderr)
+        self.assertNotIn('compose up -d --build', self.calls())
+        self.assertFalse(self.keyfile.exists())
+
+    def test_an_upgrade_keeps_the_join_and_does_not_ask_again(self):
+        self.joined()
+        self.assertEqual(self.install('--dir', str(self.dir), STORAGEFORGE_TS_AUTHKEY=TS_KEY).returncode, 0)
+        before = self.dotenv()
+        (self.tmp / 'calls').unlink()
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual([line for line in self.dotenv() if line.startswith('STORAGEFORGE_TS_')], [line for line in before if line.startswith('STORAGEFORGE_TS_')])
+        self.assertNotIn('chown', '\n'.join(self.calls()), 'the key file is left as it is')
+        self.assertIn('https://lab.tail1234.ts.net', got.stdout, 'the address there is still said')
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'already holds an installation[\s\S]*Choose 1 to 2', ''),
+                 (r'== Branch ==[\s\S]*Choose 1 to 6', ''), (r'== Port ==[\s\S]*Answer', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose', ''),
+                 (r'== Features ==[\s\S]*press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertNotIn('== Tailscale ==', shown)
+        self.assertIn('Tailscale:      kept: it joined before', shown)
+
+    def test_the_questions_take_the_key_without_showing_it(self):
+        self.joined()
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
+                 (r'Answer \(Enter for 8443\)', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Tailscale ==[\s\S]*2\) Join my tailnet[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
+                 (r'== Tailscale key ==[\s\S]*Key \(not shown as you type\): ', 'tskey-oauth-nope'),
+                 (r'not a Tailscale auth key[\s\S]*Key \(not shown as you type\): ', TS_KEY),
+                 (r'== Tailnet name ==[\s\S]*Answer \(Enter for storageforge\): ', 'my lab'),
+                 (r'letters, digits and hyphens[\s\S]*Answer \(Enter for storageforge\): ', 'lab'),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''), (r'== Sign-in name ==[\s\S]*Answer', ''),
+                 (r'== First admin ==[\s\S]*Answer', ''), (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''),
+                 (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', ''),
+                 (r'== Answers file ==[\s\S]*Answer', str(self.tmp / 'answers.txt'))]
+        code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(), steps)
+        self.assertEqual(code, 0, shown)
+        self.assertNotIn(TS_KEY, shown, 'not as it is typed, not in the summary or the command')
+        self.assertNotIn('tskey-oauth-nope', shown)
+        self.assertIn('Tailscale:      joins your tailnet as lab', shown)
+        self.assertIn('--tailscale-hostname lab', shown)
+        self.assertIn('STORAGEFORGE_TS_AUTHKEY or --tailscale-authkey-file FILE', shown)
+        self.check_the_key_went_only_into_its_file(None)
+        self.assertNotIn(TS_KEY, shown + self.everything_said())
+        written = (self.tmp / 'answers.txt').read_text()
+        self.assertNotIn('tskey', written.replace('#tailscale_authkey_file', ''))
+        self.assertIn('tailscale=yes\ntailscale_hostname=lab\n#tailscale_authkey_file=', written)
+        self.assertIn('https://lab.tail1234.ts.net', shown)
+
+
+@unittest.skipUnless(shutil.which('git') and shutil.which('sh') and shutil.which('stty') and os.uname().sysname == 'Linux', 'needs git, sh, stty and Linux')
+class Answers(Base):
+    """--answers FILE: KEY=VALUE lines, read as text and checked as the options are, with the line of anything wrong."""
+
+    def write(self, text, name='answers.txt'):
+        f = self.tmp / name
+        f.write_text(text)
+        return f
+
+    def test_a_good_file_installs_straight_through(self):
+        pw = self.secret_file('pw', 'correct horse battery')
+        f = self.write(f"""# my lab
+dir={self.dir}
+branch=release
+postgres=yes
+  localhost=no
+port=9443
+auth_domain=Lab.Example.ORG
+display_name="Bob's Lab"
+logo={self.logo}
+admin_user=alice
+admin_email=alice@example.org
+admin_password_file={pw}
+features=moves,backups,hostlogs
+auto_update=no
+tailscale=no
+""")
+        got = self.install('--answers', str(f), '--non-interactive')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.dotenv()
+        for line in ('STORAGEFORGE_HTTPS_PORT=9443', 'COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml',
+                     'STORAGEFORGE_FEATURES=backups,moves,hostlogs', 'STORAGEFORGE_AUTH_DOMAIN=lab.example.org'):
+            self.assertIn(line, env)
+        self.assertEqual(self.sf_calls(), ['features --help', 'features set backups,moves,hostlogs', 'site show',
+                                           "site init --name Bob's Lab --display-name Bob's Lab --logo /tmp/sf-logo.svg", 'user add alice --role admin'])
+        self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n', 'from its file, on stdin')
+        self.assertNotIn('correct horse', self.everything_said(got))
+
+    def test_options_win_over_the_file_and_the_environment_names_it_too(self):
+        f = self.write(f'dir={self.dir}\nport=9443\n')
+        got = self.install('--port', '9000', '--no-start', STORAGEFORGE_INSTALL_ANSWERS=str(f))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_HTTPS_PORT=9000', self.dotenv())
+
+    def test_wrong_lines_are_refused_with_their_number(self):
+        loose = self.secret_file('loose', 'correct horse battery', 0o644)
+        key = self.secret_file('key', TS_KEY)
+        for text, why in (('port=9443\ncolour=blue\n', 'line 2: unknown key colour'),
+                          ('# x\n\nport=99999\n', 'line 3: port is a number from 1 to 65535'),
+                          ('postgres=maybe\n', 'line 1: postgres is yes or no'),
+                          ('branch=edge\n', 'line 1: branch is release'),
+                          ('features=toolbox\n', 'line 1: toolbox needs workloads'),
+                          ('auth_domain=10.0.0.1\n', 'line 1: 10.0.0.1 is not a name with a dot'),
+                          ('admin_user=bad name\n', 'line 1: an account name'),
+                          ('dir=relative/path\n', 'line 1: dir is a full path'),
+                          ('port=1\nport=2\n', 'line 2: port is given twice'),
+                          ('just words\n', 'line 1: not KEY=VALUE'),
+                          ('admin_password=correct horse battery\n', 'line 1: admin_password: a password or key is never put in the answers file'),
+                          ('tailscale_authkey=' + TS_KEY + '\n', 'line 1: tailscale_authkey looks like a Tailscale key'),
+                          ('ts_authkey=x\n', 'line 1: ts_authkey: a password or key is never put'),
+                          ('display_name=' + TS_KEY + '\n', 'line 1: display_name looks like a Tailscale key'),
+                          (f'admin_password_file={loose}\n', 'line 1: the admin\'s password file'),
+                          (f'tailscale_hostname=my_lab\n', 'line 1: a tailnet name is letters'),
+                          (f'tailscale_authkey_file={loose}\n', 'may be read or written by others'),
+                          (f'tailscale_authkey_file={self.secret_file("pwk", "correct horse battery")}\n', 'not a Tailscale auth key'),
+                          ('tailscale=yes\n', 'tailscale=yes needs the key'),
+                          ('edge=yes\n', "line 1: edge is for SF Edge's controller alone")):
+            f = self.write(text)
+            got = self.install('--answers', str(f), '--non-interactive', '--dir', str(self.dir))
+            self.assertEqual(got.returncode, 1, text)
+            self.assertIn(why, got.stderr, text)
+            self.assertNotIn('correct horse', got.stderr, 'what a secret file holds is never repeated')
+            self.assertNotIn(TS_KEY, got.stderr)
+        self.assertIn(f'{self.tmp}/answers.txt, line', got.stderr, 'the file is named')
+        self.assertFalse(self.dir.exists())
+        self.assertNotIn('compose up -d --build', self.calls(), 'only the checks of what it needs')
+        self.assertTrue(key.exists())
+
+    def test_with_a_terminal_it_asks_with_the_file_as_the_answers_already_chosen(self):
+        f = self.write(f'dir={self.dir}\nport=9443\nlocalhost=yes\nauth_domain=lab.example.org\nfeatures=planner\n')
+        steps = [(r'== Install location ==[\s\S]*Answer \(Enter for ' + re.escape(str(self.dir)) + r'\): ', ''),
+                 (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''), (r'== Port ==[\s\S]*Answer \(Enter for 9443\): ', ''),
+                 (r'== Network ==[\s\S]*Choose 1 to 2 \(Enter for 2\): ', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer \(Enter for lab\.example\.org\): ', ''), (r'== First admin ==[\s\S]*Answer', ''),
+                 (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''), (r'4\) \[on \] Planner[\s\S]*press Enter to keep these: ', ''),
+                 (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--answers', str(f)], self.env(), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertIn('--localhost --port 9443 --auth-domain lab.example.org --features planner', shown)
+
+    def test_the_file_it_writes_reads_back_as_the_same_answers(self):
+        values = {'dir': '/srv/my lab', 'branch': 'proxy', 'ref': '', 'postgres': '1', 'localhost': '1', 'port': '9443', 'auth_domain': 'forge.home.arpa',
+                  'display_name': "Bob's Lab", 'logo': str(self.logo), 'site_name': 'Home', 'admin_user': 'bob', 'admin_email': 'bob@example.org',
+                  'auto': '1', 'features': 'backups moves workloads toolbox', 'start': '1', 'ts': 'join', 'ts_host': 'lab',
+                  'ts_keyfile': str(self.secret_file('key', TS_KEY)), 'ts_yes': '0', 'admin_pw': 'correct horse battery', 'ts_key': TS_KEY}
+        out = self.tmp / 'written.txt'
+        script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in values.items()) + f'\nwrite_answers {shlex.quote(str(out))}\nreproduce\n'
+        first = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(first.returncode, 0, first.stderr)
+        text = out.read_text()
+        self.assertNotIn('correct horse', text)
+        self.assertNotIn(TS_KEY, text)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        blank = {k: '' for k in values} | {'postgres': '0', 'localhost': '0', 'auto': '0', 'start': '1', 'ts_yes': '0'}
+        script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in blank.items()) + \
+            f'\nread_answers {shlex.quote(str(out))}\n[ "$ts_yes" -eq 0 ] || ts=join\nreproduce\n'
+        again = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout, first.stdout)
+        self.assertIn('--tailscale-authkey-file', first.stdout)
 
 
 @unittest.skipUnless(shutil.which('sh') and shutil.which('git'), 'needs sh')
@@ -670,7 +1098,8 @@ class Location(Base):
 class Reproduce(unittest.TestCase):
     def reproduce(self, **values):
         base = {'dir': '/opt/storageforge', 'branch': '', 'ref': '', 'postgres': '0', 'localhost': '0', 'port': '', 'auth_domain': '', 'display_name': '',
-                'logo': '', 'site_name': '', 'admin_user': '', 'admin_email': '', 'auto': '0', 'features': '', 'start': '1', **values}
+                'logo': '', 'site_name': '', 'admin_user': '', 'admin_email': '', 'auto': '0', 'features': '', 'start': '1',
+                'ts': '', 'ts_host': '', 'ts_keyfile': '', **values}
         script = functions() + '\n'.join(f'{k}={shlex.quote(v)}' for k, v in base.items()) + '\nreproduce\n'
         got = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
         self.assertEqual(got.returncode, 0, got.stderr)
