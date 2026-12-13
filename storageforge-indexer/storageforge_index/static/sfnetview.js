@@ -13,7 +13,7 @@ const SFN_STEP = {
   'key refused': 'the key the host made is one another member has: take the rotation back',
 };
 const SFN_LINK_NAME = 'The controller';
-const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js)
+const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js), or its paths (ringview.js)
 
 function sfnErr(err) { return (err.body && err.body.error) || err.message; }
 
@@ -250,7 +250,7 @@ async function sfnView(content) {
   }
   // the network, its rules and its traffic: the last two say how to get in, so they are for security.view, as the firewall view is
   const tabs = can('security.view') ? sfNode('div', { class: 'seg sm', role: 'group', 'aria-label': t('sfr.tabs') },
-    [['network', t('sfr.tab.network')], ['rules', t('sfr.tab.rules')], ['traffic', t('sfr.tab.traffic')]].map(([id, label]) => {
+    [['network', t('sfr.tab.network')], ['rules', t('sfr.tab.rules')], ['traffic', t('sfr.tab.traffic')], ['paths', t('sfr.tab.paths')]].map(([id, label]) => {
       const b = button(label, () => { SFN.tab = id; loadInfra(); }, SFN.tab === id ? 'on' : '');
       b.setAttribute('aria-pressed', String(SFN.tab === id));
       return b;
@@ -258,10 +258,11 @@ async function sfnView(content) {
   if (tabs && SFN.tab !== 'network') {
     const body = sfNode('div', { class: 'stack' }, sfNode('p', { class: 'muted small' }, t('sfr.loading')));
     content.replaceChildren(tabs, body);
-    try { await (SFN.tab === 'rules' ? sfrRules : sfrTraffic)(body); } catch (err) { body.replaceChildren(sfNode('p', { class: 'st-failed' }, sfnErr(err))); }
+    try { await ({ rules: sfrRules, traffic: sfrTraffic, paths: ringPaths }[SFN.tab] || sfrTraffic)(body); } catch (err) { body.replaceChildren(sfNode('p', { class: 'st-failed' }, sfnErr(err))); }
     return;
   }
   const n = d.network, found = sfnFindings(d), live = d.members.filter((m) => !m.host.includes('(revoked'));
+  const devices = typeof sfdSection === 'function' ? await sfdSection(d) : null;      // operator devices (sfnetdevicesview.js)
   const findings = sfNode('section', { id: 'sfn-findings', class: 'stack', 'aria-labelledby': 'sfn-findings-h' }, sfNode('h3', { id: 'sfn-findings-h' }, 'Findings'),
     found.length ? sfNode('ul', { class: 'list' }, found.map((f) => sfNode('li', { 'data-level': f.level }, sfNode('span', { class: f.level === 'crit' ? 'st-failed' : 'st-warn' }, f.text))))
       : sfNode('p', { class: 'st-ok' }, 'Nothing is wrong that the readings show.'));
@@ -276,5 +277,5 @@ async function sfnView(content) {
       live.length ? infTable(['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions'], live.map((m) => sfnMemberRow(d, m, may)))
         : sfNode('p', { class: 'muted' }, 'No member yet.'),
       sfNode('p', { class: 'muted small' }, 'A state comes from the last reading of each host. A peer is confirmed when the host holds its key with the address it should carry.')),
-    plan, may ? sfnAdd(d, hosts) : null, sfnPsk(d, may), sfnController(d, may), sfnDirectory(dir, may));
+    plan, may ? sfnAdd(d, hosts) : null, sfnPsk(d, may), devices, sfnController(d, may), sfnDirectory(dir, may));
 }

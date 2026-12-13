@@ -61,6 +61,7 @@ CATALOG = (
         ('keys.manage', 'Generate, install, bind and remove SSH keys', True),
         ('agent.privilege', "Give a host's agent a plugin that declares privileges on the host, or accept a new receiver key for its tunnel", True),
         ('access.manage', 'Confirm host keys and grant scan or deploy access', True),
+        ('sfnet.devices', "Enrol and revoke operator devices: a person's laptop or phone that reaches every member's SSH and administration panels over the private network", True),
         ('hosts.retire', 'Retire hosts', False),)),
     ('Administration', (
         ('users.manage', 'See who has used the web UI, and turn a person off here', False),
@@ -209,7 +210,11 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('PUT', 'DELETE'), r'/api/access-rules/lists/[^/]+', 'security.manage'),
     (('PUT',), r'/api/access-rules/rules/[^/]+', 'security.manage'),    # a plan loads them, with its rollback timer
     (READ, r'/api/sfnet/(traffic|rules/preview)', 'security.view'),
+    (READ, r'/api/ring', 'security.view'),                     # relay paths, measured: which member reaches which
+    (('POST',), r'/api/ring/(measure|member)', 'security.manage'),   # the path probe on or off, a member's relay role and domain
     (('POST',), r'/api/sfnet/rules/plan', 'plans.edit'),           # saves a plan that loads the default deny on each member; runs nothing
+    (READ, r'/api/sfnet/devices', 'security.view'),                  # operator devices: who has one, their addresses and hubs, never a key
+    (('POST',), r'/api/sfnet/devices(/plan|/\d+/(revoke|profile))?', 'sfnet.devices'),   # owner and admin only: each also takes a fresh second factor
     (READ, r'/api/sfnet(/directory)?', 'hosts.view'),
     (('POST',), r'/api/sfnet(/directory)?', 'security.manage'),
     (('POST',), r'/api/sfnet/members(/remove|/rotate)?', 'security.manage'),
