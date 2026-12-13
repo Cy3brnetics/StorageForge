@@ -68,7 +68,7 @@ services:
       # The sign-in (docs/security.md, "Accounts and sessions"): the authelia service below, whose files this container writes at each
       # start (docker/entrypoint.sh) for this name. Who signs in comes from the proxy's Remote-User and Remote-Groups, believed only
       # from the proxy.
-      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set STORAGEFORGE_AUTH_DOMAIN to the name browsers use for this machine, such as sf.home.lan}
+      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set STORAGEFORGE_AUTH_DOMAIN to the name browsers use for this machine, such as sf.home.lan, in .env, or run install.sh again (docs/install.md, "Upgrading to the sign-in service")}
       STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls

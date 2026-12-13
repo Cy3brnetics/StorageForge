@@ -28,11 +28,11 @@ def git(cwd, *args, env=None):
     return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True, env={'PATH': os.environ['PATH'], 'HOME': str(cwd), **GIT_ENV, **(env or {})}).stdout
 
 
-def release(work, version, tag=None, sign=None):
+def release(work, version, tag=None, sign=None, compose='services: {}\n'):
     """Commit `version` as the tree's version and tag it."""
     (work / 'storageforge_index').mkdir(exist_ok=True)
     (work / 'storageforge_index' / '__init__.py').write_text(f"__version__ = '{version}'\n")
-    (work / 'docker-compose.yml').write_text('services: {}\n')
+    (work / 'docker-compose.yml').write_text(compose)
     git(work, 'add', '-A')
     git(work, 'commit', '-q', '--allow-empty', '-m', f'release {version}')      # a branch's release of a version main has: the same tree here
     if sign:
@@ -268,6 +268,7 @@ case "$*" in
 esac
 ''')
         (self.bin / 'sleep').write_text('#!/bin/sh\nexec /usr/bin/sleep 0.2\n')
+        (self.bin / 'logger').write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/syslog\n')      # never the real system log
         for f in self.bin.iterdir():
             f.chmod(0o755)
 
@@ -325,6 +326,47 @@ esac
         got = self.run_it('apply')
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stderr)
         self.assertNotIn('0.5.5: compose up -d --remove-orphans --quiet-pull', self.calls())
+
+    def test_a_release_that_needs_a_setting_this_installation_lacks_is_refused_not_rolled_back(self):
+        """From the sign-in service on, compose needs STORAGEFORGE_AUTH_DOMAIN: an installation without it is not updated into a
+        release that could not start, and so is not taken back each hour either. It says why, in the system log and to check."""
+        needs = ('services:\n  storageforge:\n    environment:\n'
+                 '      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:?set STORAGEFORGE_AUTH_DOMAIN}\n'
+                 '      STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}\n')
+        release(self.upstream, '0.5.5', compose=needs)
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (3, [], '0.5.4'), got.stderr + got.stdout)
+        self.assertIn('needs STORAGEFORGE_AUTH_DOMAIN set in', got.stderr)
+        self.assertIn('0.5.4 keeps running', got.stderr)
+        self.assertNotIn('going back', got.stderr + got.stdout, 'refused before anything was checked out: nothing to take back')
+        self.assertNotIn('STORAGEFORGE_HTTPS_PORT', got.stderr, 'a setting with a default is not needed')
+        refused = self.clone / '.git' / 'storageforge-update.refused'
+        self.assertIn('STORAGEFORGE_AUTH_DOMAIN', refused.read_text())
+        self.assertIn('-p user.err', (self.tmp / 'syslog').read_text(), 'an alert in the system log')
+        check = self.run_it('check')
+        self.assertEqual(check.returncode, 10)
+        self.assertIn('the last apply refused it', check.stdout)
+        (self.clone / '.env').write_text('STORAGEFORGE_AUTH_DOMAIN=""\n')
+        self.assertEqual(self.run_it('apply').returncode, 3, 'an empty value is not a value')
+        got = self.run_it('apply', STORAGEFORGE_AUTH_DOMAIN='sf.home.lan')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stderr)
+        self.assertFalse(refused.exists(), 'installed: the refusal is gone')
+
+    def test_the_setting_in_env_lets_it_through_and_every_compose_file_counts(self):
+        release(self.upstream, '0.5.5', compose='services: {}\n')
+        (self.upstream / 'docker-compose.postgres.yml').write_text('services:\n  db:\n    environment:\n      PW: ${POSTGRES_PASSWORD:?set it}\n')
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', '0.5.6')
+        (self.upstream / 'storageforge_index' / '__init__.py').write_text("__version__ = '0.5.6'\n")
+        git(self.upstream, 'commit', '-qam', '0.5.6')
+        git(self.upstream, 'tag', '-a', '-m', '0.5.6', 'v0.5.6')
+        (self.clone / '.env').write_text('COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml\n')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here()), (3, '0.5.4'), got.stderr)
+        self.assertIn('needs POSTGRES_PASSWORD', got.stderr)
+        (self.clone / '.env').write_text('COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml\nPOSTGRES_PASSWORD=abc\n')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stderr)
 
     def test_hand_edits_in_the_clone_stop_it(self):
         release(self.upstream, '0.5.5')
