@@ -1,0 +1,14 @@
+# OpenSSL's settings for the site connector's process (OPENSSL_CONF in the Dockerfile's edgesite stage): the key exchange groups of
+# every TLS context, in the order exitdoh.DIRECT_GROUPS has them (test_edge_sitedns checks they match). Python 3.14 cannot set them
+# on a context itself, so the LAN's DNS over TLS and over HTTPS prefer ML-KEM-1024 through this. Each / starts a tuple the server
+# prefers over the next, so a client offering SecP384r1MLKEM1024 beside X25519MLKEM768 gets ML-KEM-1024.
+openssl_conf = storageforge_edge_site
+
+[storageforge_edge_site]
+ssl_conf = storageforge_edge_site_ssl
+
+[storageforge_edge_site_ssl]
+system_default = storageforge_edge_site_groups
+
+[storageforge_edge_site_groups]
+Groups = SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768/X25519:secp384r1:secp256r1

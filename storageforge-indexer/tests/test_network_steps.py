@@ -100,7 +100,7 @@ class Bash(unittest.TestCase):
         text = steps_network.BASH
         for a, b in (('/etc/netplan', '$FAKE/netplan'), ('/etc/systemd/network', '$FAKE/network'), ('/etc/network/interfaces.d', '$FAKE/interfaces.d'),
                      ('/etc/network/interfaces', '$FAKE/interfaces'), ('/etc/network/if-up.d', '$FAKE/if-up.d'), ('/etc/network/if-pre-up.d', '$FAKE/if-pre-up.d'),
-                     ('/etc/storageforge/net', '$FAKE/sfnet'), ('/run/sf-undo', '$FAKE/run/sf-undo')):
+                     ('/etc/storageforge/net', '$FAKE/sfnet'), ('/var/lib/storageforge/undo', '$FAKE/undo')):
             text = text.replace(a, b)
         return guards + text
 
@@ -113,11 +113,13 @@ class Bash(unittest.TestCase):
         return (self.d / 'log').read_text() if (self.d / 'log').exists() else ''
 
     def undo(self):
-        """What the rollback timer runs when it fires: each journalled line, last first."""
+        """What the rollback timer runs when it fires: each journalled line, last first, failing as storageforge-fwrules has it fail
+        (undo_line): when any command in it fails, not only the last."""
         lines = (self.fake / 'journal').read_text().splitlines()
         for line in reversed(lines):
-            subprocess.run(['bash', '-c', line], capture_output=True, text=True, timeout=30,
-                           env={**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE': str(self.fake), 'LOG': str(self.d / 'log')})
+            r = subprocess.run(['bash', '-c', f"trap 'e=1' ERR\n{line}\nexit ${{e:-0}}"], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE': str(self.fake), 'LOG': str(self.d / 'log')})
+            self.assertEqual(r.returncode, 0, f'{line}: {r.stderr}')
         (self.fake / 'journal').unlink()
 
     def netplan(self):
@@ -327,6 +329,21 @@ class Bash(unittest.TestCase):
         self.assertIn('networkctl reconfigure eth1', self.log())
         self.undo()
         self.assertFalse(port.exists())
+
+    def test_a_removal_keeps_its_copy_where_a_reboot_leaves_it(self):
+        """The copy an undone removal puts back is not in /run, which a reboot empties before the journal is undone."""
+        self.assertNotIn('/run/sf-undo', steps_network.BASH)
+        self.assertEqual(steps_network.BASH.count('cp -a "$IF_D/$f" "$NW_UNDO/sf-undo-$f-$STAMP"'), 2)
+        self.assertIn('\nNW_UNDO=/var/lib/storageforge/undo\n', steps_network.BASH)
+        self.networkd()
+        self.run_bash('t_net_address eth0 10.0.5.2/24 present ""')
+        conf = self.fake / 'network' / '10-eth0.network.d' / 'sf-address-eth0-10.0.5.2-24.conf'
+        out = self.run_bash('t_net_address eth0 10.0.5.2/24 absent 10')
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertFalse(conf.exists())
+        self.assertEqual([p.name for p in (self.fake / 'undo').iterdir()], ['sf-undo-sf-address-eth0-10.0.5.2-24.conf-20261120-120000'])
+        self.undo()
+        self.assertEqual(conf.read_text(), '[Network]\nAddress=10.0.5.2/24\n')
 
     def test_the_real_rollback_journal_undoes_a_bond(self):
         """storageforge-fwrules itself: the step journals with note, and revert (what the timer runs) puts the files back."""

@@ -21,6 +21,12 @@ The certificate: from the ACME authority over DNS-01 when the controller says so
 exit's own authority (ensure_cert): a CA made here once per name, ECDSA P-384, name-constrained to dns.<zone> and limited to signing
 certificates (path length 0), whose key never leaves the exit; it signs the name's certificate (397 days, made again 30 days before
 the end). The CA's certificate goes to the controller with the status, for the devices' profile.
+
+front='direct' is the same service in a site connector (sitedns.py, site.py), with no nginx in front: it terminates TLS itself for
+DNS over HTTPS too (HTTP/1.1, RFC 8484), takes the asker's address from the socket (no PROXY line, X-Real-IP never read), binds
+where the container listens, caps its own connections (max_conns each for DoT and DoH, the rest closed before any handshake), and
+prefers SecP384r1MLKEM1024 (DIRECT_GROUPS). Who is answered there: an address of the site's LAN ranges, or, only with
+any_with_token, a listed outside source with a token of the site's (sitedns.py), checked again at every question.
 """
 from __future__ import annotations
 
@@ -56,6 +62,13 @@ CA_NAME = 'Encrypted DNS authority for '
 CA_DIR = '_dns-ca'
 CA_DAYS, LEAF_DAYS, RENEW_DAYS = 3650, 397, 30
 NOERROR, SERVFAIL, NXDOMAIN, REFUSED = 0, 2, 3, 5
+FRONTS = ('nginx', 'direct')
+# a site's own listeners (front direct): ML-KEM-1024 first, then the other hybrids, then classical for clients without one. Each
+# '/' starts a tuple the server prefers over the next, even when the client's key share is for a later one (a HelloRetryRequest), so
+# ML-KEM-1024 stands alone: a client offering it beside X25519MLKEM768 gets it. Python before 3.15 cannot set this list
+# (SSLContext.set_groups): the edgesite image sets it for the whole process from docker/edge-site/openssl.cnf (OPENSSL_CONF)
+DIRECT_GROUPS = 'SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768/X25519:secp384r1:secp256r1'
+LAN = 'lan'                           # who a site's LAN asker is in the counts, when it gave no token
 
 
 class DohError(ValueError):
@@ -252,13 +265,23 @@ def _iso(t: float) -> str:
 
 class Service:
     """DNS over HTTPS and over TLS behind the exit's nginx, both on 127.0.0.1, answering with resolver (the exit's clientdns.Resolver,
-    so the same names). sync() takes doh.json and the client network in use; flush() writes the counts."""
+    so the same names). sync() takes doh.json and the client network in use; flush() writes the counts.
 
-    def __init__(self, resolver: clientdns.Resolver, certs: Path, logs: Path | None, out=sys.stderr):
+    front='direct': a site connector's, with no nginx (the module's text): bind is the address it listens on, ports (DoT, DoH)."""
+
+    def __init__(self, resolver: clientdns.Resolver, certs: Path, logs: Path | None, out=sys.stderr, front: str = 'nginx',
+                 bind: str = '127.0.0.1', ports: tuple[int, int] | None = None, label: str = 'the devices\' encrypted DNS',
+                 max_conns: int = MAX_DOT):
+        if front not in FRONTS:
+            raise ValueError(f'front is one of {", ".join(FRONTS)}')
         self.resolver, self.certs, self.logs, self.out = resolver, Path(certs), Path(logs) if logs else None, out
+        self.front, self.bind, self.ports, self.label = front, bind, ports, label
         self.cfg: dict | None = None
         self.range = None
+        self.ranges: list = []
+        self.outside: list = []           # direct: the outside sources a token is taken from (any_with_token)
         self.address: str | None = None
+        self.http_slots = threading.BoundedSemaphore(max_conns)
         self.lock = threading.Lock()
         self.counts: dict[str, list[int]] = {}
         self.names: list[dict] = []
@@ -267,7 +290,7 @@ class Service:
         self.http: ThreadingHTTPServer | None = None
         self.dot: socket.socket | None = None
         self.stopping = threading.Event()
-        self.slots = threading.BoundedSemaphore(MAX_DOT)
+        self.slots = threading.BoundedSemaphore(max_conns)
         self._ctx: ssl.SSLContext | None = None
         self._ctx_stamp = None
 
@@ -280,6 +303,15 @@ class Service:
             a = ipaddress.ip_address(str(src))
         except ValueError:
             return None
+        if a.version == 6 and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        if self.front == 'direct':
+            lan = any(a in r for r in self.ranges)
+            if token:
+                device = match(token, cfg['tokens'])
+                outside = cfg.get('any_with_token') and any(a in r for r in self.outside)
+                return device if device and (lan or outside) else None
+            return LAN if lan else None
         if via == 'client':
             if self.range is None or a not in self.range:
                 return None
@@ -331,7 +363,7 @@ class Service:
         lines = [{'kind': 'counts', 'time': _iso(now), 'at': int(now), 'device': d, 'queries': c[0], 'nxdomain': c[1], 'refused': c[2],
                   'servfail': c[3]} for d, c in sorted(counts.items())] + names
         if lost:
-            print(f'edge exit: the devices\' DNS: {lost} name(s) not logged (more than {MAX_NAMES} in a minute)', file=self.out)
+            print(f'{self.label}: {lost} name(s) not logged (more than {MAX_NAMES} in a minute)', file=self.out)
         if lines and self.logs:
             self.logs.mkdir(parents=True, exist_ok=True)
             with open(self.logs / 'dns.json', 'a', encoding='utf-8') as f:
@@ -355,47 +387,66 @@ class Service:
         setter = getattr(ctx, 'set_groups', None)
         if callable(setter):
             try:
-                setter(tls.SERVER_GROUPS)
+                setter(DIRECT_GROUPS if self.front == 'direct' else tls.SERVER_GROUPS)
             except (ssl.SSLError, ValueError):
                 pass                      # an OpenSSL without the hybrids keeps its own list (OpenSSL 3.5's puts them first)
+        if self.front == 'direct':
+            ctx.set_alpn_protocols(['http/1.1', 'dot'])
         ctx.sni_callback = _keep_sni
         self._ctx, self._ctx_stamp = ctx, stamp
         return ctx
 
     # starting and stopping
+    def _wants(self) -> tuple[bool, bool]:
+        """(DoH, DoT): both behind nginx; a site's as its dns.json has them."""
+        cfg = self.cfg or {}
+        return (cfg.get('doh', True), cfg.get('dot', True)) if self.front == 'direct' else (True, True)
+
     def sync(self, cfg: dict | None, clients: dict | None) -> str | None:
         if not cfg or not clients:
             self.cfg = None
             if self.http or self.dot:
                 self.stop()
-                return 'the devices\' encrypted DNS stopped'
+                return f'{self.label} stopped'
             return None
-        self.cfg, self.range, self.address = cfg, ipaddress.ip_network(clients['range']), clients['address']
-        if self.http and self.dot:
+        was = self._wants() if self.cfg else None
+        self.cfg, self.address = cfg, clients['address']
+        self.ranges = [ipaddress.ip_network(r) for r in (clients['ranges'] if 'ranges' in clients else [clients['range']])]
+        self.range = self.ranges[0] if self.ranges else None
+        self.outside = [ipaddress.ip_network(r) for r in cfg.get('token_sources') or []] if self.front == 'direct' else []
+        doh, dot = self._wants()
+        if (self.http or self.dot) and was == (doh, dot):
             return None
         self.stop()
         try:
             self.start()
         except OSError as exc:
             self.stop()
-            return f'the devices\' encrypted DNS could not listen yet: {exc}'
-        return f'the devices\' encrypted DNS answers as {cfg["name"]} (DNS over HTTPS and over TLS)' + (', published' if cfg['public'] else '')
+            return f'{self.label} could not listen yet: {exc}'
+        how = ' and '.join(w for w, on in (('DNS over HTTPS', doh), ('DNS over TLS', dot)) if on) or 'nothing: DNS over HTTPS and over TLS are off'
+        return f'{self.label} answers as {cfg["name"]} ({how})' + (', published' if cfg.get('public') else '')
 
     def start(self) -> None:
         self.stopping.clear()
         svc = self
+        doh, dot = self._wants()
+        port_dot, port_doh = self.ports if self.ports else (dot_port(), doh_port())
 
         class Handler(_DohHandler):
             service = svc
-        self.http = ThreadingHTTPServer(('127.0.0.1', doh_port()), Handler)
-        self.http.daemon_threads = True
-        threading.Thread(target=self.http.serve_forever, daemon=True, name='device-doh').start()
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(('127.0.0.1', dot_port()))
-        s.listen(64)
-        self.dot = s
-        threading.Thread(target=self._dot_loop, args=(s,), daemon=True, name='device-dot').start()
+        if doh:
+            self.http = (_TlsHttpServer if self.front == 'direct' else ThreadingHTTPServer)((self.bind, port_doh), Handler)
+            self.http.daemon_threads = True
+            if self.front == 'direct':
+                self.http.service = self
+            threading.Thread(target=self.http.serve_forever, daemon=True, name='device-doh').start()
+        if dot:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((self.bind, port_dot))
+            s.listen(64)
+            self.dot = s
+            threading.Thread(target=self._dot_loop, args=(s,), daemon=True, name='device-dot').start()
 
     def stop(self) -> None:
         self.stopping.set()
@@ -439,7 +490,10 @@ class Service:
         with c:
             c.settimeout(10)
             try:
-                src, dst = _proxy_line(c)
+                if self.front == 'direct':
+                    src, dst = c.getpeername()[0], None             # no nginx in front: the socket's own peer
+                else:
+                    src, dst = _proxy_line(c)
                 ctx = self.context()
                 cfg = self.cfg
                 if ctx is None or cfg is None:
@@ -447,7 +501,7 @@ class Service:
                 with ctx.wrap_socket(c, server_side=True) as t:
                     sni = (getattr(t, 'sfe_sni', None) or '').lower()
                     token = sni[:-len(cfg['name']) - 1] if sni.endswith('.' + cfg['name']) else None
-                    via = 'client' if dst == self.address else 'public'
+                    via = 'client' if self.front == 'direct' or dst == self.address else 'public'
                     device = self.who(via, src, token)
                     if device is None:
                         self.count(None, REFUSED)
@@ -468,6 +522,45 @@ class Service:
                         t.sendall(struct.pack('!H', len(got)) + got)
             except (OSError, ssl.SSLError, ValueError, struct.error):
                 return
+
+
+class _TlsHttpServer(ThreadingHTTPServer):
+    """A site's DNS over HTTPS with no nginx in front: each connection's TLS handshake in its own thread (a slow one holds up no
+    other), at most MAX_DOT at once, the rest closed before any handshake."""
+    service: Service
+
+    def process_request(self, request, client_address):
+        if not self.service.http_slots.acquire(blocking=False):
+            _close(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:                 # no thread to be had: this one closed, the server kept
+            self.service.http_slots.release()
+            _close(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.service.http_slots.release()
+
+    def finish_request(self, request, client_address):
+        ctx = self.service.context()
+        if ctx is None or self.service.cfg is None:
+            return
+        request.settimeout(10)
+        try:
+            t = ctx.wrap_socket(request, server_side=True)
+        except (OSError, ssl.SSLError):
+            return
+        try:
+            t.settimeout(30)
+            self.RequestHandlerClass(t, client_address, self)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            _close(t)
 
 
 def _close(c: socket.socket) -> None:
@@ -520,7 +613,10 @@ class _DohHandler(BaseHTTPRequestHandler):
 
     def _handle(self, packet: bytes | None, token: str | None) -> None:
         svc = self.service
-        device = svc.who(self.headers.get('X-Sfe-Via', ''), self.headers.get('X-Real-IP', ''), token)
+        if svc.front == 'direct':                    # the socket's peer: no header is trusted with nothing in front
+            device = svc.who('client', self.client_address[0], token)
+        else:
+            device = svc.who(self.headers.get('X-Sfe-Via', ''), self.headers.get('X-Real-IP', ''), token)
         if device is None:
             svc.count(None, REFUSED)
             return self._send(403)

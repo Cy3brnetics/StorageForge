@@ -412,12 +412,17 @@ LABEL org.opencontainers.image.title="Edge site connector" \
       org.opencontainers.image.version="${VERSION}"
 RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
  && install -d -m 0700 /var/lib/storageforge-edge-site /etc/storageforge-edge /run/storageforge-edge-site \
+ && install -d -m 0755 /usr/local/etc/storageforge-edge-site \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
 COPY --from=nginx-stream /out-stream/ /
 COPY --chmod=0755 docker/edge-site/entrypoint.sh /usr/local/bin/storageforge-edge-site-entrypoint
+# the TLS groups of the LAN's encrypted DNS, ML-KEM-1024 first (exitdoh.DIRECT_GROUPS): Python 3.14 cannot set them on a context.
+# Its folder is made above with 0755: one COPY makes is 0644, which root without CAP_DAC_READ_SEARCH (cap_drop ALL) cannot enter
+COPY --chmod=0644 docker/edge-site/openssl.cnf /usr/local/etc/storageforge-edge-site/openssl.cnf
 ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    OPENSSL_CONF=/usr/local/etc/storageforge-edge-site/openssl.cnf \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     STORAGEFORGE_EDGE_NODE_STATE=/var/lib/storageforge-edge-site \
     STORAGEFORGE_EDGE_NODE_ROOT=/etc/storageforge-edge \

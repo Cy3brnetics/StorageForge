@@ -43,6 +43,7 @@ TABLE = 'storageforge_edge_site'
 LISTEN_PORTS = (20000, 29999)
 ONLINE = 180                    # seconds since the last pull for a connector to count as online
 LOG_RATE = '10/minute burst 20 packets'
+RATE_DNS = '50/second burst 100 packets'           # a site's DNS (sitedns.py), per source
 PROTOCOLS = ('tcp', 'udp')
 MAX_ALLOWED = 200
 NAME = tokens.NAME
@@ -347,14 +348,51 @@ def _q(text: str) -> str:
     return '"' + re.sub(r'[^A-Za-z0-9 ._:,/-]', '_', text)[:120] + '"'
 
 
-def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=()) -> str:
+def dns_part(cfg: dict | None, ports: dict) -> dict | None:
+    """What the firewall needs of a site's DNS (sitedns.parse's site/dns.json): the LAN ranges, the outside sources a token is
+    taken from, the ports inside the container, and the DoT upstreams."""
+    if not cfg:
+        return None
+    return {'ranges': list(cfg['ranges']), 'sources': list(cfg['token_sources']) if cfg['any_with_token'] else [],
+            'udp': [ports['dns']], 'tcp': [ports['dns']] + [ports[k] for k in ('dot', 'doh') if cfg[k]],
+            'token_tcp': [ports[k] for k in ('dot', 'doh') if cfg[k]], 'upstream': [(u['address'], u['port']) for u in cfg['upstream']]}
+
+
+def _dns_lines(iface: str, dns: dict, udp_meter: bool = False) -> list[str]:
+    """The input rules of a site's DNS: on the LAN side only (never the edge interface), from the LAN ranges, and from the listed
+    outside sources to DoT and DoH only (their token is checked by the listener); RATE_DNS a second per source, the rest dropped.
+
+    udp_meter: only the UDP meter, which goes before the established accept. Conntrack calls a UDP flow established once it was
+    answered, so a client asking from one port would pass that accept on every later question and never be metered. TCP is metered
+    on new connections, after it: a connection's questions are bounded by the listener (clientdns, exitdoh)."""
+    out = []
+    for fam, bits in (('ip', 4), ('ip6', 6)):
+        ranges = [r for r in dns['ranges'] if (':' in r) == (bits == 6)]
+        sources = [r for r in dns['sources'] if (':' in r) == (bits == 6)]
+        for who, nets, udp, tcp in (('the LAN', ranges, dns['udp'], dns['tcp']), ('a listed source, with a token', sources, [], dns['token_tcp'])):
+            if not nets:
+                continue
+            for proto, ports in (('udp', udp), ('tcp', tcp)):
+                if not ports:
+                    continue
+                m = f'iifname != "{iface}" {fam} saddr {{ {", ".join(nets)} }} {proto} dport {{ {", ".join(str(x) for x in ports)} }}'
+                meter = f'\t\t{m} update @dns_rate_v{bits} {{ {fam} saddr limit rate over {RATE_DNS} }} counter name "dns_limited" drop'
+                if udp_meter:
+                    out += [meter] if proto == 'udp' else []
+                    continue
+                out += ([] if proto == 'udp' else [meter]) + [f'\t\t{m} counter accept comment {_q("DNS from " + who)}']
+    return out
+
+
+def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns: dict | None = None) -> str:
     """The connector's nftables table from a parsed targets.conf: deny by default in, out and through, every rule counted, every
     drop logged at a rate limit and counted. tunnel: (address, port) of the edge controller's API on the edge network, let out on
     the edge interface only (where bundles come from once the controller is on the network); controller: [(address, port)] of its
     API at its URL, only while the connector still calls it there (enrolled at the URL, and until a call over the edge network went
     through); resolvers: DNS servers outside the container (Docker's own, on loopback, needs nothing); peers: [(name, address,
     port)] of the exits the set's net.json dials besides those of targets.conf (the exit it reaches the controller through, which may
-    serve none of its resources). Loaded as one transaction that replaces the table whole."""
+    serve none of its resources); dns: the site's DNS for its LAN (dns_part), when it is on: in from the LAN side only, out to its
+    DoT upstreams. Loaded as one transaction that replaces the table whole."""
     iface, me, wg = t['iface'], t['address'], t['listen']
     dial = {name: e['endpoint'] for name, e in t['exits'].items() if e['endpoint']}
     for name, addr, port in peers:
@@ -364,8 +402,11 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=()) -> 
          '\tcounter dropped_in { comment "in: nothing allowed it" }',
          '\tcounter dropped_out { comment "out: nothing allowed it" }',
          '\tcounter dropped_forward { comment "through: the connector never routes" }', *drops.set_lines(),
+         *(['\tcounter dns_limited { comment "DNS: over the rate from one source" }',
+            *[f'\tset dns_rate_v{b} {{ type ipv{b}_addr; size 65535; flags dynamic,timeout; timeout 1m; }}' for b in (4, 6)]] if dns else []),
          '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
-         '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
+         '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop',
+         *(_dns_lines(iface, dns, udp_meter=True) if dns else []), '\t\tct state established,related accept',
          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept']
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {wg} counter accept comment {_q("WireGuard from exit " + name)}')
@@ -374,6 +415,8 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=()) -> 
             ex = t['exits'][name]['address']
             L.append(f'\t\tiifname "{iface}" {_fam(ex)} saddr {ex} {_fam(me)} daddr {me} {f["proto"]} dport {f["port"]} counter accept '
                      f'comment {_q(f"{f["resource"]} from exit {name}")}')
+    if dns:
+        L += _dns_lines(iface, dns)
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',
           '\tchain output {', '\t\ttype filter hook output priority filter; policy drop;',
           '\t\toif "lo" accept', '\t\tct state invalid counter name "dropped_out" drop', '\t\tct state established,related accept',
@@ -392,6 +435,9 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=()) -> 
     for addr in sorted(set(resolvers)):
         for proto in ('udp', 'tcp'):
             L.append(f'\t\t{_fam(addr)} daddr {addr} {proto} dport 53 counter accept comment "DNS"')
+    for addr, port in sorted(set(map(tuple, (dns or {}).get('upstream') or ()))):
+        addr = str(ipaddress.ip_address(addr))
+        L.append(f'\t\t{_fam(addr)} daddr {addr} tcp dport {int(port)} counter accept comment "the LAN\'s DNS: its upstream, over TLS"')
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop out: " level warn', *drops.update_lines('out'), '\t\tcounter name "dropped_out" drop', '\t}',
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}',

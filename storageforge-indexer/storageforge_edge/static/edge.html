@@ -387,6 +387,33 @@
       <button class="btn pri">Plan it</button>
     </form>
     <table id="targets"><thead><tr><th>Resource</th><th>Site</th><th>Target</th><th>Listens on</th><th>Exits</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Encrypted DNS for a site's LAN</h2>
+    <p class="muted">A site's connector can also be the DNS of its own LAN: plain DNS, DNS over TLS and DNS over HTTPS on a LAN address
+      of its machine. Names of resources on that site answer with their address on the LAN, so nothing goes out through an exit and
+      back; other names go to an upstream over DNS over TLS. It keeps answering with this controller away. Off until turned on; then
+      start the connector with compose.dns.yml too. Outside the LAN only from listed sources, each with a token shown once.</p>
+    <table id="sitedns"><thead><tr><th>Site</th><th>State</th><th>Name</th><th>Published on</th><th>Who</th><th>Certificate</th><th>Tokens</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="sitednsform" class="card grid" data-need="settings" hidden>
+      <b id="sitednstitle">Encrypted DNS</b>
+      <label class="field">Site <select name="site"></select></label>
+      <label class="check"><input type="checkbox" name="on"> on</label>
+      <label class="field">Published on (a LAN address of the connector's machine) <input name="listen" placeholder="192.168.1.5"></label>
+      <label class="field">LAN ranges it answers <input name="lan_ranges" placeholder="192.168.1.0/24"></label>
+      <label class="field">Name <select name="zone"></select></label>
+      <label class="check"><input type="checkbox" name="dot"> DNS over TLS (853)</label>
+      <label class="check"><input type="checkbox" name="doh"> DNS over HTTPS</label>
+      <label class="field">DNS over HTTPS port <input name="doh_port" type="number" min="443" max="65535" placeholder="8853"></label>
+      <label class="field">Other names over DNS over TLS to (address#name, up to 3) <input name="upstream" placeholder="9.9.9.9#dns.quad9.net"></label>
+      <label class="check"><input type="checkbox" name="fallback_plain"> else to the connector's own resolver, in the clear</label>
+      <label class="check"><input type="checkbox" name="any_with_token"> answer listed outside sources that give a token</label>
+      <label class="field">Outside sources (networks) <input name="token_sources" placeholder="198.51.100.0/24"></label>
+      <label class="field">Pair (the other connector on this LAN) <select name="pair"></select></label>
+      <label class="check"><input type="checkbox" name="log_names"> log every name asked (otherwise counts only)</label>
+      <label class="field">Keep the log (days, 1 to 14) <input name="keep_days" type="number" min="1" max="14"></label>
+      <label class="check"><input type="checkbox" name="ca_reset"> forget the pinned authority: the connector made a new one</label>
+      <span class="row"><button id="sitednsplan" class="btn pri" type="button">Plan it</button><button id="sitednscancel" class="btn" type="button">Cancel</button></span>
+    </div>
+    <div id="sitednsshown" class="card" hidden></div>
   </section>
 
   <section id="tab-domains" class="tab-body" hidden>

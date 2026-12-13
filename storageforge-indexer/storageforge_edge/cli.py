@@ -45,6 +45,9 @@
                      [--apply] | names [--device D] [--json]
                                                               the remote devices' encrypted DNS (devicedns.py, docs/edge-devices.md):
                                                               set and token are plans; token's answer is shown once
+    storageforge-edge site-dns show [--json] | setup SITE         a site's encrypted DNS for its LAN (sitedns.py): its settings, and what
+                                                              LAN devices and DHCP are set to; dns-site-set and dns-site-client are
+                                                              plans (plan new)
     storageforge-edge plan new KIND [--set KEY=VALUE]... [--apply] | list [--json] | apply ID | discard ID
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
@@ -501,6 +504,11 @@ def _applied(done: dict, mobileconfig: str | None = None) -> int:
         else:
             print('Android:', file=sys.stderr)
             print(dns['android'], end='')
+    site = done['shown_once'].get('site_dns')
+    if site:
+        print(f'The encrypted DNS of {site["site"]}\'s LAN' + (', with the token, shown only now' if site['token_included'] else '') + ':', file=sys.stderr)
+        print(f'DNS over HTTPS: {site["doh_url"]}')
+        print(f'DNS over TLS:   {site["dot_host"]} (port {site["dot_port"]})')
     if done.get('published'):
         made = done['published'].get('made') or {}
         print(f'published: {", ".join(f"{n} bundle {s}" for n, s in sorted(made.items())) or "no bundle changed"}', file=sys.stderr)
@@ -627,7 +635,7 @@ def _dns_client(args, ctl: Controller) -> int:
         return planned('dns-client-token', {'device': args.device})
     with ctl.connect() as conn:
         if args.sub == 'names':
-            rows = devicedns.names(conn, args.device, args.limit)
+            rows = devicedns.names(conn, args.device, args.limit, 'exit')
             if args.json:
                 print(json.dumps(rows, indent=1))
                 return 0
@@ -645,6 +653,41 @@ def _dns_client(args, ctl: Controller) -> int:
             for k, v in x['text'].items():
                 print(f'  {k}: {v}')
         for c in data['counts']:
+            print(f'  {c["exit"]:<16} {c["device"]:<20} {c["queries"]} questions, {c["nxdomain"]} NXDOMAIN, {c["refused"]} refused, '
+                  f'{c["servfail"]} failed')
+        return 0
+
+
+def _site_dns(args, ctl: Controller) -> int:
+    """storageforge-edge site-dns ...: a site's encrypted DNS for its LAN (sitedns.py). Changes are plans (plan new dns-site-set)."""
+    from . import devicedns, sitedns
+    with ctl.connect() as conn:
+        if args.sub == 'setup':
+            if not sitedns.of(conn, args.site)['on']:
+                print(f'site {args.site} has no DNS on', file=sys.stderr)
+                return 1
+            with store.tx(conn):
+                x = sitedns.setup(conn, args.site)
+            if args.json:
+                print(json.dumps(x, indent=1))
+                return 0
+            print(f'DHCP: {x["dhcp"]}\nDNS over HTTPS: {x["doh_url"]}\nDNS over TLS:   {x["dot_host"]} (port {x["dot_port"]})')
+            if x['ca_pem']:
+                print(x['ca_pem'], end='')
+            if x['ca_problem']:
+                print(x['ca_problem'], file=sys.stderr)
+            if x['pair_note']:
+                print(x['pair_note'])
+            return 0
+        data = sitedns.listing(conn)
+        if args.json:
+            print(json.dumps(data, indent=1))
+            return 0
+        for x in data['sites']:
+            print(f'site {x["site"]}: {x["state"]}')
+            for k, v in x['text'].items():
+                print(f'  {k}: {v}')
+        for c in devicedns.counts(conn, int(time.time()) - devicedns.KEEP_MAX * 86400, 'site'):
             print(f'  {c["exit"]:<16} {c["device"]:<20} {c["queries"]} questions, {c["nxdomain"]} NXDOMAIN, {c["refused"]} refused, '
                   f'{c["servfail"]} failed')
         return 0
@@ -1172,6 +1215,11 @@ def build_parser() -> argparse.ArgumentParser:
     dnm.add_argument('--device')
     dnm.add_argument('--limit', type=int, default=200)
     dnm.add_argument('--json', action='store_true')
+    sd = sub.add_parser('site-dns', help='a site\'s encrypted DNS for its LAN: show, setup').add_subparsers(dest='sub', required=True)
+    sd.add_parser('show', help='each site\'s setting and the counts').add_argument('--json', action='store_true')
+    sds = sd.add_parser('setup', help='what the LAN\'s devices and DHCP are set to, and the connector\'s own authority')
+    sds.add_argument('site')
+    sds.add_argument('--json', action='store_true')
     pl = sub.add_parser('plan', help='the page\'s plans, from the host').add_subparsers(dest='sub', required=True)
     pn = pl.add_parser('new', help='make a plan (and with --apply, apply it at once)')
     pn.add_argument('kind', choices=plans.KINDS)
@@ -1280,7 +1328,7 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'worker': _worker, 'dns-client': _dns_client, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
+                'plan': _plan_cmd, 'worker': _worker, 'dns-client': _dns_client, 'site-dns': _site_dns, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:

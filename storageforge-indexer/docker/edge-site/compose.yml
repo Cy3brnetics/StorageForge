@@ -9,6 +9,8 @@
 #      has joined, the token is used up and the file can go. (A controller whose link has not joined its edge network makes the
 #      older kind of token: then set STORAGEFORGE_EDGE_URL too.)
 # Needs WireGuard in the Docker host's kernel (any since 5.6) and nf_tables.
+# The LAN's DNS (53, 853 and DNS over HTTPS on this machine's LAN address) is the override file compose.dns.yml, read with this one
+# only when it is turned on: docker compose -f compose.yml -f compose.dns.yml up -d
 #
 # Settings, in .env beside this file or the environment:
 #   STORAGEFORGE_EDGE_URL         the edge controller, https://address:port: only for a token that enrols at its URL

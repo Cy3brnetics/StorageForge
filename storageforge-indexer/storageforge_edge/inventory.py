@@ -262,8 +262,9 @@ def inventory(ctl, conn) -> dict:
     out += _network_rows(conn)
     out += _exit_rows(conn)
     out += _device_rows(conn)
-    from . import compile_nginx, devicedns
+    from . import compile_nginx, devicedns, exitdoh, sitedns
     out += devicedns.inventory_rows(conn, row, compile_nginx.GROUPS.split(':')[0])
+    out += sitedns.inventory_rows(conn, row, exitdoh.DIRECT_GROUPS.replace('/', ':').split(':')[0])
     out += _monitor_rows(conn)
     out += _dns_rows(conn)
 
@@ -311,7 +312,10 @@ ACCOUNTED = {
     'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
     'storageforge_edge/edgedevices.py': {'x25519': ('wireguard-device-keys', 'device-key-made-here', 'device-psk')},
     'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate', 'webauthn': 'signin-webauthn'},
-    'storageforge_edge/exitdoh.py': {'ecdsa': 'device-dns-ca', 'nist-curve': 'device-dns-ca'},
+    'storageforge_edge/exitdoh.py': {'ecdsa': ('device-dns-ca', 'site-dns-ca'), 'nist-curve': ('device-dns-ca', 'site-dns-tls'),
+                                     'x25519': 'site-dns-tls'},
+    'storageforge_edge/sitedns.py': {'ecdsa': 'site-dns-ca', 'nist-curve': 'site-dns-ca', 'x25519': 'site-dns-tls'},
+    'storageforge_edge/site.py': {'ecdsa': 'site-dns-ca', 'nist-curve': 'site-dns-ca'},
     'storageforge_edge/devicedns.py': {'ecdsa': 'device-dns-ca', 'nist-curve': 'device-dns-ca', 'x25519': 'device-dns-tls'},
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
     'storageforge_edge/dnsproviders.py': {'x25519': 'dns-provider-tls', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},

@@ -50,6 +50,7 @@ HEAVY = {
     'test_edge_exit_image.RulesInNginx',  # the exit's image serving compiled rules to clients at addresses of their own (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
     'test_edge_worker_image.WorkerBehindNginx',  # a worker in the edge functions' image behind the exit's nginx: the WAF first, fail open and closed (skips without both images)
     'test_edge_doh_image.EncryptedDns',   # the devices' DoH and DoT in the exit's image: a token answers, none or a wrong one and outside the client network do not (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
+    'test_edge_site_dns_image.SiteDns',   # the site's LAN DNS in the connector's image: plain, DoT and DoH from the LAN, an outside source dropped, a token, stale (skips without STORAGEFORGE_TEST_EDGESITE_IMAGE)
     'test_edge_exit_image.AutheliaTakes',  # the pinned Authelia image validating the access_control an exit is given
     'test_edge_login.AutheliaValidates',  # a real authelia binary validating the configuration an exit renders (skips without STORAGEFORGE_TEST_AUTHELIA_BIN)
     'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01
@@ -64,6 +65,7 @@ HEAVY = {
     'test_infra.RealNft',
     'test_nettransport.RealSshTerminal',
     'test_platform_more.WriterOnRealNftables',
+    'test_fwrules_v2.InDocker',          # storageforge-fwrules in a container Docker restarts: boot undoes what was not confirmed
     'test_security.RealNftables',
     'test_security.RealSentinel',
     'test_sfnet_rotation.RealWireGuard',
@@ -181,6 +183,8 @@ MEDIUM = {
     'test_wave_net.NatAndListsOnNftables',   # NAT rules, address lists and drops in the real nft of a network namespace, across runs and a reboot
     'test_wave_net.NatAndListsOnIptables',   # the same in the real iptables, with a stand-in ipset
     'test_wave_net.Steps',           # shellcheck over a plan of NAT, list and drop steps, and their playbook
+    'test_fwrules_v2.Units',         # storageforge-fwrules' rollback units and the reboot that undoes them, in the real nft of a network namespace
+    'test_fwrules_v2.ForwardDrop',   # frames injected across sf0 and sfe-* in a network namespace, counted by the sfnet forward chain
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
     'test_overlay_steps.NetBird',    # bash running the join and leave steps against stand-ins, on a PATH of their own
     'test_overlay_steps.ZeroTier',
@@ -329,6 +333,9 @@ MEDIUM = {
     'test_edge_sites.Step',                 # the edge-site step's bash, against a stand-in docker
     'test_edge_exit.NftCheck',              # the exit's firewall tables through nft, checked and loaded in a namespace of the test's own
     'test_edge_devices.Firewall',           # the client network's firewall through nft, and a device's packets dropped, in namespaces of the test's own
+    'test_edge_sitedns.Firewall',           # the site's LAN DNS rules through nft -c, in a namespace of the test's own
+    'test_edge_sitedns.Step',               # the edge-site step's compose file in bash, the same as Python's
+    'test_edge_sitedns.Compose',            # compose.yml and compose.dns.yml through docker compose config, when it is here
     'test_edge_exit_steps.ExitStep',        # the edge-exit, edge-route and edge-cert steps' bash, against a stand-in docker
     'test_edge_exit_steps.DnatOnAHost',     # the edge-dnat step and storageforge-fwrules through the kernel's nft, in a namespace of the test's own
     'test_edge_deploy.ControllerScript',    # the edge-controller step's bash, against a stand-in docker
