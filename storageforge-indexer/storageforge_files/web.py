@@ -102,7 +102,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
     @app.before_request
     def gate():
         try:
-            g.user = authn.identity(request.remote_addr, request.headers, trusted, authn.mapping(conn()))
+            g.user = authn.identity(request.environ, request.headers, trusted, authn.mapping(conn()))
         except authn.AccessError as exc:
             return jsonify(error=f'refused: {exc}'), 403
         if request.endpoint is None:
@@ -560,6 +560,7 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
                               'url': store.get_setting(c, 'index_url')},
                        ca=store.get_setting(c, 'ca_public'))
 
+    app.wsgi_app = authn.upstream.ProxyProof(app.wsgi_app, trusted)    # X-SF-Proxy-Auth out of the request before anything sees it
     return app
 
 

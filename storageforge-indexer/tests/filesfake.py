@@ -1,5 +1,7 @@
 """SF Files for tests: a data folder of its own, an index and hosts in memory (index.FakeIndex, transport.FakeTransport), and a browser
 that sends the identity headers the proxy would set from Authelia's answer."""
+import os
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -10,6 +12,8 @@ from storageforge_files.verify import Verifier
 from storageforge_files.web import create_app
 
 GROUPS = {'viewer': 'files-viewers', 'editor': 'files-editors', 'admin': 'files-admins'}
+# the proxy's secret, as the stack's nginx sends it (authn.SECRET_ENV): loopback is trusted only with it
+PROXY_SECRET = secrets.token_urlsafe(48)
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 
 
@@ -17,7 +21,7 @@ class Browser:
     def __init__(self, app, username=None, groups=(), remote='127.0.0.1'):
         self.client = app.test_client()
         self.client.environ_base.update({'wsgi.url_scheme': 'https', 'REMOTE_ADDR': remote})
-        self.identity = {'Remote-User': username, 'Remote-Groups': ','.join(groups)} if username else {}
+        self.identity = {'Remote-User': username, 'Remote-Groups': ','.join(groups), 'X-SF-Proxy-Auth': PROXY_SECRET} if username else {}
 
     def get(self, path, headers=None, **kw):
         return self.client.get(path, headers={**self.identity, **(headers or {})}, base_url='https://localhost', **kw)
@@ -42,7 +46,12 @@ class Files:
             for name in (inventory if inventory is not None else sorted(hosts or {})):
                 store.put_host(c, {'name': name, 'address': f'{name}.lan', 'host_keys': [KEY]}, 'test')
             store.set_rules(c, list(rules), 'test')
-        self.app = create_app(self.data, self.library, authn.trusted('127.0.0.1 ::1'))
+        secret = self.tmp / 'proxy_auth'
+        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(PROXY_SECRET)
+        self.trusted = authn.Trusted('127.0.0.1 ::1', secret_file=str(secret))
+        self.app = create_app(self.data, self.library, self.trusted)
         self.app.config['TESTING'] = True
 
     def conn(self):

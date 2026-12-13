@@ -15,7 +15,7 @@ import dbfactory
 from storageforge_index import alerts, enclave_stepup, lock2, rotate_keys, server, users, vault
 from test_enclave import SECRET
 from test_enclave_stepup import PW, Base
-from signin import sign_in
+from signin import PROXY, sign_in
 
 MASTER = 'm' * 48
 DAY = 86400
@@ -55,7 +55,7 @@ class SessionKeys(unittest.TestCase):
         carries is the session here, and a confirmation is the part of it that shows (confirmed_until)."""
         web = web or self.web
         c = web.test_client()
-        c.environ_base.update(HTTP_REMOTE_USER='root', HTTP_REMOTE_GROUPS='admins')
+        c.environ_base.update(HTTP_REMOTE_USER='root', HTTP_REMOTE_GROUPS='admins', **PROXY)
         c.set_cookie(web.config['SESSION_COOKIE_NAME'], value)
         r = c.get('/api/me')
         return r.status_code == 200 and r.get_json()['confirmed_until'] is not None

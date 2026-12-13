@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import secrets
+import sys
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,7 @@ add_user = authelia.add_user
 set_password = authelia.set_password
 remove_user = authelia.remove_user
 TRUSTED_ENV = 'STORAGEFORGE_FILES_TRUSTED_PROXIES'
+SECRET_ENV = 'STORAGEFORGE_FILES_PROXY_SECRET_FILE'
 COOKIE = 'files_session'
 TLS_IN_CONTAINER = '/tls'
 
@@ -62,25 +64,51 @@ def role_of(groups, groups_to_roles: dict[str, str]) -> str | None:
 
 
 class Trusted(upstream.NamedProxy):
-    """A named proxy disables implicit loopback trust. Fixed peers must be addresses or networks."""
+    """Who identity headers are believed from: the named proxy (STORAGEFORGE_FILES_PROXY_HOST) or fixed addresses and networks
+    (STORAGEFORGE_FILES_TRUSTED_PROXIES), and nothing by default. With STORAGEFORGE_FILES_PROXY_SECRET_FILE the proxy must also send
+    that secret as X-SF-Proxy-Auth. Loopback is never trusted without it: any program on the machine could claim to be anyone
+    (main's identity.py, the 0.6.13 fix)."""
 
-    def __init__(self, spec: str | None = None):
+    def __init__(self, spec: str | None = None, secret_file: str | None = None):
         host = os.environ.get('STORAGEFORGE_FILES_PROXY_HOST', '') if spec is None else ''
         if spec is None:
-            spec = os.environ.get(TRUSTED_ENV, '' if host else '127.0.0.1 ::1')
-        self.fixed = upstream.Trusted(spec, variable=TRUSTED_ENV)
+            spec = os.environ.get(TRUSTED_ENV, '')
+        self.secret = upstream.read_secret(os.environ.get(SECRET_ENV, '') if secret_file is None else secret_file, variable=SECRET_ENV)
+        self.fixed = upstream.Trusted(spec, secret=self.secret, variable=TRUSTED_ENV)
+        self.nets, self.named = self.fixed.nets, bool(host)
         super().__init__(host)
+        try:
+            warnings = upstream.check_start(self.fixed, self.addrs, named=bool(host))
+        except AccessError as exc:                         # loopback with no secret
+            raise AccessError(_own_names(str(exc))) from None
+        for why in warnings:
+            print(f'warning: {_own_names(why)}', file=sys.stderr)
 
     def __contains__(self, address):
-        return address in self.fixed or bool(self.proxy_host and self._is_proxy(address))
+        return address in self.fixed or bool(self.proxy_host and self._is_proxy(address)
+                                             and (self.secret is not None or not upstream.is_loopback(address)))
+
+
+def _own_names(text: str) -> str:
+    """main's messages, with SF Files' own variables in place of the web UI's."""
+    for theirs, ours in (('STORAGEFORGE_PROXY_HOST', 'STORAGEFORGE_FILES_PROXY_HOST'), ('STORAGEFORGE_AUTH_TRUSTED', TRUSTED_ENV),
+                         ('STORAGEFORGE_AUTH_PROXY_SECRET_FILE', SECRET_ENV), (' (the proxy\'s name, with STORAGEFORGE_PROXY_HOPS=1)', ''),
+                         ('storageforge-index serve --listen unix:/run/storageforge-web/web.sock', 'a proxy that sends the secret'),
+                         ('; or serve --listen unix:PATH', '')):
+        text = text.replace(theirs, ours)
+    return text
 
 
 def trusted(spec: str | None = None) -> Trusted:
     return Trusted(spec)
 
 
-def identity(remote_addr: str, headers, trusted: Trusted, groups_to_roles: dict[str, str]) -> dict | None:
-    who = upstream.identity({'REMOTE_ADDR': remote_addr}, headers, trusted)
+def identity(environ, headers, trusted: Trusted, groups_to_roles: dict[str, str]) -> dict | None:
+    """environ: the request's WSGI environ, which carries the peer and upstream.PROOF (set by upstream.ProxyProof); a plain address
+    is taken as the peer of a request with no proof."""
+    if isinstance(environ, str):
+        environ = {'REMOTE_ADDR': environ}
+    who = upstream.identity(environ, headers, trusted)
     if who is None:
         return None
     role = role_of(who['groups'], groups_to_roles)

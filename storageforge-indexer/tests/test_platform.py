@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+import signin
 from signin import confirm, sign_in, sign_out
 
 try:
@@ -1490,7 +1491,7 @@ class ServerTests(DBCase):
         self.assertEqual(sign_in(self.client, 'vera').status_code, 200)
         self.assertEqual(self.client.get('/api/me').get_json()['role'], 'viewer')
         self.assertEqual(self.client.get('/api/hosts').status_code, 200)
-        allowed = {'/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
+        allowed = {'/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/jobs/report', '/api/jobs/state', '/api/files-index/v1/refresh', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',    # reports and the Files refresh take their own bearer token, never a session
                    '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
                    '/api/cloudinit/render', '/api/cloudinit/from-step', '/api/access-rules/evaluate',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, a packet tried against the access rules, read only
                    '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin',
@@ -1618,7 +1619,7 @@ class ServerTests(DBCase):
         from storageforge_index import server
         web = server.create_app(server.App(self.db), 's' * 48, secure_cookies=True, proxy_hops=1)
         r = web.test_client().get('/api/me', base_url='https://storageforge.lan',
-                                  headers={'X-Forwarded-For': '10.0.0.7', 'Remote-User': 'alice', 'Remote-Groups': 'admins'})
+                                  headers={'X-Forwarded-For': '10.0.0.7', **signin.headers_for('alice', ['admins'])})   # with the proxy's secret
         self.assertEqual(r.status_code, 200)
         cookie = r.headers['Set-Cookie']
         self.assertTrue(cookie.startswith('__Host-sf_session='), cookie)

@@ -63,6 +63,18 @@ class Identity(unittest.TestCase):
             authn.trusted('proxy')
         self.assertNotIn('127.0.0.1', authn.trusted(''))
 
+    def test_loopback_is_trusted_only_with_the_proxys_secret(self):
+        """The 0.6.13 fix (main's identity.py): any program on the machine reaches loopback, so headers from it count only with the
+        secret, and trusting loopback without one refuses to start."""
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(authn.AccessError, 'refusing to start'):
+                authn.trusted('127.0.0.1 ::1')
+            self.assertEqual(len(authn.trusted().nets), 0)              # nothing is trusted by default
+        b = self.f.browser('alice', 'admin')
+        self.assertEqual(b.get('/api/whoami').status_code, 200)
+        for wrong in ({'X-SF-Proxy-Auth': 'not-the-secret'}, {'X-SF-Proxy-Auth': ''}):
+            self.assertEqual(b.get('/api/hosts', headers=wrong).status_code, 403, wrong)
+
     def test_main_identity_validation_but_only_files_roles(self):
         for user in ('alice@example.net', 'a' * 65):
             self.assertEqual(self.f.browser(user, 'admin').get('/api/hosts').status_code, 403)

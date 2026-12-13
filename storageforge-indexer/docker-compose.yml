@@ -54,6 +54,9 @@ services:
       STORAGEFORGE_COOKIE_SUFFIX: ${STORAGEFORGE_COOKIE_SUFFIX:-}    # its own session cookie when sites share a machine (docker/sf-site)
       STORAGEFORGE_PROXY_HOPS: ${STORAGEFORGE_PROXY_HOPS:-1}         # the proxy below sets X-Forwarded-For (real client IP)
       STORAGEFORGE_PROXY_HOST: proxy                                  # ...believed only from it, not from other containers
+      # the sign-in's identity headers are believed only from it, and only with the secret it sends in X-SF-Proxy-Auth, which the
+      # init-secrets service makes (docker/init-volumes.sh) and nginx reads from sf-tls
+      STORAGEFORGE_AUTH_PROXY_SECRET_FILE: /run/sf-secrets/proxy_auth
       STORAGEFORGE_PROXY_TLS_HEADERS: "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}"   # it overwrites X-SF-TLS-Group and -Protocol: the TLS group is known
       STORAGEFORGE_SCAN_INTERVAL: ${STORAGEFORGE_SCAN_INTERVAL:-6h}
       STORAGEFORGE_UPDATE_URL: ${STORAGEFORGE_UPDATE_URL:-}              # the git repository releases are tagged in; unset: releases are not checked

@@ -53,7 +53,7 @@ class Workflow(unittest.TestCase):
         self.origin.mkdir()
         git(self.origin, 'init', '-q', '-b', 'main')
         self.sha = {'main': commit(self.origin, '0.7.0', 'main 0.7.0')}
-        for branch, base in (('mcp', 'main'), ('proxy', 'main'), ('mcp-proxy', 'mcp')):
+        for branch, base in (('mcp', 'main'), ('proxy', 'main'), ('mcp-proxy', 'mcp'), ('sf-files', 'main')):
             git(self.origin, 'checkout', '-q', '-b', branch, base)
             self.sha[branch] = commit(self.origin, '0.7.0', f'{branch} 0.7.0')
         git(self.origin, 'checkout', '-q', 'main')
@@ -92,7 +92,7 @@ class Workflow(unittest.TestCase):
 
     def test_each_branch_releases_its_own_tags(self):
         for tag, at, want in (('v0.7.0', 'main', ('0.7.0', 'main')), ('v0.7.0-mcp', 'mcp', ('0.7.0', 'mcp')), ('v0.7.0-proxy', 'proxy', ('0.7.0', 'proxy')),
-                              ('v0.7.0-mcp-proxy', 'mcp-proxy', ('0.7.0', 'mcp-proxy')), ('v0.7.0.1', 'main 0.7.0.1', ('0.7.0.1', 'main')),
+                              ('v0.7.0-mcp-proxy', 'mcp-proxy', ('0.7.0', 'mcp-proxy')), ('v0.7.0-sf-files', 'sf-files', ('0.7.0', 'sf-files')), ('v0.7.0.1', 'main 0.7.0.1', ('0.7.0.1', 'main')),
                               ('v0.7.0-mcp-proxy', 'mcp', ('0.7.0', 'mcp-proxy'))):     # mcp is merged into mcp-proxy: its commit is on it
             with self.subTest(tag=tag, at=at):
                 got, out = self.tag(tag, self.sha[at])
