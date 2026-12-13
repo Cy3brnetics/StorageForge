@@ -316,7 +316,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 # SSH with certificates of minutes from its own CA. The same Python and package as the runtime and the ssh client built above (no
 # Kerberos, PKCS#11 or security keys): no nmap, no enclave, no agent.
 FROM ${BASE_IMAGE} AS files
-ARG VERSION=0.6.12
+ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="StorageForge SF Files" \
       org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
       org.opencontainers.image.version="${VERSION}"
