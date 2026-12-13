@@ -279,7 +279,15 @@ class Planned(unittest.TestCase):
         sfnetwork.plan(self.conn, 'gabe', self.open_vault)
         network = sfnetwork.load(self.conn)
         self.assertIsNone(sfnetwork.current_paths(self.conn, network), 'no port in place yet')
+        got = sfnetwork.paths(self.conn)
+        self.assertEqual((got['relaying'], got['observe']), (True, False))
+        self.assertEqual([(x['relay'], x['port'], x['placed']) for x in got['relays']], [('relay1', 44000, False)])
         sfnetwork.record_relay(self.conn, 'relay1', [44000], 'f' * 64)
+        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [True])
+        from storageforge_index import cryptoinventory
+        rows = {r['id']: r for r in cryptoinventory._wireguard(self.conn)}
+        self.assertEqual(rows['sfnet-relays']['status'], 'hybrid')
+        self.assertIn('holds no key', rows['sfnet-relays']['detail'])
         section = sfnetwork.current_paths(self.conn)
         self.assertEqual(section['pairs'], [{'pair': sorted([sfcontroller.NAME, 'nas']), 'caller': sfcontroller.NAME, 'callee': 'nas', 'mode': 'direct',
                                              'direct': '192.0.2.10:51903', 'underlay': None,

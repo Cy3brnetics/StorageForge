@@ -741,7 +741,7 @@
   "features.saved": "The features are saved. The page loads again.",
   "features.also.on": "{need} is turned on too: {name} needs it.",
   "features.also.off": "{name} is turned off too: it needs {need}.",
-  "ring.lede": "Measured only. Each member's path probe pings its peers over the network every {every} s, and calls a path down after {misses} probes in a row get no answer while nothing else comes in either. The next reading of each member carries what it saw. Nothing is relayed yet: the last table says what would be.",
+  "ring.lede": "Each member's path probe pings its peers over the network every {every} s, and calls a path down after {misses} probes in a row get no answer while nothing else comes in either. The next reading of each member carries what it saw. While a member may relay, the probe of the end that calls a pair switches it to a relay by the signed paths it pulled last, and back once the direct path holds.",
   "ring.no_network": "There is no storage network yet.",
   "ring.controller": "The controller",
   "ring.state.up": "Up",
@@ -769,7 +769,7 @@
   "ring.probes.lede": "A member probes the peers it would steer for: the end that is harder to reach, or the one first by name. A relay is opt-in per member; the controller can always relay. Two relays of one pair are picked from different failure domains where they can be.",
   "ring.member.edit": "Relay…",
   "ring.member.title": "Relaying for {name}",
-  "ring.member.body": "Whether this member may relay for a pair of others that cannot reach each other, and its failure domain: a site or an uplink. In this phase it is only a candidate: nothing is relayed.",
+  "ring.member.body": "Whether this member may relay for a pair of others that cannot reach each other, and its failure domain: a site or an uplink. The next plan of the network puts a relay port on it for each pair it may carry: a service that passes the pair's encrypted datagrams on and holds no key, behind a rate limit, with a timer that takes the change back unless it is confirmed.",
   "ring.member.confirm": "Save",
   "ring.member.relay": "May relay",
   "ring.member.domain": "Failure domain",
@@ -810,5 +810,12 @@
   "ring.why.no-relay": "Only the direct path is possible",
   "ring.why.back": "The direct path came back and held",
   "ring.why.returning": "The direct path is back, and has not held long enough yet",
-  "ring.why.stale": "The last test is too old to act on: nothing changes until a newer reading"
+  "ring.why.stale": "The last test is too old to act on: nothing changes until a newer reading",
+  "ring.relays.h": "Relay ports",
+  "ring.relays.lede": "Ports the last plan of the network staged on relay members, for the pairs they may carry. A port is in the signed paths once its relay said it runs; sign the directory again after a plan so members take it.",
+  "ring.relays.none": "No relay port is staged. The next plan of the network stages them while the probe is on and a member may relay.",
+  "ring.col.port": "Port",
+  "ring.col.placed": "In place",
+  "ring.placed.yes": "Running",
+  "ring.placed.no": "Not yet: deploy the plan"
 }

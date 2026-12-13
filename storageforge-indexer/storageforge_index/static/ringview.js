@@ -1,8 +1,9 @@
 'use strict';
 /* The storage network's relay paths (ringpath.py, sfnetwork.paths), the Paths tab of Infrastructure → storage network, beside the
-   network, its rules and its traffic (sfnetview.js draws the tabs and calls ringPaths). Measured only: each member's path probe
-   pings its peers over the network and the next reading carries what it saw; the matrix shows it, and the last table says which
-   relay each pair with the controller would take. Nothing is relayed in this phase. Every string goes through t()
+   network, its rules and its traffic (sfnetview.js draws the tabs and calls ringPaths). Each member's path probe pings its peers
+   over the network and the next reading carries what it saw; the matrix shows it, the pairs table says which relay each pair with
+   the controller takes, and the last table the relay ports the plan staged. A pair is switched by its caller's probe from the
+   signed paths, never from this page. Every string goes through t()
    (locales/en.json); names and addresses reach the page as text only. Loaded after sfnetview.js, whose helpers it uses. */
 
 function ringName(d, name) {
@@ -74,11 +75,17 @@ async function ringPaths(content) {
     ? infTable([t('ring.col.pair'), t('ring.col.caller'), t('ring.col.direct'), t('ring.col.would'), t('ring.col.relays'), t('ring.col.why')],
       d.pairs.map((p) => ringPair(d, p)))
     : sfNode('p', { class: 'muted' }, t('ring.pairs.none'));
+  const relays = (d.relays || []).length
+    ? infTable([t('ring.col.member'), t('ring.col.port'), t('ring.col.pair'), t('ring.col.caller'), t('ring.col.placed')],
+      d.relays.map((x) => [ringName(d, x.relay), String(x.port), x.pair.map((n) => ringName(d, n)).join(' ↔ '), ringName(d, x.caller),
+        sfNode('span', { class: x.placed ? 'st-ok' : 'st-warn' }, t(x.placed ? 'ring.placed.yes' : 'ring.placed.no'))]))
+    : sfNode('p', { class: 'muted' }, t('ring.relays.none'));
   const problems = (d.problems || []).length ? sfNode('ul', { class: 'list' }, d.problems.map((x) => sfNode('li', {}, sfNode('span', { class: 'st-failed' }, x)))) : null;
   content.replaceChildren(
     sfNode('p', { class: 'muted' }, t('ring.lede', { every: d.policy.probe_every, misses: d.policy.misses })),
     sfNode('div', { class: 'row wrap' }, sfNode('span', { id: 'ring-measure', class: d.measure ? 'st-ok' : 'muted' }, t(d.measure ? 'ring.measure.is_on' : 'ring.measure.is_off')), toggle),
     sec('probes', [sfNode('p', { class: 'muted small' }, t('ring.probes.lede')), probes]),
     sec('matrix', [sfNode('p', { class: 'muted small' }, t('ring.matrix.lede')), matrix]),
-    sec('pairs', [sfNode('p', { class: 'muted small' }, t('ring.pairs.lede', { down: d.policy.down_after, up: d.policy.up_after })), pairs, problems]));
+    sec('pairs', [sfNode('p', { class: 'muted small' }, t('ring.pairs.lede', { down: d.policy.down_after, up: d.policy.up_after })), pairs, problems]),
+    d.relaying ? sec('relays', [sfNode('p', { class: 'muted small' }, t('ring.relays.lede')), relays]) : '');
 }

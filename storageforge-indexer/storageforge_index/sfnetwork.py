@@ -487,7 +487,7 @@ def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> 
     return first + out
 
 
-# ── relay paths, measured only (ringpath.py; the ring design's phase 2) ──
+# ── relay paths (ringpath.py; the ring design's phases 2 and 4: measured, then relayed) ──
 RING_KEY = 'sfnet.ring'           # what choose() said last, for its hysteresis: per pair the mode, primary and a better relay waiting
 DOMAIN = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:-]{0,62}')
 
@@ -636,7 +636,7 @@ def set_measure(conn: Conn, on: bool, actor: str) -> dict:
 
 def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: str | None = None) -> dict:
     """A member's relay role (opt-in per host, decision 5) and its failure domain (a site or an uplink: two relays of one pair are
-    picked from different ones where they can be). In this phase a relay is only a candidate: nothing is relayed."""
+    picked from different ones where they can be). While the network measures, the next plan puts relay ports on it (sfnet-relay)."""
     name = security.known_host(conn, host)
     with conn.tx():
         network = _network(conn)
@@ -900,20 +900,31 @@ def tick_paths(db) -> bool:
 
 
 def paths(conn: Conn, now: int | None = None) -> dict:
-    """The relay paths of the storage network, measured only: each member's probe as its last reading carried it, the matrix of
-    pairs, and per pair with the controller whether it would be relayed and through which relays (ringpath.choose). Nothing is
-    switched and nothing is written: keep_paths() keeps the hysteresis. The readings come every 6 hours unless a host is read
-    sooner, so a row is often stale: then it is shown, and choose() does not act on it."""
+    """The relay paths of the storage network: each member's probe as its last reading carried it, the matrix of pairs, per pair
+    with the controller whether it is relayed and through which relays (ringpath.choose), and while the network relays, the relay
+    ports the last plan staged (relays: whether each is in place on its relay, and so in the signed paths) and the problems of what
+    would be staged now. A pair is switched by its caller's probe, from the paths of the directory it pulled last, not from here:
+    nothing is written here, and keep_paths() keeps the hysteresis. The readings come every 6 hours unless a host is read sooner, so
+    a row is often stale: then it is shown, and choose() does not act on it."""
     now = int(now if now is not None else time.time())
     network = load(conn)
     if network is None:
-        return {'network': None, 'observe': True, 'measure': False, 'nodes': [], 'matrix': [], 'pairs': [], 'allocations': [], 'problems': []}
+        return {'network': None, 'observe': True, 'relaying': False, 'measure': False, 'nodes': [], 'matrix': [], 'pairs': [], 'allocations': [],
+                'relays': [], 'problems': []}
     relay = relay_of(network)
     ring, infra, states, m, _, choice = _choose(conn, network, now)
     try:
         allocs, problems = ringpath.checked(ring, ringpath.allocations(ring, choice))
     except ringpath.RingError as exc:
         allocs, problems = [], [str(exc)]
+    on = relaying(network)
+    if on:
+        _, why = _staged(network, ring, choice)
+        problems += [w for w in why if w not in problems]
+    placed_ports = {m['host']: set((m.get('relay_units') or {}).get('ports') or []) for m in network['members'] if isinstance(m.get('relay_units'), dict)}
+    relays = [{'relay': x['relay'], 'port': x['port'], 'pair': sorted(str(x['pair']).split('\n')), 'caller': x['caller'], 'callee': x['callee'],
+               'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set())}
+              for x in network.get('allocations') or [] if isinstance(x, dict) and type(x.get('port')) is int] if on else []
     for name in ringpath.unprobed(ring):
         problems.append(f'{name}: the path probe takes names of letters, digits, space, dot, dash and underscore, up to 63, '
                         'so it runs none and its peers do not probe it')
@@ -930,9 +941,9 @@ def paths(conn: Conn, now: int | None = None) -> dict:
                           'unreadable': bool((reading.get('path') or {}).get('unreadable')),
                           'no_systemd': reading.get('init') == 'other', 'refused': name in ringpath.unprobed(ring),
                           'current': bool(st and want and st.get('conf') == ringpath.conf_id(want))}})
-    return {'network': {'range': network['range'], 'interface': sfnet.iface_of(network)}, 'observe': True, 'measure': relay['measure'],
+    return {'network': {'range': network['range'], 'interface': sfnet.iface_of(network)}, 'observe': not on, 'relaying': on, 'measure': relay['measure'],
             'policy': relay['policy'], 'ports': relay['ports'], 'nodes': nodes, 'matrix': ringpath.rows(m),
-            'pairs': [choice[k] for k in sorted(choice)], 'allocations': allocs, 'problems': problems, 'now': now}
+            'pairs': [choice[k] for k in sorted(choice)], 'allocations': allocs, 'relays': relays, 'problems': problems, 'now': now}
 
 
 def plan(conn: Conn, actor: str, open_vault=None) -> dict:
