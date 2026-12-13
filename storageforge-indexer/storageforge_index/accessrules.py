@@ -32,11 +32,11 @@ There is no built-in rule that allows everyone. An allow from source 'any' has t
 On sfnet the rules the network needs for itself come first and are generated, never stored, so no stored rule can come before them:
 replies to connections the member opened, SSH from the controller (scans, deploys and the web console's sessions), the agent's
 receiver port on the member the controller is, echo requests from inside the network at 10 a second from each source (the path
-probe), and the ICMP
-errors path MTU discovery needs. sfnet_ruleset() writes all of it as one nftables table for `storageforge-fwrules` (steps_sfnetrules.py
+probe), the administration ports from the operator devices' own /32s (sfnetdevices.py), and the ICMP errors path MTU discovery needs. sfnet_ruleset() writes all of it as one nftables table for `storageforge-fwrules` (steps_sfnetrules.py
 loads it, with a rollback timer and no other way): counters per rule and per member, then a rate-limited `log` and the final drop. The
 same table holds a forward chain that drops everything between the interface and SF Edge's `sfe-*`, both ways, so a member that also
-runs a site connector never joins the two networks.
+runs a site connector never joins the two networks; on an access hub it also forwards the operator devices homed there to the members'
+administration ports, with TCP's MSS clamped, and drops whatever else they send or would be sent.
 
 Pure functions here, and the tables (access_lists, access_rules, access_counters, migration 099) below them.
 """
@@ -57,6 +57,9 @@ PRIORITY = -140                   # after the share fences (-190), the address-l
 ECHO_RATE = '10/second'           # in-range echo requests let in from each source: the path probe pings each peer every 2 s, the rest falls to the deny
 ECHO_SETS = {4: 'sfnet_echo4', 6: 'sfnet_echo6'}   # a bucket per source address, so no one member can use up another's probes
 FWD_KEYS = {'fwd-to-edge': 'to', 'fwd-from-edge': 'from'}   # the forward chain's counters, as record_counters keeps them
+# an access hub's forward counters for operator devices (_operator_forward): what each is, as the Traffic tab names it
+OPERATOR_FWD = {'fwd-operator': ('allow', 'admin'), 'fwd-operator-reply': ('allow', 'reply'), 'fwd-operator-drop': ('deny', 'other'),
+                'fwd-mesh-drop': ('deny', 'mesh'), 'fwd-operator-mss': ('allow', 'mss')}
 EDGE_IFACES = 'sfe-*'             # SF Edge's interfaces (sfe-<8 hex>): nothing is forwarded between them and the storage network
 KINDS = ('sfnet', 'http', 'tcp', 'udp')
 ACTIONS = ('allow', 'allow-no-login', 'require-group', 'deny')
@@ -488,7 +491,23 @@ def self_rules(network: dict, host: str, ssh_port: int = 22, controller_addresse
         out.append({'self': 'echo', 'name': f'Echo requests from inside the network, at most {ECHO_RATE} from each source: the path probe of each member', 'action': 'allow',
                     'match': {'source': rng, 'protocol': 'icmp', 'echo': True}})
     out.append({'self': 'icmp', 'name': 'ICMP errors, which path MTU discovery needs', 'action': 'allow', 'match': {'protocol': 'icmp', 'icmp_errors': True}})
+    ops = operator_sources(network)
+    if ops:
+        out.append({'self': 'operators', 'name': 'Administration from the operator devices: their own addresses, to the administration ports only', 'action': 'allow',
+                    'match': {'source': ops, 'protocol': 'tcp', 'ports': operator_ports((ssh_port,))}})
     return out
+
+
+def operator_sources(network: dict) -> list[str]:
+    """The /32s of every operator device in use, both paths (sfnet.devices): never the slice, so an address not yet given is nobody's."""
+    from . import sfnet
+    return [f'{d[f"address_{side}"]}/32' for d in sfnet.devices(network) for side in ('a', 'b')]
+
+
+def operator_ports(ssh_ports=()) -> list[str]:
+    """The administration ports an operator device reaches: sfnet.OPERATOR_PORTS and the members' own SSH ports, in order."""
+    from . import sfnet
+    return [str(p) for p in sorted({*sfnet.OPERATOR_PORTS, *(int(p) for p in ssh_ports if p)})]
 
 
 def rules_for(rules: list[dict], host: str) -> list[dict]:
@@ -605,12 +624,40 @@ def _lines(r: dict, comment: str, lists: dict, members: dict) -> list[str]:
     return out
 
 
+def _operator_forward(network: dict, host: str, iface: str, ssh_ports=()) -> list[str]:
+    """An access hub's forward rules for the operator devices homed to it: their /32s to the members' administration ports and the
+    replies, with TCP's MSS clamped both ways; any other packet from or to the operator slice is dropped, and in a mesh, where a
+    member forwards nothing else, so is every other packet between two peers. Nothing for a member that is no access hub."""
+    from . import sfnet
+    mine = [a[:-3] for a in sfnet.homed(network, host)]
+    cut = sfnet.operator_slice(network)
+    if not mine or not cut:
+        return []
+    members = sorted({m['address'] for m in network['members'] if m.get('state') != 'revoked' and '(revoked' not in str(m.get('host')) and m.get('address')},
+                     key=ipaddress.ip_address)
+    both = f'iifname "{iface}" oifname "{iface}"'
+    out = ['# operator devices homed here reach the members\' administration ports, and nothing else (sfnetdevices.py)',
+           f'{both} ip saddr {cut} tcp flags syn tcp option maxseg size set {sfnet.MSS} comment "sfnet-fwd-operator-mss"',
+           f'{both} ip daddr {cut} tcp flags syn tcp option maxseg size set {sfnet.MSS} comment "sfnet-fwd-operator-mss"',
+           f'{both} ip daddr {{ {", ".join(mine)} }} ct state established,related counter accept comment "sfnet-fwd-operator-reply"']
+    if members:
+        out.append(f'{both} ip saddr {{ {", ".join(mine)} }} ip daddr {{ {", ".join(members)} }} tcp dport {{ {", ".join(operator_ports(ssh_ports))} }} '
+                   'counter accept comment "sfnet-fwd-operator"')
+    out += [f'{both} ip saddr {cut} counter drop comment "sfnet-fwd-operator-drop"',
+            f'{both} ip daddr {cut} counter drop comment "sfnet-fwd-operator-drop"']
+    if network.get('topology') != 'hub':
+        out.append(f'{both} counter drop comment "sfnet-fwd-mesh-drop"')
+    return out
+
+
 def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, iface: str = 'sf0', ssh_port: int = 22,
-                  controller_addresses=(), agent_port: int = 7843) -> str:
+                  controller_addresses=(), agent_port: int = 7843, member_ports=()) -> str:
     """The table for one member, whole, as storageforge-fwrules loads it: first what the network needs for itself, then a counter per
     member it can hear from, then the stored rules for this member in order, then a rate-limited log and the drop. Each rule is counted
     under its comment: sfnet-self-<what>, sfnet-rule-<key>, sfnet-from-<member>, sfnet-default-deny. A forward chain beside it drops
-    whatever would cross between the interface and SF Edge's (sfnet-fwd-to-edge, sfnet-fwd-from-edge)."""
+    whatever would cross between the interface and SF Edge's (sfnet-fwd-to-edge, sfnet-fwd-from-edge), and on an access hub of operator
+    devices lets their /32s through to the members' administration ports and nothing else (_operator_forward; member_ports: the
+    members' SSH ports, beside sfnet.OPERATOR_PORTS)."""
     if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,15}', iface or ''):
         raise AccessError(f'{iface!r} is not an interface name')
     members = _members(network)
@@ -661,6 +708,7 @@ def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, ifac
     head.append(f'    type filter hook forward priority {PRIORITY}; policy accept;')
     head.append(f'    iifname "{iface}" oifname "{EDGE_IFACES}" counter drop comment "sfnet-fwd-to-edge"')
     head.append(f'    iifname "{EDGE_IFACES}" oifname "{iface}" counter drop comment "sfnet-fwd-from-edge"')
+    head += [f'    {line}' for line in _operator_forward(network, host, iface, (ssh_port, *member_ports))]
     head.append('  }')
     head.append('}')
     return '\n'.join(head) + '\n'
@@ -897,6 +945,8 @@ def traffic(conn, now: float | None = None, days: int = 7) -> dict:
             row.update(rule=None, action='deny', default=True)
         elif key in FWD_KEYS:                           # the forward chain: what would have crossed between the network and SF Edge
             row.update(rule=None, action='deny', edge=FWD_KEYS[key])
+        elif key in OPERATOR_FWD:                       # an access hub forwarding for operator devices, or dropping what they may not reach
+            row.update(rule=None, action=OPERATOR_FWD[key][0], operator=OPERATOR_FWD[key][1])
         elif key == 'drop-log':
             continue
         else:
@@ -940,7 +990,11 @@ def member_ruleset(conn, host: str) -> tuple[str, int]:
         from . import security
         ranges = [ipaddress.ip_network(r) for r in (network.get('range'), network.get('range6')) if r]
         extra = [a for a in security.controller_ips(conn, host) if any(_in_any(ipaddress.ip_address(a), [n]) for n in ranges)]
-    text = sfnet_ruleset(network, host, rules, lists, sfnet.iface_of(network), int(port), extra, agenttunnel.DEFAULT_PORT)
+    ports = []
+    if sfnet.homed(network, host):                   # an access hub forwards to every member's own SSH port too
+        names = set(_members(network))
+        ports = [p for h, p in conn.all('SELECT hostname, ssh_port FROM hosts WHERE ssh_port IS NOT NULL') if h in names]
+    text = sfnet_ruleset(network, host, rules, lists, sfnet.iface_of(network), int(port), extra, agenttunnel.DEFAULT_PORT, ports)
     return text, len(rules_for(rules, host))
 
 

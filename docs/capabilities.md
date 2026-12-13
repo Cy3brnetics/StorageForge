@@ -423,6 +423,7 @@
       - default deny
       - access rules
       - traffic view
+      - operator devices
     - wireguard
       - peer
       - interface

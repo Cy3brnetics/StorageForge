@@ -266,6 +266,11 @@ See [Remote nodes](remote-nodes.md).
 | `sfnet directory sign [--hours 24] [--public]` | sign the SFNet directory with the deploy signing key and its ML-DSA-87 twin (unlocks vault); `--public` publishes at `/sfnet/directory.json` |
 | `sfnet directory [show] [--json]` | show the cached signed SFNet directory |
 | `sfnet directory script [--url URL] [--mirror URL]... [--require-pq]` | print the dual-pinned roaming-peer pull script |
+| `operator-device [list] [--json]` | operator devices on the storage network: each device, its two paths and the handshake each hub last read |
+| `operator-device add NAME --hub-b MEMBER [--hub-a MEMBER] (--public-key KEY \| --make-key) [--user NAME]` | enrol a device: two addresses, path A through hub A (default: the member the controller runs on) and path B through hub B; `--make-key` makes its key here, a recorded classical exception (unlocks the vault) |
+| `operator-device plan --rollback N` | save the device plan: the access hubs' and loaded members' rules under an N-minute rollback timer, then the network's steps (unlocks the vault) |
+| `operator-device profile ID a\|b` | print a path's wg-quick profile, with that pair's preshared key (unlocks the vault) |
+| `operator-device revoke ID` | take a device off its hubs at the next device plan |
 
 ## Server and maintenance
 

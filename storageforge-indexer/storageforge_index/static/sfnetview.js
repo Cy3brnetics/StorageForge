@@ -262,6 +262,7 @@ async function sfnView(content) {
     return;
   }
   const n = d.network, found = sfnFindings(d), live = d.members.filter((m) => !m.host.includes('(revoked'));
+  const devices = typeof sfdSection === 'function' ? await sfdSection(d) : null;      // operator devices (sfnetdevicesview.js)
   const findings = sfNode('section', { id: 'sfn-findings', class: 'stack', 'aria-labelledby': 'sfn-findings-h' }, sfNode('h3', { id: 'sfn-findings-h' }, 'Findings'),
     found.length ? sfNode('ul', { class: 'list' }, found.map((f) => sfNode('li', { 'data-level': f.level }, sfNode('span', { class: f.level === 'crit' ? 'st-failed' : 'st-warn' }, f.text))))
       : sfNode('p', { class: 'st-ok' }, 'Nothing is wrong that the readings show.'));
@@ -276,5 +277,5 @@ async function sfnView(content) {
       live.length ? infTable(['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions'], live.map((m) => sfnMemberRow(d, m, may)))
         : sfNode('p', { class: 'muted' }, 'No member yet.'),
       sfNode('p', { class: 'muted small' }, 'A state comes from the last reading of each host. A peer is confirmed when the host holds its key with the address it should carry.')),
-    plan, may ? sfnAdd(d, hosts) : null, sfnPsk(d, may), sfnController(d, may), sfnDirectory(dir, may));
+    plan, may ? sfnAdd(d, hosts) : null, sfnPsk(d, may), devices, sfnController(d, may), sfnDirectory(dir, may));
 }

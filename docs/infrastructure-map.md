@@ -271,9 +271,10 @@ Built, not lab-tested: the table has been loaded by `nft` in check mode and in a
 - SSH from the controller's addresses on the member's SSH port. This carries scans, deploys, readings and the web console;
 - on the controller, when it is a member, the agent receiver's port (TCP 7843) from the network's range;
 - echo requests (ping) from the network's own range, at most 10 a second from each address (a bucket per source, so one member pinging hard cannot use up the probes of the others), which the path probe between members uses; more than that falls through to your rules;
+- the administration ports from the operator devices' own addresses, once there is a device ([operator devices](#operator-devices-peoples-laptops-and-phones));
 - ICMP errors, which path MTU discovery needs.
 
-**Nothing crosses to SF Edge.** The same table has a forward chain that drops every packet between `sf0` (the network's interface, whatever its name) and SF Edge's interfaces, `sfe-*`, in both directions, and counts them (`sfnet-fwd-to-edge`, `sfnet-fwd-from-edge`, shown on the Traffic tab as forwarded towards or from SF Edge, dropped). A member that also runs an SF Edge site connector therefore never joins the two networks. Nothing else that is forwarded is touched: a hub still forwards between members.
+**Nothing crosses to SF Edge.** The same table has a forward chain that drops every packet between `sf0` (the network's interface, whatever its name) and SF Edge's interfaces, `sfe-*`, in both directions, and counts them (`sfnet-fwd-to-edge`, `sfnet-fwd-from-edge`, shown on the Traffic tab as forwarded towards or from SF Edge, dropped). A member that also runs an SF Edge site connector therefore never joins the two networks. Nothing else that is forwarded is touched, except on an access hub of operator devices (below): a hub still forwards between members.
 
 **Your rules.** They are tried in order and the first one that matches decides. Nothing matching is dropped. A rule matches on:
 
@@ -302,6 +303,34 @@ The API:
 - `GET /api/sfnet/rules/preview?host=<member>` shows the table that member would load.
 - `POST /api/sfnet/rules/plan` with `rollback` in minutes saves the plan. It takes `plans.edit`.
 - `GET /api/sfnet/traffic?days=7` returns the counters and the drops, 1 to 30 days.
+
+### Operator devices: people's laptops and phones
+
+A person's laptop or phone can join the network for administration, and for nothing else: it reaches the members' SSH and administration panels, and no other port and no other machine. Owner and admin accounts enrol a device (permission `sfnet.devices`, which the operator role does not have); each change and each profile takes a fresh second factor, and a touch on a hardware key where the account has one.
+
+Built, not lab-tested: tested in containers (below), not on real hosts or phones.
+
+**Two paths through two access hubs.** A device is not a member. It gets two addresses from the operator slice, the top /26 of the network's range (`10.203.15.192/26` in a `10.203.0.0/20`), which is never given to a member; a range smaller than a /24 has no slice and no devices. One address is homed to **hub A**, by default the member the controller runs on, and one to **hub B**, a member you pick. So each device has two fixed profiles, **path A** and **path B**: if hub A is down, switch the device to the profile of path B, by hand or with the WireGuard app's on-demand rules. Nothing switches inside one profile. An access hub is an active member that is a scanned host with an address the device can call; in the hub topology it is one of the hubs. The controller's link cannot be one, because it does not forward.
+
+- Each hub has the device as a peer for that path's address only. Every other member trusts hub A's peer for the addresses homed to A as well as its own, and hub B's for B's; a hub never carries the other path's. This is the one place a peer is trusted for more than its own address, and the crypto inventory lists it per hub.
+- The hubs forward (`wg-forward`). What they forward is the storage network table's: its forward chain lets the addresses homed there through to the members' administration ports, and their replies back, clamps TCP's maximum segment size to 1300 both ways, and drops anything else from or to the operator slice. In the mesh topology it also drops every other packet between two members, which a member has no reason to forward. The counters are on the Traffic tab (`sfnet-fwd-operator`, `-reply`, `-drop`, `sfnet-fwd-mesh-drop`).
+- Each member lets the devices' addresses in on the administration ports, as one of the rules the network needs for itself (`sfnet-self-operators`). The ports are 22, 80, 443, 3128 (Proxmox SPICE), 8006 (Proxmox VE), 8007 (Backup Server), 8443, 9090 (Cockpit), 9443 (Portainer) and 10000 (Webmin), and each member's own SSH port.
+- Another member is not an operator: without a rule of yours it does not reach those ports over `sf0`.
+
+**Keys.** The key pair is made on the device by default: run `wg genkey | tee key | wg pubkey` there, or let the WireGuard app make one, and paste the public key. **Make the key here instead** has the controller make it and keep the private half in the vault for the profiles; that is a classical exception the crypto inventory records for that device. Each path is a pair of its own (the device and that hub) with its own preshared key, made in the vault by the plan like every pair's, released only for the hub's `wg-peer` step and the device's profile.
+
+**The plan.** **Save the device plan** (`POST /api/sfnet/devices/plan` or `storageforge-index operator-device plan --rollback N`) saves one change plan: first an `sfnet-rules` step, with the rollback timer you give (1 to 9999 minutes), on each access hub, on each hub a revoked device had, and on every other member whose table is already loaded; then the network's own steps, which put the device on its hubs, the paths' addresses on every member's hub peers, and forwarding on the hubs. Every change to a hub's rules is undone by the `sf-fw-rollback` timer unless the run is confirmed. A member whose table is not loaded is not given the default deny by this plan: that is the storage network rules plan's to do. While the hub's table is not loaded (or its timer has undone it), forwarding is still on, and what a device reaches is decided by the members' own tables alone.
+
+**Profiles.** Once the plan has run, **Profile A** and **Profile B** on the network page (`POST /api/sfnet/devices/<id>/profile` with `{"side": "a"}`, or `storageforge-index operator-device profile <id> a`) give that path's wg-quick file and its QR code, with the pair's preshared key in it, after a fresh second factor. Only the person the device was enrolled for gets it in the web UI. The page shows it once and keeps nothing of it, and each download is in the audit log. The file routes the network's range through the hub and nothing else, keeps the path open every 25 seconds, and lists the members and their addresses as comments. For a key made on the device its `PrivateKey` line is for you to fill in. After the preshared key changes (a new key for the pair), download the profile again: until then the device's end shows as not holding the key.
+
+**Revoke** takes the device off both hubs and its addresses out of every table at the next device plan, and removes a key made here from the vault. Its addresses and key stay on record and are never given to another device.
+
+The API:
+
+- `GET /api/sfnet/devices` (`security.view`): the slice, the ports, and each device with its two paths: hub, address, the handshake that hub last read, and whether the profile with the current key was given out. Never a key.
+- `POST /api/sfnet/devices` with `{name, hub_b, hub_a?, public_key | make_key: true, username?}`, `POST /api/sfnet/devices/<id>/revoke`, `POST /api/sfnet/devices/<id>/profile`, `POST /api/sfnet/devices/plan` with `{rollback}`: `sfnet.devices`, a fresh second factor, audited (`sfnet.device.*`).
+
+Tested with unit tests (the slice and its addresses, the peers and per-hub addresses, the table text, the operator rule, the plan's steps and rollback, the profile and its key, the inventory rows, the permissions and the second factor), `nft` reading every member's table in check mode and loading a hub's, and Docker: two hubs, a member with a dummy SSH server on 22 and a dummy panel on 8006, another member, and a laptop running stock `wg-quick` with the profile of path A. It reaches 22 and 8006 through hub A and not another port; the other member's try at 8006 over `sf0` is dropped while its ping goes through; hub A is killed, the laptop switches to the profile of path B, and 22 and 8006 answer through hub B.
 
 ## Designs
 

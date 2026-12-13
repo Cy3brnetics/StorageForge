@@ -23,6 +23,12 @@ nobody asked for is never taken: confirm() reports it.
 A peer is trusted for its own address and nothing more (`/32`), so one host that is taken over cannot answer for another's address.
 In the hub topology a hub is trusted for the whole range, because traffic between two spokes goes through it.
 
+Operator devices (sfnetdevices.py) are people's laptops and phones. They are not members: each has two /32s from the operator slice
+(the top /26 of a range of /24 or larger, which join() never hands to a member), one homed to access hub A and one to hub B, and a
+peer entry on its two hubs only. Every other member trusts hub A's peer for the /32s homed to A as well, and hub B's for B's: the one
+exception to the /32 rule, and a hub never carries the other hub's. The network dict carries them as `devices` while it is worked out
+(sfnetwork.load), never stored with it.
+
 Every pair of peers also shares a WireGuard preshared key, mixed into the X25519 handshake: WireGuard's own answer to traffic
 recorded now and decrypted by a quantum computer later. It is the one secret the controller makes for this network, one per pair
 (pairs), kept in the vault by sfnetwork.py; here a pair's key is only a vault secret's name, which steps() hands to the wg-peer step
@@ -100,6 +106,69 @@ def pick_v6_range(in_use=()) -> str:
     raise NetworkError('every IPv6 ULA range the controller would pick is in use at this site: give it one')
 
 
+OPERATOR_PREFIX = 26                 # the operator slice: the top /26 of the range, for operator devices' /32s
+# the administration ports an operator device reaches on a member (with the member's own SSH port): SSH, Proxmox VE and its SPICE
+# proxy, Backup Server, the controller's own UI, Cockpit, Webmin, TrueNAS and other panels on 80 and 443, Portainer
+OPERATOR_PORTS = (22, 80, 443, 3128, 8006, 8007, 8443, 9090, 9443, 10000)
+MSS = 1300                           # what an access hub clamps operator TCP to: room for a second tunnel on the device's side
+
+
+def operator_slice(network: dict) -> str | None:
+    """The range operator devices' /32s come from: network['operators'] when set, else the top /26 of a range of /24 or larger.
+    None for a smaller range, which has no room for one."""
+    if network.get('operators'):
+        return str(network['operators'])
+    net = ipaddress.ip_network(network['range'])
+    if net.prefixlen > 24:
+        return None
+    return str(list(net.subnets(new_prefix=OPERATOR_PREFIX))[-1])
+
+
+def _in_slice(network: dict, address: str) -> bool:
+    cut = operator_slice(network)
+    return bool(cut) and ipaddress.ip_address(address) in ipaddress.ip_network(cut)
+
+
+def device_name(device: dict) -> str:
+    """An operator device as a peer and as one end of a pair: never a host's name, which has no colon."""
+    return f'device:{int(device["id"])}'
+
+
+def is_device(name: str) -> bool:
+    return bool(re.fullmatch(r'device:\d+', str(name or '')))
+
+
+def devices(network: dict) -> list[dict]:
+    """The operator devices in use, as sfnetwork.load attached them: [{'id', 'name', 'public_key', 'address_a', 'address_b', 'hub_a',
+    'hub_b', ...}]. A revoked device is not among them, so the next plan takes it off its hubs."""
+    return [d for d in network.get('devices') or [] if not d.get('revoked') and d.get('public_key')]
+
+
+def homed(network: dict, hub: str) -> list[str]:
+    """The /32s of the operator devices homed to this access hub, path A or B."""
+    out = []
+    for d in devices(network):
+        out += [f'{d[f"address_{side}"]}/32' for side in ('a', 'b') if d.get(f'hub_{side}') == hub]
+    return out
+
+
+def access_hubs(network: dict) -> list[str]:
+    return sorted({d[f'hub_{side}'] for d in devices(network) for side in ('a', 'b') if d.get(f'hub_{side}')})
+
+
+def device_addresses(network: dict, taken=()) -> tuple[str, str]:
+    """Two free /32s for a new device, the lowest of the operator slice: none a member holds or any device ever held (taken: every
+    address on record, revoked ones too, so an address is never handed on while an old profile may still carry it)."""
+    cut = operator_slice(network)
+    if cut is None:
+        raise NetworkError(f'{network["range"]} is smaller than a /24 and has no room for operator devices')
+    used = {m['address'] for m in network['members']} | {str(a) for a in taken}
+    free = [str(a) for a in ipaddress.ip_network(cut).hosts() if str(a) not in used]
+    if len(free) < 2:
+        raise NetworkError(f'the operator slice {cut} has no two addresses left')
+    return free[0], free[1]
+
+
 def new(in_use=(), range_: str | None = None, topology: str = 'mesh', range6: str | bool | None = None,
         iface: str | None = None, port: int | None = None) -> dict:
     if topology not in ('mesh', 'hub'):
@@ -141,7 +210,8 @@ def join(network: dict, host: str, endpoint: str | None = None, hub: bool = Fals
         m['endpoint'], m['hub'] = endpoint, bool(hub)
         return m
     given = {x['address'] for x in network['members']}          # revoked members' addresses stay taken
-    address = next((str(a) for a in ipaddress.ip_network(network['range']).hosts() if str(a) not in given), None)
+    # the operator slice is never a member's: its /32s are the devices' (operator_slice)
+    address = next((str(a) for a in ipaddress.ip_network(network['range']).hosts() if str(a) not in given and not _in_slice(network, str(a))), None)
     if address is None:
         raise NetworkError(f'{network["range"]} has no address left')
     if m:
@@ -173,7 +243,8 @@ def set_key(network: dict, host: str, public_key: str) -> dict:
     if m is None or m['state'] == 'revoked':
         raise NetworkError(f'{host} is not on the network')
     key = _key(public_key)
-    if any(key in (x['public_key'], x['next_public_key']) for x in network['members'] if x is not m):
+    if any(key in (x['public_key'], x['next_public_key']) for x in network['members'] if x is not m) \
+            or any(key == d.get('public_key') for d in network.get('devices') or []):
         raise NetworkError('another member has that key: a key pair belongs to one host')
     if m['state'] == 'pending':
         m['public_key'], m['state'] = key, 'active'
@@ -296,6 +367,10 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         for extra in m.get('extra_allowed') or []:
             if extra not in allowed:
                 allowed.append(extra)
+        # an access hub carries the operator /32s homed to it, and only those: a hub never answers for the other path's
+        for extra in homed(network, m['host']):
+            if extra not in allowed and not (whole and ipaddress.ip_network(extra).subnet_of(ipaddress.ip_network(network['range']))):
+                allowed.append(extra)
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')
         endpoint = format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])
@@ -305,6 +380,11 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         if m.get('next_public_key'):
             # WireGuard gives an address to one key at a time: the new key is known but carries nothing until the host switches
             out.append({'host': m['host'], 'public_key': m['next_public_key'], 'allowed': [], 'endpoint': endpoint, 'keepalive': keepalive})
+    for d in devices(network):
+        for side in ('a', 'b'):
+            if d.get(f'hub_{side}') == host:
+                # the device roams and calls its hub, keeping the path open from its end: no endpoint and no keepalive here
+                out.append({'host': device_name(d), 'public_key': d['public_key'], 'allowed': [f'{d[f"address_{side}"]}/32'], 'endpoint': None, 'keepalive': None})
     return out
 
 
@@ -347,6 +427,7 @@ def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage
                                                       'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
                         'why': f'{p["host"]} is on the storage network'})
     names = {k: m['host'] for m in network['members'] for k in (m['public_key'], m.get('next_public_key')) if k}
+    names.update({d['public_key']: f'operator device {d.get("name") or device_name(d)}' for d in network.get('devices') or [] if d.get('public_key')})
     for key in have:
         if key not in want:
             out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': '', 'endpoint': '', 'keepalive': '', 'state': 'absent'},

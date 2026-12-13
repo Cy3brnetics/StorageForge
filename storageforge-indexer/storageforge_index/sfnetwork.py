@@ -42,12 +42,25 @@ KEY = 'sfnet'
 NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?){0,8}')
 
 
+DEVICE_COLUMNS = ('id', 'username', 'name', 'public_key', 'key_made_here', 'address_a', 'address_b', 'hub_a', 'hub_b', 'profile_a_at', 'profile_b_at',
+                  'created', 'created_by', 'revoked')
+
+
+def device_rows(conn: Conn) -> list[dict]:
+    """Every operator device on record (sfnetdevices.py), revoked ones too, oldest first."""
+    return conn.dicts(f'SELECT {", ".join(DEVICE_COLUMNS)} FROM sfnet_operators ORDER BY id')
+
+
 def load(conn: Conn) -> dict | None:
-    return alerts.get_setting(conn, KEY) or None
+    """The network, with the operator devices on record as `devices`: they are rows of their own, and _save never stores them."""
+    network = alerts.get_setting(conn, KEY) or None
+    if network is None:
+        return None
+    return {**network, 'devices': device_rows(conn)}
 
 
 def _save(conn: Conn, network: dict, actor: str):
-    alerts.set_setting(conn, KEY, network, actor[:60])
+    alerts.set_setting(conn, KEY, {k: v for k, v in network.items() if k != 'devices'}, actor[:60])
 
 
 def _network(conn: Conn) -> dict:
@@ -385,8 +398,10 @@ def tasks(conn: Conn) -> list[dict]:
         # a member with no key yet has no peers and is nobody's peer: its peers are written by the plan after the reading that takes its key
         out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
                 for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
-        # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan
-        if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
+        # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan.
+        # An access hub of operator devices forwards too; what it forwards is the sfnet table's forward chain's to say (accessrules.py)
+        hubs = sfnet.access_hubs(network)
+        if m['state'] == 'active' and (network.get('topology') == 'hub' and m.get('hub') or host in hubs) and _forwarding(conn, host) != 1:
             out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': ifname, 'range': network['range'], 'state': 'present'}})
     return first + out
 
@@ -532,6 +547,8 @@ def problems(conn: Conn) -> dict:
         bare = pairs_without_psk(conn)
     except Exception:
         bare = []
+    # an operator device's end waits on its profile, not on a plan: the device's own page says so (sfnetdevices.listing)
+    bare = [p for p in bare if not any(sfnet.is_device(h) and all(v is True for o, v in p['ends'].items() if o != h) for h in p['hosts'])]
     waiting = [p for p in bare if p.get('pending')]
     bare = [p for p in bare if not p.get('pending')]
     if bare:
@@ -554,6 +571,7 @@ def problems(conn: Conn) -> dict:
 # the wg-peer step or the controller's link. A new key is a new secret under a new name, so a plan saved before it cannot send the old.
 PSK_KEY = 'sfnet_psk'
 PSK_STEPS = ('wg-peer', 'sfnet-link')
+DEVICE_PSK_STEPS = ('wg-peer', 'operator-profile')      # a pair of a hub and an operator device: its profile carries the key (sfnetdevices.py)
 
 
 def _psk_state(conn: Conn) -> dict:
@@ -750,7 +768,7 @@ def _ensure_psk(conn: Conn, network: dict, actor: str, open_vault=None, only: st
             name = psk_secret_name(p, gen)
             if secretstore.held_as(conn, name) == 'secret':
                 secretstore.remove(conn, name)          # made by a run that stopped before it was put on record
-            _, value = secretstore.make(v, conn, name, secretstore.WG_PSK, policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)}, internal=True)
+            _, value = secretstore.make(v, conn, name, secretstore.WG_PSK, policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(DEVICE_PSK_STEPS if any(sfnet.is_device(h) for h in p.split('\n')) else PSK_STEPS)}, internal=True)
             value = None
             with conn.tx():
                 st = _psk_state(conn)
@@ -775,12 +793,16 @@ def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = N
         return []
     readings = seen(conn, network) if readings is None else readings
     confirmed, st, given = sfnet.confirm(network, readings), _psk_state(conn), _psk_given(conn, network)
+    devices = {sfnet.device_name(d): d for d in sfnet.devices(network)}
     out = []
     for p in sorted(sfnet.pairs(network)):
         a, _, b = p.partition('\n')
         rec = st['pairs'].get(p)
         ends, unconfirmed = {}, []
         for me, other in ((a, b), (b, a)):
+            if me in devices:
+                ends[me] = _device_end(devices[me], other, rec)
+                continue
             on = (confirmed.get(me) or {}).get('psk', {}).get(other)
             if on and rec and (rec['secret'], me) not in given:
                 on = False                      # a key is there, and nothing proves it is the one made last
@@ -791,6 +813,16 @@ def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = N
                     'ok': ok, 'unconfirmed': unconfirmed,
                     'pending': not ok and bool(rec) and all(v is True or h in unconfirmed for h, v in ends.items())})
     return out
+
+
+def _device_end(device: dict, hub: str, rec: dict | None) -> bool | None:
+    """An operator device's end of a pair with its hub: it holds the key once the profile of that path, which carries it, was given
+    out after the key was made. No reading ever shows a device's own end."""
+    side = 'a' if device.get('hub_a') == hub else 'b'
+    at = device.get(f'profile_{side}_at')
+    if not rec or not at:
+        return None if not rec else False
+    return int(at) >= int(rec.get('made_at') or 0)
 
 
 def pairs_without_psk(conn: Conn) -> list[dict]:
