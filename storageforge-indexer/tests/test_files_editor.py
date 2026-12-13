@@ -202,3 +202,27 @@ class EncodingRoundTrip(unittest.TestCase):
             self.assertTrue(got[name]['editable'], name)
             self.assertTrue(got[name]['same'], name)
         self.assertEqual(got['latin1C1']['encoding'], 'latin-1')
+
+
+REPLACE = r'''
+const { Editor } = await import(process.argv[1] + '/editor.js');
+const out = {};
+for (const [text, re, rep] of [['aab xaab', 'a+(?=b)|a', 'X'], ['ab-ab', '(?<=-)a', '[$&]'], ['k=v; x=y', '(?<k>\\w)=(?<v>\\w)', '$<v>=$<k> $$'],
+                               ['abc', 'b', "$`|$'"]]) {
+  const ed = new Editor(text);
+  ed.replaceAll(re, rep, { regex: true, caseSensitive: true });
+  out[re] = [ed.text, text.replace(new RegExp(re, 'gu'), rep)];
+}
+console.log(JSON.stringify(out));
+'''
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class ReplaceAsJavaScriptDoes(unittest.TestCase):
+    """The security review of phase 2, L2: replace-all gives what String.prototype.replace gives, lookarounds and all."""
+
+    def test_replace_all_matches_javascripts_own(self):
+        r = subprocess.run(['node', '--input-type=module', '-e', REPLACE, str(EDITOR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for pattern, (ours, js) in json.loads(r.stdout.strip().splitlines()[-1]).items():
+            self.assertEqual(ours, js, pattern)

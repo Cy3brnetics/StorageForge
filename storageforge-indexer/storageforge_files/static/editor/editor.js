@@ -229,9 +229,11 @@ export class Editor {
     // one undo step; $1 and $<name> in the replacement when a regular expression is used, as JavaScript's replace takes them
     const all = this.findAll(query, opts, Infinity);
     if (!all.length) return 0;
-    const re = this.pattern(query, opts);
+    const text = this.text;
     this.cursors = all.map(m => ({ anchor: m.from, head: m.to }));
-    const texts = new Map(all.map(m => [m.from, opts.regex ? m.match[0].replace(new RegExp(re.source, re.flags.replace('g', '')), replacement) : replacement]));
+    // each replacement expanded from its own match, in the whole text, as String.prototype.replace expands it: never by running the
+    // pattern again on the matched text alone, where a lookaround sees other neighbours
+    const texts = new Map(all.map(m => [m.from, opts.regex ? expand(replacement, m.match, text) : replacement]));
     this.edit(c => ({ from: lo(c), to: hi(c), text: texts.get(lo(c)) ?? '' }), 'replace');
     return all.length;
   }
@@ -257,6 +259,20 @@ export class Editor {
   }
 
   markSaved() { this.original = this.text; this._changed('saved'); }
+}
+
+function expand(template, m, whole) {
+  // GetSubstitution of the ECMAScript standard: $$, $&, $`, $', $1..$99, $<name>
+  return template.replace(/\$(\$|&|`|'|\d{1,2}|<([^>]*)>)/g, (all, what, name) => {
+    if (what === '$') return '$';
+    if (what === '&') return m[0];
+    if (what === '`') return whole.slice(0, m.index);
+    if (what === "'") return whole.slice(m.index + m[0].length);
+    if (name !== undefined) return m.groups ? (m.groups[name] ?? '') : all;
+    let n = parseInt(what, 10);
+    if (what.length === 2 && n >= m.length) { n = parseInt(what[0], 10); return n >= 1 && n < m.length ? (m[n] ?? '') + what[1] : all; }
+    return n >= 1 && n < m.length ? (m[n] ?? '') : all;
+  });
 }
 
 function clamp(n, max) { return Math.max(0, Math.min(max, n | 0)); }
