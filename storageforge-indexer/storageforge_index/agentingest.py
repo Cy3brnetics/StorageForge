@@ -21,7 +21,7 @@ import json
 import statistics
 import time
 
-from . import agentguard, agentplugins, agentwatch, errlog, hostlogs
+from . import agentguard, agentplugins, agentwatch, errlog, features, hostlogs
 from .db import Database
 
 TICK_SECS = 5
@@ -134,6 +134,9 @@ def run(db: Database, wake=None, tick: float = TICK_SECS):
     beats = Beats()
     while True:
         try:
+            if not features.on_db(db, 'agent'):        # turned off in Admin → Features: what the receiver queued waits for it
+                time.sleep(tick)
+                continue
             done = take_once(db, beats)
             # a log rule a pushed line matched is a notification now, not at the notification center's next tick
             if wake and (done['wiped'] or done.get('silence') or done['hits'] or done.get('readings')):

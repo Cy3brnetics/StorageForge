@@ -471,6 +471,13 @@ function sfShortcutHelp() {
 }
 sfShortcut({ id: 'shortcut-help', key: '?', label: 'Show the keyboard shortcuts', run: (ev) => { ev.preventDefault(); sfShortcutHelp(); } });
 
+/* ── feature switches (Admin → Features) ─────────────────────────── */
+/* The server writes the features that are off into <html data-off="moves toolbox"> (features.py), so a page hides them from its first
+   paint: components.css hides every element marked data-feature with one of those names, and code asks sfFeatureOn before it offers
+   or fetches anything of one. Hiding is only the courtesy: the server refuses a feature that is off (409) whatever the page does. */
+const sfOff = new Set(String(document.documentElement?.dataset?.off || '').split(/\s+/).filter(Boolean));
+const sfFeatureOn = (name) => !name || !sfOff.has(name);
+
 /* ── confirm it is you before commands run on hosts ────────────────── */
 /* The password is typed only at the sign-in portal. Where the server wants the person again (a 403 with `reauth`), they give a fresh
    second factor, a code from their authenticator app or a touch of their security key, which the server hands to the sign-in service

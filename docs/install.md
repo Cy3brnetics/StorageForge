@@ -46,6 +46,35 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 
 [`install.sh`](../install.sh) does what the rest of this section describes by hand: it clones the repository (into `/opt/storageforge` as root, `~/storageforge` otherwise), checks out the latest release of `main`, writes the settings you ask for into `.env` (with `STORAGEFORGE_UPDATE_CHANNEL`, the branch whose releases it follows), builds and starts the stack, waits until `storageforge-index healthcheck` passes and prints how to back up the vault secret, make the first admin and check the certificate. It checks for Git, Docker and Compose v2 but never installs them. Run it again to upgrade to the newest release, or the newest commit of a branch.
 
+#### It asks, or it is told
+
+**Run with no options in a terminal, it asks.** That includes `curl … | sh`, which reads your answers from the terminal (`/dev/tty`), not from the pipe. Each question has its answer already chosen, so Enter keeps it. Nothing is cloned, written or started until you confirm at the end. Ctrl+C, or Escape in a dialog, stops it with nothing changed.
+
+| Step | What it asks | Option |
+| :--- | :--- | :--- |
+| Install location | The folder, `~/storageforge` or `/opt/storageforge` as root. It checks you may write there and that there is room: about 1 GiB for the folder, and 5 GiB where Docker keeps its images. A folder that already holds an installation is offered as an upgrade, with its settings as the answers. A folder of something else is refused. | `--dir` |
+| Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge) or `mcp-proxy` (both) | `--branch`, `--ref` |
+| Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
+| Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
+| Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
+| Sign-in | The first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
+| Automatic updates | On or off | `--auto-update` |
+| Features | Which parts of the web UI to turn on: all but Agent and Storage network to start with, which need setting up on the hosts. [Feature switches](web-ui.md#feature-switches) | `--features` |
+
+**The summary** lists every answer and the command that installs the same way with no questions, for example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir /home/me/storageforge --localhost --port 9443 --display-name 'Acme Lab' --admin-user alice --admin-email alice@example.org --features backups,moves,schedule,planner,workloads,toolbox,network,hostlogs
+```
+
+The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
+
+**How it asks.** In a dialog with `whiptail`, or `dialog` when there is no `whiptail`: arrow keys move, Space ticks a feature, Tab reaches the buttons. With neither, or with `--plain`, it asks plain numbered questions, one line each, that any terminal and a screen reader can follow. Type a number, or several numbers for the features. It never installs a dialog program for you.
+
+**With any option, it asks nothing,** and runs exactly as a script expects. `--non-interactive` does the same with no options. `--interactive` asks even with options, and takes them as the answers already chosen.
+
+#### Every option
+
 | Option | What it does |
 | :--- | :--- |
 | `--branch NAME` | Run `main`, `mcp`, `proxy` or `mcp-proxy` instead of the latest release |
@@ -56,8 +85,19 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | `--port PORT` | Publish the web UI on this port (`STORAGEFORGE_HTTPS_PORT`) |
 | `--no-start` | Clone and configure, but don't build or start |
 | `--auto-update` | Also install the `storageforge-update` service and an hourly timer, which install each newer signed release of this installation's branch (`main`, or the `--branch` you name). It needs systemd and an account that reaches Docker without `sudo`, and writes to `/etc/systemd/system` (through `sudo` when you are not root). With `--no-start` the timer is written but not enabled. [Updates](operations.md#updates) |
+| `--features LIST` | The features to turn on, separated by commas, or `all` or `none`; the rest are off. Default: all on. The names are `backups` (needs `moves`), `moves`, `schedule`, `planner`, `workloads`, `toolbox` (needs `workloads`), `network`, `sfnet`, `hostlogs` and `agent`. Written to `.env` as `STORAGEFORGE_FEATURES`, the default until an admin saves **Admin → Features**, and set in the running app with `storageforge-index features set` |
+| `--display-name NAME` | The name the web UI shows, at most 64 characters (white label). Set with `site init` on a site that has no name yet; an existing site keeps its own, changed in **Preferences → Name and logo** |
+| `--logo FILE` | An SVG or PNG logo, at most 256 KiB, on this machine |
+| `--site-name NAME` | The site's own name for `site init`. Default: the display name |
+| `--admin-user NAME` | Make the first admin with this name. The password comes from `STORAGEFORGE_ADMIN_PASSWORD`, 12 characters or more, and goes to the app on stdin, never on a command line. Without it, the last steps say how to make the admin yourself |
+| `--admin-email EMAIL` | The first admin's email, for the sign-in service when the version installed has one |
+| `--interactive` | Ask, even with options, which become the answers already chosen. It needs a terminal |
+| `--non-interactive` | Ask nothing, even in a terminal |
+| `--plain` | Ask plain numbered questions, not in a dialog |
 
 Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- --branch mcp --localhost`. To read the script before it runs, download it first: `curl -fsSL …/install.sh -o install.sh && less install.sh && sh install.sh`. Then go on at [Back up the vault secret now](#back-up-the-vault-secret-now).
+
+**The first admin and sign-in.** When the version installed signs in through Authelia (`storageforge-index authelia --help` answers), the installer runs `authelia init` and makes the admin with `authelia user add`. Otherwise it makes a local account with `user add`. Either way the password goes in on stdin.
 
 ### Get the code
 

@@ -62,6 +62,9 @@ CATALOGUE = {
     'Backups and restore': {'unit': ['test_recovery.Restore', 'test_cli_commands.BackupCommands', 'test_feature_routes.Administration.test_backups_are_made_listed_and_keep_a_copy_target'], 'lab': [(13, 'backups'), (13, 'restore-backup')]},
     'Sites and reset': {'unit': ['test_sites.Sites', 'test_cli_commands.Commands.test_the_site_has_a_name_status_and_fingerprints'], 'lab': [(13, 'site-and-reset')]},
     'Retire a host': {'unit': ['test_tasks.Retire', 'test_feature_routes.Administration.test_retiring_a_host_is_refused_while_a_job_needs_it_and_takes_it_out_of_every_view'], 'lab': [(13, 'retire-host')]},
+    'Feature switches': {'unit': ['test_features.Routes', 'test_features.TurnedOff', 'test_features.Rules', 'test_features.CommandLine',
+                                  'test_browser_features.BrowserFeatures', 'test_install_tui.NonInteractive'], 'lab': [],
+                         'why': 'Not in a tier yet: what it switches is request handling and the controller loop, which the unit and browser tests drive in full; the installer runs against stand-ins for Docker and systemd.'},
     'PostgreSQL': {'unit': ['test_platform.DBCase'], 'lab': [], 'why': 'The lab runs StorageForge on SQLite. tests/ci.sh runs the unit tests on PostgreSQL through STORAGEFORGE_TEST_PG instead (78 of 1043 skip there: SQLite files, and the command line tests that drive one).'},
 }
 

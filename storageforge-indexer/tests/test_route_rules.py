@@ -39,6 +39,7 @@ FRESH_PASSWORD = {
     ('POST', '/api/devices/changes/<int:change_id>/confirm'),
     ('POST', '/api/netscan/settings'),
     ('POST', '/api/traffic/settings'),
+    ('PUT', '/api/settings/features'),           # which parts of the web UI are on for everyone (features.py); audited
     ('POST', '/api/remote/nodes'),
     ('POST', '/api/remote/nodes/<int:node_id>/adopt'),
     ('DELETE', '/api/remote/nodes/<int:node_id>'),

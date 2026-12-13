@@ -156,3 +156,19 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
   .sf-sidebar[data-open] #sf-pages { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); }
   .sf-sidebar[data-open] .sf-account .sf-user { display: flex; flex-wrap: wrap; justify-content: flex-end; }
 }
+
+/* Admin → Features: the switches, one to a row */
+.ft-list { list-style: none; margin: 0; padding: 0; }
+.ft-list .row { align-items: baseline; gap: 8px; }
+
+/* A feature turned off in Admin → Features (features.py): the page says which in <html data-off>, and whatever belongs to it goes. */
+html[data-off~="backups"] [data-feature~="backups"],
+html[data-off~="moves"] [data-feature~="moves"],
+html[data-off~="schedule"] [data-feature~="schedule"],
+html[data-off~="planner"] [data-feature~="planner"],
+html[data-off~="workloads"] [data-feature~="workloads"],
+html[data-off~="toolbox"] [data-feature~="toolbox"],
+html[data-off~="network"] [data-feature~="network"],
+html[data-off~="sfnet"] [data-feature~="sfnet"],
+html[data-off~="hostlogs"] [data-feature~="hostlogs"],
+html[data-off~="agent"] [data-feature~="agent"] { display: none !important; }

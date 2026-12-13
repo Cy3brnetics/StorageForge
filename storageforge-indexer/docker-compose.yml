@@ -74,6 +74,7 @@ services:
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
       # the break-glass copy of the web UI, on a Unix socket and nowhere on a network (docs/operations.md, "Break-glass sign-in")
       STORAGEFORGE_BREAKGLASS_SOCKET: /run/sf-breakglass/breakglass.sock
+      STORAGEFORGE_FEATURES: ${STORAGEFORGE_FEATURES:-}                  # the features on until Admin → Features is saved: names, all or none (install.sh --features)
     group_add: ["${STORAGEFORGE_SECRETS_GID:-1000}"]   # lists ./keys through the host group (docker/init-secrets.sh)
     volumes:
       - sf-secrets:/run/sf-secrets:ro   # no TLS key here: that stays with the proxy

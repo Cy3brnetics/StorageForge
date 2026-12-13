@@ -73,6 +73,7 @@ Every feature StorageForge has, what it does, how it works and where to find it.
 | [Backups and restore](administration.md#backups-and-restore) | **Audit** tab | `backup`, `restore` | Used (automatic nightly run only) |
 | [Sites and reset](administration.md#sites-and-reset) | Site name in header | `site`, `reset`, `docker/sf-site` | Not run |
 | [Retire a host](administration.md#retire-a-host) | Host menu | `hosts remove` | Not run |
+| [Feature switches](../web-ui.md#feature-switches) | **Admin → Features** | `features`, `install.sh --features` | Not run |
 | [PostgreSQL](administration.md#databases) | | | Not run: the lab uses SQLite |
 
 That column records how these pages were made. For how each feature is verified now, including everything marked **Shown** or **Not run** above, see [`tests/feature_map.py`](../../storageforge-indexer/tests/feature_map.py) and [lab tier 13](../kvm-lab.md#test-tiers).

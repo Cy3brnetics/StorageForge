@@ -285,6 +285,7 @@ See [Remote nodes](remote-nodes.md).
 | `hosts allow-key FP [--note N]`, `hosts disallow-key FP` | accept a key that isn't in the vault, or undo that |
 | `site [show]`, `site rename NAME` | which client this database belongs to |
 | `site init --name NAME [--display-name NAME] [--logo FILE] [--favicon FILE]` | name a new site, refuse imported keys, print the first admin's link; optionally the name, logo and tab icon the web UI shows ([white label](web-ui.md#your-own-name-and-logo)) |
+| `features [list] [--json]`, `features set LIST`, `features on NAME...`, `features off NAME...` | the parts of the web UI that are on for everyone ([feature switches](web-ui.md#feature-switches)): `set` takes the names to turn on, separated by commas, or `all` or `none`; each change is audited as `settings.features` |
 | `site status` | name, hosts, last scan, open alerts and last backup, tab-separated |
 | `site fingerprints` | its key and host key fingerprints, to compare sites |
 | `site archive [--archive D]` | write the archive `reset` makes, changing nothing; stop the server first |

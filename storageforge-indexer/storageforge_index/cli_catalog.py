@@ -8,7 +8,7 @@ GROUPS = {
     'Infrastructure': 'docker git vm cloudinit sfnet site remote platforms toolbox',
     'Security and access': 'clamav access crypto rotate vault user authelia breakglass audit',
     'Monitoring': 'agent log hostlogs healthcheck',
-    'Controller maintenance': 'backup config restore reset prune migrate serve',
+    'Controller maintenance': 'backup config features restore reset prune migrate serve',
 }
 
 
