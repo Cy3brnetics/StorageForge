@@ -739,6 +739,31 @@ def _up(cfg: dict, state: Path, run) -> None:
     _up_text(cfg['iface'], cfg['address'], cfg['prefix'], text, state, run)
 
 
+def _learnt(cfg: dict, had_cfg: dict | None, run, cwd: str) -> dict:
+    """{key: endpoint} WireGuard holds now for each peer that stays in the new configuration with the same configured endpoint as
+    before (or none), where what it holds is not that endpoint: what it learnt from the peer's own authenticated packets."""
+    if not had_cfg or had_cfg['iface'] != cfg['iface']:
+        return {}
+    code, out = run(['wg', 'show', cfg['iface'], 'endpoints'], cwd, {})
+    if code != 0:
+        return {}
+    was = {p['public_key']: p.get('endpoint') for p in had_cfg['peers']}
+    now = {p['public_key']: p.get('endpoint') for p in cfg['peers']}
+    out_ = {}
+    for line in str(out or '').splitlines():
+        key, _, ep = line.partition('\t')
+        key, ep = key.strip(), ep.strip()
+        if key not in now or key not in was or was[key] != now[key] or not _WGKEY.fullmatch(key) or ep == now[key]:
+            continue
+        try:
+            addr, port = parse_endpoint(ep)
+        except NetError:
+            continue
+        if port is not None:
+            out_[key] = sfnet.format_endpoint(addr, port)
+    return out_
+
+
 def apply(want: str | None, had: str | None, state, node: str, run) -> tuple[bool, str]:
     """Brings the node's interface to want (a net.json's text), from had (the one in use, or None). want None takes had's down.
     When a step fails, had is put back (or the new interface removed when there was none), and (False, why) is returned."""
@@ -756,6 +781,7 @@ def apply(want: str | None, had: str | None, state, node: str, run) -> tuple[boo
     except NetError as exc:
         return False, f'the edge network\'s configuration is refused: {exc}'
     existed = run(['ip', 'link', 'show', 'dev', cfg['iface']], str(state), {})[0] == 0
+    learnt = _learnt(cfg, had_cfg, run, str(state)) if existed else {}
     try:
         _up(cfg, state, run)
     except (NetError, OSError, keys.EdgeSignError, seal.SealError) as exc:
@@ -773,5 +799,9 @@ def apply(want: str | None, had: str | None, state, node: str, run) -> tuple[boo
         return False, f'the edge network could not be set up: {exc}{back}'
     if had_cfg and had_cfg['iface'] != cfg['iface']:
         _down(had_cfg['iface'], run, str(state))
+    for key, ep in sorted(learnt.items()):
+        # wg setconf forgets every endpoint WireGuard learnt: a peer that roamed (to a relay, the far end of a relayed pair, or a
+        # NAT's new port) would be sent to until its next packet at the address the configuration gives, which may be dead
+        run(['wg', 'set', cfg['iface'], 'peer', key, 'endpoint', ep], str(state), {})
     n = len(cfg['peers'])
     return True, f'{cfg["iface"]} is up as {cfg["address"]}/{cfg["prefix"]}, {n} peer{"" if n == 1 else "s"}, each with a preshared key'

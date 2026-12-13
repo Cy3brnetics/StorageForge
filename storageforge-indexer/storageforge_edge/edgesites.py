@@ -429,7 +429,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {wg} counter accept comment {_q("WireGuard to exit " + name)}')
     L.append(edgepath.echo_out_line(iface))
-    L += edgepath.egress_lines(paths, wg, t['site'])
+    L += edgepath.egress_lines(paths, wg, t['site'], {name: addr for name, addr, _ in peers})
     for f in t['forwards']:
         L.append(f'\t\t{_fam(f["address"])} daddr {f["address"]} {f["proto"]} dport {f["target_port"]} counter accept '
                  f'comment {_q(f["resource"] + ": its target")}')

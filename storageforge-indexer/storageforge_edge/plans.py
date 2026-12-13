@@ -415,6 +415,9 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             if port in compile_nginx.RESERVED_PORTS or compile_nginx.RELAY_PORTS[0] <= port <= compile_nginx.RELAY_PORTS[1]:
                 raise PlanError(f'{port} is the exits\' own, between each other (certificate tokens {compile_nginx.PEER_ACME_PORT}, and '
                                 f'{compile_nginx.RELAY_PORTS[0]} to {compile_nginx.RELAY_PORTS[1]} for what they pass on): pick another port')
+            lo, hi = edgepath.ringpath.RELAY_PORTS['sfedge']
+            if protocol == 'udp' and lo <= port <= hi:
+                raise PlanError(f'udp {lo} to {hi} are the edge network\'s relay ports on the exits (ring-policy): pick another port')
             if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
                 raise PlanError(f'{protocol} port {port} is another resource\'s')
             kept['port'] = after['port'] = port

@@ -45,6 +45,8 @@ class DnatError(ValueError):
 
 
 # ── the exit's compose file ─────────────────────────────────────────
+RELAY_FIRST = 41000                  # the edge network's relay ports (ringpath.RELAY_PORTS['sfedge']), the first relay_ports published
+RELAY_PORTS_DEFAULT = 16             # 16 pairs through each exit; 32 docker-proxy processes with Docker's default userland proxy
 DNS_PORT = 5300                      # the exit's nameserver inside its container (exitdns.py); published as 53
 WORKERS_NET = '10.255.255.248/29'    # the exit and its edge functions' container only (compile_workers.DEFAULT_*_ADDR)
 WORKER_ADDR, WORKER_EXIT_ADDR = '10.255.255.251', '10.255.255.250'
@@ -64,14 +66,17 @@ def worker_image(exit_image: str) -> str:
 
 
 def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None,
-                 dns: bool = False, worker: str | None = None, dot: bool = False) -> str:
+                 dns: bool = False, worker: str | None = None, dot: bool = False, relay_ports: int = RELAY_PORTS_DEFAULT) -> str:
     """The compose file edge-exit writes: docker/edge-exit/compose.yml with its settings filled in, its token and CrowdSec's key in
     files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits). devices_port: the
     remote devices' UDP port, published too when the exit has devices. url: the controller's URL, only for a token that enrols there
     (sfe1); empty when the token enrols over the edge network. dns: the exit is a nameserver of a domain (edgedns.py): 53, udp and
     tcp, is published to its nameserver's port inside. It forwards (ip_forward) for the sites it relays to the controller
     only: its firewall's forward chain drops everything else. worker: the edge functions' image (worker_image(image) when None); its
-    container idles until a worker is attached. dot: the remote devices' DNS over TLS is published (devicedns.py): tcp 853 too."""
+    container idles until a worker is attached. dot: the remote devices' DNS over TLS is published (devicedns.py): tcp 853 too.
+    relay_ports: how many of the edge network's relay ports, from 41000 on, are published (udp), 0 to 1000, and told to the exit
+    (STORAGEFORGE_EDGE_RELAY_PORTS), which tells the controller: it gives the exit relay ports among these only, and none when 0.
+    Docker's userland proxy runs a process per published port and family (about 9 MB each), so the default is a small range."""
     worker = worker or worker_image(image)
     if not IMAGE.fullmatch(worker):
         raise ValueError('the exit\'s settings are not valid')
@@ -79,19 +84,24 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         raise ValueError('the exit\'s settings are not valid')
     if devices_port is not None and (not 1024 <= int(devices_port) <= 65535 or int(devices_port) in NEVER or int(devices_port) == int(wg_port)):
         raise ValueError('the devices\' port is 1024 to 65535, and not the edge network\'s')
+    if type(relay_ports) is not int or not 0 <= relay_ports <= 1000:
+        raise ValueError('the relay ports published are 0 to 1000')
     udp = [int(wg_port)] + ([int(devices_port)] if devices_port is not None else [])
+    if any(RELAY_FIRST <= u < RELAY_FIRST + relay_ports for u in udp):
+        raise ValueError('the WireGuard ports are not among the relay ports')
+    relay = f', "{RELAY_FIRST}-{RELAY_FIRST + relay_ports - 1}:{RELAY_FIRST}-{RELAY_FIRST + relay_ports - 1}/udp"' if relay_ports else ''
     log = '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}'
     lines = [
-        '# the edge exit, written by StorageForge (edge-exit step). It publishes 80 and 443 and the edge network\'s WireGuard port only',
+        '# the edge exit, written by StorageForge (edge-exit step). It publishes 80 and 443, the edge network\'s WireGuard port and its relay ports only',
         f'name: {PROJECT}', 'services:', '  exit:', f'    image: {image}', '    restart: unless-stopped', '    read_only: true', '    user: "0:0"',
         '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    group_add: ["10007"]', '    security_opt: ["no-new-privileges:true"]',
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1", net.ipv4.ip_forward: "1", '
         'net.ipv4.conf.all.send_redirects: "0"}',
         f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}'
-        + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + (', "853:853/tcp"' if dot else '') + ']',
+        + relay + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + (', "853:853/tcp"' if dot else '') + ']',
         '    environment:', *([f'      STORAGEFORGE_EDGE_URL: "{url}"'] if url else []), '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
         '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key',
-        f'      STORAGEFORGE_EDGE_WORKER_ADDR: {WORKER_ADDR}', f'      STORAGEFORGE_EDGE_WORKER_EXIT_ADDR: {WORKER_EXIT_ADDR}', '      TZ: "${TZ:-UTC}"',
+        f'      STORAGEFORGE_EDGE_RELAY_PORTS: "{relay_ports}"', f'      STORAGEFORGE_EDGE_WORKER_ADDR: {WORKER_ADDR}', f'      STORAGEFORGE_EDGE_WORKER_EXIT_ADDR: {WORKER_EXIT_ADDR}', '      TZ: "${TZ:-UTC}"',
         f'    networks: {{default: {{}}, workers: {{ipv4_address: {WORKER_EXIT_ADDR}}}}}',
         '    secrets: [edge-exit-token, crowdsec-bouncer-key]',
         '    volumes: ["state:/var/lib/storageforge-edge-exit", "root:/etc/storageforge-edge", "logs:/var/log/storageforge-edge-exit", '
@@ -135,12 +145,14 @@ def parse_udp_ports(text) -> list[int]:
     return sorted(set(out))
 
 
-def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns: bool = False, dot: bool = False) -> str:
+def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns: bool = False, dot: bool = False,
+                 relay_ports: int = 0) -> str:
     """table ip storageforge_edge_dnat: what reaches iface (for public, when given) on tcp 80 and 443 and on the WireGuard ports
     (udp), on 53 udp and tcp when the exit is a nameserver (dns), and on tcp 853 when the remote devices' DNS over TLS is published
     there (dot), is sent to the exit, and nothing else. A management port (NEVER: 22, 8006, 8470, 8471) is refused whatever is asked: the
     host's own ssh and web interface stay the host's, and the edge controller's API is reached over the edge network only, even when
-    the controller runs in the exit's guest."""
+    the controller runs in the exit's guest. relay_ports: the first so many of the edge network's relay ports (udp, from 41000), as
+    the exit's compose file publishes them."""
     if not IFACE.fullmatch(iface or ''):
         raise DnatError('the public interface is a name such as vmbr0')
     try:
@@ -176,6 +188,11 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns
             L.append(f'\t\t{match} {proto} dport 53 counter name "forwarded" dnat to {ex}:53 comment "the exit\'s nameserver"')
     if dot:
         L.append(f'\t\t{match} tcp dport 853 counter name "forwarded" dnat to {ex}:853 comment "the remote devices\' DNS over TLS"')
+    if type(relay_ports) is not int or not 0 <= relay_ports <= 1000:
+        raise DnatError('the relay ports are 0 to 1000')
+    if relay_ports:
+        last = RELAY_FIRST + relay_ports - 1
+        L.append(f'\t\t{match} udp dport {RELAY_FIRST}-{last} counter name "forwarded" dnat to {ex} comment "the edge network\'s relay ports"')
     L += ['\t}', '}']
     text = '\n'.join(L) + '\n'
     for p in NEVER:                                      # the writer's own last word

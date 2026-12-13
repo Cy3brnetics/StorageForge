@@ -91,7 +91,22 @@ class Compose(unittest.TestCase):
             if svc == 'crowdsec':
                 self.assertEqual(a['image'], b['image'], f'{svc} is pinned to the same digest')
         e = mine['services']['exit']
-        self.assertEqual(e['ports'], ['80:80/tcp', '443:443/tcp', '53311:53311/udp'])
+        self.assertEqual(e['ports'], ['80:80/tcp', '443:443/tcp', '53311:53311/udp', '41000-41015:41000-41015/udp'])
+        self.assertEqual(e['environment']['STORAGEFORGE_EDGE_RELAY_PORTS'], '16')
+        self.assertIn('41000-41015:41000-41015/udp', theirs['services']['exit']['ports'], 'the repository one publishes the same relay ports')
+        self.assertEqual(theirs['services']['exit']['environment']['STORAGEFORGE_EDGE_RELAY_PORTS'], '16', 'and says so')
+        none = yaml.safe_load(se.exit_compose(URL, IMG, 53311, relay_ports=0))['services']['exit']
+        self.assertEqual((none['ports'], none['environment']['STORAGEFORGE_EDGE_RELAY_PORTS']),
+                         (['80:80/tcp', '443:443/tcp', '53311:53311/udp'], '0'))
+        for bad in (-1, 1001, '16'):
+            with self.assertRaises(ValueError):
+                se.exit_compose(URL, IMG, 53311, relay_ports=bad)
+        with self.assertRaises(ValueError):
+            se.exit_compose(URL, IMG, 41003, relay_ports=16)
+        self.assertEqual(se.exit_compose(URL, IMG, 53311), se.exit_compose(URL, IMG, 53311, relay_ports=16))
+        dn = se.dnat_ruleset('vmbr0', '10.10.10.20', '53311', relay_ports=16)
+        self.assertIn('udp dport 41000-41015 counter name "forwarded" dnat to 10.10.10.20', dn)
+        self.assertNotIn('41000', se.dnat_ruleset('vmbr0', '10.10.10.20', '53311'))
         self.assertEqual(e['image'], IMG)
         self.assertEqual(sorted(e['sysctls']), sorted(theirs['services']['exit']['sysctls']))
         self.assertEqual(mine['secrets']['edge-exit-token'], {'file': '/etc/storageforge-edge-exit/token'})

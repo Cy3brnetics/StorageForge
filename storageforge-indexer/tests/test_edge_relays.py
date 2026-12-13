@@ -225,21 +225,53 @@ class AgentSteers(unittest.TestCase):
 
     def test_trial_return_on_the_backoff_after_the_underlay_ping(self):
         self.down_direct()
-        script = 'r 1000; r 1002; r 1004; r 1010\n'
-        # due at 1064: the exit's own address does not answer outside the tunnel, so no trial and no stall; the next one 2 min on
-        script += 'r 1064; echo "NT ${NT[exit1]} BK ${BK[exit1]}"\n'
-        script += 'r 1100\n'
-        # due at 1184: the address answers, and so does the tunnel at the direct endpoint: the trial passes
+        with_under = f'echo -e "203.0.113.7\\n10.99.0.3\\n10.99.0.4\\n10.99.0.2@{R2}" >"$FAKE/answers"\n'
+        no_under = f'echo -e "10.99.0.3\\n10.99.0.4\\n10.99.0.2@{R2}" >"$FAKE/answers"\n'
+        # due at 1064: the exit's own address answers outside the tunnel, the tunnel does not: the relay back, 2 min to the next
+        script = 'r 1000; r 1002; r 1004\n' + with_under + 'r 1064; echo "NT ${NT[exit1]} BK ${BK[exit1]}"\n'
+        # due at 1184: the address that answered before does not now: no trial and no stall; the next one 5 min on
+        script += no_under + 'r 1184; echo "NT ${NT[exit1]} BK ${BK[exit1]}"\n'
+        # due at 1484: the address answers, and so does the tunnel at the direct endpoint: the trial passes
         script += f'echo -e "203.0.113.7\\n10.99.0.2@{DIRECT1}\\n10.99.0.3\\n10.99.0.4" >"$FAKE/answers"\n'
-        script += 'r 1184; echo "HU ${HU[exit1]}"; r 1186\n'
+        script += 'r 1484; echo "HU ${HU[exit1]}"; r 1486\n'
         got = self.run_rounds(script)
-        self.assertIn('1064 relay exit2 up', got)
         self.assertIn('NT 1184 BK 1', got)
-        self.assertIn('1184 direct - up', got)
-        self.assertIn('HU 1364', got, 'held for up_after')
-        self.assertEqual(got[-1], '1186 direct - up')
-        self.assertEqual(self.log(), [f'set {K1} {R2}', f'set {K1} {DIRECT1}'], 'nothing set at the skipped trial')
+        self.assertIn('1184 relay exit2 up', got)
+        self.assertIn('NT 1484 BK 2', got)
+        self.assertIn('1484 direct - up', got)
+        self.assertIn('HU 1664', got, 'held for up_after')
+        self.assertEqual(got[-1], '1486 direct - up')
+        self.assertEqual(self.log(), [f'set {K1} {R2}', f'set {K1} {DIRECT1}', f'set {K1} {R2}', f'set {K1} {DIRECT1}'],
+                         'nothing set at the skipped trial')
         self.assertEqual([s['cause'] for s in self.state()['peers']['exit1']['switches']], ['trial', 'down'])
+
+    def test_an_address_that_never_answered_a_ping_is_tried_anyway(self):
+        """ICMP filtered on the way, or the callee over its echo limit: the ping says nothing, and the pair is not kept relayed by it."""
+        self.down_direct()
+        never = f'echo -e "10.99.0.2@{DIRECT1}\\n10.99.0.3\\n10.99.0.4" >"$FAKE/answers"\n'
+        got = self.run_rounds('r 1000; r 1002; r 1004\n' + never + 'r 1064; r 1066')
+        self.assertIn('1064 direct - up', got)
+        self.assertEqual(self.log(), [f'set {K1} {R2}', f'set {K1} {DIRECT1}'])
+
+    def test_at_the_last_step_of_the_backoff_it_tries_whatever_the_ping_says(self):
+        self.down_direct()
+        with_under = f'echo -e "203.0.113.7\\n10.99.0.3\\n10.99.0.4\\n10.99.0.2@{R2}" >"$FAKE/answers"\n'
+        no_under = f'echo -e "10.99.0.3\\n10.99.0.4\\n10.99.0.2@{R2}" >"$FAKE/answers"\n'
+        back = f'echo -e "10.99.0.2@{DIRECT1}\\n10.99.0.3\\n10.99.0.4" >"$FAKE/answers"\n'
+        # it answered once (1064), then not: skipped at 1184 (step 1 -> 2) and 1484 (2 -> 3); at step 3 it is tried anyway
+        got = self.run_rounds('r 1000; r 1002; r 1004\n' + with_under + 'r 1064\n' + no_under + 'r 1184; r 1484; echo "BK ${BK[exit1]} NT ${NT[exit1]}"\n'
+                              + back + 'r 2384')
+        self.assertIn('BK 3 NT 2384', got)
+        self.assertEqual(got[-1], '2384 direct - up')
+
+    def test_a_callee_that_is_off_costs_a_few_switches_not_one_every_few_seconds(self):
+        """exit1 powered off, both relays healthy: through each relay in turn, then direct, resting there on the backoff."""
+        self.answers('10.99.0.3', '10.99.0.4')
+        got = self.run_rounds('for ((t = 1000; t < 1600; t += 2)); do r $t >/dev/null; done; echo "BK ${BK[exit1]} NT ${NT[exit1]}"')
+        sets = self.log()
+        self.assertLessEqual(len(sets), 12, f'{len(sets)} endpoint changes in 10 minutes: {sets}')
+        self.assertEqual(sets[:3], [f'set {K1} {R2}', f'set {K1} {R3}', f'set {K1} {DIRECT1}'], 'each relay once, then direct')
+        self.assertRegex(got[-1], r'^BK [23] ', 'the rest grows with the backoff')
 
     def test_a_trial_that_fails_puts_the_relay_back_and_waits_longer(self):
         self.down_direct()
@@ -405,6 +437,8 @@ class SignedFiles(Keys):
     def test_a_spoofed_allocation_in_an_unsigned_file_forwards_nothing_on_an_exit(self):
         from storageforge_edge import exit as edgeexit
         state = self.node_state('exit2')
+        os.environ['STORAGEFORGE_EDGE_RELAY_PORTS'] = '16'
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_RELAY_PORTS', None)
         good = edgepath.sign_doc(self.key, relay_payload())
         forwards, why = edgeexit.relay_udp({'relay-udp.json': good}, state)
         self.assertEqual(([x['port'] for x in forwards], why), ([41000], None))
@@ -423,6 +457,8 @@ class SignedFiles(Keys):
     def test_a_spoofed_file_on_a_site_opens_nothing(self):
         from storageforge_edge import site as edgesite
         state = self.node_state('home')
+        os.environ['STORAGEFORGE_EDGE_SITE_RUN'] = tempfile.mkdtemp()
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_SITE_RUN', None)
         folder = self.set_folder(json.dumps({'payload': paths_payload(pairs=[pair_entry(relays=(('exit2', '192.0.2.66:41000'),))])}))
         paths, relay = edgesite.ring_of(folder, state, 'home')
         self.assertEqual((paths, relay), (None, []))
@@ -454,6 +490,8 @@ class RelayFirewall(unittest.TestCase):
             '\t\tct status dnat ct original proto-dst 41000 ct direction original ip daddr 203.0.113.7 udp dport 51820 update @relay_rate4 '
             f'{{ ip saddr limit rate over {edgepath.RELAY_RATE} burst {edgepath.RELAY_BURST} packets }} counter name "relay_dropped" drop '
             f'comment "{what}: over the rate"',
+            '\t\tct status dnat ct original proto-dst 41000 ct direction original ip daddr 203.0.113.7 udp dport 51820 limit rate over '
+            f'{edgepath.RELAY_TOTAL} burst {edgepath.RELAY_TOTAL_BURST} packets counter name "relay_dropped" drop comment "{what}: over the rate of all sources"',
             f'\t\tct status dnat ct original proto-dst 41000 ct direction original ip daddr 203.0.113.7 udp dport 51820 counter accept comment "{what}"',
             f'\t\tct status dnat ct original proto-dst 41000 ct direction reply ip saddr 203.0.113.7 udp sport 51820 counter accept comment "{what}: its replies"'])
         self.assertIn('type nat hook prerouting priority dstnat; policy accept;', '\n'.join(r['chains']))
@@ -509,6 +547,170 @@ class RelayFirewall(unittest.TestCase):
             self.assertEqual(got.returncode, 0, f'{name}: {got.stderr}')
 
 
+class RelayFirewallLimits(RelayFirewall):
+    CLIENTS = {'iface': 'sfc-0123abcd', 'address': '10.88.0.1', 'range': '10.88.0.0/24', 'port': 51821, 'tcp': [], 'udp': []}
+
+    def exit_rules(self, relay=None, clients=None, workers=None):
+        fw = {'iface': self.IFACE, 'wg_port': 53311, 'gate': None, 'stream': [], 'targets': [], 'banned': ['198.51.100.66'],
+              'clients': clients, 'controller': [], 'relay_udp': relay, 'workers': workers}
+        return cn.nft_ruleset(fw)
+
+    def test_remote_devices_and_the_worker_never_reach_the_relay_ports_and_bans_hold(self):
+        rules = self.exit_rules([ALLOC], self.CLIENTS, {'worker': '10.255.255.251', 'exit': '10.255.255.250'})
+        dnat = [line for line in rules.splitlines() if ' dnat ' in line and 'dport 41000' in line]
+        self.assertEqual(len(dnat), 1)
+        self.assertIn(f'iifname != {{ "{self.IFACE}", "sfc-0123abcd" }} ip saddr != 10.255.255.251 meta nfproto ipv4 udp dport 41000', dnat[0])
+        fwd = rules.split('\tchain forward {', 1)[1].split('\n\t}', 1)[0].splitlines()
+        bans = [i for i, line in enumerate(fwd) if 'relayed: a banned source' in line]
+        first_accept = next(i for i, line in enumerate(fwd) if 'proto-dst 41000' in line and ' accept ' in line)
+        self.assertEqual(len(bans), 4, 'the operator\'s and CrowdSec\'s, both families')
+        self.assertLess(max(bans), first_accept, 'a banned source is dropped before the relay accepts it')
+        self.assertTrue(any('saddr @crowdsec_v4' in fwd[i] for i in bans))
+        # without devices, still never from the worker container
+        self.assertIn('ip saddr != 10.255.255.251 meta nfproto ipv4 udp dport 41000', self.exit_rules([ALLOC]))
+
+    def test_one_allocation_is_held_to_a_total_rate_when_the_per_source_set_is_full(self):
+        fwd = edgepath.relay_nft([ALLOC], self.IFACE)['forward']
+        per_source = next(i for i, line in enumerate(fwd) if 'update @relay_rate4' in line)
+        total = next(i for i, line in enumerate(fwd) if f'limit rate over {edgepath.RELAY_TOTAL}' in line)
+        accept = next(i for i, line in enumerate(fwd) if line.rstrip().endswith(f'counter accept comment "relay 41000: exit1 and home, generation 2"'))
+        self.assertLess(per_source, total)
+        self.assertLess(total, accept, 'what passes the full set unmetered meets the total limit before the accept')
+
+    def test_echo_on_the_public_side_is_limited_per_source(self):
+        rules = self.exit_rules()
+        self.assertIn(f'icmp type echo-request update @{edgepath.PUB_ECHO_SET} {{ ip saddr limit rate {edgepath.ECHO_RATE} }} counter accept', rules)
+        self.assertNotIn('icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second', rules)
+        self.assertIn(f'set {edgepath.PUB_ECHO_SET} {{', rules)
+
+    def test_the_caller_pings_and_lets_out_the_same_direct_address(self):
+        """The link reaches an exit at its controller-side endpoint (net.json), which may not be the signed public one."""
+        paths = paths_payload('controller', pairs=[pair_entry(caller='controller', callee='exit1')])
+        signed_only = edgepath.egress_lines(paths, 53311, 'controller')
+        self.assertTrue(any('203.0.113.7' in line and 'echo-request' in line for line in signed_only))
+        own = edgepath.egress_lines(paths, 53311, 'controller', {'exit1': '10.20.0.7'})
+        echo = [line for line in own if 'echo-request' in line]
+        self.assertEqual(len(echo), 1)
+        self.assertIn('ip daddr { 10.20.0.7 }', echo[0])
+        link_s = {'node': 'controller', 'iface': self.IFACE, 'address': '10.77.0.1', 'port': 53311, 'peers': [('exit1', '10.20.0.7', 53311)],
+                  'api': ('10.77.0.1', 8470), 'paths': paths}
+        rules = link.nft_ruleset(link_s, ('172.18.0.2', 8471), ['192.0.2.53'])
+        self.assertIn('ip daddr { 10.20.0.7 } icmp type echo-request', rules)
+        steer = edgepath.steer_of(paths, {'peers': [{'name': 'exit1', 'endpoint': '10.20.0.7:53311'}]}, 'controller')
+        self.assertEqual(steer['exit1']['direct'], '10.20.0.7:53311', 'the probe tries and pings that same address')
+
+    @unittest.skipUnless(test_edge_mgmt._unshare_ok(), 'needs unshare and nft (a user namespace)')
+    def test_nft_takes_them(self):
+        for name, text in (('exit with devices and workers', self.exit_rules([ALLOC], self.CLIENTS, True)),
+                           ('exit', self.exit_rules([ALLOC]))):
+            got = subprocess.run(['unshare', '-rn', 'nft', '-c', '-f', '-'], input=text, capture_output=True, text=True, timeout=60)
+            self.assertEqual(got.returncode, 0, f'{name}: {got.stderr}')
+
+
+class SignedFileShapes(Keys):
+    def test_a_generation_that_is_not_a_whole_number_is_refused(self):
+        for gen in ('x', 0, -1, 1.5, True, [1]):
+            with self.assertRaises(edgepath.PathsError, msg=repr(gen)):
+                edgepath.verify_doc(edgepath.sign_doc(self.key, relay_payload(allocs=[{**ALLOC, 'gen': gen}])), self.key.public, 'exit2', 'relay-udp', T0)
+            bad = pair_entry()
+            bad['candidates'][0]['gen'] = gen
+            with self.assertRaises(edgepath.PathsError, msg=repr(gen)):
+                edgepath.verify_doc(edgepath.sign_doc(self.key, paths_payload(pairs=[bad])), self.key.public, 'home', 'paths', T0)
+        got = edgepath.verify_doc(edgepath.sign_doc(self.key, relay_payload(allocs=[{**ALLOC, 'gen': 3}])), self.key.public, 'exit2', 'relay-udp', T0)
+        self.assertIn('generation 3', '\n'.join(edgepath.relay_nft(got['allocations'], IFACE)['chains']))
+
+    def test_the_probe_and_the_firewall_take_the_same_file(self):
+        """A new paths file that does not verify: the probe keeps the last good one, and so does the site's egress, from one keeper."""
+        from storageforge_edge import site as edgesite
+        run = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, run)
+        os.environ['STORAGEFORGE_EDGE_SITE_RUN'] = str(run)
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_SITE_RUN', None)
+        state = SignedFiles.node_state(self, 'home')
+        good = edgepath.sign_doc(self.key, paths_payload())
+        folder = SignedFiles.set_folder(self, good)
+        agent = edgepath.Agent(run, popen=lambda argv, **kw: FakeProc(argv, **kw))
+        agent.sync(folder, 'home', 'site', self.key.public, T0)
+        self.assertEqual(edgesite.ring_of(folder, state, 'home')[0]['seq'], 1)
+        (folder / edgepath.PATHS_FILE).write_text(json.dumps({'payload': json.loads(good)['payload']}))
+        agent.sync(folder, 'home', 'site', self.key.public, T0 + 5)
+        self.assertIn('mode steer', (run / edgepath.CONF).read_text())
+        paths, _ = edgesite.ring_of(folder, state, 'home')
+        self.assertIsNotNone(paths, 'the firewall keeps the file the probe still steers by')
+        self.assertEqual(paths['pairs'], agent.paths['pairs'])
+        # the set without a paths file: both let go
+        (folder / edgepath.PATHS_FILE).unlink()
+        agent.sync(folder, 'home', 'site', self.key.public, T0 + 10)
+        self.assertEqual((edgesite.ring_of(folder, state, 'home')[0], agent.paths), (None, None))
+
+    def test_the_link_checks_its_paths_with_its_own_state(self):
+        run = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, run)
+        os.environ['STORAGEFORGE_EDGE_SITE_RUN'] = str(run)
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_SITE_RUN', None)
+        os.environ['STORAGEFORGE_EDGE_NODE_STATE'] = str(run / 'nowhere')      # what _site().state_path() would give
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_NODE_STATE', None)
+        state = SignedFiles.node_state(self, 'controller')
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / 'sfedge').mkdir()
+        cfg = {**site_cfg(), 'node': 'controller', 'address': '10.99.0.1'}
+        (folder / edgenet.NET_FILE).write_text(json.dumps(cfg))
+        (folder / edgenet.CTL_FILE).write_text(json.dumps({'version': 1, 'address': '10.99.0.1', 'port': 8470}))
+        (folder / edgepath.PATHS_FILE).write_text(edgepath.sign_doc(self.key, paths_payload('controller', pairs=[
+            pair_entry(caller='controller', callee='exit1')])))
+        got = link.read_set(folder, state)
+        self.assertIsNotNone(got['paths'], 'verified with the key in the link\'s own state')
+        self.assertIsNone(link.read_set(folder)['paths'], 'and not with another state\'s')
+
+
+class RelayTargets(unittest.TestCase):
+    def ring(self, callee_ep, relay_ep='198.51.100.9:51820', same_domain=False):
+        d = 'lan' if same_domain else None
+        return {'network': 'sfedge', 'nodes': {
+            'exit1': {'name': 'exit1', 'kind': 'exit', 'endpoint': callee_ep, 'domain': d},
+            'exit2': {'name': 'exit2', 'kind': 'exit', 'endpoint': relay_ep, 'domain': d}}}
+
+    def test_a_relay_forwards_only_to_a_public_address_of_its_own_family(self):
+        self.assertIsNone(edgepath.target_refusal(self.ring('203.0.113.7:51820'), 'exit2', 'exit1'))
+        for ep in ('192.168.1.10:51820', '10.0.0.5:51820', '172.16.3.4:51820', '100.64.1.1:51820', '127.0.0.1:51820', '169.254.1.1:51820'):
+            self.assertIn('not a public address', edgepath.target_refusal(self.ring(ep), 'exit2', 'exit1') or '', ep)
+        for ep in ('[fd00::5]:51820', '[fe80::1]:51820'):
+            self.assertIn('not a public address', edgepath.target_refusal(self.ring(ep, '[2001:db8::9]:51820'), 'exit2', 'exit1') or '', ep)
+        self.assertIsNone(edgepath.target_refusal(self.ring('[2001:db8::7]:51820', '[2001:db8::9]:51820'), 'exit2', 'exit1'))
+        self.assertIsNone(edgepath.target_refusal(self.ring('192.168.1.10:51820', same_domain=True), 'exit2', 'exit1'),
+                          'the same failure domain: the same LAN')
+        self.assertIn('IPv4', edgepath.target_refusal(self.ring('[2001:db8::7]:51820'), 'exit2', 'exit1'))
+        self.assertIn('IPv6', edgepath.target_refusal(self.ring('203.0.113.7:51820', '[2001:db8::9]:51820'), 'exit2', 'exit1'))
+
+
+class LearntEndpoints(unittest.TestCase):
+    """A new net.json is set with wg setconf, which forgets every endpoint WireGuard learnt: apply() puts those back."""
+
+    def test_a_roamed_endpoint_survives_a_new_configuration(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        calls = []
+        live = {K1: '198.51.100.9:61234', K2: '198.51.100.9:51900', K3: '(none)'}
+
+        def run(argv, cwd, env):
+            calls.append(argv)
+            if argv[:2] == ['wg', 'show']:
+                return 0, ''.join(f'{k}\t{v}\n' for k, v in live.items())
+            return 0, ''
+        had = site_cfg()
+        want = copy.deepcopy(had)
+        want['peers'][1]['endpoint'] = '198.51.100.10:51900'           # exit2 moved: its new endpoint is taken, not the old one
+        want['peers'][0]['allowed'] = ['10.99.0.2/32', '10.99.1.0/24']   # something else changed, so the set is applied
+        from unittest import mock
+        with mock.patch.object(edgenet, '_up', lambda cfg, st, r: None):
+            ok, why = edgenet.apply(edgenet.config_text(want), edgenet.config_text(had), state, 'home', run)
+        self.assertTrue(ok, why)
+        sets = [a for a in calls if a[:2] == ['wg', 'set']]
+        self.assertEqual(sets, [['wg', 'set', IFACE, 'peer', K1, 'endpoint', '198.51.100.9:61234']],
+                         'exit1 roamed (to a relay): put back; exit2 moved, so its new endpoint stands; exit3 learnt nothing')
+
+
 class ParseConfigCap(unittest.TestCase):
     def network(self, sites=9):
         members = [{'host': 'controller', 'kind': 'controller', 'state': 'active', 'public_key': 'L' * 42 + 'E=', 'address': '10.99.0.1'},
@@ -539,6 +741,7 @@ class RingPolicy(EdgePaths):
         super().setUp()
         self.e.join('exit3', 'exit')
         self.plan('exit-endpoint', name='exit3', endpoint='192.0.2.30')
+        self.publishes('exit3')
 
     def bundle_file(self, node, path):
         m = self.files_of(node)
@@ -628,6 +831,51 @@ class RingPolicy(EdgePaths):
         e1 = next(e for e in home['pairs'] if e['callee'] == 'exit1')
         self.assertEqual((e1['mode'], e1['candidates'][0]['relay']), ('relay', 'exit2'))
         self.assertGreater(self.files_of('home')['serial'], serial)
+
+    def test_an_exit_relays_only_the_ports_it_publishes(self):
+        self.publishes('exit3', ports=0)                                   # exit3's compose publishes none
+        self.publishes('exit2', ports=1)                                   # exit2's one port
+        self.plan('ring-policy', nodes={})
+        with self.e.ctl.connect() as conn:
+            staged = edgepath.staged(conn)
+        self.assertNotIn('exit3', {x['relay'] for x in staged}, 'an exit that publishes no relay port is given none')
+        self.assertEqual(sorted(x['port'] for x in staged if x['relay'] == 'exit2'), [41000], 'and one that publishes one, that one')
+        self.assertTrue(all(x['port'] <= 41015 for x in staged))
+        for node in ('home', 'exit1', 'exit2'):
+            f = self.bundle_file(node, edgepath.PATHS_FILE)
+            if f:
+                p = edgepath.verify_doc(f, self.e.ctl.key.public, node, 'paths')
+                self.assertNotIn('exit3', {c['relay'] for e in p['pairs'] for c in e['candidates']})
+
+    def test_a_relay_never_forwards_to_a_private_address_outside_its_domain(self):
+        self.plan('exit-endpoint', name='exit1', endpoint='192.168.1.10')
+        self.plan('ring-policy', nodes={})
+        with self.e.ctl.connect() as conn:
+            staged = edgepath.staged(conn)
+            allocs, why = edgepath.proposal(conn, edgenet.load(conn), T0)
+        self.assertFalse([x for x in staged if x['callee'] == 'exit1'], staged)
+        self.assertTrue(any('not a public address' in w for w in why), why)
+        self.plan('ring-policy', nodes={'exit1': {'domain': 'lan'}, 'exit2': {'domain': 'lan'}})
+        with self.e.ctl.connect() as conn:
+            staged = edgepath.staged(conn)
+        self.assertEqual({x['relay'] for x in staged if x['callee'] == 'exit1'}, {'exit2'}, 'only a relay in its failure domain')
+
+    def test_a_udp_resource_never_takes_a_relay_port(self):
+        self.refused('resource-add', 'relay ports', name='game', domain='game.example.org', protocol='udp', port=41005)
+
+    def test_a_pair_that_keeps_switching_is_one_audit_row_a_minute(self):
+        from storageforge_edge import monitor
+        self.plan('ring-policy', nodes={})
+        sw = [{'at': T0 - 50 + i * 6, 'from': 'direct' if i % 3 == 0 else f'relay:exit{2 + i % 2}', 'to': f'relay:exit{2 + i % 2}', 'cause': 'down'}
+              for i in range(8)]
+        st = probe_state('home', {'exit1': {**peer('up', T0 - 5), 'mode': 'relay', 'via': 'exit2', 'switches': list(reversed(sw))}})
+        self.report('home', st)
+        monitor.tick(self.e.ctl, T0)
+        rows = [a for a in self.e.audit() if a[1] == 'path-switch']
+        self.assertEqual(len(rows), 1, rows)
+        with self.e.ctl.connect() as conn:
+            detail = json.loads(conn.execute("SELECT detail_json FROM edge_audit WHERE action = 'path-switch'").fetchone()[0])
+        self.assertEqual((detail['switches'], len(detail['each'])), (8, 5))
 
     def test_the_page_shows_relays_to_a_viewer_and_names_no_product(self):
         self.plan('ring-policy', nodes={})

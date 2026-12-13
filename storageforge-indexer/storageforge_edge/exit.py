@@ -235,7 +235,23 @@ def relay_udp(files: dict, state: Path) -> tuple[list[dict], str | None]:
         doc = edgepath.verify_doc(text, edgepath.controller_public(state), me or '', 'relay-udp')
     except edgepath.PathsError as exc:
         return [], str(exc)
-    return doc['allocations'], 'stale: no new forwards from the controller since it expired' if doc['stale'] else None
+    n = relay_published()
+    last = edgepath.ringpath.RELAY_PORTS['sfedge'][0] + n - 1
+    took = [x for x in doc['allocations'] if x['port'] <= last]
+    if len(took) < len(doc['allocations']):
+        return took, (f'{len(doc["allocations"]) - len(took)} forwards on ports this exit does not publish '
+                      f'({"none" if not n else f"41000-{last}"}, STORAGEFORGE_EDGE_RELAY_PORTS) are left out')
+    return took, 'stale: no new forwards from the controller since it expired' if doc['stale'] else None
+
+
+def relay_published() -> int:
+    """How many relay ports, from 41000 on, the exit's compose file publishes (STORAGEFORGE_EDGE_RELAY_PORTS, which it sets with
+    them): 0 to 1000, 0 when unset or not a number. The controller gives an exit relay ports only among these."""
+    try:
+        n = int(os.environ.get('STORAGEFORGE_EDGE_RELAY_PORTS') or 0)
+    except ValueError:
+        return 0
+    return n if 0 <= n <= edgepath.MAX_PUBLISHED else 0
 
 
 def _node_name(state: Path) -> str | None:
@@ -1278,7 +1294,7 @@ def ship_status(state: Path, now: float | None = None) -> dict:
 def relay_status(files: dict, state: Path) -> dict:
     """This exit as a relay: how many forwards its signed file gives, and why it is not taken or is stale."""
     forwards, why = relay_udp(files, state)
-    return {'forwards': len(forwards), 'ports': sorted(x['port'] for x in forwards)[:200], 'note': why}
+    return {'forwards': len(forwards), 'ports': sorted(x['port'] for x in forwards)[:200], 'note': why, 'published': relay_published()}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──

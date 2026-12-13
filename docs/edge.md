@@ -184,28 +184,46 @@ One hop only, ciphertext only, and no pair's AllowedIPs change.
   `wg show`. A path is down after 3 unanswered pings with no bytes coming in, up again at one answer. It writes `path.json` in the
   node's run folder, which the node sends with its status.
 - **Switching.** Only the caller moves, and only the endpoint: `wg set <iface> peer <key> endpoint <relay>:<port>`. The other end's
-  WireGuard follows the packets on its own. When the direct path has been down 60 seconds the probe walks the candidates the
-  controller signed for that peer, first to last, and skips one whose own leg it knows to be down (for 300 seconds after it saw it
-  down). After the switch it tries the direct path again after 60, 120, 300 and then every 900 seconds: it first pings the peer's
-  direct address outside the tunnel when the peer is an exit (the paths file says so), and only then points the peer at its direct
-  endpoint for up to 3 probes. If the tunnel answers, the pair stays direct for at least 180 seconds; if not, the relay is put back
-  and the wait steps on. A pair whose first candidate changes is moved to it, a peer the file no longer lists goes back direct,
-  and the relay endpoint is set again every round, as a new bundle's `wg setconf` puts the direct one back. The last 20 switches are
-  in `path.json`, and the controller's minute loop puts each in the audit log (`path-switch`).
+  WireGuard follows the packets on its own. When the direct path is down (3 missed probes, about 6 seconds) the probe walks the
+  candidates the controller signed for that peer, first to last, and skips one whose own leg it knows to be down (for 300 seconds
+  after it saw it down). After the switch it tries the direct path again after 60, 120, 300 and then every 900 seconds: when the
+  peer is an exit and its address has answered a ping here before, it first pings that address outside the tunnel and does not try
+  when it gets no answer (a ping filtered on the way, or an exit over its limit of 10 a second from each source, says nothing, so an
+  address that never answered is tried anyway, and so is every address at the last step of the wait); then it points the peer at
+  its direct endpoint for up to 3 probes. If the tunnel answers, the pair stays direct for at least 180 seconds; if not, the relay
+  is put back and the wait steps on. When every relay is down too (the peer itself is off, most likely) the pair goes back direct
+  and rests there for the same wait before it tries a relay again, one step longer each time, so a peer that is off costs a switch
+  every 15 minutes at most. A pair whose first candidate changes is moved to it, a peer the file no longer lists goes back direct,
+  and the relay endpoint is set again every round. A new bundle's `wg setconf` would forget every endpoint WireGuard learnt (the
+  far end of a relayed pair has roamed to the relay's address); the node puts back each peer's learnt endpoint whose configured one
+  did not change. The last 20 switches are in `path.json`, and the controller's minute loop audits them (`path-switch`), one row
+  per pair and minute with how many there were and the last five.
 - **The signed files.** The controller signs, for every node, `sfedge/paths.json` (the pairs it calls, each with its direct
   endpoint and its candidates, and the pairs it is called on), and for each relay `exit/relay-udp.json` or `site/relay-udp.json`
   (its ports: which callee address and port each forwards to, for which pair). Each is signed with the controller's hybrid key,
   ML-DSA-87 and Ed25519, both checked, over the payload, which names the node, the kind, a sequence and when it was made and
-  expires (14 days; made again when less than 7 are left). A node acts only on a file that verifies for its own name and kind; a
-  file that does not keeps the last good one, and an expired one is still used and reported as stale. A relay's target is always the
-  callee's own listen endpoint from the edge network's directory, never an address learned from traffic.
-- **Relaying on an exit.** An exit with ports in its relay file DNATs UDP arriving on its public address at each port to the
+  expires (14 days; made again when less than 7 are left). A node acts only on a file that verifies for its own name and kind. A
+  paths file that does not keeps the last good one, for the probe and for the firewall's egress alike (one copy, in the node's run
+  folder); a relay file that does not forwards nothing; an expired one is still used and reported as stale. A relay's target is
+  always the callee's own listen endpoint from the edge network's directory, never an address learned from traffic, and only a
+  public one of the relay's own address family, unless the relay and the callee are given the same failure domain.
+- **Relaying on an exit.** An exit with ports in its relay file DNATs UDP arriving on its public side at each port to the
   callee's endpoint, and masquerades it, so the callee answers the exit (an exit behind Docker's publish or a 1:1 NAT has no fixed
-  address of its own to put there). The forward chain passes only a connection it DNATed itself, to the callee address and port
-  that port was given, at most 25000 datagrams a second (burst 5000) from each source address, and its answers; everything else
-  is dropped. Publish the range (`41000-41999/udp`) on the exit's public address to let it relay; a compose file does not publish
-  it for you.
-- **Who may relay.** Exits, unless the setting `ring` says `exits_eligible: false` or an exit is set `relay: false`. A site only
+  address of its own to put there). Nothing from the edge interface, the remote devices' interface or the worker container is
+  relayed. The forward chain first drops a source the operator or CrowdSec banned, then passes only a connection it DNATed itself,
+  to the callee address and port that port was given, at most 25000 datagrams a second (burst 5000) from each source address and
+  50000 (burst 10000) from all of them, and its answers; everything else is dropped. A UDP resource cannot take a port of
+  41000-41999.
+- **Relay ports published.** An exit relays only on ports that reach it. The `edge-exit` step's compose file publishes the first
+  16 (`41000-41015/udp`, the step's *Relay ports published*, 0 to 1000) and tells the exit (`STORAGEFORGE_EDGE_RELAY_PORTS`),
+  which reports it with its status; the controller gives an exit relay ports among those only, and none to an exit that publishes
+  none or has not said, so no caller is pointed at a port nothing reaches. `docker/edge-exit/compose.yml` does the same, and the
+  `edge-dnat` step forwards as many (its *Relay ports to forward*). Each published port costs two small `docker-proxy` processes
+  with Docker's default userland proxy (none with `"userland-proxy": false` in the daemon's configuration), which is why the
+  default is 16: about as many pairs as one exit carries in a small edge network. A relay whose ports are all given carries no
+  more pairs.
+- **Who may relay.** Exits that publish relay ports, unless the setting `ring` says `exits_eligible: false` or an exit is set
+  `relay: false`. A site only
   when the operator gives it an endpoint others can reach and sets `relay: true`; it then also needs IP forwarding on its host. The
   link never relays. A site and the link let their WireGuard out to their candidates' 41000-41999 and no further.
 - **The plan.** The **Relays** page (`GET /api/net/paths`, `view`) shows each node's probe and its signed file (made, in use,
@@ -216,8 +234,9 @@ One hop only, ciphertext only, and no pair's AllowedIPs change.
   for a plan; the controller's minute loop publishes the files again when the staged ports change or a file is due.
 
 Tested with unit tests: the switching state machine run in Python and in bash against the same vectors, the probe against stand-in
-`ping` and `wg` (switch, the walk past a dead leg, trial-return passing and failing, a withdrawn path, a rerank), the files' signing
-and every refusal, the relay and egress rules checked with `nft -c`, the plan, the publish and the page. In Docker
+`ping` and `wg` (switch, the walk past a dead leg, trial-return passing and failing, the ping that says nothing, a peer that is
+off, a withdrawn path, a rerank), the files' signing and every refusal, the relay and egress rules checked with `nft -c`, the
+learnt endpoints put back, the plan (published ports, private targets), the publish and the page. In Docker
 (`test_edge_relay_docker`, with `STORAGEFORGE_TEST_RING_DOCKER=1`), a site and three exits in the exit's image with the kernel's
 WireGuard: the site's probe switches to the first relay when the direct path is dropped, walks past a relay whose leg is down to the
 next, and goes back direct after the trial wait, the tunnel working at each step and no AllowedIPs changed; its configuration is

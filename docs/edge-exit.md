@@ -16,9 +16,10 @@ StorageForge manages, starts:
 | `exit` | nginx 1.31 (built from the same checked source as every StorageForge nginx) with the ModSecurity v3 connector and the GeoIP2 module; ModSecurity 3.0.17 and the OWASP CRS 4.31 as Wolfi packages; acme.sh for certificates; WireGuard; nftables; the node that pulls signed bundles and ships its logs; the CrowdSec bouncer (in Python, into the exit's own nftables sets); Authelia 4.39.28 for the sign-in, started only when the exit has a portal | the Dockerfile's `edgeexit` target, Wolfi throughout; the `authelia` binary is copied from the upstream image pinned by digest, a recorded supply-chain exception |
 | `crowdsec` | the CrowdSec engine, reading the exit's access and error logs, in the exit's network namespace | `crowdsecurity/crowdsec:v1.8.3`, pinned by digest: a recorded supply-chain exception, as Wolfi does not package CrowdSec |
 
-The exit publishes 80/tcp, 443/tcp and the edge network's WireGuard port, and nothing else; never the edge controller's API. To let
-it [relay](edge.md#relay-paths) for a site whose direct path is down, publish 41000-41999/udp too (add it to the compose file's
-`ports`): the compose file does not, and without it the exit's relay ports are never reached. It runs as root inside its container with
+The exit publishes 80/tcp, 443/tcp, the edge network's WireGuard port and its first 16 [relay ports](edge.md#relay-paths)
+(41000-41015/udp: sealed WireGuard packets of other nodes, passed on for the pairs the controller signed), and nothing else; never
+the edge controller's API. The step's *Relay ports published* sets how many (0 for none); the exit tells the controller, which
+gives it relay ports among those only. It runs as root inside its container with
 every capability dropped but `NET_ADMIN` (its WireGuard interface and its own nftables table, in its own network namespace),
 `SETUID` and `SETGID` (nginx's workers run as `nobody`, Authelia as uid 10005) and `CHOWN` (their temporary folders); its root file
 system is read-only.

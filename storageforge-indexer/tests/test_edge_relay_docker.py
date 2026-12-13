@@ -95,7 +95,8 @@ class RelayInDocker(unittest.TestCase):
             sh(e, f'wg set wg0 peer {cls.pub["site1"]} allowed-ips {ADDR["site1"]}/32')
         allocs = [{'port': RELAY_PORT, 'to': f'{cls.ip["exit1"]}:{PORT}', 'pair': ['exit1', 'site1'], 'caller': 'site1',
                    'callee': 'exit1', 'gen': 1}]
-        nft = edgepath.relay_nft(allocs, 'wg0')
+        # as an exit with remote devices and a worker container writes them: neither may use the relay ports
+        nft = edgepath.relay_nft(allocs, 'wg0', ('sfc-0123abcd',), ('10.255.255.251',))
         cls.relay_table = '\n'.join(['table inet ringrelay {', *nft['decl'], *nft['chains'], '\tchain forward {',
                                      '\t\ttype filter hook forward priority filter; policy drop;', *nft['forward'], '\t}', '}']) + '\n'
         for r in ('exit2', 'exit3'):

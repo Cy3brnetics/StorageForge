@@ -225,9 +225,11 @@ def render(text: str, state: Path, folder: Path | None = None) -> tuple[dict, st
 
 def ring_of(folder: Path | None, state: Path, site: str) -> tuple[dict | None, list]:
     """(the set's signed paths, its forwards as a relay), each taken only when the controller key this connector pinned signed it
-    (edgepath.verify_doc); one that does not verify is as if it were not there. Past its expiry it is still used."""
+    (edgepath.verify_doc). A paths file that does not verify leaves the last one that did, as the probe does; a relay file that does
+    not verify forwards nothing. Past its expiry each is still used."""
     public = edgepath.controller_public(state)
-    paths, _ = edgepath.read_signed(folder, edgepath.PATHS_FILE, public, site, 'paths')
+    # the paths as the probe takes them (the last that verified, when a new one does not), so its egress matches what it steers
+    paths, _ = edgepath.signed_kept(folder, run_dir(), edgepath.PATHS_FILE, public, site, 'paths')
     relay, _ = edgepath.read_signed(folder, edgepath.RELAY_FILE['site'], public, site, 'relay-udp')
     return paths, (relay or {}).get('allocations') or []
 

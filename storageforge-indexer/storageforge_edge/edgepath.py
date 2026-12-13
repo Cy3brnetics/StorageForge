@@ -53,8 +53,12 @@ SIGNED_KEY = 'sfedge_ring_signed'  # the signed files made last, per node and ki
 JOURNAL_KEY = 'sfedge_ring_journal'  # per node, the time of the last switch put in the audit log
 ECHO_RATE = '10/second'            # echo requests let in from each peer: the probe pings each every 2 s
 ECHO_SET = 'path_echo4'            # a bucket per source address, so no one node can use up another's probes
+PUB_ECHO_SET = 'echo4'             # the same on an exit's public side, for the callers' pings of its own address
 RELAY_RATE = '25000/second'        # datagrams a relay passes on from one source address: a full WireGuard tunnel, and no flood
 RELAY_BURST = 5000
+RELAY_TOTAL = '50000/second'       # and from every source together, per allocation: what holds when the per-source set is full
+RELAY_TOTAL_BURST = 10000
+MAX_PUBLISHED = 1000               # the most relay ports an exit can say it publishes (the whole range)
 RELAY_SETS = {'ip': 'relay_rate4', 'ip6': 'relay_rate6'}
 STATE = 'path.json'
 CONF = 'path.conf'
@@ -67,6 +71,11 @@ RENEW = 7 * 86400                  # made again when less than this is left of i
 MAX_PAIRS = 2000
 MAX_RELAYS = 5
 DOMAIN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
+# addresses a relay never forwards internet UDP to, unless it shares the callee's failure domain (the same site, the same LAN):
+# private, shared (carrier-grade NAT), loopback, link-local, unique local, multicast, unspecified and reserved
+LOCAL = tuple(ipaddress.ip_network(n) for n in ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+                                                 '192.168.0.0/16', '224.0.0.0/3', '::/127', '::ffff:0:0/96', 'fc00::/7', 'fe80::/10', 'ff00::/8'))
+KEPT = {'paths': 'paths.kept.json', 'relay-udp': 'relay-udp.kept.json'}   # in the run folder: the last file that verified
 KINDS = ('ring-policy',)
 PUBLISHES = KINDS
 PERMISSION = {'ring-policy': 'settings'}
@@ -89,6 +98,11 @@ def sign_doc(key: keys.HybridKey, payload: dict) -> str:
 
 def _names(v) -> bool:
     return isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) and edgenet.NAME.fullmatch(x) for x in v) and v[0] < v[1]
+
+
+def _gen_ok(v) -> bool:
+    """An allocation's generation: absent (1), or a whole number from 1."""
+    return v is None or (type(v) is int and 1 <= v <= 2 ** 31)
 
 
 def _check_payload(p, node: str, kind: str) -> dict:
@@ -117,7 +131,7 @@ def _check_payload(p, node: str, kind: str) -> dict:
             for c in cands:
                 if not isinstance(c, dict) or not isinstance(c.get('relay'), str) or not edgenet.NAME.fullmatch(c['relay']) \
                         or c['relay'] in e['pair'] or not ringpath.endpoint_ok(c.get('endpoint')) or type(c.get('port')) is not int \
-                        or not lo <= c['port'] <= hi or not str(c['endpoint']).endswith(f':{c["port"]}'):
+                        or not lo <= c['port'] <= hi or not str(c['endpoint']).endswith(f':{c["port"]}') or not _gen_ok(c.get('gen')):
                     raise PathsError('a relay of a pair is not right: its endpoint is its address and a port of the relay range')
         pol = p.get('policy')
         if not isinstance(pol, dict):
@@ -130,7 +144,8 @@ def _check_payload(p, node: str, kind: str) -> dict:
         for x in allocs:
             if not isinstance(x, dict) or type(x.get('port')) is not int or not lo <= x['port'] <= hi or x['port'] in seen \
                     or not ringpath.endpoint_ok(x.get('to')) or not _names(x.get('pair')) or node in x['pair'] \
-                    or x.get('caller') not in x['pair'] or x.get('callee') not in x['pair'] or x['caller'] == x['callee']:
+                    or x.get('caller') not in x['pair'] or x.get('callee') not in x['pair'] or x['caller'] == x['callee'] \
+                    or not _gen_ok(x.get('gen')):
                 raise PathsError('an allocation is not right: a port of the relay range once, the callee\'s endpoint, a pair it is no end of')
             tport = int(str(x['to']).rsplit(':', 1)[1])
             if any(a <= tport <= b for a, b in ringpath.RELAY_PORTS.values()):
@@ -172,6 +187,34 @@ def read_signed(folder: Path | None, path: str, public, node: str, kind: str, no
         return verify_doc(text, public, node, kind, now), None
     except PathsError as exc:
         return None, str(exc)
+
+
+def signed_kept(folder: Path | None, run: Path, path: str, public, node: str, kind: str,
+                now: int | None = None) -> tuple[dict | None, str | None]:
+    """(payload, why the set's own file is not taken): the set's file when it verifies, kept in the run folder as the last good one;
+    when it does not, the last good one (still checked, and stale past its expiry) with why; with no such file in the set, nothing,
+    and the kept one is forgotten. The probe, the firewall and the status all read through this, so they always act on one file."""
+    keep = Path(run) / KEPT[kind]
+    if folder is None:
+        return None, None
+    try:
+        text = (Path(folder) / path).read_text()
+    except OSError:
+        keep.unlink(missing_ok=True)
+        return None, None
+    try:
+        got = verify_doc(text, public, node, kind, now)
+    except PathsError as exc:
+        try:
+            return verify_doc(keep.read_text(), public, node, kind, now), str(exc)
+        except (OSError, PathsError):
+            return None, str(exc)
+    try:
+        if not keep.exists() or keep.read_text() != text:
+            _write(keep, text, 0o600)
+    except OSError:
+        pass                               # the run folder is the node's own: without it, nothing is kept, and the set's file is used
+    return got, None
 
 
 def controller_public(state: Path) -> dict | None:
@@ -219,8 +262,8 @@ def conf_for(cfg: dict, name: str, kind: str, state: Path, paths: dict | None = 
     return ringpath.agent_conf(node_ring(cfg, name, kind), name, cfg['iface'], str(state), pol, steer_of(paths, cfg, name) or None)
 
 
-def echo_set_line() -> str:
-    return f'\tset {ECHO_SET} {{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }}'
+def echo_set_line(name: str = ECHO_SET) -> str:
+    return f'\tset {name} {{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }}'
 
 
 def echo_in_line(iface: str) -> str:
@@ -245,46 +288,57 @@ def _fam(addr: str) -> str:
     return 'ip6' if ':' in addr else 'ip'
 
 
-def relay_nft(allocs: list[dict] | None, iface: str) -> dict:
+def relay_nft(allocs: list[dict] | None, iface: str, not_from: tuple = (), not_saddr: tuple = (), bans: tuple = ()) -> dict:
     """A relay's part of its table, from a verified relay-udp payload's allocations: {'decl': lines in the table, 'chains': the nat
-    chains, 'forward': lines for its forward chain}. Per allocation: what comes in on its port (not on the edge interface) is sent
-    to the callee's endpoint (DNAT) from the relay's own address (masquerade: an exit behind a published port or a 1:1 NAT does not
-    have its public address on an interface); the forward chain passes only that flow, its first direction under RELAY_RATE from
-    each source, and its replies. Everything else forwarded is still dropped."""
+    chains, 'forward': lines for its forward chain}. Per allocation: what comes in on its port (not on the edge interface, nor on
+    not_from's, the remote devices' interface, nor from not_saddr, the worker container) is sent to the callee's endpoint (DNAT)
+    from the relay's own address (masquerade: an exit behind a published port or a 1:1 NAT does not have its public address on an
+    interface); the forward chain passes only that flow, its first direction under RELAY_RATE from each source and RELAY_TOTAL from
+    all of them, and its replies; first it drops a source in bans ((family, set) pairs: the operator's and CrowdSec's). Everything
+    else forwarded is still dropped."""
     if not allocs:
         return {'decl': [], 'chains': [], 'forward': []}
-    decl = ['\tcounter relay_dropped { comment "relayed: over the rate from one source" }'] + [
+    decl = ['\tcounter relay_dropped { comment "relayed: over the rate, or from a banned source" }'] + [
         f'\tset {RELAY_SETS[f]} {{ type ipv{4 if f == "ip" else 6}_addr; size 65535; flags dynamic,timeout; timeout 1m; }}' for f in ('ip', 'ip6')]
     pre = ['\tchain relay_dnat {', '\t\ttype nat hook prerouting priority dstnat; policy accept;']
     post = ['\tchain relay_snat {', '\t\ttype nat hook postrouting priority srcnat; policy accept;']
-    fwd = []
+    ifs = ', '.join(f'"{i}"' for i in (iface, *not_from))
+    match_if = f'iifname != {{ {ifs} }}' if not_from else f'iifname != "{iface}"'
+    skip = ''.join(f' {_fam(a)} saddr != {a}' for a in not_saddr)
+    fwd = [f'\t\tct status dnat ct direction original {fam} saddr @{name} counter name "relay_dropped" drop comment "relayed: a banned source"'
+           for fam, name in bans]
     for x in sorted(allocs, key=lambda x: x['port']):
         addr, port = _ep(x['to'])
         fam, nf = _fam(addr), 'ipv6' if ':' in addr else 'ipv4'
         to = f'[{addr}]:{port}' if fam == 'ip6' else f'{addr}:{port}'
         what = f'relay {x["port"]}: {" and ".join(x["pair"])}, generation {int(x.get("gen") or 1)}'
         flow = f'ct status dnat ct original proto-dst {x["port"]}'
-        pre.append(f'\t\tiifname != "{iface}" meta nfproto {nf} udp dport {x["port"]} counter dnat {fam} to {to} comment "{what}"')
+        pre.append(f'\t\t{match_if}{skip} meta nfproto {nf} udp dport {x["port"]} counter dnat {fam} to {to} comment "{what}"')
         post.append(f'\t\t{flow} {fam} daddr {addr} udp dport {port} counter masquerade comment "{what}"')
         fwd += [f'\t\t{flow} ct direction original {fam} daddr {addr} udp dport {port} update @{RELAY_SETS[fam]} '
                 f'{{ {fam} saddr limit rate over {RELAY_RATE} burst {RELAY_BURST} packets }} counter name "relay_dropped" drop '
                 f'comment "{what}: over the rate"',
+                f'\t\t{flow} ct direction original {fam} daddr {addr} udp dport {port} limit rate over {RELAY_TOTAL} burst {RELAY_TOTAL_BURST} '
+                f'packets counter name "relay_dropped" drop comment "{what}: over the rate of all sources"',
                 f'\t\t{flow} ct direction original {fam} daddr {addr} udp dport {port} counter accept comment "{what}"',
                 f'\t\t{flow} ct direction reply {fam} saddr {addr} udp sport {port} counter accept comment "{what}: its replies"']
     return {'decl': decl, 'chains': pre + ['\t}'] + post + ['\t}'], 'forward': fwd}
 
 
-def egress_lines(paths: dict | None, wg_port: int, name: str) -> list[str]:
+def egress_lines(paths: dict | None, wg_port: int, name: str, direct_of: dict | None = None) -> list[str]:
     """A caller's output rules for the pairs its verified paths name it the caller of: WireGuard from its listen port to its relays'
-    41000-41999, and echo requests to the callee's own address (the ping before a trial of the direct path)."""
+    41000-41999, and echo requests to the callee's own address (the ping before a trial of the direct path). direct_of: {peer: its
+    address in this node's net.json}, the address the probe pings and tries (steer_of), which for the link may be another than the
+    signed one; the signed one when net.json has none."""
     lo, hi = ringpath.RELAY_PORTS['sfedge']
     relays, under = set(), set()
     for e in (paths or {}).get('pairs') or []:
         if e['caller'] != name:
             continue
         relays |= {_ep(c['endpoint'])[0] for c in e['candidates']}
-        if e.get('underlay') == 'icmp' and e.get('direct'):
-            under.add(_ep(e['direct'])[0])
+        own = (direct_of or {}).get(e['callee'])
+        if e.get('underlay') == 'icmp' and (own or e.get('direct')):
+            under.add(str(ipaddress.ip_address(own)) if own else _ep(e['direct'])[0])
     out = []
     for fam in ('ip', 'ip6'):
         rs = sorted((a for a in relays if _fam(a) == fam), key=ipaddress.ip_address)
@@ -345,22 +399,19 @@ class Agent:
             print(f'path probe: {text}', file=self.out)
 
     def _paths(self, folder: Path, name: str, public, now: int) -> None:
+        """The signed paths through signed_kept(), as the firewall takes them: verified again only when the set's file changed."""
         try:
             text = (Path(folder) / PATHS_FILE).read_text()
         except OSError:
-            self.paths = self.paths_text = self.paths_error = None       # the set has none: nothing to steer
-            return
-        if text == self.paths_text:
+            text = None
+        if text is not None and text == self.paths_text:
             if self.paths is not None:
                 self.paths['stale'] = now > self.paths['expires']
             return
-        try:
-            self.paths, self.paths_error = verify_doc(text, public, name, 'paths', now), None
-            self.paths_text = text
-        except PathsError as exc:
-            if exc.args[0] != self.paths_error:
-                self._say(f'the paths file is not taken ({exc}); ' + ('the last one that verified is kept' if self.paths else 'it observes'))
-            self.paths_error = str(exc)
+        paths, error = signed_kept(folder, self.run, PATHS_FILE, public, name, 'paths', now)
+        if error and error != self.paths_error:
+            self._say(f'the paths file is not taken ({error}); ' + ('the last one that verified is kept' if paths else 'it observes'))
+        self.paths, self.paths_error, self.paths_text = paths, error, text
 
     def sync(self, folder: Path | None, name: str, kind: str, public=None, now: int | None = None) -> str | None:
         """Write the configuration the set in use makes, and have the probe running. Returns what it did, or None for nothing."""
@@ -439,9 +490,11 @@ def settings(conn) -> dict:
     return {'exits_eligible': v.get('exits_eligible') is not False, 'policy': ringpath.policy_of(v.get('policy'))}
 
 
-def edge_ring(network: dict, links_: set, exits_eligible: bool = True) -> dict:
+def edge_ring(network: dict, links_: set, exits_eligible: bool = True, published: dict | None = None) -> dict:
     """The edge network as a ring: every active member that has enrolled, every edges() pair as an edge and as a pair that matters.
-    A site dials its exits, so it is the caller of its pairs; its endpoint, when the ring-policy plan gave it one, is where it relays."""
+    A site dials its exits, so it is the caller of its pairs; its endpoint, when the ring-policy plan gave it one, is where it relays.
+    published: {exit: how many relay ports, from 41000 on, it says it publishes} (its status): an exit relays only those, and none
+    when it publishes none, so no caller is ever pointed at a port nothing reaches. A site's relay endpoint is the operator's word."""
     nodes = {}
     for m in network.get('members') or []:
         if m.get('state') != 'active' or not m.get('public_key') or m.get('boot'):
@@ -451,8 +504,9 @@ def edge_ring(network: dict, links_: set, exits_eligible: bool = True) -> dict:
             endpoint = m.get('relay_endpoint') or None
         else:
             endpoint = sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port']) if m.get('endpoint') else None
-        relay = exits_eligible and m.get('relay') is not False if kind == 'exit' else bool(m.get('relay')) if kind == 'site' else False
-        nodes[m['host']] = {'name': m['host'], 'network': 'sfedge', 'kind': kind, 'endpoint': endpoint, 'nat': False, 'relay': relay,
+        ports = int((published or {}).get(m['host']) or 0) if kind == 'exit' else None
+        relay = exits_eligible and m.get('relay') is not False and ports > 0 if kind == 'exit' else bool(m.get('relay')) if kind == 'site' else False
+        nodes[m['host']] = {'relay_ports': ports, 'name': m['host'], 'network': 'sfedge', 'kind': kind, 'endpoint': endpoint, 'nat': False, 'relay': relay,
                             'domain': m.get('domain') or None, 'address': m['address'], 'public_key': m['public_key'], 'agent': True,
                             'dials': kind in ('site', 'controller')}
     edges = sorted(e for e in edgenet.edges(network, links_) if e[0] in nodes and e[1] in nodes)
@@ -475,6 +529,37 @@ def states(conn, now: int | None = None) -> tuple[dict, dict]:
     return out, at
 
 
+def published(conn) -> dict:
+    """{exit: how many relay ports it says it publishes}, from each node's last status (exit.relay_status)."""
+    out = {}
+    for name, raw in conn.execute('SELECT name, status_json FROM edge_nodes').fetchall():
+        try:
+            n = (json.loads(raw or '{}').get('relay') or {}).get('published')
+        except (ValueError, AttributeError):
+            continue
+        if type(n) is int and 0 < n <= MAX_PUBLISHED:
+            out[name] = n
+    return out
+
+
+def target_refusal(ring: dict, relay: str, callee: str) -> str | None:
+    """Why this relay may not forward to this callee's endpoint, or None: its address is not one the internet routes (a relay on
+    another network would send internet UDP into its own LAN) unless the relay and the callee share a failure domain, or the two
+    addresses are of different families (an IPv4 relay never reaches an IPv6 endpoint)."""
+    r, c = ring['nodes'].get(relay) or {}, ring['nodes'].get(callee) or {}
+    got, mine = ringpath._endpoint(c.get('endpoint')), ringpath._endpoint(r.get('endpoint'))
+    try:
+        to = ipaddress.ip_address(got[0])
+        at = ipaddress.ip_address(mine[0])
+    except (TypeError, ValueError):
+        return 'no address to forward to'
+    if to.version != at.version:
+        return f'{relay} is IPv{at.version} and {callee}\'s endpoint IPv{to.version}'
+    if any(to in n for n in LOCAL if n.version == to.version) and not (r.get('domain') and r.get('domain') == c.get('domain')):
+        return f'{callee}\'s endpoint {to} is not a public address, and {relay} is not in its failure domain'
+    return None
+
+
 def _files_in_use(conn) -> dict:
     """{node: what it said of its signed paths file}, from each node's last status."""
     out = {}
@@ -492,7 +577,7 @@ def _files_in_use(conn) -> dict:
 def _choose(conn, network: dict, now: int, s: dict | None = None) -> tuple:
     """(settings, ring, states, matrix, kept, choice): what choose() says now from the nodes' last statuses and what it said last."""
     s = s or settings(conn)
-    ring = edge_ring(network, edgenet.links(conn), s['exits_eligible'])
+    ring = edge_ring(network, edgenet.links(conn), s['exits_eligible'], published(conn))
     seen, at = states(conn, now)
     m = ringpath.matrix(seen, now, s['policy'], ring, at)
     kept = _json_setting(conn, KEY, {})
@@ -534,11 +619,17 @@ def proposal(conn, network: dict, now: int, s: dict | None = None) -> tuple[list
     s, ring, _, _, _, choice = _choose(conn, network, now, s)
     want = {k: {**c, 'mode': 'relay', 'primary': c['candidates'][0], 'backups': c['candidates'][1:]}
             for k, c in choice.items() if c['possible'] and c['candidates']}
+    why = []
+    for k, c in want.items():
+        keep = [r for r in c['candidates'] if not (t := target_refusal(ring, r, c['callee'])) or why.append(f'{r} for {c["a"]} and {c["b"]}: {t}')]
+        c['candidates'], c['primary'], c['backups'] = keep, (keep or [None])[0], keep[1:]
+    want = {k: c for k, c in want.items() if c['candidates']}
     try:
-        allocs = ringpath.allocations(ring, want, staged(conn))
+        allocs = ringpath.allocations(ring, want, [x for x in staged(conn) if not target_refusal(ring, x.get('relay'), x.get('callee'))])
     except ringpath.RingError as exc:
         return [], [str(exc)]
-    return ringpath.checked(ring, allocs, {k for k, c in choice.items() if c['mode'] == 'relay'})
+    allocs, refused = ringpath.checked(ring, allocs, {k for k, c in choice.items() if c['mode'] == 'relay'})
+    return allocs, why + refused
 
 
 def _relay_ep(ring: dict, relay: str, port: int) -> str | None:
@@ -562,7 +653,7 @@ def bodies(conn, network: dict, now: int) -> dict:
     for x in staged(conn):
         c = choice.get(x.get('pair'))
         if c is None or not c['possible'] or c['caller'] != x.get('caller') or x.get('relay') not in ring['nodes'] \
-                or ringpath.eligible(ring, x['relay'], c['a'], c['b']):
+                or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee']):
             continue
         allocs.append(x)
     allocs, _ = ringpath.checked(ring, allocs, relayed)
@@ -644,7 +735,9 @@ def renew_due(conn, now: int | None = None) -> bool:
 
 
 def journal(ctl, conn, now: int | None = None) -> int:
-    """Every switch the nodes' probes reported since the last call, in the audit log (path-switch, by node and peer). Returns how many."""
+    """Every switch the nodes' probes reported since the last call, in the audit log (path-switch, by node and peer): one row per
+    node and peer each call (the minute loop), with how many there were and the last few, so a pair that keeps switching does not
+    fill the log. Returns how many switches."""
     seen, _ = states(conn, now)
     last = _json_setting(conn, JOURNAL_KEY, {})
     n, new = 0, dict(last)
@@ -652,13 +745,15 @@ def journal(ctl, conn, now: int | None = None) -> int:
         since = last.get(node) if type(last.get(node)) is int else 0
         top = since
         for peer, p in sorted(st['peers'].items()):
-            for sw in reversed(p['switches']):
-                at = sw.get('at')
-                if type(at) is not int or at <= since:
-                    continue
-                ctl.audit(conn, 'system', 'path-switch', 'ok', f'{node} to {peer}',
-                          {k: str(sw.get(k))[:80] for k in ('from', 'to', 'cause')} | {'at': at})
-                top, n = max(top, at), n + 1
+            sws = [sw for sw in reversed(p['switches']) if type(sw.get('at')) is int and sw['at'] > since]
+            if not sws:
+                continue
+            row = {k: str(sws[-1].get(k))[:80] for k in ('from', 'to', 'cause')} | {'at': sws[-1]['at']}
+            if len(sws) > 1:
+                row |= {'switches': len(sws), 'first_at': sws[0]['at'],
+                        'each': [f'{sw["at"]} {str(sw.get("from"))[:40]} -> {str(sw.get("to"))[:40]} ({str(sw.get("cause"))[:20]})' for sw in sws[-5:]]}
+            ctl.audit(conn, 'system', 'path-switch', 'ok', f'{node} to {peer}', row)
+            top, n = max(top, sws[-1]['at']), n + len(sws)
         new[node] = top
     if new != last:
         store.set_setting(conn, JOURNAL_KEY, json.dumps(new, sort_keys=True))

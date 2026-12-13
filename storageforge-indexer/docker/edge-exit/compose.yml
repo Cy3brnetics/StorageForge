@@ -57,10 +57,14 @@ services:
       net.ipv4.conf.all.src_valid_mark: "1"
       net.ipv4.ip_forward: "1"                     # the sites it relays to the controller's API, and nothing else (its firewall)
       net.ipv4.conf.all.send_redirects: "0"
-    ports:                 # 80 and 443 for visitors, the edge network's WireGuard port for the sites, and nothing else
+    ports:                 # 80 and 443 for visitors, the edge network's WireGuard port for the sites, its relay ports, and nothing else
       - "80:80/tcp"
       - "443:443/tcp"
       - "${STORAGEFORGE_EDGE_WG_PORT:?set STORAGEFORGE_EDGE_WG_PORT to the edge network's port}:${STORAGEFORGE_EDGE_WG_PORT}/udp"
+      # the relay ports: sealed WireGuard packets of two other nodes, passed on for the pairs the controller signed. Keep the range
+      # and STORAGEFORGE_EDGE_RELAY_PORTS below the same size (the controller gives the exit ports among these only); delete both
+      # lines, or set it to "0", for an exit that relays nothing. Docker's userland proxy runs two small processes per port.
+      - "41000-41015:41000-41015/udp"
       # remote devices (phones, laptops): only when this exit has some, their UDP port (the edge controller's Devices tab)
       # - "51821:51821/udp"
       # remote devices' DNS over TLS: only when their encrypted DNS is published on this exit's public address (Devices tab,
@@ -68,6 +72,7 @@ services:
       # - "853:853/tcp"
     environment:
       STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
+      STORAGEFORGE_EDGE_RELAY_PORTS: "16"   # how many relay ports, from 41000, the ports above publish
       STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token
       STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key
       STORAGEFORGE_EDGE_WORKER_ADDR: 10.255.255.251

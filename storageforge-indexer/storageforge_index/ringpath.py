@@ -308,9 +308,18 @@ def kept(choice: dict) -> dict:
 
 
 # ── allocations and the guard on them ────────────────────────────────
+def _ports_of(ring: dict, relay: str) -> int:
+    """The last port of the network's range this relay can be given: a node with relay_ports N (an edge exit that publishes only
+    the first N ports of the range) has the first N; any other the whole range."""
+    lo, hi = RELAY_PORTS[ring['network']]
+    n = (ring['nodes'].get(relay) or {}).get('relay_ports')
+    return min(hi, lo + n - 1) if type(n) is int and n >= 0 else hi
+
+
 def allocations(ring: dict, choice: dict, existing=()) -> list[dict]:
     """[{'pair', 'relay', 'port', 'caller', 'callee', 'gen'}]: a port on each relay of each relayed pair, from the network's range.
-    An allocation that already exists for the same pair and relay keeps its port and generation."""
+    An allocation that already exists for the same pair and relay keeps its port and generation. A relay that publishes only part of
+    the range (relay_ports) is given ports from that part, and none past it: once it is full it is left out of further pairs."""
     lo, hi = RELAY_PORTS[ring['network']]
     had = {(x['pair'], x['relay']): x for x in existing or [] if isinstance(x, dict)}
     taken: dict = {}
@@ -326,8 +335,11 @@ def allocations(ring: dict, choice: dict, existing=()) -> list[dict]:
             if old:
                 port, gen = old['port'], old.get('gen', 1)
             else:
-                port = next((p for p in range(lo, hi + 1) if p not in taken.setdefault(r, set())), None)
+                cap = _ports_of(ring, r)
+                port = next((p for p in range(lo, cap + 1) if p not in taken.setdefault(r, set())), None)
                 if port is None:
+                    if cap < hi:
+                        continue           # every port this relay publishes is given: it carries no more pairs
                     raise RingError(f'{r} has no relay port left in {lo}-{hi}')
                 gen = 1
             taken.setdefault(r, set()).add(port)
@@ -389,6 +401,8 @@ def _refusals(ring: dict, allocs: list[dict], relayed=None) -> list[tuple[str, s
         if type(port) is not int or not lo <= port <= hi:
             other = [k for k, (a, b) in RELAY_PORTS.items() if k != net and type(port) is int and a <= port <= b]
             err(f'{where}: port {port} is in the {other[0]} relay range' if other else f'{where}: port {port} is outside {lo}-{hi}')
+        elif type(port) is int and port > _ports_of(ring, r):
+            err(f'{where}: port {port} is not one {r} publishes')
         if (r, port) in seen:
             err(f'{where}: port {port} is given twice on {r}')
         seen.add((r, port))
@@ -611,11 +625,15 @@ def steer(mode: str, via: int, state: str, now: int, next_trial: int, backoff_i:
     hold_until): action stay, relay (to that index), direct, or trial (try the direct path now, trial_after says what then).
 
     Direct and down: the first relay not known dead, the trial-return due after the backoff (one step further when direct had not
-    held up_after since the last return). Relayed and down: the next relay not known dead after this one; none left: direct again.
-    Relayed and up: the signed paths' new primary when they put another first, else a trial once it is due."""
+    held up_after since the last return). Relayed and down: the next relay not known dead after this one; none left (the callee
+    itself is down, most likely): direct again, and it rests there for the backoff before it tries a relay again, one step further
+    on each time, so a callee that is off costs a switch every 15 minutes at most rather than one every few seconds. Relayed and up:
+    the signed paths' new primary when they put another first, else a trial once it is due."""
     last = len(backoff) - 1
     n = len(alive)
     if mode == 'direct':
+        if state == 'down' and next_trial > now:
+            return 'stay', -1, 'resting', next_trial, backoff_i, hold_until
         if state == 'down':
             j = next((j for j in range(n) if alive[j] == '1'), None)
             if j is None:
@@ -624,13 +642,13 @@ def steer(mode: str, via: int, state: str, now: int, next_trial: int, backoff_i:
                 backoff_i = min(backoff_i + 1, last)
             return 'relay', j, 'down', now + backoff[backoff_i], backoff_i, 0
         if hold_until > 0 and now >= hold_until:
-            return 'stay', -1, 'held', next_trial, 0, 0
+            return 'stay', -1, 'held', 0, 0, 0
         return 'stay', -1, '-', next_trial, backoff_i, hold_until
     if state == 'down':
         j = next((j for j in range(max(via + 1, 0), n) if alive[j] == '1'), None)
         if j is not None:
             return 'relay', j, 'relay-down', next_trial, backoff_i, hold_until
-        return 'direct', -1, 'exhausted', 0, backoff_i, 0
+        return 'direct', -1, 'exhausted', now + backoff[backoff_i], backoff_i, now + up_after
     if rerank and via != 0 and n and alive[0] == '1':
         return 'relay', 0, 'rerank', next_trial, backoff_i, hold_until
     if now >= next_trial:
@@ -660,7 +678,12 @@ STEER_VECTORS = (
     ('the return held: the backoff starts again', ('direct', -1, 'up', 1200, 0, 2, 1100, '11', 0), ('stay', -1, 'held', 0, 0, 0)),
     ('relayed and the relay goes down: the backup', ('relay', 0, 'down', 1000, 1060, 0, 0, '11', 0), ('relay', 1, 'relay-down', 1060, 0, 0)),
     ('relayed, down, the next relay dead: the one after', ('relay', 0, 'down', 1000, 1060, 0, 0, '101', 0), ('relay', 2, 'relay-down', 1060, 0, 0)),
-    ('relayed, down, no relay left: direct again', ('relay', 1, 'down', 1000, 1060, 0, 0, '11', 0), ('direct', -1, 'exhausted', 0, 0, 0)),
+    ('relayed, down, no relay left: direct again, resting there', ('relay', 1, 'down', 1000, 1060, 0, 0, '11', 0),
+     ('direct', -1, 'exhausted', 1060, 0, 1180)),
+    ('direct, down and resting: it stays', ('direct', -1, 'down', 1030, 1060, 0, 1180, '11', 0), ('stay', -1, 'resting', 1060, 0, 1180)),
+    ('the rest over, still down: a relay again, the backoff one step on', ('direct', -1, 'down', 1060, 1060, 0, 1180, '11', 0),
+     ('relay', 0, 'down', 1180, 1, 0)),
+    ('rested, then up and held: the backoff starts again', ('direct', -1, 'up', 1200, 1150, 1, 1190, '11', 0), ('stay', -1, 'held', 0, 0, 0)),
     ('its relay taken out: the first one left', ('relay', -1, 'down', 1000, 1060, 0, 0, '11', 0), ('relay', 0, 'relay-down', 1060, 0, 0)),
     ('relayed and up, a trial not due: nothing', ('relay', 0, 'up', 1000, 1060, 0, 0, '11', 0), ('stay', 0, '-', 1060, 0, 0)),
     ('relayed and up, a trial due', ('relay', 0, 'up', 1060, 1060, 0, 0, '11', 0), ('trial', 0, 'due', 1060, 0, 0)),
@@ -733,20 +756,21 @@ decide() { # mode via state now next_trial backoff_i hold_until alive(0/1 per re
   [[ $alive == - ]] && alive=
   n=${#alive}
   if [[ $md == direct ]]; then
+    if [[ $st == down ]] && (( nt > now )); then printf 'stay -1 resting %s %s %s\n' "$nt" "$bk" "$hu"; return; fi
     if [[ $st == down ]]; then
       for ((j = 0; j < n; j++)); do [[ ${alive:j:1} == 1 ]] && break; done
       if (( j >= n )); then printf 'stay -1 no-candidate %s %s %s\n' "$nt" "$bk" "$hu"; return; fi
       (( hu > 0 && bk < last )) && bk=$((bk + 1))
       printf 'relay %s down %s %s 0\n' "$j" "$(( now + BACKOFF[bk] ))" "$bk"; return
     fi
-    if (( hu > 0 && now >= hu )); then printf 'stay -1 held %s 0 0\n' "$nt"; return; fi
+    if (( hu > 0 && now >= hu )); then printf 'stay -1 held 0 0 0\n'; return; fi
     printf 'stay -1 - %s %s %s\n' "$nt" "$bk" "$hu"; return
   fi
   if [[ $st == down ]]; then
     j=$(( vx + 1 )); (( j < 0 )) && j=0
     for ((; j < n; j++)); do [[ ${alive:j:1} == 1 ]] && break; done
     if (( j < n )); then printf 'relay %s relay-down %s %s %s\n' "$j" "$nt" "$bk" "$hu"; return; fi
-    printf 'direct -1 exhausted 0 %s 0\n' "$bk"; return
+    printf 'direct -1 exhausted %s %s %s\n' "$(( now + BACKOFF[bk] ))" "$bk" "$(( now + UPAFTER ))"; return
   fi
   if [[ $rr == 1 ]] && (( vx != 0 && n > 0 )) && [[ ${alive:0:1} == 1 ]]; then
     printf 'relay 0 rerank %s %s %s\n' "$nt" "$bk" "$hu"; return
@@ -866,7 +890,7 @@ probe() { # address how
 declare -A ST MS SN RXB RT TA HS EPN
 # steering, per peer: mode, relay in use and its endpoint, the direct endpoint, next trial, backoff step, held until, the first relay
 # of the paths last seen, the last switches
-declare -A MD VI VE D0 NT BK HU FIRST SWL
+declare -A MD VI VE D0 NT BK HU FIRST SWL UOK
 WORK=
 
 set_ep() { # key endpoint: the only change it makes to WireGuard
@@ -897,7 +921,7 @@ steer_peer() { # index now
     if [[ ${MD[$f]:-direct} == relay ]]; then
       [[ -n ${D0[$f]:-} ]] && set_ep "$key" "${D0[$f]}"
       switched "$f" "relay:${VI[$f]}" direct withdrawn "$now"
-      MD[$f]=direct VI[$f]= VE[$f]=
+      MD[$f]=direct VI[$f]= VE[$f]= NT[$f]=0 HU[$f]=0
       restart_judge "$f" "$now"
     fi
     return 0
@@ -941,12 +965,17 @@ steer_peer() { # index now
       restart_judge "$f" "$now" ;;
     trial)
       ok=0
+      ok=2
       if [[ ${SUND[$key]} == icmp ]]; then
-        # the callee's own address, outside the tunnel, first: no answer there, no trial and no stall
+        # the callee's own address, outside the tunnel, first: no answer there, no trial and no stall. Only for a callee whose
+        # address has answered here before (a ping filtered on the way, or over the callee's limit, says nothing), and never at the
+        # last step of the backoff, so a pair is never kept relayed by pings alone
         a=${dir%:*}; a=${a#[}; a=${a%]}
-        ping -n -c 1 -W 1 "$a" >/dev/null 2>&1 && ok=2
-      else
-        ok=2
+        if ping -n -c 1 -W 1 "$a" >/dev/null 2>&1; then
+          UOK[$key]=1
+        elif [[ ${UOK[$key]:-} == 1 ]] && (( ${BK[$f]:-0} < ${#BACKOFF[@]} - 1 )); then
+          ok=0
+        fi
       fi
       if [[ $ok == 2 ]]; then
         ok=0

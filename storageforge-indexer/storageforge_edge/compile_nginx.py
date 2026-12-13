@@ -1067,8 +1067,13 @@ def nft_ruleset(cfg: dict) -> str:
          *(['\tcounter dropped_devices { comment "in from a remote device: not the proxy or its DNS" }',
             '\tcounter device_egress { comment "through, from a remote device: never" }'] if cl else []),
          '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines(),
-         edgepath.echo_set_line()]
-    relay = edgepath.relay_nft(cfg.get('relay_udp'), iface)
+         edgepath.echo_set_line(), edgepath.echo_set_line(edgepath.PUB_ECHO_SET)]
+    w = cfg.get('workers')
+    from . import compile_workers as cw
+    worker = str(ipaddress.IPv4Address(w['worker'])) if isinstance(w, dict) else cw.DEFAULT_WORKER_ADDR
+    # relayed: from the internet only, never from a remote device's interface or the worker container, and never from a banned source
+    relay = edgepath.relay_nft(cfg.get('relay_udp'), iface, (c_if,) if cl else (), (worker,),
+                               (('ip', 'banned_v4'), ('ip6', 'banned_v6'), ('ip', 'crowdsec_v4'), ('ip6', 'crowdsec_v6')))
     L += relay['decl']
     banned = [ipaddress.ip_network(str(b), strict=False) for b in cfg.get('banned') or []]
     for fam in (4, 6):
@@ -1101,7 +1106,11 @@ def nft_ruleset(cfg: dict) -> str:
           '\t\tip saddr @banned_v4 counter name "banned_dropped" drop', '\t\tip6 saddr @banned_v6 counter name "banned_dropped" drop',
           '\t\tip saddr @crowdsec_v4 counter name "crowdsec_dropped" drop', '\t\tip6 saddr @crowdsec_v6 counter name "crowdsec_dropped" drop',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept',
-          '\t\ticmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept',
+          # echo from each source under its own limit, so no one sender (or flood) can use up the pings a caller sends before it
+          # tries its direct path again (edgepath: the underlay ping)
+          f'\t\ticmp type echo-request update @{edgepath.PUB_ECHO_SET} {{ ip saddr limit rate {edgepath.ECHO_RATE} }} counter accept '
+          'comment "echo, 10 a second from each source"',
+          '\t\ticmp type { destination-unreachable, time-exceeded } limit rate 10/second accept',
           '\t\ttcp dport 80 counter accept comment "http: certificates and the redirect to https"']
     ports = [('tcp', 443)] + sorted(set((p, int(n)) for p, n in cfg.get('stream') or []))
     for proto, port in ports:
