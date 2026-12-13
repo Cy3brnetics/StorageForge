@@ -59,7 +59,7 @@ STATE_FILE = '/var/lib/storageforge/sfnet-path.json'
 CONF_FILE = '/etc/storageforge/path.conf'
 PROGRAM = '/usr/local/sbin/storageforge-path'
 UNIT = 'storageforge-path.service'
-VERSION = 1
+VERSION = 2
 
 
 class RingError(ValueError):
@@ -84,8 +84,7 @@ def pair_key(a: str, b: str) -> str:
 
 
 # ── who steers, who may relay ───────────────────────────────────────
-def reach(node: dict) -> int:
-    """How reachable a node is: 3 a fixed endpoint, 2 behind NAT with a forwarded port, 1 behind NAT (STUN), 0 no endpoint."""
+def _reach(node: dict) -> int:
     if not node.get('endpoint'):
         return 0
     if node.get('nat'):
@@ -93,9 +92,16 @@ def reach(node: dict) -> int:
     return 3
 
 
+def reach(node: dict) -> int:
+    """How reachable a node is for its pairs: 3 a fixed endpoint, 2 behind NAT with a forwarded port, 1 behind NAT (STUN), 0 no
+    endpoint, or a node that always dials its peers (`dials`: an edge site, whose endpoint, when it has one, is for relaying only)."""
+    return 0 if node.get('dials') else _reach(node)
+
+
 def callable_(node: dict) -> bool:
-    """Whether a relay can send to this node: a fixed endpoint, or a forwarded one. A NAT that only STUN found is not."""
-    return reach(node) >= 2
+    """Whether a relay can send to this node, or a caller to it as a relay: a fixed endpoint, or a forwarded one. A NAT that only
+    STUN found is not."""
+    return _reach(node) >= 2
 
 
 def caller_of(a: dict, b: dict) -> str:
@@ -158,8 +164,13 @@ def matrix(states: dict, now: int | None = None, policy: dict | None = None, rin
                     hs = got - max(0, written - hs) if hs else 0
             key = pair_key(by, peer)
             a, b = key.split('\n')
-            row = {'a': a, 'b': b, 'by': by, 'state': p['state'], 'since': since, 'misses': p['misses'], 'rtt_ms': p['rtt_ms'],
-                   'tested_at': tested, 'handshake': hs, 'stale': bool(now is not None and now - tested > stale_after)}
+            # a pair its caller steers through a relay: the probe measures the tunnel through the relay, and the direct path is down
+            # since the switch (the probe goes back to direct only when a trial passes, which it then reports as direct)
+            relayed = p.get('mode') == 'relay'
+            row = {'a': a, 'b': b, 'by': by, 'state': 'down' if relayed else p['state'], 'since': since, 'misses': p['misses'],
+                   'rtt_ms': None if relayed else p['rtt_ms'], 'tested_at': tested, 'handshake': hs,
+                   'stale': bool(now is not None and now - tested > stale_after), 'mode': p.get('mode') or 'direct', 'via': p.get('via'),
+                   'tunnel': p['state'] if relayed else None}
             if key not in out or row['tested_at'] > out[key]['tested_at']:
                 out[key] = row
     return out
@@ -341,12 +352,13 @@ def _endpoint(text) -> tuple[str, int | None] | None:
         return host, port
 
 
-def _refusals(ring: dict, allocs: list[dict]) -> list[tuple[str, str]]:
-    """[(pair, why)] for every reason validate() refuses an allocation."""
+def _refusals(ring: dict, allocs: list[dict], relayed=None) -> list[tuple[str, str]]:
+    """[(pair, why)] for every reason validate() refuses an allocation. relayed: the pairs that are relayed now (default: every pair
+    with an allocation); allocations staged ahead of need for a pair that is direct do not make its legs relayed."""
     net = ring['network']
     lo, hi = RELAY_PORTS[net]
     nodes, errs, seen = ring['nodes'], [], set()
-    relayed = {x['pair'] for x in allocs}
+    relayed = {x['pair'] for x in allocs} if relayed is None else set(relayed)
     listens = {(str((_endpoint(nodes[x['relay']].get('endpoint')) or ('',))[0]), x['port']) for x in allocs if x['relay'] in nodes}
     for x in allocs:
         r, pair, port = x['relay'], x['pair'], x['port']
@@ -383,21 +395,21 @@ def _refusals(ring: dict, allocs: list[dict]) -> list[tuple[str, str]]:
     return errs
 
 
-def validate(ring: dict, allocs: list[dict]) -> list[dict]:
+def validate(ring: dict, allocs: list[dict], relayed=None) -> list[dict]:
     """The allocations, or RingError with every reason they are refused: a relay that is not of this network (an edge exit never
     relays the storage network, nor a storage network member the edge network), a relay that is an end of its pair, a pair whose
     leg to its relay is itself relayed (a chain), a target that is a relay port or a relay's own allocation, a port from the other
     network's range or outside its own, two allocations on one port."""
-    errs = _refusals(ring, allocs)
+    errs = _refusals(ring, allocs, relayed)
     if errs:
         raise RingError('; '.join(e for _, e in errs))
     return allocs
 
 
-def checked(ring: dict, allocs: list[dict]) -> tuple[list[dict], list[str]]:
+def checked(ring: dict, allocs: list[dict], relayed=None) -> tuple[list[dict], list[str]]:
     """(the allocations of every pair validate() finds nothing against, why the others are refused): one refused pair costs only
     its own allocations."""
-    errs = _refusals(ring, allocs)
+    errs = _refusals(ring, allocs, relayed)
     bad = {p for p, _ in errs}
     return [x for x in allocs if x['pair'] not in bad], [e for _, e in errs]
 
@@ -441,23 +453,64 @@ def probes_of(ring: dict, name: str) -> list[str]:
     return sorted(out)
 
 
-def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, policy: dict | None = None) -> str:
-    """storageforge-path's configuration for this node: who it is, its interface, observe mode, how often and after how many misses,
+ENDPOINT = re.compile(r'(?:\[([0-9a-fA-F:.]{2,45})\]|([0-9]{1,3}(?:\.[0-9]{1,3}){3})):([0-9]{1,5})')
+
+
+def endpoint_ok(text) -> bool:
+    """address:port or [address]:port, an IP address and a port 1 to 65535: what `wg set ... endpoint` is given."""
+    m = ENDPOINT.fullmatch(str(text or ''))
+    if not m or not 1 <= int(m[3]) <= 65535:
+        return False
+    try:
+        ipaddress.ip_address(m[1] or m[2])
+    except ValueError:
+        return False
+    return True
+
+
+def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, policy: dict | None = None, steer: dict | None = None) -> str:
+    """storageforge-path's configuration for this node: who it is, its interface, its mode, how often and after how many misses,
     where its state goes, and one line per peer it probes (key, address, how, name). How is the peer's 'probe': icmp, or tcp:PORT
     for a peer whose rules drop echo. The last line is the SHA-256 of the lines before it; the probe writes it into its state, so a
     reading tells whether the configuration in use is the one wanted. A peer whose name the probe cannot carry is left out
-    (unprobed(): the controller says so)."""
+    (unprobed(): the controller says so).
+
+    steer: {peer: {'direct': 'address:port', 'underlay': 'icmp' | None, 'via': [(relay, 'address:port'), ...]}}, from a signed
+    paths file, for the pairs this node is the caller of: with it the mode is steer, and per peer a path line (its direct endpoint,
+    whether its underlay address answers a ping) and one via line per relay, primary first. Without it, observe: nothing switches."""
     pol = policy_of(policy)
     if not IFACE.fullmatch(iface) or not NAME.fullmatch(name) or not state.startswith('/'):
         raise RingError('the probe needs a node name, an interface name and an absolute state path')
-    lines = ['# storageforge-path: written by the controller. Observe only: it probes and writes what it saw, and switches nothing',
-             f'self {name}', f'iface {iface}', 'mode observe', f'every {pol["probe_every"]}', f'misses {pol["misses"]}', f'state {state}']
-    for peer in probes_of(ring, name):
-        p = ring['nodes'][peer]
+    nodes, keyed = ring['nodes'], []
+    probed = probes_of(ring, name)
+    for peer in sorted(steer or {}):
+        if peer not in probed and peer in nodes and peer != name:
+            probed.append(peer)            # the signed paths name this node the caller: it probes the peer it steers for
+    for peer in sorted(probed):
+        p = nodes[peer]
         if not (NAME.fullmatch(peer) and p.get('address') and sfnet.WGKEY.fullmatch(p.get('public_key') or '')):
             continue
         how = p.get('probe') if isinstance(p.get('probe'), str) and HOW.fullmatch(p['probe']) else 'icmp'
-        lines.append(f'peer {p["public_key"]} {ipaddress.ip_address(p["address"])} {how} {peer}')
+        keyed.append((peer, p['public_key'], f'peer {p["public_key"]} {ipaddress.ip_address(p["address"])} {how} {peer}'))
+    paths = []
+    for peer, key, _ in keyed:
+        want = (steer or {}).get(peer)
+        if not isinstance(want, dict) or not endpoint_ok(want.get('direct')):
+            continue
+        vias = [(r, ep) for r, ep in want.get('via') or [] if r != peer and r != name and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
+        if not vias:
+            continue
+        paths.append(f'path {key} {want["direct"]} {"icmp" if want.get("underlay") == "icmp" else "none"}')
+        paths += [f'via {key} {ep} {r}' for r, ep in vias]
+    mode = 'steer' if paths else 'observe'
+    head = ('# storageforge-path: written from the signed paths. It probes, and steers the peers it is the caller of through '
+            'their relays when the direct path is down' if paths else
+            '# storageforge-path: written by the controller. Observe only: it probes and writes what it saw, and switches nothing')
+    lines = [head, f'self {name}', f'iface {iface}', f'mode {mode}', f'every {pol["probe_every"]}', f'misses {pol["misses"]}',
+             f'state {state}']
+    if paths:
+        lines += [f'backoff {" ".join(str(x) for x in pol["trial_backoff"])}', f'upafter {pol["up_after"]}']
+    lines += [line for _, _, line in keyed] + paths
     text = '\n'.join(lines) + '\n'
     return text + f'conf {conf_sha(text)}\n'
 
@@ -548,11 +601,90 @@ VECTORS = (
 )
 
 
+
+def steer(mode: str, via: int, state: str, now: int, next_trial: int, backoff_i: int, hold_until: int, alive: str, rerank: bool,
+          backoff: list[int], up_after: int) -> tuple[str, int, str, int, int, int]:
+    """One round's decision for a pair its caller steers, as AGENT's decide() gives it (both held to STEER_VECTORS). mode direct or
+    relay; via the index of the relay in use among the pair's relays (primary first), -1 when direct or when its relay was taken out;
+    state what judge() says of the path in use; alive one 0 or 1 per relay, 0 for one whose own leg is known dead here; rerank the
+    signed paths put another relay first since the last round. Returns (action, relay index, cause, next_trial, backoff_i,
+    hold_until): action stay, relay (to that index), direct, or trial (try the direct path now, trial_after says what then).
+
+    Direct and down: the first relay not known dead, the trial-return due after the backoff (one step further when direct had not
+    held up_after since the last return). Relayed and down: the next relay not known dead after this one; none left: direct again.
+    Relayed and up: the signed paths' new primary when they put another first, else a trial once it is due."""
+    last = len(backoff) - 1
+    n = len(alive)
+    if mode == 'direct':
+        if state == 'down':
+            j = next((j for j in range(n) if alive[j] == '1'), None)
+            if j is None:
+                return 'stay', -1, 'no-candidate', next_trial, backoff_i, hold_until
+            if hold_until > 0:
+                backoff_i = min(backoff_i + 1, last)
+            return 'relay', j, 'down', now + backoff[backoff_i], backoff_i, 0
+        if hold_until > 0 and now >= hold_until:
+            return 'stay', -1, 'held', next_trial, 0, 0
+        return 'stay', -1, '-', next_trial, backoff_i, hold_until
+    if state == 'down':
+        j = next((j for j in range(max(via + 1, 0), n) if alive[j] == '1'), None)
+        if j is not None:
+            return 'relay', j, 'relay-down', next_trial, backoff_i, hold_until
+        return 'direct', -1, 'exhausted', 0, backoff_i, 0
+    if rerank and via != 0 and n and alive[0] == '1':
+        return 'relay', 0, 'rerank', next_trial, backoff_i, hold_until
+    if now >= next_trial:
+        return 'trial', via, 'due', next_trial, backoff_i, hold_until
+    return 'stay', via, '-', next_trial, backoff_i, hold_until
+
+
+def trial_after(passed: bool, now: int, backoff_i: int, backoff: list[int], up_after: int) -> tuple[str, int, int, int]:
+    """(mode, next_trial, backoff_i, hold_until) after a trial of the direct path (or its underlay ping, which failed): passed, the
+    pair is direct and held for up_after; failed, it stays relayed and the next trial is one backoff step further on."""
+    if passed:
+        return 'direct', 0, backoff_i, now + up_after
+    backoff_i = min(backoff_i + 1, len(backoff) - 1)
+    return 'relay', now + backoff[backoff_i], backoff_i, 0
+
+
+# (name, one decision's input: (mode, via, state, now, next_trial, backoff_i, hold_until, alive, rerank), what steer() gives), with
+# trial_backoff [60, 120, 300, 900] and up_after 180; and (name, (passed, now, backoff_i), what trial_after() gives).
+STEER_BACKOFF, STEER_UP = [60, 120, 300, 900], 180
+STEER_VECTORS = (
+    ('direct and up: nothing', ('direct', -1, 'up', 1000, 0, 0, 0, '11', 0), ('stay', -1, '-', 0, 0, 0)),
+    ('direct and down: the primary, a trial in a minute', ('direct', -1, 'down', 1000, 0, 0, 0, '11', 0), ('relay', 0, 'down', 1060, 0, 0)),
+    ('direct and down, the primary\'s own leg dead: the backup', ('direct', -1, 'down', 1000, 0, 0, 0, '01', 0), ('relay', 1, 'down', 1060, 0, 0)),
+    ('direct and down, every relay dead: it stays', ('direct', -1, 'down', 1000, 0, 0, 0, '00', 0), ('stay', -1, 'no-candidate', 0, 0, 0)),
+    ('direct and down, no relay at all: it stays', ('direct', -1, 'down', 1000, 0, 0, 0, '', 0), ('stay', -1, 'no-candidate', 0, 0, 0)),
+    ('down again before the return held: the backoff steps on', ('direct', -1, 'down', 1000, 0, 1, 1100, '11', 0), ('relay', 0, 'down', 1300, 2, 0)),
+    ('the return held: the backoff starts again', ('direct', -1, 'up', 1200, 0, 2, 1100, '11', 0), ('stay', -1, 'held', 0, 0, 0)),
+    ('relayed and the relay goes down: the backup', ('relay', 0, 'down', 1000, 1060, 0, 0, '11', 0), ('relay', 1, 'relay-down', 1060, 0, 0)),
+    ('relayed, down, the next relay dead: the one after', ('relay', 0, 'down', 1000, 1060, 0, 0, '101', 0), ('relay', 2, 'relay-down', 1060, 0, 0)),
+    ('relayed, down, no relay left: direct again', ('relay', 1, 'down', 1000, 1060, 0, 0, '11', 0), ('direct', -1, 'exhausted', 0, 0, 0)),
+    ('its relay taken out: the first one left', ('relay', -1, 'down', 1000, 1060, 0, 0, '11', 0), ('relay', 0, 'relay-down', 1060, 0, 0)),
+    ('relayed and up, a trial not due: nothing', ('relay', 0, 'up', 1000, 1060, 0, 0, '11', 0), ('stay', 0, '-', 1060, 0, 0)),
+    ('relayed and up, a trial due', ('relay', 0, 'up', 1060, 1060, 0, 0, '11', 0), ('trial', 0, 'due', 1060, 0, 0)),
+    ('relayed on the backup, the paths put another first: to it', ('relay', 1, 'up', 1000, 1060, 0, 0, '11', 1), ('relay', 0, 'rerank', 1060, 0, 0)),
+    ('relayed, a new primary whose own leg is dead: it stays', ('relay', 1, 'up', 1000, 1060, 0, 0, '01', 1), ('stay', 1, '-', 1060, 0, 0)),
+)
+TRIAL_VECTORS = (
+    ('the trial passes: direct, held for up_after', (1, 1060, 0), ('direct', 0, 0, 1240)),
+    ('the trial fails: two minutes to the next', (0, 1060, 0), ('relay', 1180, 1, 0)),
+    ('it fails again and again: 5 minutes, then 15, then 15', (0, 1180, 1), ('relay', 1480, 2, 0)),
+    ('and at the last step it stays there', (0, 2000, 3), ('relay', 2900, 3, 0)),
+)
+
 AGENT = r"""#!/usr/bin/env bash
 # storageforge-path: written by StorageForge. Probes each peer of its network over the tunnel every few seconds and writes what it saw.
-# In observe mode, the only mode this version has, it changes nothing: no endpoint, no route, no rule.
+# In observe mode it changes nothing: no endpoint, no route, no rule. In steer mode (its configuration made from a signed paths file)
+# it also steers the peers it is the caller of: when the direct path is down it points the peer's endpoint at a relay (wg set ...
+# endpoint), walks the relays primary first, skipping one whose own leg it knows is dead, and tries the direct path again on a
+# backoff. It never changes a peer's allowed addresses, a route or a rule.
 #   storageforge-path [run]       probe for ever (STORAGEFORGE_PATH_ONCE=1: one round)
 #   storageforge-path judge [N]   read "answered rx now" lines and print "state misses since" after each (the test vectors)
+#   storageforge-path decide "BACKOFF" UPAFTER
+#                                 read steering inputs and print the decisions (the test vectors): "mode via state now next_trial
+#                                 backoff_i hold_until alive rerank", or "trial passed now backoff_i"
 #   storageforge-path state       print the state file
 #   storageforge-path version
 set -u
@@ -562,6 +694,8 @@ CONF=${STORAGEFORGE_PATH_CONF:-@CONF@}
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$'
 KEY_RE='^[A-Za-z0-9+/]{43}=$'
 ADDR_RE='^[0-9a-fA-F.:]{2,45}$'
+EP_RE='^(\[[0-9a-fA-F:.]{2,45}\]|[0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]{1,5}$'
+LEGDEAD=300                       # a relay's own leg is dead here when its handshake is older than this
 
 say() { printf 'storageforge-path: %s\n' "$*" >&2; }
 
@@ -592,22 +726,81 @@ judge_lines() { # the vectors: from unknown, no rx before, since the first time 
   done
 }
 
+# One round's decision for a pair this node steers: ringpath.steer is the same, and both are held to ringpath.STEER_VECTORS.
+# Prints "action relay-index cause next_trial backoff_i hold_until"; action is stay, relay, direct or trial.
+decide() { # mode via state now next_trial backoff_i hold_until alive(0/1 per relay, - for none) rerank(0/1)
+  local md=$1 vx=$2 st=$3 now=$4 nt=$5 bk=$6 hu=$7 alive=$8 rr=$9 j n last=$(( ${#BACKOFF[@]} - 1 ))
+  [[ $alive == - ]] && alive=
+  n=${#alive}
+  if [[ $md == direct ]]; then
+    if [[ $st == down ]]; then
+      for ((j = 0; j < n; j++)); do [[ ${alive:j:1} == 1 ]] && break; done
+      if (( j >= n )); then printf 'stay -1 no-candidate %s %s %s\n' "$nt" "$bk" "$hu"; return; fi
+      (( hu > 0 && bk < last )) && bk=$((bk + 1))
+      printf 'relay %s down %s %s 0\n' "$j" "$(( now + BACKOFF[bk] ))" "$bk"; return
+    fi
+    if (( hu > 0 && now >= hu )); then printf 'stay -1 held %s 0 0\n' "$nt"; return; fi
+    printf 'stay -1 - %s %s %s\n' "$nt" "$bk" "$hu"; return
+  fi
+  if [[ $st == down ]]; then
+    j=$(( vx + 1 )); (( j < 0 )) && j=0
+    for ((; j < n; j++)); do [[ ${alive:j:1} == 1 ]] && break; done
+    if (( j < n )); then printf 'relay %s relay-down %s %s %s\n' "$j" "$nt" "$bk" "$hu"; return; fi
+    printf 'direct -1 exhausted 0 %s 0\n' "$bk"; return
+  fi
+  if [[ $rr == 1 ]] && (( vx != 0 && n > 0 )) && [[ ${alive:0:1} == 1 ]]; then
+    printf 'relay 0 rerank %s %s %s\n' "$nt" "$bk" "$hu"; return
+  fi
+  if (( now >= nt )); then printf 'trial %s due %s %s %s\n' "$vx" "$nt" "$bk" "$hu"; return; fi
+  printf 'stay %s - %s %s %s\n' "$vx" "$nt" "$bk" "$hu"
+}
+
+# After a trial of the direct path: ringpath.trial_after. Prints "mode next_trial backoff_i hold_until".
+trial_after() { # passed now backoff_i
+  local bk=$3 last=$(( ${#BACKOFF[@]} - 1 ))
+  if [[ $1 == 1 ]]; then printf 'direct 0 %s %s\n' "$bk" "$(( $2 + UPAFTER ))"; return; fi
+  (( bk < last )) && bk=$((bk + 1))
+  printf 'relay %s %s 0\n' "$(( $2 + BACKOFF[bk] ))" "$bk"
+}
+
+decide_lines() { # the steering vectors
+  local a b c d e f g h i
+  BACKOFF=(${1:-60 120 300 900}) UPAFTER=${2:-180}
+  while read -r a b c d e f g h i; do
+    if [[ $a == trial ]]; then
+      [[ $b =~ ^[01]$ && $c =~ ^[0-9]+$ && $d =~ ^[0-9]+$ ]] || { say "not a trial line"; return 1; }
+      trial_after "$b" "$c" "$d"
+    else
+      [[ $a =~ ^(direct|relay)$ && $b =~ ^-?[0-9]+$ && $c =~ ^(up|down|unknown)$ && $d =~ ^[0-9]+$ && $e =~ ^[0-9]+$ && $f =~ ^[0-9]+$
+         && $g =~ ^[0-9]+$ && $h =~ ^(-|[01]+)$ && $i =~ ^[01]$ ]] || { say "not a decision line"; return 1; }
+      decide "$a" "$b" "$c" "$d" "$e" "$f" "$g" "$h" "$i"
+    fi
+  done
+}
+
 # the configuration, read again each round, so a new one is taken without a restart. A line that is not right is left out and said.
+declare -A SDIR SUND SVIA
 load_conf() {
-  local k a b c d
-  SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0
-  PKEY=() PADDR=() PHOW=() PNAME=()
+  local k a b c d i ok
+  SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180
+  PKEY=() PADDR=() PHOW=() PNAME=() BACKOFF=(60 120 300 900) VEP=() VNAME=()
+  SDIR=() SUND=() SVIA=()
   [[ -r $CONF ]] || { say "no configuration at $CONF"; return 1; }
   while read -r k a b c d; do
     case $k in
       ''|'#'*) ;;
       self) [[ "$a${b:+ $b}${c:+ $c}${d:+ $d}" =~ $NAME_RE ]] && SELF="$a${b:+ $b}${c:+ $c}${d:+ $d}" ;;
       iface) [[ $a =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && IFACE=$a ;;
-      mode) [[ $a == observe ]] || say "mode $a is not one this version has: it observes" ;;
+      mode) case $a in observe|steer) MODE=$a ;; *) say "mode $a is not one this version has: it observes" ;; esac ;;
       every) [[ $a =~ ^[1-9][0-9]?$ ]] && EVERY=$a ;;
       misses) [[ $a =~ ^[1-9][0-9]?$ ]] && MAXMISS=$a ;;
       state) [[ $a == /* && $a != *..* ]] && STATE=$a ;;
       conf) [[ $a =~ ^[0-9a-f]{64}$ ]] && CONFSHA=$a ;;
+      upafter) [[ $a =~ ^[0-9]{1,5}$ ]] && UPAFTER=$a ;;
+      backoff)
+        ok=1
+        for i in $a $b $c $d; do [[ $i =~ ^[1-9][0-9]{0,4}$ ]] || ok=0; done
+        (( ok )) && BACKOFF=($a $b $c $d) ;;
       peer)
         local name="$d"
         if [[ $a =~ $KEY_RE && $b =~ $ADDR_RE && ( $c == icmp || $c =~ ^tcp:[1-9][0-9]{0,4}$ ) && $name =~ $NAME_RE ]]; then
@@ -615,10 +808,34 @@ load_conf() {
         else
           say "a peer line is not right and is left out: $a $b $c"
         fi ;;
+      path)
+        if [[ $a =~ $KEY_RE && $b =~ $EP_RE && ( $c == icmp || $c == none ) && -z ${d:-} ]]; then
+          SDIR[$a]=$b SUND[$a]=$c
+        else
+          say "a path line is not right and is left out: $a $b"
+        fi ;;
+      via)
+        local rname="$c${d:+ $d}"
+        if [[ $a =~ $KEY_RE && $b =~ $EP_RE && $rname =~ $NAME_RE ]]; then
+          VEP+=("$b"); VNAME+=("$rname"); SVIA[$a]="${SVIA[$a]:-}${SVIA[$a]:+ }$(( ${#VEP[@]} - 1 ))"
+        else
+          say "a via line is not right and is left out: $a $b"
+        fi ;;
       *) say "unknown line: $k" ;;
     esac
   done < "$CONF"
   [[ -n $SELF && -n $IFACE && -n $STATE ]] || { say "the configuration needs self, iface and state"; return 1; }
+  if [[ $MODE == steer ]]; then
+    # a path for a peer it does not probe, or one with no relay, is no path
+    for k in "${!SDIR[@]}"; do
+      ok=0
+      for ((i = 0; i < NPEERS; i++)); do [[ ${PKEY[i]} == "$k" ]] && ok=1; done
+      [[ $ok == 1 && -n ${SVIA[$k]:-} ]] || { say "a path for a peer it does not probe, or with no relay, is left out"; unset "SDIR[$k]"; }
+    done
+  else
+    SDIR=() SVIA=()
+  fi
+  return 0
 }
 
 # the round trip in whole milliseconds of one probe: "1 ms" when answered, "0 -" when not
@@ -646,24 +863,133 @@ probe() { # address how
   printf '1 %s\n' "$(( (t1 - t0) / 1000 ))"
 }
 
-declare -A ST MS SN RXB RT TA HS
+declare -A ST MS SN RXB RT TA HS EPN
+# steering, per peer: mode, relay in use and its endpoint, the direct endpoint, next trial, backoff step, held until, the first relay
+# of the paths last seen, the last switches
+declare -A MD VI VE D0 NT BK HU FIRST SWL
 WORK=
 
+set_ep() { # key endpoint: the only change it makes to WireGuard
+  wg set "$IFACE" peer "$1" endpoint "$2" 2>/dev/null || { say "could not point the peer at $2"; return 1; }
+  EPN[$1]=$2
+}
+
+restart_judge() { # peer now: a new path is judged from nothing
+  ST[$1]=unknown MS[$1]=0 SN[$1]=$2 RXB[$1]=-1
+}
+
+switched() { # peer from to cause now: kept in the state (the last 20), said in the log
+  local f=$1 entry
+  entry=$(printf '{"at":%s,"from":"%s","to":"%s","cause":"%s"}' "$5" "$2" "$3" "$4")
+  local old=${SWL[$f]:-} n
+  SWL[$f]="$entry${old:+,$old}"
+  n=$(printf '%s' "${SWL[$f]}" | tr -cd '{' | wc -c)
+  if (( n > 20 )); then SWL[$f]=${SWL[$f]%,\{*}; fi
+  say "$f: $2 -> $3 ($4)"
+}
+
+steer_peer() { # index now
+  local i=$1 now=$2 f key dir j n vx alive rr st act idx cause nt bk hu r line ok a mode list from
+  f=${PNAME[i]} key=${PKEY[i]}
+  dir=${SDIR[$key]:-}
+  if [[ -z $dir ]]; then
+    # no signed path for it (any more): a relayed peer goes back to its direct endpoint
+    if [[ ${MD[$f]:-direct} == relay ]]; then
+      [[ -n ${D0[$f]:-} ]] && set_ep "$key" "${D0[$f]}"
+      switched "$f" "relay:${VI[$f]}" direct withdrawn "$now"
+      MD[$f]=direct VI[$f]= VE[$f]=
+      restart_judge "$f" "$now"
+    fi
+    return 0
+  fi
+  D0[$f]=$dir
+  read -ra list <<<"${SVIA[$key]}"
+  n=${#list[@]}
+  vx=-1
+  st=${ST[$f]:-unknown}
+  if [[ ${MD[$f]:-direct} == relay ]]; then
+    for ((j = 0; j < n; j++)); do [[ ${VNAME[list[j]]} == "${VI[$f]}" ]] && vx=$j; done
+    (( vx < 0 )) && st=down         # its relay was taken out of the paths: the first one left
+  fi
+  alive=
+  for ((j = 0; j < n; j++)); do
+    r=${VNAME[list[j]]}
+    if [[ ${ST[$r]:-} == down ]] || (( ${HS[$r]:-0} > 0 && now - ${HS[$r]:-0} > LEGDEAD )); then alive+=0; else alive+=1; fi
+  done
+  rr=0
+  if (( n > 0 )); then
+    [[ -n ${FIRST[$f]:-} && ${FIRST[$f]} != "${VNAME[list[0]]}" ]] && rr=1
+    FIRST[$f]=${VNAME[list[0]]}
+  fi
+  read -r act idx cause nt bk hu < <(decide "${MD[$f]:-direct}" "$vx" "$st" "$now" "${NT[$f]:-0}" "${BK[$f]:-0}" "${HU[$f]:-0}" "${alive:--}" "$rr")
+  NT[$f]=$nt BK[$f]=$bk HU[$f]=$hu
+  (( vx < 0 )) && [[ ${MD[$f]:-direct} == relay && $cause == relay-down ]] && cause=withdrawn
+  from=direct
+  [[ ${MD[$f]:-direct} == relay ]] && from="relay:${VI[$f]}"
+  case $act in
+    relay)
+      j=${list[idx]}
+      if set_ep "$key" "${VEP[j]}"; then
+        MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]}
+        switched "$f" "$from" "relay:${VNAME[j]}" "$cause" "$now"
+        restart_judge "$f" "$now"
+      fi ;;
+    direct)
+      set_ep "$key" "$dir"
+      MD[$f]=direct VI[$f]= VE[$f]=
+      switched "$f" "$from" direct "$cause" "$now"
+      restart_judge "$f" "$now" ;;
+    trial)
+      ok=0
+      if [[ ${SUND[$key]} == icmp ]]; then
+        # the callee's own address, outside the tunnel, first: no answer there, no trial and no stall
+        a=${dir%:*}; a=${a#[}; a=${a%]}
+        ping -n -c 1 -W 1 "$a" >/dev/null 2>&1 && ok=2
+      else
+        ok=2
+      fi
+      if [[ $ok == 2 ]]; then
+        ok=0
+        if set_ep "$key" "$dir"; then
+          for j in 1 2 3; do
+            read -r a _ < <(probe "${PADDR[i]}" "${PHOW[i]}")
+            [[ $a == 1 ]] && { ok=1; break; }
+          done
+        fi
+      fi
+      read -r mode nt bk hu < <(trial_after "$ok" "$now" "${BK[$f]:-0}")
+      NT[$f]=$nt BK[$f]=$bk HU[$f]=$hu
+      if [[ $mode == direct ]]; then
+        MD[$f]=direct VI[$f]= VE[$f]=
+        switched "$f" "$from" direct trial "$now"
+        ST[$f]=up MS[$f]=0 SN[$f]=$now RXB[$f]=-1
+      else
+        [[ ${EPN[$key]:-} == "${VE[$f]}" ]] || set_ep "$key" "${VE[$f]}"
+      fi ;;
+  esac
+  # a relayed peer stays pointed at its relay: a new set's configuration puts the direct endpoint back, this puts the relay back
+  if [[ ${MD[$f]:-direct} == relay && -n ${VE[$f]:-} && ${EPN[$key]:-} != "${VE[$f]}" ]]; then
+    set_ep "$key" "${VE[$f]}" && say "$f: pointed at relay ${VI[$f]} again"
+  fi
+  return 0
+}
+
 round() {
-  local i now key ok rtt rx hs line f
+  local i now key ok rtt rx hs ep line f
   declare -A DRX DHS
   for ((i = 0; i < NPEERS; i++)); do
     probe "${PADDR[i]}" "${PHOW[i]}" >"$WORK/$i" &
   done
   wait
   # after the pings: the reply to this round is in the bytes now, so it is not taken for traffic in the next round
+  EPN=()
   if command -v wg >/dev/null; then
-    while IFS=$'\t' read -r key _ _ _ hs rx _ _; do
+    while IFS=$'\t' read -r key _ ep _ hs rx _ _; do
       [[ $key =~ $KEY_RE && $hs =~ ^[0-9]+$ && $rx =~ ^[0-9]+$ ]] || continue
-      DHS[$key]=$hs DRX[$key]=$rx
+      DHS[$key]=$hs DRX[$key]=$rx EPN[$key]=$ep
     done < <(wg show "$IFACE" dump 2>/dev/null | tail -n +2)
   fi
-  now=$EPOCHSECONDS
+  now=${PATH_NOW:-$EPOCHSECONDS}
   declare -A KEEP
   for ((i = 0; i < NPEERS; i++)); do
     f=${PNAME[i]} key=${PKEY[i]}
@@ -674,24 +1000,30 @@ round() {
     [[ $ok == 1 ]] && RT[$f]=$rtt || RT[$f]=null
     KEEP[$f]=1
   done
+  for ((i = 0; i < NPEERS; i++)); do
+    steer_peer "$i" "$now"
+  done
   for f in "${!ST[@]}"; do
-    [[ -n ${KEEP[$f]:-} ]] || unset "ST[$f]" "MS[$f]" "SN[$f]" "RXB[$f]" "RT[$f]" "TA[$f]" "HS[$f]"
+    [[ -n ${KEEP[$f]:-} ]] || unset "ST[$f]" "MS[$f]" "SN[$f]" "RXB[$f]" "RT[$f]" "TA[$f]" "HS[$f]" "MD[$f]" "VI[$f]" "VE[$f]" "D0[$f]" \
+      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]"
   done
   write_state "$now"
 }
 
 write_state() { # now: the state, as one JSON object, put in place whole
-  local now=$1 f first=1 rx
+  local now=$1 f first=1 rx via
   {
-    printf '{"format":1,"agent":%s,"self":"%s","iface":"%s","mode":"observe","conf":"%s","every":%s,"written":%s,"peers":{' \
-      "$PATH_VERSION" "$SELF" "$IFACE" "$CONFSHA" "$EVERY" "$now"
+    printf '{"format":1,"agent":%s,"self":"%s","iface":"%s","mode":"%s","conf":"%s","every":%s,"written":%s,"peers":{' \
+      "$PATH_VERSION" "$SELF" "$IFACE" "$MODE" "$CONFSHA" "$EVERY" "$now"
     for f in "${!ST[@]}"; do
       [[ $first == 1 ]] || printf ','
       first=0
       rx=${RXB[$f]}
       [[ $rx == -1 ]] && rx=null
-      printf '"%s":{"state":"%s","since":%s,"misses":%s,"rtt_ms":%s,"tested_at":%s,"handshake":%s,"rx":%s,"mode":"direct","via":null,"switches":[]}' \
-        "$f" "${ST[$f]}" "${SN[$f]}" "${MS[$f]}" "${RT[$f]}" "${TA[$f]}" "${HS[$f]}" "$rx"
+      via=null
+      [[ -n ${VI[$f]:-} ]] && via="\"${VI[$f]}\""
+      printf '"%s":{"state":"%s","since":%s,"misses":%s,"rtt_ms":%s,"tested_at":%s,"handshake":%s,"rx":%s,"mode":"%s","via":%s,"switches":[%s]}' \
+        "$f" "${ST[$f]}" "${SN[$f]}" "${MS[$f]}" "${RT[$f]}" "${TA[$f]}" "${HS[$f]}" "$rx" "${MD[$f]:-direct}" "$via" "${SWL[$f]:-}"
     done
     printf '}}\n'
   } >"$STATE.part" && mv -f -- "$STATE.part" "$STATE" || say "could not write $STATE"
@@ -722,8 +1054,9 @@ run() {
 case ${1:-run} in
   run) run ;;
   judge) judge_lines "${2:-3}" ;;
+  decide) decide_lines "${2:-60 120 300 900}" "${3:-180}" ;;
   state) load_conf >/dev/null 2>&1; cat -- "${STATE:-@STATE@}" ;;
   version) echo "PATH-VERSION $PATH_VERSION" ;;
-  *) say "usage: storageforge-path [run|judge [misses]|state|version]"; exit 2 ;;
+  *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|state|version]"; exit 2 ;;
 esac
 """.replace('@VERSION@', str(VERSION)).replace('@CONF@', CONF_FILE).replace('@STATE@', STATE_FILE)

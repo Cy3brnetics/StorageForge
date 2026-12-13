@@ -49,6 +49,10 @@ second factor was not taken, refused when the plan is stale or out of date) and 
                       a worker (code that runs on the exits, in front of a resource's targets), its versions, and which HTTP
                       resource runs it, failing open or closed (edgeworkers.py); the review of worker-set shows the code's diff   admin
 
+    ring-policy       the relay paths (edgepath.py): the probes' policy, whether exits relay, each node's relay, failure domain
+                      and (a site) the endpoint it relays at; and the relays' ports staged for every pair a relay could carry, as
+                      the diff shows them. Which staged relay a pair uses is then data in the signed paths   admin
+
     domain-add, domain-change, domain-remove, records-set, zone-import, dns-sync, dnskey-add, dnskey-revoke
                       a domain, its records, its drift and the DNS API's scoped keys (edgedns.py); after each, the managed
                       records are written again and every hosted domain pushed (edgedns.settle)
@@ -85,18 +89,19 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import (brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
-               edgeworkers, exithealth, monitor, resourceexits, sitedns, store, tokens)
+from . import (brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath, edgesites,
+               edgevisitors, edgeworkers, exithealth, monitor, resourceexits, sitedns, store, tokens)
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
-         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS, *devicedns.KINDS, *sitedns.KINDS)
+         'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS, *devicedns.KINDS, *sitedns.KINDS,
+         *edgepath.KINDS)
 PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set',
-             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES, *devicedns.PUBLISHES, *sitedns.PUBLISHES)
+             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES, *devicedns.PUBLISHES, *sitedns.PUBLISHES, *edgepath.PUBLISHES)
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set', 'failover-set') else 'change')
-              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION | devicedns.PERMISSION | sitedns.PERMISSION
+              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION | devicedns.PERMISSION | sitedns.PERMISSION | edgepath.PERMISSION
 GOOD_FOR = 24 * 3600
 # plans after which each resource's records' exits are worked out again (exithealth.follow), as part of the plan
 FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set')
@@ -130,6 +135,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return devicedns.current(conn, obj)
     if what in ('site-dns', 'site-dns-client'):
         return sitedns.current(conn, obj)
+    if what == 'ring':
+        return edgepath.current(conn, obj)
     if what == 'node':
         row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
@@ -885,6 +892,11 @@ def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, n
                 kept, changes, summary = sitedns.plan(ctl, conn, kind, params, now)
             except sitedns.SiteDnsError as exc:
                 raise PlanError(str(exc), exc.status) from None
+        elif kind in edgepath.KINDS:
+            try:
+                kept, changes, summary = edgepath.plan(ctl, conn, kind, params, now)
+            except edgepath.RingPlanError as exc:
+                raise PlanError(str(exc), exc.status) from None
         else:
             kept, changes, summary = _plan(conn, kind, params, now)
         cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
@@ -983,6 +995,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return devicedns.do(ctl, conn, plan, actor, now, shown)
     if kind in sitedns.KINDS:
         return sitedns.do(ctl, conn, plan, actor, now, shown)
+    if kind in edgepath.KINDS:
+        return edgepath.do(ctl, conn, plan, actor, now, shown)
     if kind == 'deploy-kit':
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)

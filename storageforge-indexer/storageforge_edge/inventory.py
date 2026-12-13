@@ -58,6 +58,16 @@ def _network_rows(conn) -> list[dict]:
     out.append(row('psk-delivery', 'WireGuard', 'How a preshared key reaches a node', 'X25519 + ML-KEM-1024, HKDF-SHA512, AES-256-GCM', 'hybrid',
                    f'Sealed to each node\'s seal key, made on the node and pinned at enrolment. {nodes[1]} of {nodes[0]} node(s) have one'
                    + ('; a node without one gets no peers until it is enrolled again.' if nodes[1] < nodes[0] else '.')))
+    from . import edgepath
+    staged = edgepath.staged(conn)
+    out.append(row('relay-paths', 'WireGuard', 'Relay paths and a relay\'s forwards, sent to the nodes',
+                   'Ed25519 + ML-DSA-87, both halves required; a seq and an expiry', 'hybrid',
+                   'Each file is signed on its own by the controller\'s key, inside the signed bundle. A node steers and a relay forwards '
+                   'only by a file whose two halves verify against the key it pinned at enrolment: one without the post-quantum half is '
+                   f'refused as one with none. {len(staged)} relay port(s) staged.'))
+    out.append(row('relay-forward', 'WireGuard', 'Relays: exits, and sites given relay', 'no keys held: sealed WireGuard packets copied, one hop',
+                   'pq', 'A relay rewrites the addresses of packets that stay sealed end to end with the pair\'s own keys and preshared '
+                   'key; it can drop them, never read or forge them. No new key or secret.'))
     return out
 
 

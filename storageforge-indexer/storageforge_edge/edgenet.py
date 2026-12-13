@@ -624,8 +624,9 @@ def parse_config(text: str, node: str) -> dict:
             raise NetError('a peer\'s name is a node name')
         if not isinstance(p['public_key'], str) or not _WGKEY.fullmatch(p['public_key']):
             raise NetError(f'{p["name"]}: not a WireGuard public key')
-        if not isinstance(p['allowed'], list) or not p['allowed'] or len(p['allowed']) > 8:
-            raise NetError(f'{p["name"]}: allowed is a list of 1 to 8 networks')
+        # its own /32, and on a relay exit's peer for the controller one /32 per site it relays: up to every other member
+        if not isinstance(p['allowed'], list) or not p['allowed'] or len(p['allowed']) > 1 + MAX_PEERS:
+            raise NetError(f'{p["name"]}: allowed is a list of 1 to {1 + MAX_PEERS} networks')
         for a in p['allowed']:
             try:
                 ipaddress.ip_network(a)

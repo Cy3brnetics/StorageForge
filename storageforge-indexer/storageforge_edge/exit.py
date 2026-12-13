@@ -219,8 +219,30 @@ def firewall(files: dict, state: Path) -> str:
     w, e = exitworkers.addresses()
     cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + ([page] if page else []) + other,
            'controller_net': net, 'api_only': net[1] if net and not other else None, 'dns': dns,
-           'workers': {'worker': w, 'exit': e} if cfg.get('workers') else None}
+           'workers': {'worker': w, 'exit': e} if cfg.get('workers') else None, 'relay_udp': relay_udp(files, state)[0]}
     return cn.nft_ruleset(cfg)
+
+
+def relay_udp(files: dict, state: Path) -> tuple[list[dict], str | None]:
+    """(this exit's forwards as a relay of the edge network's paths, why the file is not taken): relay-udp.json, taken only when the
+    controller key this exit pinned signed it, with both halves (edgepath.verify_doc). One that does not verify forwards nothing; one
+    past its expiry keeps forwarding (the controller may be away), and says stale."""
+    text = files.get(os.path.basename(edgepath.RELAY_FILE['exit']))
+    if not text:
+        return [], None
+    me = _node_name(state)
+    try:
+        doc = edgepath.verify_doc(text, edgepath.controller_public(state), me or '', 'relay-udp')
+    except edgepath.PathsError as exc:
+        return [], str(exc)
+    return doc['allocations'], 'stale: no new forwards from the controller since it expired' if doc['stale'] else None
+
+
+def _node_name(state: Path) -> str | None:
+    try:
+        return json.loads(keys.read_private(Path(state) / 'node.json', 1024 * 1024)).get('name')
+    except (OSError, ValueError, keys.EdgeSignError, AttributeError):
+        return None
 
 
 def certs_dir(state: Path) -> Path:
@@ -567,6 +589,10 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         said.append(workers)
     if doh:
         said.append(f'encrypted DNS for devices as {doh["name"]}' + (', published' if doh['public'] else ''))
+    forwards, why = relay_udp(files, state)
+    if forwards or why:
+        said.append(f'relay: {len(forwards)} forward(s)' + (f' ({why})' if forwards and why else '') if not why or forwards
+                    else f'relay: the forwards file is not taken, so this exit forwards nothing: {why}')
     work = run_dir() / f'.check-{os.getpid()}'
     try:
         conf = render(files, work, state)
@@ -1245,7 +1271,14 @@ def ship_status(state: Path, now: float | None = None) -> dict:
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
             'workers': exitworkers.status(files, now), 'device_dns': exitdoh.status(certs_dir(state), files),
-            'site_certs': site_certs(state, files), 'paths': edgepath.read_state(run_dir()), 'at': int(now)}
+            'site_certs': site_certs(state, files), 'paths': edgepath.read_state(run_dir()),
+            'paths_file': edgepath.read_file_status(run_dir()), 'relay': relay_status(files, state), 'at': int(now)}
+
+
+def relay_status(files: dict, state: Path) -> dict:
+    """This exit as a relay: how many forwards its signed file gives, and why it is not taken or is stale."""
+    forwards, why = relay_udp(files, state)
+    return {'forwards': len(forwards), 'ports': sorted(x['port'] for x in forwards)[:200], 'note': why}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──
@@ -1592,7 +1625,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         except (exitdns.DnsConfError, seal.SealError, OSError, ValueError) as exc:
             print(f'edge exit: DNS: {exc}', file=out)
         upkeep()
-        probe.sync(Path(n.state['root']) / 'current', n.name, 'exit')
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'exit', n.state.get('controller_public'))
         try:
             for said in exitworkers.upkeep(state, n, transport, current_set(state, Path(n.state['root'])) or {}, logs_dir()):
                 print(f'edge exit: {said}', file=out)

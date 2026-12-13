@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', workers: 'Workers', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', workers: 'Workers', sites: 'Sites', domains: 'Domains', network: 'Network', relays: 'Relays', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -1146,28 +1146,77 @@ loaders.network = async () => {
     } }, 'Endpoint…') : '']));
   fill($('#netpairs'), n.pairs.map((p) => [p.ends.join(' and '), p.psk ? (p.renew ? 'yes, renewal asked' : 'yes') : `none: ${p.why}`,
     p.gen ? String(p.gen) : '', when(p.made_at)]));
-  netPaths(await api('GET', '/api/net/paths'));
 };
 
-// The path probe's reports and what the controller would choose: measured only, nothing switched.
+loaders.relays = async () => netPaths(await api('GET', '/api/net/paths'));
+
+// Relays: the probes' reports, what the controller chooses, the relays staged by the ring-policy plan, the signed paths each node
+// uses, and the switches the nodes made.
 const PATH_WHY = {
   'no-relay': 'no node may relay for it', down: 'direct down', 'no-candidate': 'direct down, no relay reaches both ends',
   blip: 'direct down, not for long enough yet', up: 'direct up', unknown: 'not measured yet', back: 'direct back, held long enough',
   returning: 'direct back, not for long enough yet', stale: 'the last test is too old to act on',
 };
+const SWITCH_WHY = {
+  down: 'direct path down', 'relay-down': 'the relay path went down', exhausted: 'every relay down: direct again',
+  rerank: 'another relay put first', trial: 'direct again: the trial passed', withdrawn: 'the relay was taken out of the paths',
+};
+const RING_POLICY = ['probe_every', 'misses', 'down_after', 'up_after', 'better_by', 'backups'];
 const secsAgo = (ts, now) => (ts ? `${Math.max(0, now - ts)} s ago` : 'never');
 function netPaths(p) {
   const msg = $('#netpathsmsg');
   msg.hidden = !(p.problems && p.problems.length);
   if (!msg.hidden) say(msg, p.problems.join(' '), false);
   const now = p.now || Math.floor(Date.now() / 1000);
+  const dl = $('#relayinfo');
+  dl.replaceChildren();
+  if (!p.network) {
+    dl.append(el('dt', {}, 'State'), el('dd', {}, 'No network yet: it is made when the first node enrols.'));
+  } else {
+    for (const [k, v] of [['Relaying', p.observe ? 'not staged yet: the nodes measure only' : `${p.staged.length} relay port(s) staged`],
+      ['Relay ports (UDP)', p.ports.join('-')]]) dl.append(el('dt', {}, k), el('dd', {}, v));
+  }
+  fill($('#netrelays'), p.pairs.map((c) => [`${c.a} and ${c.b}`, c.caller,
+    c.now ? (c.now.mode === 'relay' ? `through ${c.now.via}` : 'direct') : 'not reported',
+    c.mode === 'relay' ? 'a relay' : 'direct', c.primary || '', (c.backups || []).join(', '), PATH_WHY[c.why] || c.why]));
+  fill($('#ringstaged'), (p.staged || []).map((x) => [x.ends.join(' and '), x.relay, String(x.port), x.caller]));
+  fill($('#ringsigned'), p.nodes.filter((n) => n.paths.made || n.paths.in_use || n.paths.error).map((n) => [n.name,
+    n.paths.made ? `#${n.paths.made}` : 'none', n.paths.in_use ? `#${n.paths.in_use}` : 'none', String(n.paths.steers || 0),
+    String(n.paths.forwards || 0), n.paths.error ? `not taken: ${n.paths.error}` : n.paths.stale ? 'stale: kept, nothing torn down'
+      : n.paths.made && n.paths.in_use !== n.paths.made ? 'waiting for its next pull' : 'in use']));
+  fill($('#ringswitches'), (p.switches || []).map((w) => [secsAgo(w.at, now), w.node, w.peer, w.from, w.to, SWITCH_WHY[w.cause] || w.cause]));
   fill($('#netprobes'), p.nodes.map((n) => [n.name, n.kind, n.relay ? 'yes' : 'no', n.probes.join(', ') || 'none',
     n.probe.seen ? secsAgo(n.probe.written, now) : 'no report yet']));
-  fill($('#netmatrix'), p.matrix.map((r) => [r.by, r.by === r.a ? r.b : r.a, r.stale ? `${r.state} (stale)` : r.state,
+  fill($('#netmatrix'), p.matrix.map((r) => [r.by, r.by === r.a ? r.b : r.a,
+    r.mode === 'relay' ? `relayed through ${r.via}` : r.stale ? `${r.state} (stale)` : r.state,
     r.since ? secsAgo(r.since, now) : '', r.rtt_ms == null ? '' : `${r.rtt_ms} ms`, secsAgo(r.handshake, now)]));
-  fill($('#netrelays'), p.pairs.map((c) => [`${c.a} and ${c.b}`, c.caller, c.mode === 'relay' ? 'a relay' : 'direct',
-    c.primary || '', (c.backups || []).join(', '), PATH_WHY[c.why] || c.why]));
+  const f = $('#ringform').elements;
+  f.exits_eligible.checked = p.exits_eligible !== false;
+  if (p.policy) {
+    for (const k of RING_POLICY) f[k].value = p.policy[k];
+    f.trial_backoff.value = (p.policy.trial_backoff || []).join(', ');
+  }
+  fill($('#ringnodes'), p.nodes.filter((n) => n.kind === 'exit' || n.kind === 'site').map((n) => [n.name, n.kind,
+    el('input', { type: 'checkbox', 'data-node': n.name, 'data-key': 'relay', ...(n.relay_own ? { checked: '' } : {}), 'aria-label': `${n.name} relays` }),
+    el('input', { 'data-node': n.name, 'data-key': 'domain', value: n.domain || '', placeholder: 'rack-a', 'aria-label': `${n.name} failure domain` }),
+    n.kind === 'site' ? el('input', { 'data-node': n.name, 'data-key': 'endpoint', value: n.endpoint || '', placeholder: '203.0.113.20:51820',
+      'aria-label': `${n.name} relays at` }) : '']));
 }
+$('#ringform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const policy = Object.fromEntries(RING_POLICY.map((k) => [k, Number(f[k].value)]));
+  const tb = splitList(f.trial_backoff.value).map(Number);
+  if (tb.length) policy.trial_backoff = tb;
+  const nodes = {};
+  for (const input of ev.target.querySelectorAll('[data-node]')) {
+    const n = (nodes[input.dataset.node] = nodes[input.dataset.node] || {});
+    const k = input.dataset.key;
+    n[k] = k === 'relay' ? input.checked : input.value.trim() || null;
+  }
+  for (const n of Object.values(nodes)) if (n.endpoint === undefined) delete n.endpoint;
+  plan('ring-policy', { exits_eligible: f.exits_eligible.checked, policy, nodes });
+});
 $('#netrenew').addEventListener('click', () => plan('net-renew', {}));
 
 // ── set up hosts by hand (deploy-kit): the same questions as the main controller's wizard, files instead of a plan of steps ──

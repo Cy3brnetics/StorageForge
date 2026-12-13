@@ -547,8 +547,9 @@ def listing(conn, limit: int = 200) -> list[dict]:
 # ── the loop ────────────────────────────────────────────────────────
 def tick(ctl, now: int | None = None, send=None) -> dict:
     """What `serve` runs every minute: the retention (once an hour), the domains' records checked and written where they live
-    (every DNS_EVERY: drift found, a failed write tried again; edgedns.settle), the relay paths' hysteresis (edgepath.keep), and the
-    alerts."""
+    (every DNS_EVERY: drift found, a failed write tried again; edgedns.settle), the relay paths' hysteresis (edgepath.keep), the
+    nodes' path switches into the audit log (edgepath.journal), the signed paths published again when they changed or near their
+    expiry, and the alerts."""
     now = int(now if now is not None else time.time())
     out = {}
     with ctl.connect() as conn:
@@ -569,9 +570,15 @@ def tick(ctl, now: int | None = None, send=None) -> dict:
                 except Exception as e:      # noqa: BLE001 -- recorded on the domain by settle; the loop goes on
                     out['dns_error'] = str(e)[:200]
         try:
-            from . import edgepath
+            from . import edgepath, publish
             out['paths'] = edgepath.keep(conn, now)
-        except Exception as e:              # noqa: BLE001 -- measurement only: the loop goes on
+            with store.tx(conn):
+                out['path_switches'] = edgepath.journal(ctl, conn, now)
+            # the signed paths follow the hysteresis (a pair relayed, its primary) and are made anew before they expire: a node
+            # whose files are the same gets no bundle
+            if edgepath.staged(conn) and (out['paths'] or edgepath.renew_due(conn, now)):
+                publish.publish(ctl, conn, 'controller', now)
+        except Exception as e:              # noqa: BLE001 -- the loop goes on; a node keeps its last signed paths
             out['paths_error'] = str(e)[:200]
         out['alerts'] = sync(ctl, conn, now, send)
     return out
