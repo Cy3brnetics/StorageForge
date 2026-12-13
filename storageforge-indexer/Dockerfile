@@ -230,8 +230,8 @@ RUN ["/usr/bin/tailscale", "version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-tailscale"]
 
 # ── proxy-check: both proxy configurations through nginx -t, with the nginx just built, before the proxy stage takes them. The
-# proxy stage has no shell, and its certificate is in /run/secrets only at runtime, so the check runs here against a throwaway
-# certificate made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
+# proxy stage has no shell, and its certificate and the line with the proxy's secret (proxy_auth.conf) are in /run/secrets only at
+# runtime, so the check runs here against a throwaway certificate and secret made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
 # that passed fills: a group name the OpenSSL here does not know, or any other mistake, fails the build.
 FROM nginx AS proxy-check
 RUN apk add --no-cache openssl \
@@ -243,11 +243,14 @@ RUN cd /check \
         -keyout /check/key.pem -out /check/cert.pem 2>/dev/null \
  && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' nginx-http.conf > /check/try-http.conf \
  && sed -i 's#/run/authelia-tls/authelia.crt#/check/cert.pem#' nginx-authelia-hop.conf \
+ && cp nginx-app-hop.conf /check/app-hop.orig \
+ && printf 'proxy_set_header X-SF-Proxy-Auth "proxy-check";\n' > /check/proxy_auth.conf \
+ && sed -i 's#/run/secrets/proxy_auth.conf#/check/proxy_auth.conf#' nginx-app-hop.conf \
  && for c in nginx.conf nginx-pq-only.conf; do \
       sed 's#include nginx-http.conf;#include try-http.conf;#' "$c" > "/check/try-$c" \
       && /out/usr/bin/nginx -e /dev/stderr -t -c "/check/try-$c" || exit 1; \
     done \
- && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-app-hop.conf /ok/ \
+ && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf /ok/ && cp app-hop.orig /ok/nginx-app-hop.conf \
  && sed 's#/check/cert.pem#/run/authelia-tls/authelia.crt#' nginx-authelia-hop.conf > /ok/nginx-authelia-hop.conf
 
 # ── proxy: nginx with its config inside, so a deploy does not need the repo's files on the Docker host ─

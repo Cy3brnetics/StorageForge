@@ -2,8 +2,8 @@
 # One-shot compose service (init-secrets): fills the secret volumes on first deploy, so a stack manager with no shell
 # on the host can deploy the repo as it is. Runs at deploy time, not build time: a secret made in the Dockerfile would
 # be in the image's layers, and the same in every container made from it.
-#   /secrets/app    uid 10001: vault_secret, session_secret, tls_cert
-#   /secrets/proxy  uid 101:   tls_cert, tls_key
+#   /secrets/app    uid 10001: vault_secret, session_secret, proxy_auth, tls_cert
+#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app)
 #   /secrets/vault  uid 10001: vault_secret, only with docker-compose.enclave.yml (then it is not in /secrets/app)
 #   /secrets/authelia, /secrets/authelia-tls, /secrets/breakglass  uid 10001: owned here, filled by the app
 # Existing files are never overwritten. A missing one comes from /seed (./secrets, made by docker/init-secrets.sh) when
@@ -64,6 +64,15 @@ if [ ! -s "$APP/session_secret" ]; then
   if [ -s "$SEED/session_secret" ]; then cp "$SEED/session_secret" "$APP/session_secret"
   else new_secret > "$APP/session_secret"; fi
 fi
+# The proxy's secret (storageforge_index/identity.py): nginx sends it to the app as X-SF-Proxy-Auth on every request it passes on,
+# and the app believes the sign-in's identity headers only with it, besides only from the proxy's address. Made once, here: an
+# installation from before it gets one at its first deploy of this release, with no step of its own. The app reads it in sf-secrets
+# (uid 10001, 0400); nginx reads the line that sets the header in sf-tls (uid 101, 0400), written again at each deploy from the app's
+# copy, so the two never differ. No other container mounts either volume.
+if [ ! -s "$APP/proxy_auth" ]; then
+  new_secret > "$APP/proxy_auth"; log "proxy_auth created: the proxy proves itself to the app with it"
+fi
+printf 'proxy_set_header X-SF-Proxy-Auth "%s";\n' "$(tr -d '\r\n' < "$APP/proxy_auth")" > "$PROXY/proxy_auth.conf"
 
 if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
   if [ -s "$SEED/tls_cert" ] && [ -s "$SEED/tls_key" ]; then
@@ -74,6 +83,7 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
     # the address of the default route; connecting a UDP socket sends nothing
     addr=$(python -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])' 2>/dev/null || true)
     # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
+    set -f                                             # a name such as *.home.lan is a name, not a pattern of files
     for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
       case $n in
         *:*) sans="$sans,IP:$n" ;;                     # IPv6
@@ -81,6 +91,7 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
         *) sans="$sans,IP:$n" ;;                       # IPv4
       esac
     done
+    set +f
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
       -subj "/CN=StorageForge on $short" -addext "subjectAltName=$sans" \
       -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \

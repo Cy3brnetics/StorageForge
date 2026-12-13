@@ -328,10 +328,27 @@ storageforge-index user add admin
 storageforge-index serve --listen 127.0.0.1 --port 8080
 ```
 
+- **La connexion** demande un proxy devant qui interroge un service de connexion, définit lui-même `Remote-User` et `Remote-Groups` et envoie le secret du proxy (ci-dessous). Sans rien devant, personne n'est connecté, et `serve` le dit au démarrage.
 - **La base de données** est `~/.local/share/storageforge/index.db`.
 - **Le secret de session :** sans `STORAGEFORGE_SESSION_SECRET`, tout le monde est déconnecté à chaque redémarrage.
 - **Le HTTP en clair** ne convient que sur l'interface de bouclage. Pour tout le reste, placez un proxy TLS devant et définissez `STORAGEFORGE_COOKIE_SECURE=1`, `STORAGEFORGE_PROXY_HOPS=1` et `STORAGEFORGE_PROXY_HOST` à l'adresse du proxy (`127.0.0.1` s'il tourne sur la même machine), afin que rien d'autre ne puisse se faire passer pour une adresse client.
 - **L'échange de clés TLS de chaque session** (le badge post-quantique de la barre latérale, l'audit des connexions, les hôtes classés selon le groupe de leurs comptes rendus) n'est connu que si votre proxy définit lui-même `X-SF-TLS-Group` et `X-SF-TLS-Protocol` et que vous définissez `STORAGEFORGE_PROXY_TLS_HEADERS=1`. Pour nginx, cela représente deux lignes `proxy_set_header`, décrites dans [TLS post-quantique](../operations.md#post-quantum-tls). Sans elles, il apparaît comme « not known », ce qui est le comportement souhaité avec un proxy qui transmet tels quels les en-têtes fournis par le client.
+
+### Le proxy devant, et son secret
+
+L'application ne croit qui est connecté (`Remote-User`, `Remote-Groups`) que d'un proxy auquel elle fait confiance, et **par défaut elle n'en croit aucun**. Sur une seule machine, le proxy atteint l'application par l'interface de bouclage, que tout autre programme de la machine peut aussi utiliser : le proxy prouve donc en plus qui il est avec un secret qu'il envoie dans `X-SF-Proxy-Auth`. Sans ce secret, `serve` refuse de faire confiance au bouclage et le dit au démarrage ([Sécurité](../security.md#the-sign-in-proxy)). Créez le secret une fois, avec le compte qui exécute StorageForge, donnez à nginx la ligne qui l'envoie, puis démarrez l'application avec le proxy et le secret :
+
+```bash
+install -d -m 0700 ~/.config/storageforge
+openssl rand -base64 48 | tr -d '\n' > ~/.config/storageforge/proxy_auth && chmod 0600 ~/.config/storageforge/proxy_auth
+printf 'proxy_set_header X-SF-Proxy-Auth "%s";\n' "$(cat ~/.config/storageforge/proxy_auth)" \
+  | sudo install -m 0600 -o root -g root /dev/stdin /etc/nginx/storageforge-proxy-auth.conf
+export STORAGEFORGE_PROXY_HOST=127.0.0.1 STORAGEFORGE_PROXY_HOPS=1 STORAGEFORGE_COOKIE_SECURE=1
+export STORAGEFORGE_AUTH_PROXY_SECRET_FILE=~/.config/storageforge/proxy_auth
+storageforge-index serve --listen 127.0.0.1 --port 8080
+```
+
+Les configurations complètes pour nginx et Caddy, ainsi que l'alternative d'un socket Unix (`serve --listen unix:PATH`), se trouvent dans la version anglaise : [The proxy in front, and its secret](../install.md#the-proxy-in-front-and-its-secret).
 
 ## 6. Mise à niveau
 

@@ -5,6 +5,11 @@ client makes from then on, and confirms with a code the fake sign-in service bel
 users already has (users.create), through the group the mapping gives that role: the permission checks the tests assert are the
 app's own.
 
+The app trusts no proxy by default, and believes loopback only with the proxy's secret (identity.check_start), so importing this
+module sets the test process up as a machine with its proxy on loopback would be: STORAGEFORGE_AUTH_TRUSTED is the test client's
+loopback, STORAGEFORGE_AUTH_PROXY_SECRET_FILE a 0600 file of a fresh secret (SECRET), and every request sign_in makes carries it in
+X-SF-Proxy-Auth, as the proxy's would. A test that clears either variable before create_app gets an app that believes no one.
+
     sign_in(c, 'alice')                         as the role alice's row has, confirmed (a fresh second factor, as sign-in used to give)
     sign_in(c, 'alice', fresh=False)            signed in, not confirmed
     sign_in(c, 'bob', role='viewer')            with the group of that role, whatever the row says
@@ -15,12 +20,30 @@ app's own.
 """
 from __future__ import annotations
 
+import atexit
+import os
+import secrets
+import shutil
+import tempfile
+from pathlib import Path
+
 from storageforge_index import authelia, identity, users
 
 CODE = '246810'                 # the one TOTP code the fake sign-in service takes
 KEY_ID = 'good-key'             # and the one security key
 COOKIE_VALUE = 'test-sign-in-session'
 CALLS: list[tuple[str, str]] = []
+
+LOOPBACK = '127.0.0.1 ::1'
+SECRET = secrets.token_urlsafe(48)
+_secret_dir = Path(tempfile.mkdtemp(prefix='sf-proxy-secret-'))
+atexit.register(shutil.rmtree, _secret_dir, True)
+SECRET_FILE = _secret_dir / 'proxy_auth'
+SECRET_FILE.write_text(SECRET)
+SECRET_FILE.chmod(0o600)
+os.environ[identity.TRUSTED_ENV] = LOOPBACK
+os.environ[identity.SECRET_ENV] = str(SECRET_FILE)
+PROXY = {identity.SECRET_ENVIRON: SECRET}            # in a test client's environ_base: what the proxy adds to every request
 
 
 def fake_authelia(method: str, url: str, headers: dict, body):
@@ -74,7 +97,7 @@ def sign_in(client, username: str, role: str | None = None, groups=None, fresh: 
     app = client.application
     if groups is None:
         groups = groups_for(app, role or role_of(app, username))
-    client.environ_base.update(HTTP_REMOTE_USER=username, HTTP_REMOTE_GROUPS=','.join(groups))
+    client.environ_base.update(HTTP_REMOTE_USER=username, HTTP_REMOTE_GROUPS=','.join(groups), **PROXY)
     if addr:
         client.environ_base['REMOTE_ADDR'] = addr
     client.set_cookie(authelia.COOKIE, COOKIE_VALUE)
@@ -91,14 +114,14 @@ def confirm(client, code: str = CODE, route_code: bool = False):
 
 
 def sign_out(client) -> None:
-    for k in ('HTTP_REMOTE_USER', 'HTTP_REMOTE_GROUPS'):
+    for k in ('HTTP_REMOTE_USER', 'HTTP_REMOTE_GROUPS', identity.SECRET_ENVIRON):
         client.environ_base.pop(k, None)
     client.post('/api/logout')
 
 
 def headers_for(username: str, groups) -> dict:
     """The headers the proxy would set, for a request made outside a test client (a live server, Playwright)."""
-    return {'Remote-User': username, 'Remote-Groups': ','.join(groups)}
+    return {'Remote-User': username, 'Remote-Groups': ','.join(groups), identity.SECRET_HEADER: SECRET}
 
 
 # ── browsers (Playwright), against a server this process runs ─────

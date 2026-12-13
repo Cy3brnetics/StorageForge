@@ -37,6 +37,39 @@ class Firewall(unittest.TestCase):
 
 
 class InitVolumes(unittest.TestCase):
+    def test_a_wildcard_tls_name_is_a_name_and_not_a_pattern_of_files(self):
+        """STORAGEFORGE_TLS_NAMES=*.home.lan went through the shell's globbing: a file x.home.lan in the folder the script ran in became
+        the certificate's name instead. Both scripts that make the certificate (init-secrets.sh on the host, init-volumes.sh in the
+        init-secrets service) turn globbing off around the names."""
+        import os
+        import shutil
+        import tempfile
+        for name in ('init-secrets.sh', 'init-volumes.sh'):
+            tmp = Path(tempfile.mkdtemp(prefix='sftls-'))
+            self.addCleanup(shutil.rmtree, tmp, True)
+            (tmp / 'x.home.lan').write_text('')
+            (tmp / 'docker').mkdir()
+            script = (ROOT / 'docker' / name).read_text()
+            if name == 'init-volumes.sh':
+                for old, new in (('/secrets/', f'{tmp}/secrets/'), ('SEED=/seed', f'SEED={tmp}/seed'), ('/app/data/', f'{tmp}/data/')):
+                    script = script.replace(old, new)
+                script = script.replace('set -eu\n', 'set -eu\nchown() { :; }\n', 1)
+                for d in ('secrets/app', 'secrets/proxy', 'seed', 'data'):
+                    (tmp / d).mkdir(parents=True)
+                cert = tmp / 'secrets' / 'proxy' / 'tls_cert'
+            else:
+                cert = tmp / 'secrets' / 'tls_cert'
+            (tmp / 'docker' / name).write_text(script)
+            env = {**os.environ, 'STORAGEFORGE_TLS_NAMES': '*.home.lan,nas.home'}
+            r = subprocess.run(['sh', str(tmp / 'docker' / name)], capture_output=True, text=True, timeout=60, cwd=str(tmp), env=env)
+            self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
+            if not os.access(cert, os.R_OK):
+                cert.chmod(0o600)
+            sans = subprocess.run(['openssl', 'x509', '-in', str(cert), '-noout', '-ext', 'subjectAltName'], capture_output=True, text=True).stdout
+            self.assertIn('DNS:*.home.lan', sans, name)
+            self.assertIn('DNS:nas.home', sans, name)
+            self.assertNotIn('x.home.lan', sans, name)
+
     def run_block(self, app_secret, vault_secret):
         import tempfile
         script = (ROOT / 'docker' / 'init-volumes.sh').read_text()

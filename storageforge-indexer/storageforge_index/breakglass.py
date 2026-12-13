@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import time
 
@@ -38,7 +39,10 @@ def _hash(code: str) -> str:
 
 
 def _live(conn) -> list[dict]:
-    got = get_setting(conn, SETTING)
+    return _live_in(get_setting(conn, SETTING))
+
+
+def _live_in(got) -> list[dict]:
     now = time.time()
     return [c for c in (got if isinstance(got, list) else []) if isinstance(c, dict) and c.get('expires', 0) > now and not c.get('used')]
 
@@ -54,17 +58,28 @@ def make(conn, minutes: int = DEFAULT_MINUTES, actor: str = 'cli') -> tuple[str,
 
 
 def redeem(conn, code: str) -> int | None:
-    """When the session the code opens ends, or None for a code that is not one, has run out or was used."""
+    """When the session the code opens ends, or None for a code that is not one, has run out or was used. Taking it is one compare-and-swap
+    on the stored list: the row is changed only if it still holds exactly what was read, so of two tries with the same code at the same
+    moment one gets the session and the other finds it gone (a read, then a write, let both through)."""
     if not isinstance(code, str) or not code.strip():
         return None
-    want, live, found = _hash(code.strip()), _live(conn), None
-    for c in live:
-        if hmac.compare_digest(c['hash'], want):
-            found = c
-    if not found:
-        return None
-    set_setting(conn, SETTING, [c for c in live if c is not found], 'breakglass')
-    return int(found['expires'])
+    want = _hash(code.strip())
+    for _ in range(20):                       # another code made or taken in between: read again
+        raw = conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': SETTING})
+        if raw is None:
+            return None
+        live, found = _live_in(json.loads(raw)), None
+        for c in live:
+            if hmac.compare_digest(c['hash'], want):
+                found = c
+        if not found:
+            return None
+        cur = conn.execute('UPDATE settings SET value_json = :new, updated_at = :t, updated_by = :a WHERE key = :k AND value_json = :old',
+                           {'new': json.dumps([c for c in live if c is not found]), 't': int(time.time()), 'a': 'breakglass',
+                            'k': SETTING, 'old': raw})
+        if cur.rowcount == 1:
+            return int(found['expires'])
+    return None
 
 
 def user(until: int) -> users.User:

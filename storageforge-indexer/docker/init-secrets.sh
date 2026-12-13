@@ -24,6 +24,7 @@ if [ ! -s secrets/tls_cert ] || [ ! -s secrets/tls_key ]; then
   addrs=$(ip -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth)/ && $2 !~ /^sf[0-9]+$/ { sub(/\/.*/, "", $4); print $4 }')
   [ -n "$addrs" ] || addrs=$(hostname -I 2>/dev/null) || addrs=""
   # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
+  set -f                                             # a name such as *.home.lan is a name, not a pattern of files
   for n in $addrs $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
     case $n in
       *:*) sans="$sans,IP:$n" ;;                     # IPv6
@@ -31,6 +32,7 @@ if [ ! -s secrets/tls_cert ] || [ ! -s secrets/tls_key ]; then
       *) sans="$sans,IP:$n" ;;                       # IPv4
     esac
   done
+  set +f
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
     -subj "/CN=StorageForge on $short" -addext "subjectAltName=$sans" \
     -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
