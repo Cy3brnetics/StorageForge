@@ -47,31 +47,33 @@ class Staging:
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.file_most, self.user_most, self.total_most, self.fs_most = file_most, user_most, total_most, fs_most
         self._lock = threading.Lock()
-        self._owner: dict[str, tuple[str, int]] = {}            # part id → (user, bytes so far)
+        self._owner: dict[str, tuple[str, int]] = {}            # part id → (user, bytes reserved: the declared length, or so far)
 
     # ── receiving ───────────────────────────────────────────────────
-    def _room(self, user: str, more: int):
+    def _reserve(self, pid: str, user: str, more: int):
+        """Check the limits and reserve more bytes for part pid, in one step under the lock: two uploads at once cannot both pass a
+        check the other is about to use up."""
         with self._lock:
             mine = sum(n for u, n in self._owner.values() if u == user)
             total = sum(n for _, n in self._owner.values())
-        if mine + more > self.user_most:
-            raise StagingError(507, f'you have {self.user_most} bytes staged at most at once')
-        if total + more > self.total_most:
-            raise StagingError(507, 'the staging area is full: try again later')
-        st = shutil.disk_usage(self.folder)
-        if (st.used + more) / st.total > self.fs_most:
-            raise StagingError(507, 'the staging disk is nearly full: try again later')
+            if mine + more > self.user_most:
+                raise StagingError(507, f'you have {self.user_most} bytes staged at most at once')
+            if total + more > self.total_most:
+                raise StagingError(507, 'the staging area is full: try again later')
+            st = shutil.disk_usage(self.folder)
+            if (st.used + more) / st.total > self.fs_most:
+                raise StagingError(507, 'the staging disk is nearly full: try again later')
+            u, had = self._owner.get(pid, (user, 0))
+            self._owner[pid] = (user, had + more)
 
     def receive(self, user: str, stream, length: int | None) -> dict:
         """Read stream into a new part. {id, path, size, sha256}. StagingError when a limit is passed (the part is removed)."""
         if length is not None and length > self.file_most:
             raise StagingError(413, f'a file is at most {self.file_most} bytes here')
-        self._room(user, length or 0)
         pid = secrets.token_hex(12)
         path = self.parts / f'{pid}.part'
         h, size = hashlib.sha256(), 0
-        with self._lock:
-            self._owner[pid] = (user, 0)
+        self._reserve(pid, user, length or 0)
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, 'wb') as f:
@@ -80,9 +82,9 @@ class Staging:
                     if size > self.file_most:
                         raise StagingError(413, f'a file is at most {self.file_most} bytes here')
                     if length is None:
-                        self._room(user, len(block))
-                    with self._lock:
-                        self._owner[pid] = (user, size)
+                        self._reserve(pid, user, len(block))
+                    elif size > length:
+                        raise StagingError(400, 'the upload is longer than its length')
                     h.update(block)
                     f.write(block)
                 f.flush()

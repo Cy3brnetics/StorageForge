@@ -144,6 +144,41 @@ class StagingArea(Base):
         self.assertEqual(st.sweep(old)['parts'], 1)
 
 
+class ParallelQuota(Base):
+    def test_a_second_upload_at_the_same_time_cannot_pass_the_quota_the_first_is_using(self):
+        st = staging.Staging(self.tmp / 'stage', file_most=100, user_most=15)
+        go = threading.Event()
+
+        class Slow(io.RawIOBase):
+            def __init__(self):
+                self.sent = False
+
+            def read(self, n=-1):
+                if not self.sent:
+                    self.sent = True
+                    return b'0'
+                go.wait(5)
+                return b''
+        first = threading.Thread(target=self._hold, args=(st, Slow()))
+        first.start()
+        for _ in range(100):
+            if any((self.tmp / 'stage' / 'parts').iterdir()):
+                break
+            time.sleep(0.01)
+        try:
+            with self.assertRaises(staging.StagingError):
+                st.receive('alice', io.BytesIO(b'x' * 10), 10)            # 10 declared beside the first's 10: over 15
+        finally:
+            go.set()
+            first.join(5)
+
+    def _hold(self, st, stream):
+        try:
+            st.receive('alice', stream, 10)
+        except staging.StagingError:
+            pass
+
+
 class UploadRoute(Base):
     def setUp(self):
         super().setUp()
