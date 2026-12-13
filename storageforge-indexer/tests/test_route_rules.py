@@ -163,6 +163,8 @@ FRESH_PASSWORD = {
     ('POST', '/api/sfnet/controller'),
     ('POST', '/api/sfnet/controller/apply'),
     ('POST', '/api/sfnet/psk'),
+    ('POST', '/api/ring/measure'),              # whether every member runs the path probe
+    ('POST', '/api/ring/member'),               # a member's relay role and failure domain
     ('PUT', '/api/crypto/ssh/policy'),           # strict or prefer for every SSH connection
     ('POST', '/api/crypto/ssh/exceptions'),      # classical key exchange for one machine
     ('DELETE', '/api/crypto/ssh/exceptions/<kind>/<name>'),

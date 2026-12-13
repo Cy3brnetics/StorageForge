@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import alerts, deploy, digits, firewall, netfacts, readings, security
+from . import alerts, deploy, digits, firewall, netfacts, readings, ringpath, security
 from .db import Conn
 from . import accessproxies, confread, overlays, tbadapters, tunnels, wlread
 from .runtimes import docker, guests
@@ -20,7 +20,7 @@ from . import pvenode
 
 MEASURE_EVERY = 6 * 3600
 OFF_KEY = 'infra.read.off'
-SECTIONS = ('tools', 'fw_state', 'fwrules', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
+SECTIONS = ('tools', 'fw_state', 'fwrules', 'path', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
             'incus', 'lxc', 'proxmox', 'proxmox_node', 'podman', 'wireguard', 'ip_forward', 'tailscale', 'netbird', 'headscale', 'tailscale_json', 'netbird_json', 'zt_info', 'zt_networks', 'zt_peers', 'headscale_json',
             'openvpn_status', 'openvpn_pki', 'nebula_conf', 'nebula_cert', 'netmaker_json', 'swan_sas', 'swan_conns', 'ziti_status', 'tp_status', 'tp_nodes', 'tp_conf',
             'tp_login', 'boundary_targets', 'boundary_conf', 'pomerium_conf', 'cloudflared', 'frp', 'ngrok', 'tunnel_procs', 'tunnel_cmdline', 'caddy', 'nginx', 'units', 'vm_mac', 'quadlet', 'wl_units', 'end')
@@ -41,6 +41,9 @@ if [ -x "$fw" ]; then
   printf 'v\t%s\n' "$(try "$fw" version | head -n 1)"
   try "$fw" state | head -n 16
 fi
+# what the path probe (storageforge-path, ringpath.py) saw of each peer: its state file, which holds no secret
+sec path
+[ -r /var/lib/storageforge/sfnet-path.json ] && head -c 65536 /var/lib/storageforge/sfnet-path.json
 sec nft
 # table by table, and without iptables-nft's tables when iptables-save reads them better: with Docker and ufw those run to hundreds of KB as JSON
 if has nft; then
@@ -440,6 +443,11 @@ def parse_fwrules(lines: list[str]) -> dict | None:
     return {'version': version, 'pending': pending, 'failed': failed, 'local_off': off}
 
 
+def parse_path(lines: list[str]) -> dict | None:
+    """The path probe's state (ringpath.parse_state): what it saw of each peer it probes. None when there is none or it does not parse."""
+    return ringpath.parse_state('\n'.join(lines).strip()) if lines else None
+
+
 def fwrules_version(reading: dict | None) -> int | None:
     """The storageforge-fwrules version a reading found on the host (1 for one before named rollback units), None when none."""
     return ((reading or {}).get('fwrules') or {}).get('version')
@@ -466,7 +474,7 @@ def parse(text: str) -> dict | None:
     joined = {k: '\n'.join(v).strip() for k, v in s.items()}
     fw = firewall.model({'tools': tools, 'nft': joined.get('nft'), 'iptables': joined.get('iptables'), 'ip6tables': joined.get('ip6tables'),
                          'ufw': joined.get('ufw'), 'firewalld': joined.get('firewalld'), 'firewalld_state': joined.get('fw_state')})
-    return {'tools': tools, 'firewall': fw, 'fwrules': parse_fwrules(s.get('fwrules', [])), 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
+    return {'tools': tools, 'firewall': fw, 'fwrules': parse_fwrules(s.get('fwrules', [])), 'path': parse_path(s.get('path', [])), 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
             'libvirt': guests.with_snapshots(guests.parse_libvirt(s.get('libvirt', [])), guests.parse_libvirt_snapshots(s.get('libvirt_snap', []))), 'libvirt_networks': guests.parse_libvirt_networks(s.get('libvirt_net', [])),
             'libvirt_pools': guests.parse_libvirt_pools(s.get('libvirt_pool', [])), 'incus': guests.parse_incus(s.get('incus', [])), 'lxc': guests.parse_lxc(s.get('lxc', [])),
             'proxmox': guests.parse_proxmox(s.get('proxmox', [])),

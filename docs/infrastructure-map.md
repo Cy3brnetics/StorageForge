@@ -303,6 +303,28 @@ The API:
 - `POST /api/sfnet/rules/plan` with `rollback` in minutes saves the plan. It takes `plans.edit`.
 - `GET /api/sfnet/traffic?days=7` returns the counters and the drops, 1 to 30 days.
 
+### Relay paths: measured, nothing switched yet
+
+When two members cannot reach each other but a third reaches both, their traffic could go through the third, which would copy the sealed WireGuard packets and hold no key. This release builds the measuring half of that (phase 2 of the [ring, relay and lockdown design](superpowers/specs/2026-12-12-ring-relay-lockdown-design.md)). **Nothing is relayed and no path moves**: you see what the members see and which relay each pair would use.
+
+**The path probe.** With **Turn the path probe on** on the network's **Paths** tab (`POST /api/ring/measure` with `{"on": true}`), the next network plan adds an `sfnet-path` step for every active member. It installs `storageforge-path`, a bash program, as `storageforge-path.service`, with its configuration in `/etc/storageforge/path.conf`. Every 2 seconds it pings each peer it would steer for over `sf0`, and reads `wg show` for the last handshake and the bytes received. It writes what it saw to `/var/lib/storageforge/sfnet-path.json`: per peer up, down or not known yet, since when, misses in a row, the round trip, the handshake time and the bytes. A path is **down** after 3 pings in a row get no answer while no bytes come in from that peer either, about 6 seconds. One answer makes it up again. The probe sets no endpoint, no route and no rule. It needs the echo rule the network's own rules have (at most 10 pings a second from each member), so load the storage network rules first where a member drops pings. Turning it off makes the next plan remove the service, its configuration and its state.
+
+**Who probes which pair.** For each pair, the end that is harder to reach steers: one with no endpoint, then one behind NAT, then one with a forwarded port, then one with a fixed address. Ties go by name. That end probes the pair. The controller's own end runs no probe yet, so its peers probe the pairs with it.
+
+**The matrix.** The infrastructure reading carries the probe's state (section `path`), and **Paths** shows one line per pair from the newer of its two ends: up or down, since when, the round trip, who measured it, and when it was tested. A reading is taken every 6 hours unless you read a host sooner, so a line can be old. The page marks a test older than 2 minutes.
+
+**The would-be relays.** For each pair with the controller, the page says whether the pair would go direct or through a relay, and which relays it would use, best first:
+
+1. both legs are up (a relay with a leg not measured yet comes after);
+2. a failure domain that neither end and no earlier pick has;
+3. the lowest round trip of the two legs together;
+4. the fewest pairs the relay already carries;
+5. a stable hash, so the pick is the same on every run.
+
+A relay must have the relay role (**Relay…** on the Paths tab, `POST /api/ring/member` with `{"host", "relay": true, "domain": "rack-a"}`), except the controller itself, which may always relay, and an address both ends can reach. A pair would switch to a relay only after its direct path has been down for 60 seconds, and back only after it has been up again for 180 seconds; a better relay would replace a working one only when it is more than 30% faster for those 180 seconds. When the steered end is behind a NAT without a forwarded port, no relay can send to it, and the page says **No relay possible**. Each relay would get a UDP port from 44000-44999. A relay that is not of this network, a chain of two relays, or a port from SF Edge's range 41000-41999 is refused (`ringpath.validate`), and the page lists the reason.
+
+`GET /api/ring` returns all of it (`security.view`). `POST /api/ring/measure` and `POST /api/ring/member` take `security.manage`, a fresh second factor and a security key touch where one is enrolled, and are in the audit log. `storageforge-index sfnet paths` prints the matrix and the pairs, or `--json` for everything. Tested with unit tests, the probe's state machine run in Python and in bash against the same test vectors, the probe against stand-in `ping` and `wg`, and its step against a stand-in `systemctl`. Not run on real hosts or in the KVM lab.
+
 ## Designs
 
 A design is what should be there: hosts, bridges, VLANs, containers, VMs and rules. **Compare** lists what is missing, what differs, and what is there that it does not name, against what scans found. What has not been read is **not known**, and is not counted as missing. **Stage what is missing** turns the gap into a plan.

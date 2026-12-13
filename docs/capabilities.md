@@ -423,6 +423,7 @@
       - default deny
       - access rules
       - traffic view
+      - path probe and relay matrix
     - wireguard
       - peer
       - interface
