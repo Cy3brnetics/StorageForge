@@ -316,7 +316,7 @@ sfnet_has() { [[ -r $DIR/sfnet.nft ]] || nft list table inet "$SFNET" >/dev/null
 
 # ── management lockdown: admin ports only over the StorageForge network (spec: steps_lockdown.py) ──
 # The same three verbs as sfnet, always under the sf-lock-rollback unit, so a lockdown and an sfnet change share a window apart.
-# lock-off is for a console: it takes the table away, keeps it aside and says so in the journal and in a marker the reading reports.
+# lock-off is for a console: it takes the table away, keeps it aside, logs it and leaves lockdown.local-off, which `state` reports.
 lock_off() {
   local t; t=$(date +%s)
   [[ -r $DIR/lockdown.nft ]] && mv -f "$DIR/lockdown.nft" "$DIR/lockdown.nft.off-$t"
@@ -332,7 +332,10 @@ lock_off() {
 #   sf-fw-rollback    $DIR/journal       every fw-rule, sfnet and network step
 #   sf-lock-rollback  $DIR/lock.journal  the lockdown table
 # arm writes $DIR/pending.<unit> (the deadline), confirm takes it away. A transient timer dies with a reboot, so boot undoes every
-# journal still pending before it loads anything: a change nobody confirmed never outlives a reboot.
+# journal still pending before it loads anything; a journal with a line that is not this program's own (a network step's) waits for
+# boot-late, which the second unit runs once the network managers are up. A line that fails is kept in <journal>.failed and logged,
+# and `state` reports it. The copies a network step's line puts back are under $UNDO, which a reboot keeps.
+UNDO=${SF_FW_UNDO:-/var/lib/storageforge/undo}
 UNITS=(sf-fw-rollback sf-lock-rollback)
 is_unit() { [[ $1 == sf-fw-rollback || $1 == sf-lock-rollback ]]; }
 journal_of() { if [[ $1 == sf-lock-rollback ]]; then echo "$DIR/lock.journal"; else echo "$DIR/journal"; fi; }
@@ -342,14 +345,19 @@ unit_of() { # [unit]: the one named, or sf-fw-rollback when none is
   echo "$u"
 }
 unit_stop() { systemctl stop "$1.timer" 2>/dev/null; systemctl reset-failed "$1.service" "$1.timer" 2>/dev/null; return 0; }
+timer_on() { systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$1.timer"; }
 arm() { # minutes [unit]: undoes what is in the unit's journal, unless `confirm` stops it first
-  local mins=$1 u; u=$(unit_of "${2:-}") || return 2
+  local mins=$1 u now at; u=$(unit_of "${2:-}") || return 2
   [[ $mins =~ ^[1-9][0-9]*$ ]] || { echo "a rollback timer is a number of minutes" >&2; return 2; }
-  mkdir -p "$DIR"
-  # the marker first: should the timer not start, boot still undoes it
-  [[ -e $DIR/pending.$u ]] || printf '%s\n' "$(($(date +%s) + mins * 60))" >"$DIR/pending.$u"
-  # a timer a failed run left behind still counts: the marker lets the plan confirm it once this run succeeds
-  if systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$u.timer"; then echo "FW-ROLLBACK armed $mins"; return 0; fi
+  mkdir -p "$DIR"; now=$(date +%s)
+  # a timer a failed run left behind still counts, and keeps its deadline: the plan confirms it once this run succeeds
+  if timer_on "$u"; then
+    at=$(head -n 1 "$DIR/pending.$u" 2>/dev/null)
+    [[ $at =~ ^[0-9]+$ ]] && ((at > now)) || printf '%s\n' "$((now + mins * 60))" >"$DIR/pending.$u"
+    echo "FW-ROLLBACK armed $mins"; return 0
+  fi
+  # the marker first, and new: should the timer not start, boot still undoes it; one an earlier failed arm left has no timer behind it
+  printf '%s\n' "$((now + mins * 60))" >"$DIR/pending.$u"
   systemd-run --quiet --unit="$u" --on-active="${mins}min" --timer-property=AccuracySec=5s "$0" revert "$u" >/dev/null
   echo "FW-ROLLBACK armed $mins"
 }
@@ -358,19 +366,52 @@ note() { # [unit] line: a line of shell that undoes one change
   if (($# > 1)) && is_unit "$1"; then u=$1; shift; fi
   mkdir -p "$DIR"; printf '%s\n' "$*" >>"$(journal_of "$u")"
 }
-confirm() { # [unit]
-  local u; u=$(unit_of "${1:-}") || return 2
-  unit_stop "$u"; rm -f "$(journal_of "$u")" "$DIR/pending.$u"; echo 'FW-ROLLBACK confirmed'
+confirm() { # [unit]: with no marker and no timer there is nothing left to confirm (a reboot or the timer undid it), and it says so
+  local u live=0; u=$(unit_of "${1:-}") || return 2
+  { [[ -e $DIR/pending.$u ]] || timer_on "$u"; } && live=1
+  unit_stop "$u"; rm -f "$(journal_of "$u")" "$DIR/pending.$u"
+  if ((!live)); then echo 'FW-ROLLBACK nothing-pending'; return 1; fi
+  [[ $u == sf-fw-rollback ]] && rm -f "$UNDO"/sf-undo-*
+  echo 'FW-ROLLBACK confirmed'
 }
-revert() { # [unit]
-  local u j line; u=$(unit_of "${1:-}") || return 2
+undo_line() { # one line of a journal, as written: it fails when any command in it fails, not only the last
+  bash -c "trap 'e=1' ERR
+$1
+exit \${e:-0}"
+}
+revert() { # [unit]: the journal, last line first; a line that fails is kept in <journal>.failed
+  local u j line lines=() bad=(); u=$(unit_of "${1:-}") || return 2
   j=$(journal_of "$u")
+  unit_stop "$u"
   if [[ -r $j ]]; then
-    tac "$j" | while IFS= read -r line; do bash -c "$line" || echo "could not undo: $line" >&2; done
+    mapfile -t lines < <(tac "$j")
+    for line in "${lines[@]}"; do
+      [[ -n $line ]] || continue
+      undo_line "$line" || { echo "could not undo: $line" >&2; bad+=("$line"); }
+    done
     rm -f "$j"
   fi
   rm -f "$DIR/pending.$u"
+  if ((${#bad[@]})); then
+    printf '%s\n' "${bad[@]}" >>"$j.failed"
+    logger -t storageforge-fwrules "$u: ${#bad[@]} line(s) could not be undone, kept in $j.failed" 2>/dev/null || true
+    echo "FW-ROLLBACK incomplete ${#bad[@]}"; return 1
+  fi
   echo 'FW-ROLLBACK reverted'
+}
+fw_only() { # journal: every line is a call of this program, which works before the network is up
+  local line; [[ -r $1 ]] || return 0
+  while IFS= read -r line; do [[ -z $line || $line == "$0 "* ]] || return 1; done <"$1"
+}
+undo_pending() { # early|late: at boot, what a reboot left armed; early leaves a journal with a network step's lines to late
+  local u; for u in "${UNITS[@]}"; do
+    [[ -e $DIR/pending.$u ]] || continue
+    if [[ $1 == early ]] && ! fw_only "$(journal_of "$u")"; then
+      logger -t storageforge-fwrules "$u was not confirmed before the reboot: undone once the network is up" 2>/dev/null || true; continue
+    fi
+    if revert "$u"; then logger -t storageforge-fwrules "$u was not confirmed before the reboot: undone" 2>/dev/null || true
+    else logger -t storageforge-fwrules "$u was not confirmed before the reboot: not all of it could be undone" 2>/dev/null || true; fi
+  done
 }
 confirm_check() { # [unit]: what the controller reads before it confirms: the version, the unit, the table it guards and its counters
   local u t; u=$(unit_of "${1:-}") || return 2
@@ -382,6 +423,14 @@ confirm_check() { # [unit]: what the controller reads before it confirms: the ve
 pending() { # what boot would undo: one line per unit armed and not confirmed, with its deadline
   local u; for u in "${UNITS[@]}"; do [[ -r $DIR/pending.$u ]] && echo "$u $(head -n 1 "$DIR/pending.$u")"; done; return 0
 }
+state() { # what the reading reports, a line each: p unit deadline, f unit lines-not-undone, o when the lockdown was taken off at a console
+  local u f; for u in "${UNITS[@]}"; do
+    [[ -r $DIR/pending.$u ]] && printf 'p\t%s\t%s\n' "$u" "$(head -n 1 "$DIR/pending.$u")"
+    f=$(journal_of "$u").failed; [[ -s $f ]] && printf 'f\t%s\t%s\n' "$u" "$(grep -c '' "$f")"
+  done
+  [[ -r $DIR/lockdown.local-off ]] && printf 'o\t%s\n' "$(head -n 1 "$DIR/lockdown.local-off")"
+  return 0
+}
 
 cmd=${1:-}; [[ $# -gt 0 ]] && shift
 case $cmd in
@@ -391,9 +440,7 @@ case $cmd in
   ensure) ensure "$@" && keep "$@" ;;
   remove) remove "$@"; forget "$1" ;;
   boot) # after a reboot: first undo what nobody confirmed, then load again what nftables and iptables forget
-    for u in "${UNITS[@]}"; do
-      if [[ -e $DIR/pending.$u ]]; then revert "$u"; logger -t storageforge-fwrules "$u was not confirmed before the reboot: undone" 2>/dev/null || true; fi
-    done
+    undo_pending early
     for f in "$DIR"/rules/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ensure "${a[@]}"; done
     load_fences
     # NAT rules, address lists and drops by address list (steps_network.py) come back from their own files too
@@ -401,6 +448,7 @@ case $cmd in
     # and the default deny of the StorageForge network, which the interface comes up into
     if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
     if [[ -r $DIR/lockdown.nft ]]; then tbl_load "$LOCK" "$DIR/lockdown.nft"; fi ;;
+  boot-late) undo_pending late ;;   # once the network managers are up: what a network step's lines need
   fence-has) [[ -r $DIR/fences/$1 ]] && [[ $(cat "$DIR/fences/$1") == "$1 $2 $3 $4" ]] && nft list table inet "$SHARES" >/dev/null 2>&1 ;;
   fence-set) mkdir -p "$DIR/fences"; printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >"$DIR/fences/$1"; write_fences ;;
   fence-del) rm -f "$DIR/fences/$1"; drop_fences_if_empty || write_fences ;;
@@ -420,7 +468,8 @@ case $cmd in
   revert) revert "$@" ;;
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending" >&2; exit 2 ;;
+  state) state ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
 esac
 """
 
@@ -433,6 +482,20 @@ Wants=network-pre.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/storageforge-fwrules boot
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+# A network step's undo lines need NetworkManager, networkd or ifupdown running: boot leaves a journal with them to this one.
+FWRULES_LATE_UNIT = """[Unit]
+Description=StorageForge network changes not confirmed before a reboot, undone once the network is up
+After=storageforge-fwrules.service network-online.target NetworkManager.service systemd-networkd.service networking.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/storageforge-fwrules boot-late
 
 [Install]
 WantedBy=multi-user.target
@@ -476,8 +539,10 @@ fw_tool() { # the program that writes rules. A report uses a throwaway copy, so 
   if ((APPLY)) && [[ -d /run/systemd/system ]]; then
     cat >/etc/systemd/system/storageforge-fwrules.service <<'SF_FWUNIT'
 @FWUNIT@SF_FWUNIT
+    cat >/etc/systemd/system/storageforge-fwrules-late.service <<'SF_FWLATE'
+@FWLATE@SF_FWLATE
     reload_systemd >/dev/null 2>&1 || true
-    systemctl enable -q storageforge-fwrules.service 2>/dev/null || true
+    systemctl enable -q storageforge-fwrules.service storageforge-fwrules-late.service 2>/dev/null || true
   fi
 }
 fw_id() { printf '%s' "$*" | sha256sum | cut -c1-12; }
@@ -1137,7 +1202,7 @@ t_zfs_rollback() { local dataset=$1 snapshot=$2
   # Keep a copy first (zfs send to another dataset) if what was written since may still be wanted
   try zfs rollback -r "$dataset@$snapshot" && ok "$dataset is back at @$snapshot"
 }
-""".replace('@FWRULES@', FWRULES).replace('@FWUNIT@', FWRULES_UNIT).replace('@WGPSK@', WG_PSK_PROGRAM).replace('@NOT_ON_PVE@', pvenode.NOT_ON_PVE_BASH)
+""".replace('@FWRULES@', FWRULES).replace('@FWUNIT@', FWRULES_UNIT).replace('@FWLATE@', FWRULES_LATE_UNIT).replace('@WGPSK@', WG_PSK_PROGRAM).replace('@NOT_ON_PVE@', pvenode.NOT_ON_PVE_BASH)
 
 
 # ── checks against the index ────────────────────────────────────────

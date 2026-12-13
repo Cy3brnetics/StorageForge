@@ -210,10 +210,16 @@ class Sfnet(unittest.TestCase):
         with self.assertRaises(ar.AccessError):
             ar.sfnet_ruleset(NET, 'nas', rs, LISTS, 'sf0; drop')
 
-    def test_echo_from_inside_the_range_at_ten_a_second(self):
+    def test_echo_from_inside_the_range_at_ten_a_second_from_each_source(self):
         lines = [x.strip() for x in ar.sfnet_ruleset(NET, 'nas', [], LISTS).splitlines()]
-        self.assertIn('ip saddr { 10.203.0.0/20 } icmp type echo-request limit rate 10/second counter accept comment "sfnet-self-echo"', lines)
-        self.assertIn('ip6 saddr { fd53:466e:7400::/64 } icmpv6 type echo-request limit rate 10/second counter accept comment "sfnet-self-echo"', lines)
+        # a bucket per source address: one member pinging hard cannot use up the probes of the others (test_fwrules_v2.Echo sends them)
+        self.assertIn('ip saddr { 10.203.0.0/20 } icmp type echo-request update @sfnet_echo4 { ip saddr limit rate 10/second } counter accept '
+                      'comment "sfnet-self-echo"', lines)
+        self.assertIn('ip6 saddr { fd53:466e:7400::/64 } icmpv6 type echo-request update @sfnet_echo6 { ip6 saddr limit rate 10/second } counter accept '
+                      'comment "sfnet-self-echo"', lines)
+        self.assertIn('set sfnet_echo4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }', lines)
+        self.assertIn('set sfnet_echo6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }', lines)
+        self.assertFalse(any('echo-request limit rate' in x for x in lines), 'no one bucket shared by every source')
         # ahead of every stored rule, so a stored deny of icmp cannot stop the probe
         deny = rules({'action': 'deny', 'match': {'source': ['any'], 'protocol': 'icmp'}})
         got = ar.sfnet_evaluate(NET, 'nas', deny, {'source': '10.203.0.3', 'protocol': 'icmp', 'echo': True})
@@ -394,7 +400,9 @@ class Tables(unittest.TestCase):
         now = time.time()
         ar.record_counters(self.conn, 'sfnet', 'nas', {f'sfnet-rule-{ar.rule_key(rs[0])}': {'packets': 10, 'bytes': 1000},
                                                        'sfnet-from-pi': {'packets': 12, 'bytes': 1200}, 'sfnet-self-ssh': {'packets': 3, 'bytes': 30},
-                                                       'sfnet-default-deny': {'packets': 2, 'bytes': 120}, 'sfnet-rule-r-gone': {'packets': 1, 'bytes': 1}}, int(now))
+                                                       'sfnet-default-deny': {'packets': 2, 'bytes': 120}, 'sfnet-rule-r-gone': {'packets': 1, 'bytes': 1},
+                                                       'sfnet-self-echo': {'packets': 9, 'bytes': 756}, 'sfnet-fwd-to-edge': {'packets': 5, 'bytes': 300},
+                                                       'sfnet-fwd-from-edge': {'packets': 3, 'bytes': 180}}, int(now))
         for i, port in enumerate((3306, 3306, 22)):
             self.conn.execute("""INSERT INTO host_log_lines (host, at_us, priority, ident, message, collected_at, line_key)
                                  VALUES ('nas', :t, 4, 'kernel', :m, :c, :d)""",
@@ -407,6 +415,10 @@ class Tables(unittest.TestCase):
         self.assertTrue(flows['default-deny']['default'])
         self.assertEqual(flows['self-ssh']['self'], 'ssh')
         self.assertTrue(flows['r-gone']['gone'])
+        self.assertEqual(flows['self-echo']['self'], 'echo')
+        # the forward chain's drops are what they are, not rules since taken out
+        for key, edge in (('fwd-to-edge', 'to'), ('fwd-from-edge', 'from')):
+            self.assertEqual((flows[key]['action'], flows[key]['edge'], flows[key].get('gone')), ('deny', edge, None))
         self.assertEqual([(d['source_member'], d['port'], d['count']) for d in t['dropped']], [('pi', 3306, 2), ('pi', 22, 1)])
 
 
@@ -671,6 +683,8 @@ done({ rules: rules.textContent, traffic: traffic.textContent, buttons, findings
         self.conn.execute("""INSERT INTO host_log_lines (host, at_us, priority, ident, message, collected_at, line_key)
                              VALUES ('nas', :t, 4, 'kernel', :m, :c, 'k1')""",
                           {'t': int((now - 60) * 1e6), 'c': int(now), 'm': 'sf-sfnet-drop IN=sf0 OUT= SRC=10.203.0.3 DST=10.203.0.2 LEN=60 PROTO=TCP SPT=40000 DPT=3306 SYN'})
+        ar.record_counters(self.conn, 'sfnet', 'nas', {'sfnet-self-echo': {'packets': 9, 'bytes': 756}, 'sfnet-fwd-to-edge': {'packets': 5, 'bytes': 300},
+                                                       'sfnet-fwd-from-edge': {'packets': 3, 'bytes': 180}}, int(now))
 
     def test_an_admin_sees_the_rules_their_findings_and_what_was_dropped(self):
         got, seen = self.page(self.client(), self.SCRIPT, self.FILES)
@@ -683,6 +697,10 @@ done({ rules: rules.textContent, traffic: traffic.textContent, buttons, findings
         self.assertIn('Add a rule', got['buttons'])
         self.assertIn('3306', got['traffic'])
         self.assertIn('pi (10.203.0.3)', got['traffic'])
+        self.assertIn('Echo requests (ping) from inside the network', rules)
+        for words in ('Path probe (ping)', 'Forwarded towards SF Edge (dropped)', 'Forwarded from SF Edge (dropped)'):
+            self.assertIn(words, got['traffic'])
+        self.assertNotIn('A rule since changed or removed', got['traffic'])
         self.assertNotIn('StorageForge', rules + got['traffic'], 'the interface carries no product name')
         self.assertNotRegex(rules + got['traffic'], r'\bsfr\.[a-z_.]+', 'every key has its words')
         self.assertEqual({r['path'].split('?')[0] for r in seen}, {'/api/me', '/api/access-rules', '/api/sfnet/traffic'}, seen)

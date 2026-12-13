@@ -33,12 +33,13 @@ capped() { head -c "$1"; }                 # a section cut short fails to parse 
 one() { base64 | tr -d '\n'; }
 sec tools; for c in nft iptables iptables-save ip6tables-save ufw firewall-cmd ss virsh incus lxc-ls qm pct pvesm podman wg tailscale netbird headscale zerotier-cli nebula netclient swanctl ziti-edge-tunnel tctl tsh boundary pomerium cloudflared frpc ngrok newt caddy nginx; do has "$c" && echo "$c"; done
 sec fw_state; has firewall-cmd && try firewall-cmd --state
-# which storageforge-fwrules is here (a v1 program has no version verb), and its rollback units armed and not confirmed
+# which storageforge-fwrules is here (a v1 program has no version verb), its rollback units armed and not confirmed, the lines an
+# undo could not run, and when the lockdown was taken off at a console
 sec fwrules
 fw=/usr/local/sbin/storageforge-fwrules
 if [ -x "$fw" ]; then
   printf 'v\t%s\n' "$(try "$fw" version | head -n 1)"
-  try "$fw" pending | head -n 8 | while read -r u at; do printf 'p\t%s\t%s\n' "$u" "$at"; done
+  try "$fw" state | head -n 16
 fi
 sec nft
 # table by table, and without iptables-nft's tables when iptables-save reads them better: with Docker and ufw those run to hundreds of KB as JSON
@@ -422,18 +423,21 @@ def parse_tunnels(s: dict) -> list[dict]:
 
 
 def parse_fwrules(lines: list[str]) -> dict | None:
-    """{'version', 'pending': {unit: deadline}} of the host's storageforge-fwrules; None when it has none. A program that does not
-    know `version` is v1, from before the named rollback units."""
-    version, pending = None, {}
+    """{'version', 'pending': {unit: deadline}, 'failed': {unit: lines an undo could not run}, 'local_off': when the lockdown was
+    taken off at a console, or None} of the host's storageforge-fwrules; None when it has none. A program that does not know
+    `version` is v1, from before the named rollback units."""
+    version, pending, failed, off = None, {}, {}, None
     for line in lines:
         parts = line.rstrip('\n').split('\t')
         if parts[0] == 'v' and len(parts) == 2:
             version = int(parts[1]) if re.fullmatch(r'[1-9][0-9]{0,2}', parts[1]) else 1
-        elif parts[0] == 'p' and len(parts) == 3 and re.fullmatch(r'sf-[a-z]+-rollback', parts[1]) and re.fullmatch(r'[0-9]{1,12}', parts[2]):
-            pending[parts[1]] = int(parts[2])
+        elif parts[0] in ('p', 'f') and len(parts) == 3 and re.fullmatch(r'sf-[a-z]+-rollback', parts[1]) and re.fullmatch(r'[0-9]{1,12}', parts[2]):
+            (pending if parts[0] == 'p' else failed)[parts[1]] = int(parts[2])
+        elif parts[0] == 'o' and len(parts) == 2 and re.fullmatch(r'[0-9]{1,12}', parts[1]):
+            off = int(parts[1])
     if version is None:
         return None
-    return {'version': version, 'pending': pending}
+    return {'version': version, 'pending': pending, 'failed': failed, 'local_off': off}
 
 
 def fwrules_version(reading: dict | None) -> int | None:

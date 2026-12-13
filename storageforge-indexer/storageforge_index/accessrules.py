@@ -31,7 +31,8 @@ There is no built-in rule that allows everyone. An allow from source 'any' has t
 
 On sfnet the rules the network needs for itself come first and are generated, never stored, so no stored rule can come before them:
 replies to connections the member opened, SSH from the controller (scans, deploys and the web console's sessions), the agent's
-receiver port on the member the controller is, echo requests from inside the network at 10 a second (the path probe), and the ICMP
+receiver port on the member the controller is, echo requests from inside the network at 10 a second from each source (the path
+probe), and the ICMP
 errors path MTU discovery needs. sfnet_ruleset() writes all of it as one nftables table for `storageforge-fwrules` (steps_sfnetrules.py
 loads it, with a rollback timer and no other way): counters per rule and per member, then a rate-limited `log` and the final drop. The
 same table holds a forward chain that drops everything between the interface and SF Edge's `sfe-*`, both ways, so a member that also
@@ -53,7 +54,9 @@ OURS = (f'inet {TABLE}', TABLE)       # as firewall.py names it in a reading ('f
 LOG_PREFIX = 'sf-sfnet-drop '
 LOG_RATE = '10/minute'            # what the drop log writes at most, per member: a flood is counted, and only sampled into the journal
 PRIORITY = -140                   # after the share fences (-190), the address-list drops (-160) and storageforge-fwrules' own (-150)
-ECHO_RATE = '10/second'           # in-range echo requests let in: the path probe pings each peer every 2 s, the rest falls to the deny
+ECHO_RATE = '10/second'           # in-range echo requests let in from each source: the path probe pings each peer every 2 s, the rest falls to the deny
+ECHO_SETS = {4: 'sfnet_echo4', 6: 'sfnet_echo6'}   # a bucket per source address, so no one member can use up another's probes
+FWD_KEYS = {'fwd-to-edge': 'to', 'fwd-from-edge': 'from'}   # the forward chain's counters, as record_counters keeps them
 EDGE_IFACES = 'sfe-*'             # SF Edge's interfaces (sfe-<8 hex>): nothing is forwarded between them and the storage network
 KINDS = ('sfnet', 'http', 'tcp', 'udp')
 ACTIONS = ('allow', 'allow-no-login', 'require-group', 'deny')
@@ -482,7 +485,7 @@ def self_rules(network: dict, host: str, ssh_port: int = 22, controller_addresse
                     'match': {'source': rng, 'protocol': 'tcp', 'ports': [str(int(agent_port))]}})
     rng = [r for r in (network.get('range'), network.get('range6')) if r]
     if rng:
-        out.append({'self': 'echo', 'name': f'Echo requests from inside the network, at most {ECHO_RATE}: the path probe of each member', 'action': 'allow',
+        out.append({'self': 'echo', 'name': f'Echo requests from inside the network, at most {ECHO_RATE} from each source: the path probe of each member', 'action': 'allow',
                     'match': {'source': rng, 'protocol': 'icmp', 'echo': True}})
     out.append({'self': 'icmp', 'name': 'ICMP errors, which path MTU discovery needs', 'action': 'allow', 'match': {'protocol': 'icmp', 'icmp_errors': True}})
     return out
@@ -584,9 +587,10 @@ def _lines(r: dict, comment: str, lists: dict, members: dict) -> list[str]:
         v4, v6 = _split([n for a in m.get('source') or [] for n in _address(a)])
         out = []
         if v4:
-            out.append(f'ip saddr {{ {", ".join(v4)} }} icmp type echo-request limit rate {ECHO_RATE} counter accept comment "{comment}"')
+            out.append(f'ip saddr {{ {", ".join(v4)} }} icmp type echo-request update @{ECHO_SETS[4]} {{ ip saddr limit rate {ECHO_RATE} }} counter accept comment "{comment}"')
         if v6:
-            out.append(f'ip6 saddr {{ {", ".join(v6)} }} icmpv6 type echo-request limit rate {ECHO_RATE} counter accept comment "{comment}"')
+            out.append(f'ip6 saddr {{ {", ".join(v6)} }} icmpv6 type echo-request update @{ECHO_SETS[6]} {{ ip6 saddr limit rate {ECHO_RATE} }} counter accept '
+                       f'comment "{comment}"')
         return out
     if m.get('icmp_errors'):
         return [f'icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} counter accept comment "{comment}"',
@@ -628,6 +632,8 @@ def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, ifac
             if els:
                 head.append(f'    elements = {{ {", ".join(els)} }}')
             head.append('  }')
+    for fam, name in ECHO_SETS.items():          # the echo rule's buckets, one per source; one not heard from for a minute goes
+        head.append(f'  set {name} {{ type ipv{fam}_addr; size 65535; flags dynamic,timeout; timeout 1m; }}')
     body = [f'iifname != "{iface}" return']
     for other, addrs in sorted(members.items()):
         if other == host:
@@ -889,6 +895,8 @@ def traffic(conn, now: float | None = None, days: int = 7) -> dict:
             row.update(rule=None, action='allow' if key != 'self-invalid' else 'deny', self=key[5:])
         elif key == 'default-deny':
             row.update(rule=None, action='deny', default=True)
+        elif key in FWD_KEYS:                           # the forward chain: what would have crossed between the network and SF Edge
+            row.update(rule=None, action='deny', edge=FWD_KEYS[key])
         elif key == 'drop-log':
             continue
         else:

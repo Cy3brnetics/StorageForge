@@ -36,9 +36,11 @@ LOCK_TABLE = """table inet storageforge_lockdown {
   }
 }
 """
+# systemd-run starts a timer and systemctl stop ends it, kept in $LOG.timers, where list-timers finds it
 STUBS = {
-    'systemd-run': 'echo "systemd-run $*" >>"$LOG"',
-    'systemctl': 'echo "systemctl $*" >>"$LOG"',
+    'systemd-run': 'echo "systemd-run $*" >>"$LOG"\nfor a; do case $a in --unit=*) echo "${a#--unit=}.timer" >>"$LOG.timers" ;; esac; done',
+    'systemctl': ('echo "systemctl $*" >>"$LOG"\ncase $1 in\n  list-timers) cat "$LOG.timers" 2>/dev/null ;;\n'
+                  '  stop) grep -vxF -- "$2" "$LOG.timers" >"$LOG.t" 2>/dev/null; mv -f "$LOG.t" "$LOG.timers" ;;\nesac\nexit 0'),
     'logger': 'echo "logger $*" >>"$LOG"',
 }
 # Ethernet frames written straight onto one end of a veth, so they arrive on the other end from an address that is not this
@@ -56,6 +58,31 @@ s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
 s.bind((out, 0))
 for _ in range(int(n)):
     s.send(bytes.fromhex(dmac.replace(':', '')) + bytes.fromhex(smac.replace(':', '')) + b'\x08\x00' + ip + udp)
+"""
+# echo requests the same way, to the member's own address on sf0
+PING = r"""
+import os, socket, struct, sys
+def csum(b):
+    s = sum(struct.unpack('!%dH' % (len(b) // 2), b)); s = (s >> 16) + (s & 0xffff); s += s >> 16
+    return ~s & 0xffff
+out, dmac, smac, src, dst, n = sys.argv[1:7]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((out, 0))
+for seq in range(int(n)):
+    icmp = struct.pack('!BBHHH', 8, 0, 0, 1000 + seq, 1) + b'probe!'      # a new id each: conntrack sees a new flow, as a probe is
+    icmp = icmp[:2] + struct.pack('!H', csum(icmp)) + icmp[4:]
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(icmp), seq + 1, 0, 64, 1, 0, socket.inet_aton(src), socket.inet_aton(dst))
+    ip = ip[:10] + struct.pack('!H', csum(ip)) + ip[12:]
+    s.send(bytes.fromhex(dmac.replace(':', '')) + bytes.fromhex(smac.replace(':', '')) + b'\x08\x00' + ip + icmp)
+"""
+# counts the echo requests of each source that got past the sfnet table (priority -140) on their way in
+ECHO_PROBE = """table inet probe {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    ip saddr 10.203.0.9 icmp type echo-request counter comment "probe-noisy"
+    ip saddr 10.203.0.10 icmp type echo-request counter comment "probe-quiet"
+  }
+}
 """
 # sf0 and sfe-0000abcd are the member's ends of two veths; lan0 is a third way out, which the chain must leave alone
 WIRE = """set -e
@@ -113,12 +140,12 @@ class Text(unittest.TestCase):
         usage = re.search(r'usage: storageforge-fwrules ([a-z|-]+)', steps_infra.FWRULES)[1].split('|')
         cases = re.findall(r'^  ([a-z-]+)\)', steps_infra.FWRULES, re.M)
         self.assertEqual(sorted(usage), sorted(cases))
-        for verb in ('version', 'lock-check', 'lock-set', 'lock-back', 'lock-off', 'confirm-check', 'pending'):
+        for verb in ('version', 'lock-check', 'lock-set', 'lock-back', 'lock-off', 'confirm-check', 'pending', 'state', 'boot-late'):
             self.assertIn(verb, usage)
 
     def test_boot_undoes_what_is_pending_before_it_loads_anything(self):
         boot = re.search(r'^  boot\).*?;;$', steps_infra.FWRULES, re.M | re.S)[0]
-        order = [boot.index(x) for x in ('pending.$u ]]; then revert "$u"', 'for f in "$DIR"/rules/*', 'load_fences', 'storageforge-netrules load',
+        order = [boot.index(x) for x in ('undo_pending early', 'for f in "$DIR"/rules/*', 'load_fences', 'storageforge-netrules load',
                                          'sfnet_load "$DIR/sfnet.nft"', 'tbl_load "$LOCK" "$DIR/lockdown.nft"')]
         self.assertEqual(order, sorted(order))
 
@@ -129,6 +156,15 @@ class Text(unittest.TestCase):
         self.assertIn('local u=${1:-sf-fw-rollback}', steps_infra.FWRULES)
         self.assertIn('/usr/local/sbin/storageforge-fwrules confirm\n', steps_infra.CONFIRM_SCRIPT)
 
+    def test_the_late_unit_waits_for_the_network_managers(self):
+        late = steps_infra.FWRULES_LATE_UNIT
+        self.assertIn('ExecStart=/usr/local/sbin/storageforge-fwrules boot-late', late)
+        for unit in ('storageforge-fwrules.service', 'network-online.target', 'NetworkManager.service', 'systemd-networkd.service', 'networking.service'):
+            self.assertRegex(late, rf'(?m)^After=.*\b{re.escape(unit)}')
+        self.assertIn('Wants=network-online.target', late)
+        self.assertIn(f"cat >/etc/systemd/system/storageforge-fwrules-late.service <<'SF_FWLATE'\n{late}SF_FWLATE\n", steps_infra.BASH)
+        self.assertIn('systemctl enable -q storageforge-fwrules.service storageforge-fwrules-late.service', steps_infra.BASH)
+
     def test_fw_arm_names_a_unit_only_when_asked(self):
         arm = re.search(r'^fw_arm\(\) \{.*?\}$', steps_infra.BASH, re.M)[0]
         self.assertIn('"$FW" note ${3:+"$3"} "$2"', arm)
@@ -137,10 +173,14 @@ class Text(unittest.TestCase):
     def test_the_reading_reports_the_version(self):
         self.assertIn('fwrules', inframeasure.SECTIONS)
         self.assertIn('try "$fw" version', inframeasure.BODY)
-        self.assertEqual(inframeasure.parse_fwrules(['v\t2', 'p\tsf-lock-rollback\t1765540800']), {'version': 2, 'pending': {'sf-lock-rollback': 1765540800}})
-        self.assertEqual(inframeasure.parse_fwrules(['v\t']), {'version': 1, 'pending': {}})          # a v1 program: no version verb
+        self.assertIn('try "$fw" state', inframeasure.BODY)
+        none = {'failed': {}, 'local_off': None}
+        self.assertEqual(inframeasure.parse_fwrules(['v\t2', 'p\tsf-lock-rollback\t1765540800']), {'version': 2, 'pending': {'sf-lock-rollback': 1765540800}, **none})
+        self.assertEqual(inframeasure.parse_fwrules(['v\t']), {'version': 1, 'pending': {}, **none})          # a v1 program: no version verb
         self.assertIsNone(inframeasure.parse_fwrules([]))
-        self.assertEqual(inframeasure.parse_fwrules(['v\t2', 'p\tx; rm\t1', 'p\tsf-fw-rollback\tsoon']), {'version': 2, 'pending': {}})
+        self.assertEqual(inframeasure.parse_fwrules(['v\t2', 'p\tx; rm\t1', 'p\tsf-fw-rollback\tsoon', 'f\tsf-x\t2', 'o\tyesterday']), {'version': 2, 'pending': {}, **none})
+        self.assertEqual(inframeasure.parse_fwrules(['v\t2', 'f\tsf-fw-rollback\t2', 'o\t1765540800']),
+                         {'version': 2, 'pending': {}, 'failed': {'sf-fw-rollback': 2}, 'local_off': 1765540800})
         out = '\n'.join(f'@@{s}' + ('\nv\t2' if s == 'fwrules' else '') for s in inframeasure.SECTIONS)
         reading = inframeasure.parse(out)
         self.assertEqual(inframeasure.fwrules_version(reading), 2)
@@ -162,7 +202,7 @@ class _Host(unittest.TestCase):
         self.prog = self.d / 'storageforge-fwrules'
         self.prog.write_text(fwrules_text(self.bin))
         self.prog.chmod(0o755)
-        self.env = {**os.environ, 'LOG': str(self.d / 'log'), 'SF_FW_DIR': str(self.dir), 'FW': str(self.prog), 'INJECT': INJECT}
+        self.env = {**os.environ, 'LOG': str(self.d / 'log'), 'SF_FW_DIR': str(self.dir), 'SF_FW_UNDO': str(self.d / 'undo'), 'FW': str(self.prog), 'INJECT': INJECT}
         self.ns = Namespace()
         self.addCleanup(lambda: self.ns.close())
         (self.d / 'sfnet.nft').write_text(ar.sfnet_ruleset(NET, 'nas', [], LISTS))
@@ -179,7 +219,9 @@ class _Host(unittest.TestCase):
         return {line.split()[-1] for line in out.splitlines() if line.startswith('table ')}
 
     def reboot(self):
-        """A fresh namespace has an empty firewall, as a host has after a reboot: then the boot unit runs storageforge-fwrules boot."""
+        """A fresh namespace has an empty firewall, as a host has after a reboot, and no transient timer is left: then the boot unit
+        runs storageforge-fwrules boot."""
+        (self.d / 'log.timers').unlink(missing_ok=True)
         self.ns.close()
         self.ns = Namespace()
         return self.fw('boot')
@@ -248,9 +290,10 @@ class Units(_Host):
         self.assertTrue((self.dir / 'pending.sf-lock-rollback').exists())
         self.assertTrue((self.dir / 'lock.journal').exists())
         # the lockdown is confirmed; the sfnet rules set again and left unconfirmed: a reboot undoes only them
+        seen = len(self.log())
         self.fw('confirm', 'sf-lock-rollback')
-        self.assertIn('systemctl stop sf-lock-rollback.timer', self.log())
-        self.assertNotIn('systemctl stop sf-fw-rollback.timer', self.log())
+        self.assertIn('systemctl stop sf-lock-rollback.timer', self.log()[seen:])
+        self.assertNotIn('systemctl stop sf-fw-rollback.timer', self.log()[seen:])
         self.set_sfnet(stamp='s2')
         self.reboot()
         self.assertEqual(self.tables() & {'storageforge_sfnet', 'storageforge_lockdown'}, {'storageforge_lockdown'})
@@ -287,6 +330,76 @@ class Units(_Host):
         first = (self.dir / 'pending.sf-fw-rollback').read_text()
         self.fw('arm', '60')
         self.assertEqual((self.dir / 'pending.sf-fw-rollback').read_text(), first)
+        self.assertEqual(self.log().count('systemd-run'), 1, 'the timer already there is the one that counts')
+
+    def test_a_marker_with_no_timer_behind_it_or_past_its_deadline_is_written_again(self):
+        marker = self.dir / 'pending.sf-fw-rollback'
+        self.dir.mkdir()
+        marker.write_text('1000\n')                    # an arm whose systemd-run failed, long ago: no timer is listed
+        before = int(time.time())
+        self.fw('arm', '10')
+        self.assertGreaterEqual(int(marker.read_text()), before + 600)
+        self.assertEqual(self.log().count('systemd-run'), 1)
+        marker.write_text('1000\n')                    # a timer still listed, with a deadline already past
+        self.fw('arm', '10')
+        self.assertGreaterEqual(int(marker.read_text()), before + 600)
+        self.assertEqual(self.log().count('systemd-run'), 1)
+        self.assertEqual(self.fw('state').stdout, f'p\tsf-fw-rollback\t{marker.read_text().strip()}\n')
+
+    def test_confirm_says_so_when_nothing_is_left_to_confirm(self):
+        r = self.fw('confirm', ok=False)
+        self.assertEqual((r.returncode, r.stdout), (1, 'FW-ROLLBACK nothing-pending\n'))
+        # the timer fired (or a reboot undid it) before the controller got through: the plan is not marked as deployed
+        self.set_sfnet()
+        self.fw('revert')
+        r = self.fw('confirm', ok=False)
+        self.assertNotIn('FW-ROLLBACK confirmed', r.stdout)
+        self.assertEqual(r.returncode, 1)
+        self.set_sfnet(stamp='s2')
+        self.reboot()
+        self.assertNotIn('FW-ROLLBACK confirmed', self.fw('confirm', ok=False).stdout)
+        # a timer a v1 program armed has no marker, and is still confirmed
+        (self.d / 'log.timers').write_text('sf-fw-rollback.timer\n')
+        self.assertIn('FW-ROLLBACK confirmed', self.fw('confirm').stdout)
+        # and confirming takes away the copies a network step kept to put back
+        undo = self.d / 'undo'
+        undo.mkdir()
+        (undo / 'sf-undo-10-sf-addr.conf-20261212-120000').write_text('[Address]\n')
+        self.fw('arm', '10')
+        self.fw('confirm')
+        self.assertEqual(list(undo.iterdir()), [])
+
+    def test_a_line_that_fails_is_kept_and_reported(self):
+        # as a network step's line reads after a reboot emptied /run: the copy is gone, and the command after it works
+        self.fw('arm', '10')
+        self.fw('note', f'"touch {self.d}/first"')
+        self.fw('note', f'"mv -f {self.d}/gone {self.d}/put-back; touch {self.d}/after"')
+        r = self.fw('revert', ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('FW-ROLLBACK incomplete 1', r.stdout)
+        self.assertNotIn('FW-ROLLBACK reverted', r.stdout)
+        self.assertTrue((self.d / 'first').exists() and (self.d / 'after').exists(), 'every line still runs')
+        self.assertEqual((self.dir / 'journal.failed').read_text(), f'mv -f {self.d}/gone {self.d}/put-back; touch {self.d}/after\n')
+        self.assertIn('logger -t storageforge-fwrules sf-fw-rollback: 1 line(s) could not be undone', self.log())
+        self.assertFalse((self.dir / 'journal').exists())
+        self.assertEqual(self.fw('state').stdout, 'f\tsf-fw-rollback\t1\n')
+
+    def test_a_network_steps_line_waits_for_the_network(self):
+        self.set_sfnet()
+        self.fw('note', f'"touch {self.d}/network-undone"')
+        self.reboot()
+        # boot leaves the whole journal to boot-late, which the second unit runs once the network managers are up
+        self.assertFalse((self.d / 'network-undone').exists())
+        self.assertTrue((self.dir / 'pending.sf-fw-rollback').exists())
+        self.assertIn('sf-fw-rollback was not confirmed before the reboot: undone once the network is up', self.log())
+        self.assertIn('storageforge_sfnet', self.tables())
+        r = self.fw('boot-late')
+        self.assertTrue((self.d / 'network-undone').exists())
+        self.assertNotIn('storageforge_sfnet', self.tables())
+        self.assertFalse((self.dir / 'pending.sf-fw-rollback').exists())
+        self.assertIn('FW-ROLLBACK reverted', r.stdout)
+        self.assertIn('sf-fw-rollback was not confirmed before the reboot: undone', self.log())
+        self.assertEqual(self.fw('boot-late').stdout, '')
 
     def test_lock_off_at_the_console(self):
         self.set_lock()
@@ -298,6 +411,8 @@ class Units(_Host):
         self.assertTrue((self.dir / 'lockdown.local-off').read_text().strip().isdigit())
         self.assertFalse((self.dir / 'pending.sf-lock-rollback').exists())
         self.assertIn('logger -t storageforge-fwrules lockdown taken off at the console', self.log())
+        at = (self.dir / 'lockdown.local-off').read_text().strip()
+        self.assertEqual(self.fw('state').stdout, f'o\t{at}\n', 'the reading reports it, so the controller learns of it')
         self.reboot()
         self.assertNotIn('storageforge_lockdown', self.tables())
 
@@ -333,7 +448,7 @@ class Units(_Host):
         v1 = self.d / 'v1'
         v1.write_text('#!/usr/bin/env bash\ncase ${1:-} in confirm) echo FW-ROLLBACK confirmed ;; *) echo "usage: storageforge-fwrules backend|has" >&2; exit 2 ;; esac\n')
         v1.chmod(0o755)
-        self.assertEqual(read(v1), {'version': 1, 'pending': {}})
+        self.assertEqual(read(v1), {'version': 1, 'pending': {}, 'failed': {}, 'local_off': None})
         self.assertIsNone(read(self.d / 'none'))
 
 
@@ -351,6 +466,24 @@ class ForwardDrop(_Host):
         self.assertEqual((got['sfnet-fwd-to-edge'], got['sfnet-fwd-from-edge']), (5, 3))
         # dropped there: none of them got as far as the probe; what goes elsewhere is forwarded as before
         self.assertEqual((got['probe-to-edge'], got['probe-to-sf'], got['probe-to-lan']), (0, 0, 2))
+
+
+@unittest.skipUnless(NS_OK and shutil.which('python3'), 'needs nft, unshare, nsenter and python3, and a user namespace')
+class Echo(_Host):
+    """The echo self rule has a bucket per source: one member pinging hard does not use up the probes of the others."""
+
+    def test_a_noisy_member_does_not_starve_another_ones_probes(self):
+        self.fw('sfnet-set', str(self.d / 'sfnet.nft'), 's1')
+        (self.d / 'probe.nft').write_text(ECHO_PROBE)
+        r = self.ns.run(WIRE + 'nft -f "$D/probe.nft"\n'
+                        'python3 -c "$PING" peer-sf "$(mac sf0)" "$(mac peer-sf)" 10.203.0.9 10.203.0.2 40\n'
+                        'python3 -c "$PING" peer-sf "$(mac sf0)" "$(mac peer-sf)" 10.203.0.10 10.203.0.2 3\n'
+                        'sleep 0.2\nnft -j list ruleset\n', {**self.env, 'D': str(self.d), 'PING': PING})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = counters(r.stdout[r.stdout.index('{"nftables"'):])
+        self.assertEqual(got['probe-quiet'], 3, 'every probe of the quiet member is let in')
+        self.assertLess(got['probe-noisy'], 40, 'the noisy one is held to its own rate')
+        self.assertEqual(got['sfnet-self-echo'], got['probe-noisy'] + 3)
 
 
 IMAGE = 'ring-p0-fwrules:test'
@@ -451,6 +584,15 @@ class InDocker(unittest.TestCase):
         self.restart(3)
         self.assertIn('storageforge_sfnet', self.tables())
         self.sh('cmp /tmp/sfnet.nft /etc/storageforge/firewall/sfnet.nft')
+
+    def test_a_network_line_is_left_to_boot_late(self):
+        self.sh('"$FW" arm 10 && "$FW" note "$FW sfnet-back s1" && "$FW" sfnet-set /tmp/sfnet.nft s1 && "$FW" note "touch /tmp/net-undone"')
+        self.restart(2)
+        self.assertIn('storageforge_sfnet', self.tables())
+        self.sh('! test -e /tmp/net-undone && test -e /etc/storageforge/firewall/pending.sf-fw-rollback')
+        self.assertIn('FW-ROLLBACK reverted', self.sh('"$FW" boot-late').stdout)
+        self.assertNotIn('storageforge_sfnet', self.tables())
+        self.sh('test -e /tmp/net-undone && ! test -e /etc/storageforge/firewall/pending.sf-fw-rollback')
 
     def test_two_units_in_one_window_revert_apart(self):
         self.sh('"$FW" arm 10 && "$FW" note "$FW sfnet-back s1" && "$FW" sfnet-set /tmp/sfnet.nft s1')
