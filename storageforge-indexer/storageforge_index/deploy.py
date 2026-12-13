@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from . import errlog, names, pqsign
+from . import errlog, hostpaths, names, pqsign
 from .db import Database
 from .moves import host_slug
 from .remote import REFUSE_APPLIANCE, RemoteError, Transport, child_env
@@ -678,8 +678,9 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
             t = None
             try:
                 with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy'), ttl=timeout + 60) as sock:
-                    t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                                  isolated=True, subject_type='host', subject=name)
+                    t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='deploy', log=lambda m: out.append(m.strip() + '\n'),
+                                                 audit=audit, actor=actor, user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()),
+                                                 isolated=True, subject_type='host', subject=name)
                     p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, env=child_env())
                     began = len(out)        # what ssh and the run said starts here; a wait for the host's turn came before
@@ -827,8 +828,9 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
             pq_signer, pq_public = _pq_for(v, conn, name, None)
             req = request(_signer(v), name, RUNNER_UPDATE + script, machine=_machine(conn, name), nonce=nonce, pq=pq_signer, pq_public=pq_public)
             with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
-                t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                              isolated=True, subject_type='host', subject=name)
+                t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='deploy', audit=AuditLog(db, conn, v.audit_key), actor=actor,
+                                             log=lambda m: err.append((m.strip() + '\n').encode()), user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True,
+                                             subject_type='host', subject=name)
                 p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, env=child_env())
                 p.stdin.write(req)

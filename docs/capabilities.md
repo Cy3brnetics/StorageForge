@@ -424,6 +424,7 @@
       - access rules
       - traffic view
       - path probe and relay matrix
+      - operator devices
     - wireguard
       - peer
       - interface
@@ -668,6 +669,11 @@
     - pinned host keys
     - keys added by hand
     - rekey
+  - host paths
+    - learned from a scan with the same keys
+    - next path when one is down
+    - order and cooling
+    - storage network only
   - platform api tokens
     - read-back
     - expiry

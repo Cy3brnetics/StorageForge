@@ -75,7 +75,7 @@ def _run(v: Vault, conn, key_name: str, place: dict, command: str) -> str:
         raise RotationError(f'no key named {key_name}')
     from .pqpolicy import host_named           # the host's own exception decides its key exchange, not whatever shares its address
     with key_session(v, key_id, 'rotate', place['address'], place['user'], place['port'], ttl=120,
-                     subject=host_named(conn, place.get('host'))) as t:
+                     subject=host_named(conn, place.get('host')), conn=conn) as t:
         try:
             return t.run(command, timeout=60) or ''
         except (RemoteError, subprocess.TimeoutExpired) as exc:

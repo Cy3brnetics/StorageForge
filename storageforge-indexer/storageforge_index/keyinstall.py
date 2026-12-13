@@ -14,10 +14,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import hostid
+from . import errlog, hostid
 from .remote import RemoteError, Transport
 from .runner import ephemeral_agent, known_hosts_path, runtime_dir
-from .vault import Vault, VaultError
+from .vault import AuditLog, Vault, VaultError
 
 TIMEOUT = 60
 HOST = hostid.HOST_RE
@@ -48,16 +48,19 @@ def askpass_env(password: str) -> dict:
 
 
 @contextlib.contextmanager
-def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: int, ttl: int, *, subject: str | None = None):
+def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: int, ttl: int, *, subject: str | None = None, conn=None):
     """Log in to user@host with the vault key key_id and yield the Transport, for rotation, key install and sudo access. The key
     goes only into an ephemeral agent of its own for ttl seconds (task is what the key enclave counts it under), ssh reads no
     ~/.ssh/config (isolated) and takes only a host key already in the vault's known_hosts (strict: a login here never pins one),
     and the connection is closed when the block ends. The caller looks the key up and says which key is missing, runs its command
     (t.run, or subprocess on t.argv with sudo's password on stdin, never on a command line) and maps the errors. subject: the host's
-    stored name, when the caller knows it, so its own exception decides the key exchange rather than whatever shares its address."""
+    stored name, when the caller knows it, so its own exception decides the key exchange rather than whatever shares its address.
+    conn: the index, so a scanned host is reached over its paths (hostpaths.py); without it, host alone."""
+    from . import hostpaths
     with ephemeral_agent(v.decrypt_key(key_id, task), ttl=ttl) as sock:
-        t = Transport(host=host, user=user, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                      isolated=True, connect_timeout=10, strict=True, subject_type='host' if subject else None, subject=subject)
+        t = hostpaths.open_transport(conn, Transport, host=host, port=port, what=task, audit=AuditLog(v.db, conn, v.audit_key) if conn is not None else None, log=errlog.say,
+                                     user=user, agent_sock=sock, known_hosts=str(known_hosts_path()),
+                                     isolated=True, connect_timeout=10, strict=True, subject_type='host' if subject else None, subject=subject)
         try:
             yield t
         finally:
@@ -82,7 +85,7 @@ def key_login_works(db, conn, key_name: str, host: str, user: str, port: int = 2
         if key_id is None:
             raise VaultError(f'No key named {key_name}')
         from .pqpolicy import host_named
-        with key_session(v, key_id, 'access', host, user, port, ttl=60, subject=host_named(conn, host)) as t:     # strict: never pins a host key
+        with key_session(v, key_id, 'access', host, user, port, ttl=60, subject=host_named(conn, host), conn=conn) as t:     # strict: never pins a host key
             try:
                 return t.run('true', timeout=30) is not None
             except (RemoteError, subprocess.TimeoutExpired):

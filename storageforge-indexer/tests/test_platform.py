@@ -1785,11 +1785,14 @@ class HostIdentityTests(DBCase):
         from storageforge_index.db import HostIdentityError
         hid = self.scan_as('nas.lan', '10.0.0.5', ['SHA256:nas'])
         self.assertEqual(self.scan_as('nas.lan', '10.0.0.7', ['SHA256:nas', 'SHA256:nas2']), hid)   # new address, same keys
-        self.assertEqual(self.row('nas.lan')[:2], ('10.0.0.7', ['SHA256:nas', 'SHA256:nas2']))
+        # it keeps the address it is known by, and the new one is another path to it (hostpaths.py)
+        self.assertEqual(self.row('nas.lan')[:2], ('10.0.0.5', ['SHA256:nas', 'SHA256:nas2']))
+        self.assertEqual([r[0] for r in self.conn.all('SELECT address FROM host_paths WHERE host_id = :h', {'h': hid})], ['10.0.0.7'])
         for claim in ('nas.lan', 'NAS.LAN', 'nas', 'nas.office'):          # same name, other case, same short name
             with self.assertRaisesRegex(HostIdentityError, 'Refused: nothing about nas.lan was changed'):
                 self.scan_as(claim, '10.0.0.66', ['SHA256:evil'])
-        self.assertEqual(self.row('nas.lan')[0], '10.0.0.7')                 # deploys still go to the real one
+        self.assertEqual(self.row('nas.lan')[0], '10.0.0.5')                 # deploys still go to the real one
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM host_paths'), 1)
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM hosts'), 1)
         self.scan_as('pc.lan', '10.0.0.66', ['SHA256:pc'])                  # an unrelated name is fine
 

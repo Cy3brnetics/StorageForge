@@ -1147,6 +1147,58 @@ def cmd_sfnet(args) -> int:
         conn.close()
 
 
+def cmd_operator_device(args) -> int:
+    """Operator devices on the storage network (sfnetdevices.py): enrol, list, a path's profile, revoke, and the plan."""
+    import getpass
+    from . import sfnet, sfnetdevices
+    from .vault import Vault, VaultError, actor_name
+    db, conn = open_db(args)
+    opener = lambda: Vault(db, conn).unlock()          # noqa: E731
+    cmd = args.opdev_cmd or 'list'
+    try:
+        if cmd == 'list':
+            got = sfnetdevices.listing(conn)
+            if getattr(args, 'json', False):
+                print(json.dumps(got, indent=2))
+                return 0
+            if not got['devices']:
+                print('no operator device')
+            for d in got['devices']:
+                paths = '' if d['revoked'] else '  '.join(f'{s.upper()}: {p["hub"]} {p["address"]} {"handshake " + time.strftime("%Y-%m-%d %H:%M", time.gmtime(p["handshake"])) if p["handshake"] else "no handshake"}'
+                                                         for s, p in d['paths'].items())
+                print('\t'.join((str(d['id']), d['name'], d['username'], 'revoked' if d['revoked'] else f'not in use: {d["suspended"]}' if d['suspended'] else 'in use', paths)))
+            return 0
+        if cmd == 'add':
+            d = sfnetdevices.enrol(conn, f'cli:{actor_name()}', args.name, args.user or getpass.getuser(), args.public_key, args.hub_a, args.hub_b, bool(args.make_key), opener)
+            _audit(db, conn, None, 'sfnet.device.enrol', 'ok', host=d['name'], id=d['id'], hub_a=d['hub_a'], hub_b=d['hub_b'], key_made_here=bool(d['key_made_here']))
+            print(f'device {d["id"]} {d["name"]}: path A {d["address_a"]} through {d["hub_a"]}, path B {d["address_b"]} through {d["hub_b"]}. '
+                  'Save the device plan (operator-device plan --rollback N), run it, then take each profile')
+            return 0
+        if cmd == 'revoke':
+            d = sfnetdevices.revoke(conn, args.id, f'cli:{actor_name()}')
+            _audit(db, conn, None, 'sfnet.device.revoke', 'ok', host=d['name'], id=d['id'])
+            print(f'device {d["id"]} {d["name"]} revoked: the next device plan takes it off its hubs')
+            return 0
+        if cmd == 'profile':
+            d = sfnetdevices.get(conn, args.id)
+            # the shell on the controller is its operator's: the profile is written for the person the device was enrolled for
+            out = sfnetdevices.profile(conn, d['id'], args.side, d['username'], opener)
+            _audit(db, conn, None, 'sfnet.device.profile', 'ok', host=str(d['id']), side=args.side, hub=out['hub'])
+            sys.stdout.write(out['config'])
+            return 0
+        if cmd == 'plan':
+            made = sfnetdevices.plan(conn, f'cli:{actor_name()}', args.rollback, opener)
+            _audit(db, conn, None, 'sfnet.device.plan', 'ok', host=str(made['plan_id'] or ''), tasks=made['tasks'])
+            print(f'saved plan {made["plan_id"]}: {made["tasks"]} steps' if made['plan_id'] else 'nothing to plan: every hub and member is as it should be')
+            return 0
+        return 2
+    except (sfnet.NetworkError, VaultError, LookupError, PermissionError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def _branding_body(args) -> dict:
     """site init's --display-name, --logo and --favicon as branding.save takes them. A file's type is read from its name: .svg or .png."""
     body = {}
@@ -1740,6 +1792,8 @@ def cmd_hosts(args) -> int:
         return _host_keys(args, db, conn)
     if getattr(args, 'hosts_cmd', None) == 'packages':
         return _host_packages(args, conn)
+    if getattr(args, 'hosts_cmd', None) == 'paths':
+        return _host_paths(args, db, conn)
     if getattr(args, 'hosts_cmd', None) == 'remove':
         from .retire import retire
         from .vault import Vault, VaultError
@@ -1777,6 +1831,54 @@ def cmd_hosts(args) -> int:
     return 0
 
 
+def _host_paths(args, db, conn) -> int:
+    """`hosts paths HOST [add|remove|order|test]` (hostpaths.py): the addresses a host is reached at, in the order they are tried."""
+    from . import hostpaths
+    from .vault import VaultError, actor_name
+    try:
+        if args.verb in ('add', 'remove', 'test') and not args.args:
+            raise ValueError(f'{args.verb}: name the path (an address, address:port or its id)')
+        if args.verb == 'add':
+            address, _, port = args.args[0].rpartition(':') if args.args[0].count(':') == 1 else (args.args[0], '', '')
+            res = hostpaths.add(conn, args.host, address, int(port) if port else args.port, actor_name())
+            _audit_any(db, conn, 'host.path.add', host=res['host'], address=res['address'], port=res['port'])
+            print(f'added {res["label"]} {res["address"]}:{res["port"]} to {res["host"]}: test it before it is used '
+                  f'(storageforge-index hosts paths {res["host"]} test {res["path_id"]})')
+            return 0
+        if args.verb == 'remove':
+            res = hostpaths.remove(conn, args.host, args.args[0])
+            _audit_any(db, conn, 'host.path.remove', host=res['host'], address=res['address'], port=res['port'])
+            print(f'removed {res["address"]}:{res["port"]} from {res["host"]}')
+            return 0
+        if args.verb == 'order':
+            res = hostpaths.reorder(conn, args.host, args.args)
+            _audit_any(db, conn, 'host.path.order', host=res['host'], order=res['order'])
+            print('order set' if res['order'] else 'back to the default order')
+            return 0
+        if args.verb == 'test':
+            res = hostpaths.test(db, conn, args.host, args.args[0], actor_name())
+            print(f'{res["address"]}:{res["port"]}: ' + ('the pinned host key answered and the login worked; the path is used from now on' if res['ok']
+                                                          else f'{res["failure"]}: {res["error"]}'))
+            return 0 if res['ok'] else 1
+        got = hostpaths.listing(conn, args.host)
+    except (LookupError, ValueError, VaultError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(got, indent=2))
+        return 0
+    print(f'{got["host"]}' + ('  (storage network only)' if got['require_sfnet'] else ''))
+    for n, p in enumerate(got['paths'], 1):
+        state = ('own address' if p['own'] else p['source']) + ('' if p['usable'] else ', not used: ' + ('untested' if not p['verified'] else 'not now'))
+        last = f'ok {when(p["last_ok_at"])}' if p['last_ok_at'] else 'never ok'
+        fail = f'; failed {when(p["last_fail_at"])}: {p["last_fail"]}' if p['last_fail_at'] else ''
+        print(f'{n:>2}. {p["label"]:<18} {p["address"]}:{p["port"]:<6} id {p["path_id"] or "-":<5} {state}; {last}{fail}'
+              + ('  [cooling]' if p['cooling'] else '') + ('  [last scan]' if p['last_scan'] else ''))
+    for c in got['candidates']:
+        print(f'    candidate {c["label"]:<12} {c["address"]} on {c["interface"]}: hosts paths {got["host"]} add {c["address"]}, then test it')
+    return 0
+
+
 def _rekey_host(args) -> int:
     """A host was reinstalled (new SSH host keys) or moved: forget its pinned identity and its known_hosts lines, so
     the next scan that claims the name pins it again. Until then a scan from anywhere may claim it: scan it now."""
@@ -1786,14 +1888,17 @@ def _rekey_host(args) -> int:
     from .runner import known_hosts_path
     from .vault import Vault, VaultError
     db, conn = open_db(args)
+    # its other paths go with the keys: so do the lines a direct scan at each of them left
+    paths = conn.all("""SELECT p.address, p.port FROM host_paths p JOIN hosts h ON h.host_id = p.host_id
+                        WHERE lower(h.hostname) = lower(:n) AND p.kind != 'sfnet'""", {'n': args.name})
     try:
         name, addr = Database.rekey_host(conn, args.name)
     except LookupError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
-    if addr:
-        for entry in (addr, f'[{addr}]:{args.port}'):
-            subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
+    entries = [e for a, p in ([(addr, args.port)] if addr else []) + [tuple(r) for r in paths] for e in (a, f'[{a}]:{p}')]
+    for entry in dict.fromkeys(entries):
+        subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
     try:
         with Vault(db, conn).unlock() as v:
             _audit(db, conn, v, 'host.rekey', host=name, address=addr)
@@ -3466,6 +3571,24 @@ def build_parser() -> argparse.ArgumentParser:
     snd.set_defaults(dir_cmd='show')
     sn.set_defaults(fn=cmd_sfnet, sfnet_cmd='status')
 
+    od = sub.add_parser('operator-device', help='operator devices on the storage network: laptops and phones that reach the members\' administration ports through two access hubs')
+    ods = od.add_subparsers(dest='opdev_cmd')
+    ods.add_parser('list', help='each device, its two paths and the handshake each hub last read (the default)').add_argument('--json', action='store_true')
+    x = ods.add_parser('add', help='enrol a device: two addresses, two hubs, and its public key or one made here')
+    x.add_argument('name')
+    x.add_argument('--hub-b', required=True, help='the member path B goes through')
+    x.add_argument('--hub-a', help='the member path A goes through (default: the member the controller runs on)')
+    x.add_argument('--public-key', help="the device's WireGuard public key (wg pubkey prints it)")
+    x.add_argument('--make-key', action='store_true', help='make the key here instead: a recorded classical exception (unlocks the vault)')
+    x.add_argument('--user', help='whose device it is (default: this shell\'s user)')
+    x = ods.add_parser('profile', help="print a path's wg-quick profile, with its preshared key (unlocks the vault)")
+    x.add_argument('id', type=int)
+    x.add_argument('side', choices=['a', 'b'])
+    ods.add_parser('revoke', help='take a device off its hubs at the next device plan').add_argument('id', type=int)
+    ods.add_parser('plan', help="save the device plan: the network's steps and the hubs' rules, with a rollback timer (unlocks the vault)").add_argument(
+        '--rollback', type=int, required=True, help='minutes after which the rules undo themselves unless the run is confirmed (1 to 9999)')
+    od.set_defaults(fn=cmd_operator_device, opdev_cmd='list')
+
     st = sub.add_parser('site', help='which client this database belongs to')
     sts = st.add_subparsers(dest='site_cmd')
     sts.add_parser('show', help='its name and id (the default)')
@@ -3610,6 +3733,12 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument('--script', action='store_true', help='write a script that installs them on the machine it runs on (reports unless --apply)')
     pk.add_argument('-o', '--output', help='with --script: write it to this file')
     pk.add_argument('--json', action='store_true')
+    hp = hs.add_parser('paths', help='the addresses a host is reached at (LAN, Tailscale, the storage network, others), in the order they are tried')
+    hp.add_argument('host')
+    hp.add_argument('verb', nargs='?', choices=('list', 'add', 'remove', 'order', 'test'), default='list')
+    hp.add_argument('args', nargs='*', help='add/remove/test: ADDRESS[:PORT] or a path id; order: path ids or addresses, first first (none: the default order)')
+    hp.add_argument('--port', type=int, help='add: the SSH port there (default: the host\'s)')
+    hp.add_argument('--json', action='store_true')
     rk = hs.add_parser('rekey', help='a host was reinstalled or moved: forget its pinned SSH host keys (scan it right after)')
     rk.add_argument('name')
     rk.add_argument('--port', type=int, default=22, help='its SSH port, to drop that known_hosts line too')

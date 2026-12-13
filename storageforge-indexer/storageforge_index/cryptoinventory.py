@@ -662,7 +662,7 @@ RELINK = ('Install the controller\'s link again (storageforge-index sfnet link, 
 
 
 def _wireguard(conn) -> list[dict]:
-    from . import sfcontroller, sfnetwork, tbadapters
+    from . import sfcontroller, sfnet, sfnetdevices, sfnetwork, tbadapters
     out = []
     try:
         network = sfnetwork.load(conn)
@@ -671,6 +671,7 @@ def _wireguard(conn) -> list[dict]:
     except Exception:
         network, pairs, old_link = None, [], False
     mech = 'X25519 + a preshared key (WireGuard PSK, 256 bits)'
+    every, pairs = pairs, [p for p in pairs if not any(sfnet.is_device(h) for h in p['hosts'])]      # an operator device's pairs: sfnetdevices' rows
     missing = [p for p in pairs if not p['ok']]
     waiting = sum(1 for p in missing if p.get('pending'))
     out.append(row('wireguard-sfnet', 'WireGuard', 'SFNet tunnels', mech, 'hybrid',
@@ -693,6 +694,10 @@ def _wireguard(conn) -> list[dict]:
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
                            (RELINK if relink else 'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.'), peer=f'{a} ↔ {b}', hosts=[a, b]))
+    try:
+        out += sfnetdevices.inventory_rows(conn, every)
+    except Exception:
+        out.append(row('sfnet-operator-devices', 'WireGuard', 'Operator devices on the storage network', 'not known', 'needs-action', 'Could not be read.'))
     try:
         peers = tbadapters.wg_peers(conn)
     except Exception:
@@ -923,6 +928,7 @@ ACCOUNTED = {
     'storageforge_index/sfagent.py': {'ed25519': ('agent-signing', 'ssh-user-keys')},
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/sfnetwork.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
+    'storageforge_index/sfnetdevices.py': {'x25519': 'sfnet-operator-devices'},      # an operator device's key, made here only when asked ("make it for me")
     'storageforge_index/shares.py': {'nebula': 'nebula'},
     'storageforge_index/share_sftp.py': _SSH_KEYS,
     'storageforge_index/share_nvme.py': {'dh': 'nvme-auth-tls'},

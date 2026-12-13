@@ -268,6 +268,8 @@ Consulte [Consola](../console.md).
    `STORAGEFORGE_TS_HOSTNAME` cambia el nombre (por defecto, `storageforge`).
 3. `docker compose logs tailscale` indica dónde está la interfaz, o por qué no está. Sin clave, el contenedor no se une a nada y espera.
 
+**Con el instalador.** `install.sh` hace los pasos 2 y 3: la pregunta Tailscale o, sin preguntas, `--tailscale-authkey-file ARCHIVO` (un archivo suyo o de root con modo 0600) o `STORAGEFORGE_TS_AUTHKEY`, además de `--tailscale-hostname NOMBRE` y `--no-tailscale`. La clave va a `DIR/secrets/ts-authkey` (0600, de root), nunca a `.env`, y los últimos pasos dan la dirección en la tailnet. `--answers ARCHIVO` toma todas las respuestas de una vez (líneas `KEY=VALUE`, sin contraseñas ni claves). Un nombre (`--tailscale-hostname`) sin clave no une a nada: una instalación nueva se detiene. `STORAGEFORGE_TS_AUTHKEY` gana sobre `tailscale_authkey_file` del archivo de respuestas, y `--tailscale-authkey-file` sobre ambos. Con el servicio de inicio de sesión aún nadie puede iniciar sesión en la dirección de la tailnet (`ts.net`): inicie sesión desde la LAN con el nombre de inicio de sesión. Los detalles, en el [original en inglés](../install.md#an-answers-file).
+
 Lo que hace y lo que no hace:
 
 - Se ejecuta en un contenedor `tailscale` que comparte la red del servidor, igual que el túnel de nodos remotos. Solo ese contenedor tiene `NET_ADMIN`; el servidor no conserva ninguno. No acepta rutas de subred, ni nodo de salida, ni DNS de la tailnet, de modo que a un host de la LAN se llega por la LAN y los nombres propios de compose siguen funcionando. Añada los hosts de la tailnet por su dirección 100.x: los nombres de la tailnet no se resuelven dentro del stack.

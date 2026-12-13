@@ -485,7 +485,7 @@ class SiteGuard(unittest.TestCase):
         'rclone.py': [r"'storj', 'sftp', 'webdav'", r'help backend sftp 2>'],                  # rclone's backends; its help on one
         'receiving.py': [r'btrfs send \| ssh -i <key>', r'need ssh "the OpenSSH client"'],    # the module's docstring; is it there
         'reinstall.py': [r"need_tuple\('sshfs'\)"],                                             # a package name
-        'remote.py': [r"return \['ssh', '-p', str\(self\.port\)", r'ssh -V',                    # argv() adds kex_opts(); close() is -O exit
+        'remote.py': [r"return \['ssh', '-p', str\(port\)", r'ssh -V',                    # argv() adds kex_opts(); close() is -O exit
                       r"'smbfs', 'sshfs', 'fuse\.sshfs'", r"f'ssh \{self\.target\}",   # file system kinds; what failed
                       r'rclone sshfs mount\.davfs'],                                            # the commands a scan looks for
         'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'ok "ssh client: \$\(command -v ssh\)"'],

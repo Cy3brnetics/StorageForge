@@ -268,6 +268,8 @@ Vedere [Console](../console.md).
    `STORAGEFORGE_TS_HOSTNAME` cambia il nome (predefinito `storageforge`).
 3. `docker compose logs tailscale` indica dove si trova la UI, o perché non è disponibile. Senza una chiave il container non entra in nessuna rete e resta in attesa.
 
+**Con l'installer.** `install.sh` esegue i passi 2 e 3: la domanda Tailscale oppure, senza domande, `--tailscale-authkey-file FILE` (un file proprio o di root con modo 0600) o `STORAGEFORGE_TS_AUTHKEY`, più `--tailscale-hostname NOME` e `--no-tailscale`. La chiave va in `DIR/secrets/ts-authkey` (0600, di root), mai in `.env`, e gli ultimi passi indicano l'indirizzo nella tailnet. `--answers FILE` prende tutte le risposte in una volta (righe `KEY=VALUE`, senza password né chiavi). Un nome (`--tailscale-hostname`) senza chiave non entra in nessuna tailnet: una nuova installazione si ferma. `STORAGEFORGE_TS_AUTHKEY` vince su `tailscale_authkey_file` del file di risposte, e `--tailscale-authkey-file` su entrambi. Con il servizio di accesso nessuno può ancora accedere all'indirizzo della tailnet (`ts.net`): accedete dalla LAN, con il nome di accesso. I dettagli sono nell'[originale inglese](../install.md#an-answers-file).
+
 Che cosa fa e che cosa non fa:
 
 - Gira in un container `tailscale` che condivide la rete del server, come fa il tunnel dei nodi remoti. Solo quel container possiede `NET_ADMIN`; il server non ne ha nessuna. Non accetta route di subnet, exit node né DNS della tailnet, quindi un host della LAN viene raggiunto tramite la LAN e i nomi propri di compose continuano a funzionare. Aggiungere gli host della tailnet tramite il loro indirizzo 100.x: i nomi della tailnet non vengono risolti all'interno dello stack.
