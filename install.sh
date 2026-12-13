@@ -540,6 +540,7 @@ install_edge() {
     url="https://$domain:$port/"
 
     compose="$DOCKER compose -f docker-compose.edge.yml"
+    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
 
     if [ "$start" -eq 0 ]; then
         say "Ready in $app. Start it with: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml up -d --build"
@@ -1410,8 +1411,10 @@ step_edge() {
     done
     lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
     # SF Edge's own stack has no Tailscale container, but this machine may be on a tailnet: its address there (100.64.0.0/10)
-    # is private, so its page can be published on it, for browsers on the tailnet only
+    # is private, so its page can be published on it, for browsers on the tailnet only. Offered only when it is private: a
+    # coordination server such as Headscale may give any range, a public one too, which the question below refuses
     tsa=$(tailnet_addr)
+    [ -z "$tsa" ] || ! bind_public "$tsa" >/dev/null || tsa=''
     if [ -n "$tsa" ]; then
         def=local
         case ${bind:-127.0.0.1} in 127.0.0.1) ;; "$tsa") def=tailnet ;; *) def=other ;; esac

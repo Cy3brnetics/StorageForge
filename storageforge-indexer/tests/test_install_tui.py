@@ -658,6 +658,24 @@ class PlainQuestions(Base):
         self.assertIn('Edge page:      100.101.102.103, port 8470', shown)
         self.assertIn('--bind 100.101.102.103', shown)
 
+    def test_a_public_tailnet_address_is_not_offered_for_the_edge_page(self):
+        # Headscale and other coordination servers may hand out any range: a public one goes through the public-address check
+        git(self.upstream, 'checkout', '-q', '-b', 'proxy')
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.edge.yml').write_text('services: {}\n')
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', 'edge')
+        git(self.upstream, 'checkout', '-q', 'main')
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'== Branch ==[\s\S]*Choose 1 to 7', '7'),
+                 (r'== Edge domain ==[\s\S]*Answer', 'edge.example.net'),
+                 (r'== Edge address ==[\s\S]*Answer \(Enter for 127\.0\.0\.1\): ', '203.0.113.5'),
+                 (r'203\.0\.113\.5 is a public address[\s\S]*== Edge address ==[\s\S]*Answer \(Enter for 127\.0\.0\.1\): ', ''),
+                 (r'== Port ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''),
+                 (r'== Summary ==[\s\S]*Choose 1 to 3', '3')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL)], self.env(TS_ADDR='203.0.113.5'), steps)
+        self.assertEqual(code, 1, shown)
+        self.assertNotIn("this machine's Tailscale address", shown)
+        self.assertNotIn('--bind 203.0.113.5', shown)
+
     def test_an_installation_already_there_is_offered_as_an_upgrade_with_its_settings(self):
         self.assertEqual(self.install('--dir', str(self.dir), '--postgres', '--port', '9000', '--branch', 'main', '--no-start').returncode, 0)
         (self.tmp / 'calls').unlink()

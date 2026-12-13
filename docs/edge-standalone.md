@@ -46,7 +46,7 @@ does not do. Nothing has to be forwarded to this machine: it can sit at home beh
 | `--edge-public` | with `--bind`: publish the page on a public address after all. The installer warns, and the page is then on the internet guarded only by its sign-in, so keep a firewall in front of it. Never the default |
 | `--port PORT` | the port. Default `8470` |
 | `--admin-user NAME`, `--admin-email EMAIL` | make the first admin (below) once the controller is healthy, with the password from `STORAGEFORGE_ADMIN_PASSWORD` (12 characters or more) on stdin, never on a command line. Without the password, the last steps give the command |
-| `--answers FILE` | the answers from a file, with `edge=yes`, `domain`, `bind`, `edge_public`, `port` and `admin_user` (see [An answers file](install.md#an-answers-file)) |
+| `--answers FILE` | the answers from a file, with `edge=yes`, `domain`, `bind`, `edge_public`, `port`, `dir`, `branch`, `admin_user`, `admin_email` and `admin_password_file` (a file of yours or root's, mode 0600, that holds the admin's password on its first line; or give it in `STORAGEFORGE_ADMIN_PASSWORD`). The StorageForge stack's keys and the `tailscale` ones are refused with `edge=yes` (see [An answers file](install.md#an-answers-file)) |
 | `--branch`, `--ref`, `--dir`, `--no-start` | as for the StorageForge install. `--edge` runs the `proxy` branch unless you name another |
 
 Run with no options in a terminal, the installer asks instead: choose "Edge controller only (standalone)" as the edition, and it asks
