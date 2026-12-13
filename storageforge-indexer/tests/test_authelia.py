@@ -137,7 +137,7 @@ class Spoofing(Base):
                 self.assertIn('auth_request /_authz;', body, where)
         open_ones = sorted(w for w, b in reaching if 'auth_request' not in b)
         self.assertEqual(open_ones, ['= /authelia/manifest.json', '~ ^/(healthz|sfnet/directory\\.json)$',
-                                     '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report)$',
+                                     '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report|files-index/v1/(hosts|listing|search|duplicates|managed|refresh))$',
                                      '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$'],
                          'only the bearer reports, the health check, the signed directory and the portal\'s text go past the sign-in')
         self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
@@ -988,6 +988,17 @@ class AutheliaChecksTheConfiguration(Base):
     def test_validate_config_takes_what_init_writes(self):
         self.init()
         authelia.add_user(self.where, 'alice', PW, ['admins'])
+        self.validate()
+
+    def test_validate_the_separate_files_configuration(self):
+        from storageforge_common import tls
+        from storageforge_files import authn
+        authn.write_config(self.where, 'files.example.net', 8480, authn.DEFAULT_GROUPS)
+        authn.add_user(self.where, 'alice', PW, ['files-admins'])
+        tls.make_self_signed(self.where / 'tls', ['files', 'authelia'], cert_name=tls.INTERNAL_CERT, key_name=tls.INTERNAL_KEY)
+        self.validate()
+
+    def validate(self):
         name = f'sf-auth-test-validate-{os.getpid()}'
         r = subprocess.run(['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only', '--user', f'{os.getuid()}:{os.getgid()}',
                             '-v', f'{self.where}:/config:ro', '-v', f'{self.where / "tls"}:/tls:ro', *_env(), IMAGE,

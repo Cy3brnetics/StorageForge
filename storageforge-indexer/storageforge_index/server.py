@@ -210,6 +210,7 @@ from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
 from . import authelia, breakglass, features, identity, routes_features
+from . import routes_filesindex
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -657,7 +658,7 @@ class App:
         _repeat(schedule_pass, lambda: time.sleep(min(interval or SCHEDULE_TICK, SCHEDULE_TICK)))
 
 
-class _FromProxy:
+class _FromProxy(identity.NamedProxy):
     """X-Forwarded-For and -Proto, believed only from the proxy (proxy_host: its name or address). Anything else that
     reaches the app directly, on a Docker network it shares, could claim any client address. The name is looked up
     again every 30 seconds (a recreated proxy container gets a new address), and at most every 5 for an unknown peer.
@@ -666,11 +667,9 @@ class _FromProxy:
     slow (an mDNS or search-domain timeout) every request that triggered it waited for it, 8 s at a time. One bounded lookup
     at start, then a background thread refreshes the addresses while requests read the last ones known."""
 
-    LOOKUP_SECS = 2.0
-
     def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False, loopback_ok: bool = False):
         # Proto from the nearest proxy only: it is the one that terminated TLS
-        self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
+        self.plain, self.fixed = app, ProxyFix(app, x_for=hops, x_proto=1)
         self.hops = hops
         # A name that comes to resolve to loopback (an /etc/hosts line, a resolver that answers so) would make every local process
         # the proxy: without the proxy's secret, such an address is never the proxy (serve() refuses one at start, identity.check_start)
@@ -681,23 +680,11 @@ class _FromProxy:
         # inventory asks as well, so the two never disagree
         self.tls_headers = tls_headers
         self.trusted = pqtls.headers_trusted(tls_headers, proxy_host, hops)
-        self.addrs: frozenset[str] = frozenset()
-        self.own: frozenset[str] = frozenset()     # this container's addresses toward the proxy: see _from_here
-        self.at = 0.0
-        self._busy = threading.Lock()
-        if proxy_host:
-            self._refresh()
+        self.own: frozenset[str] = frozenset()
+        super().__init__(proxy_host)
 
-    def _refresh(self):
-        if not self._busy.acquire(blocking=False):
-            return                                  # one lookup at a time; the others keep the addresses they have
-        try:
-            from .vault import resolve_ips
-            self.addrs = frozenset(ip.compressed for ip in resolve_ips(self.proxy_host, timeout=self.LOOKUP_SECS))
-            self.own = self._own_toward(self.addrs)
-            self.at = time.time()
-        finally:
-            self._busy.release()
+    def _addresses_changed(self):
+        self.own = self._own_toward(self.addrs)
 
     @staticmethod
     def _own_toward(addrs) -> frozenset[str]:
@@ -726,11 +713,7 @@ class _FromProxy:
             return False
 
     def _is_proxy(self, peer: str) -> bool:
-        now = time.time()
-        if now - self.at > 30 or (peer not in self.addrs and now - self.at > 5):
-            self.at = now                           # stamped now, so a slow lookup is not started again by every request
-            threading.Thread(target=self._refresh, name='proxy-lookup', daemon=True).start()
-        return peer in self.addrs and (self.loopback_ok or not identity.is_loopback(peer))
+        return super()._is_proxy(peer) and (self.loopback_ok or not identity.is_loopback(peer))
 
     def __call__(self, environ, start_response):
         # /healthz uses no forwarded header and needs no lookup: compose starts the proxy only once the app is healthy, so
@@ -768,7 +751,8 @@ FOLDER_PARALLEL = 1       # folder analyses built at once
 # a list of hosts (1 ms) waited 2 s behind them (tests/stress/hammer.py). At most EXPENSIVE_PARALLEL run at once, so the other threads stay
 # free. One that can't start almost at once is told to come back in a second: waiting for a slot held a thread too, and with ten of them
 # waiting the light routes were starved all the same.
-EXPENSIVE_ROUTES = frozenset({'/api/search', '/api/dupes', '/api/hostlogs/export', '/api/log/export'})
+EXPENSIVE_ROUTES = frozenset({'/api/search', '/api/dupes', '/api/hostlogs/export', '/api/log/export',
+                              '/api/files-index/v1/search', '/api/files-index/v1/duplicates'})     # SF Files' search and duplicates too
 EXPENSIVE_PARALLEL = 4
 EXPENSIVE_WAIT = 0.25
 FOLDER_WAIT = 0.25        # seconds a request waits for one before it is told to come back: at 64 clients, waits of 2 s held most threads again
@@ -3219,6 +3203,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         return jsonify(ok=True)
 
     routes_scheduler.register(web, ctx)
+    routes_filesindex.register(web, ctx)     # SF Files reads the index: read-only, a scoped bearer token (filesindex.py)
 
     @web.get('/api/hostconfigs')
     @login_required
@@ -3912,4 +3897,3 @@ def breakglass_listener(web_core: App, path: str | None = None):
     threading.Thread(target=server.run, name='breakglass', daemon=True).start()
     errlog.say(f'break-glass: the web UI for a one-time code is on {sock} (a Unix socket, no network)')
     return server
-

@@ -1491,7 +1491,7 @@ class ServerTests(DBCase):
         self.assertEqual(sign_in(self.client, 'vera').status_code, 200)
         self.assertEqual(self.client.get('/api/me').get_json()['role'], 'viewer')
         self.assertEqual(self.client.get('/api/hosts').status_code, 200)
-        allowed = {'/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
+        allowed = {'/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/jobs/report', '/api/jobs/state', '/api/files-index/v1/refresh', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',    # reports and the Files refresh take their own bearer token, never a session
                    '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
                    '/api/cloudinit/render', '/api/cloudinit/from-step', '/api/access-rules/evaluate',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, a packet tried against the access rules, read only
                    '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin',

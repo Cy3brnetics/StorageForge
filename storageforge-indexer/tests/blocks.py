@@ -42,6 +42,7 @@ HEAVY = {
     'test_edge_domains_browser.DomainsPage',  # the edge controller's Domains page: a domain, the zone editor, drift, a key, the export
     'test_edge_dns_live.HiddenPrimary',  # a real PowerDNS hidden primary and the exit's NSD: TSIG transfer, signed NOTIFY, refusals (docker)
     'test_edge_dns_live.AcmeDnsPdns',  # acme.sh dns_pdns through a scoped key against Pebble and the real primary (docker)
+    'test_browser_files_editor.BrowserFilesEditor',
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
@@ -104,6 +105,16 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_files_editor.EditingInNode',   # the editor engine and its input model in node (skips without it)
+    'test_files_upload.Scanner',        # a stand-in clamd on a Unix socket of its own, speaking clamd's protocol
+    'test_files_upload.UploadRoute',
+    'test_files_helper_races.Races',    # the helper as root in a user namespace, raced by the test (skips without user namespaces)
+    'test_files_write.HelperWrite',     # the helper's guarded write in bash against a folder of its own
+    'test_files_helper.HelperBash',     # SF Files' host helper in bash against a folder of its own
+    'test_files_helper.ThroughSsh',     # SshTransport through a stand-in ssh that runs the helper, with a CA key per test
+    'test_files_editor.EngineInNode',   # the editor engine's buffer and tokenizer in node (skips without it)
+    'test_files_controller.FilesIndex',  # a real local scan per test, read through the controller's files-index routes
+    'test_files_controller.WriteBack',   # a real local scan per test, corrected through the controller's write-back route
     'test_wave_pqinventory.Guard',      # reads every source file of the app, the Rust crates and the image scripts
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys

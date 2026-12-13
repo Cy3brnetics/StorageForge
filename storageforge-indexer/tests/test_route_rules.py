@@ -19,6 +19,8 @@ PW = 'a long enough password'
 # Changes something, runs on a host or touches accounts and keys: asks for a second factor (a code from an authenticator app or a
 # security key, checked by the sign-in service) given in the last 5 minutes. The name is from when it was the password.
 FRESH_PASSWORD = {
+    ('POST', '/api/files-index/tokens'),        # a read token for SF Files: every file name in its scope (filesindex.py)
+    ('DELETE', '/api/files-index/tokens/<token_id>'),
     ('POST', '/api/console/sessions'),          # a shell on a host: the password again for each session
     ('POST', '/api/enclave/unlock'),            # the vault secret, typed by a person
     ('POST', '/api/enclave/lock'),
@@ -214,6 +216,7 @@ FRESH_PASSWORD = {
 }
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
+    ('POST', '/api/files-index/v1/refresh'),     # SF Files' write-back: a bearer token, no session, so no password to ask for
     ('POST', '/api/routecode'),                  # this session's route key again: it takes the password in its body, not the fresh-password rule
     ('PUT', '/api/desktop/profiles/<name>'),         # a profile sits in the database; the plan step that writes it to a host is run like any other
     ('DELETE', '/api/desktop/profiles/<name>'),

@@ -297,7 +297,8 @@ class Proxy(unittest.TestCase):
         # what both include: the routes past the sign-in, with every identity header blanked
         shared = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-shared.conf').read_text())
         self.assertEqual(re.findall(r'location\s+([^{]+?)\s*\{', shared),
-                         ['~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report)$', '~ ^/(healthz|sfnet/directory\\.json)$'])
+                         ['~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report|files-index/v1/(hosts|listing|search|duplicates|managed|refresh))$',
+                          '~ ^/(healthz|sfnet/directory\\.json)$'])
         self.assertEqual(shared.count('proxy_set_header Remote-User "";'), 2)
         self.assertNotIn('auth_request', shared)
         # the portal address a browser is sent to comes from the request's own Host, which is one of the names

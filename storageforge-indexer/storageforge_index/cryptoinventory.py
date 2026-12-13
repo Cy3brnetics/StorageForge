@@ -997,5 +997,6 @@ ACCOUNTED = {
     'docker/edge/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},    # the edge controller's proxy; its own inventory (storageforge_edge/inventory.py) has the detail
     'storageforge_index/edgeconnection.py': {'x25519': 'wireguard-peers'},            # this controller's own way in over the edge network (its row, edge-admin-tunnel, when it has one)
     'storageforge_index/steps_edgeexit.py': {'ecdsa': 'tls-certificates', 'nist-curve': 'tls-certificates'},    # an exit's public ACME certificate (P-384); the edge controller's own inventory has the row, exit-certificate
+    'docker/files/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},     # SF Files' own proxy: the same groups, hybrids first
     'docker/tunnel/entrypoint.sh': {'ed25519': 'ssh-host-keys', 'ssh-keygen-t': 'ssh-host-keys'},
 }

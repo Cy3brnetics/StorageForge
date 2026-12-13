@@ -251,7 +251,8 @@ def _epoch(value) -> int:
 def recent(conn: Conn, host: str, limit: int = 100) -> list[dict]:
     rows = conn.dicts("""SELECT event_id AS id, at, path, action, pid, process, uid, user_name AS user, managed AS hand_edit, indexed, checked
                          FROM agent_file_events WHERE host = :h ORDER BY event_id DESC LIMIT :n""", {'h': host, 'n': max(1, min(int(limit), 1000))})
-    return [r | {'hand_edit': bool(r['hand_edit']), 'label': LABEL if r['action'] != 'unreported' else 'measured by scan'} for r in rows]
+    return [r | {'hand_edit': bool(r['hand_edit']), 'label': 'checked by SF Files' if str(r['action']).startswith('sf-')
+                 else LABEL if r['action'] != 'unreported' else 'measured by scan'} for r in rows]
 
 
 def offhours(when: int, cfg: dict) -> bool:
