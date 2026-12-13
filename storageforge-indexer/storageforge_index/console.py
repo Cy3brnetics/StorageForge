@@ -89,7 +89,21 @@ def routes(conn, host: str) -> list[dict]:
         ours = None
     if ours:
         out.insert(0, {'route': 'storageforge', 'label': overlays.label('storageforge'), 'address': ours, 'port': port or 22})
+    # the host's other verified paths (hostpaths.py), after these; the key checked is still the one pinned for its own address
+    from . import hostpaths
+    have = {r['address'] for r in out}
+    for p in hostpaths.ordered([hostpaths._row(r) for r in hostpaths.stored(conn, hid) if r['kind'] != 'sfnet' and r['verified']]):
+        if p.address not in have:
+            out.append({'route': f'path-{p.path_id}', 'label': p.label, 'address': p.address, 'port': port or 22, 'dial_port': p.port})
+            have.add(p.address)
+    if conn.scalar('SELECT require_sfnet FROM hosts WHERE host_id = :h', {'h': hid}):
+        out = [r for r in out if r['route'] == 'storageforge']        # reached over the storage network only
     return out
+
+
+def _own_address(conn, host: str) -> str | None:
+    """The address the host's key is pinned under, whichever route carries the console."""
+    return conn.scalar('SELECT ssh_host FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})
 
 
 def serial_via(conn, host: str) -> dict | None:
@@ -446,12 +460,12 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
             pick = next((r for r in rs if r['route'] == route), None)
         if not pick:
             raise ConsoleError(f'{host} has no {route} address in its last scan' if route != 'auto' else f'{host} has no address to reach')
-        lan = next((r['address'] for r in rs if r['route'] == 'lan'), pick['address'])
+        lan = _own_address(conn, host) or pick['address']
         s = Session(owner, host, 'ssh', pick['route'], pick['address'], cols, rows)
         from .remote import known_hosts_name
         # the name the key was pinned under: with another port than 22 that is [address]:port, and ssh looks an alias up as it is written
         target, alias, port, remote_cmd = pick['address'], known_hosts_name(lan, pick['port']), pick['port'], None
-        bind_for = lan
+        bind_for, dial = lan, pick.get('dial_port')
     else:
         via = serial_via(conn, host)
         if not via:
@@ -459,14 +473,15 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
         s = Session(owner, host, 'serial', via['via'], via['host'], cols, rows)
         serial_cmd = _serial_cmd(via, host)
         if via['via'] in ('local', 'local-incus'):
-            target = None
+            target, dial = None, None
         else:
             r = routes(conn, via['host'])
             if not r:
                 raise ConsoleError(f'{via["host"]} has no address to reach')
             from .remote import known_hosts_name
-            lan = next((x['address'] for x in r if x['route'] == 'lan'), r[0]['address'])
+            lan = _own_address(conn, via['host']) or r[0]['address']
             target, alias, port, bind_for = r[0]['address'], known_hosts_name(lan, r[0]['port']), r[0]['port'], lan
+            dial = r[0].get('dial_port')
             remote_cmd = serial_cmd
 
     def audited(action, detail):
@@ -518,7 +533,7 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
         def hold_agent():
             try:
                 with sshcerts.certificate_file(cert) as option, ephemeral_agent(key, ttl=AGENT_HOLD) as sock:
-                    s.spawn(_ssh_argv(str(sock), b.user, target, b.port or port, alias, remote_cmd, [option] if option else None, kex), env)
+                    s.spawn(_ssh_argv(str(sock), b.user, target, dial or b.port or port, alias, remote_cmd, [option] if option else None, kex), env)
                     started.set()
                     deadline = time.time() + AGENT_HOLD
                     while time.time() < deadline and not s.closed:

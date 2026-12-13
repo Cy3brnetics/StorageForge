@@ -171,7 +171,7 @@ class TheRun(Seed):
         b = mock.Mock(user='admin', key_name='nas-deploy', fingerprint='SHA256:nasdeploy')
 
         @contextlib.contextmanager
-        def session(db, conn, host):
+        def session(db, conn, host, log=None):
             self.assertEqual(host, 'nas')
             yield (lambda text: (sent.append(text), (rc, output))[1]), b
         return mock.patch.object(steps_truenas, 'session', session), sent
