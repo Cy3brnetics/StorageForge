@@ -33,6 +33,7 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
+      STORAGEFORGE_FILES_SCAN_MOST_MB: ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}
       STORAGEFORGE_FILES_DOMAIN: ${STORAGEFORGE_FILES_DOMAIN:?set STORAGEFORGE_FILES_DOMAIN to the name browsers use}
       STORAGEFORGE_FILES_PORT: ${STORAGEFORGE_FILES_PORT:-8480}
       STORAGEFORGE_FILES_TLS_NAMES: ${STORAGEFORGE_FILES_TLS_NAMES:-}
@@ -71,15 +72,18 @@ services:
     security_opt:
       - no-new-privileges:true
     networks: [scanner-egress]
+    environment:
+      STORAGEFORGE_FILES_SCAN_MOST_MB: ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}
     volumes:
       - sf-files-clamav:/var/lib/clamav
       - sf-files-clamd:/run/clamd
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=256m
+      # clamd spools INSTREAM (up to 2000 MiB) and extracts up to 4000 MiB. tmpfs counts against memory.
+      - /tmp:rw,noexec,nosuid,nodev,size=6144m
     deploy:
       resources:
         # clamd holds its signatures in memory (about 1.2 GiB)
-        limits: { cpus: "1.0", memory: 2g, pids: 64 }
+        limits: { cpus: "1.0", memory: 9g, pids: 64 }
     logging: *logging
 
   authelia:

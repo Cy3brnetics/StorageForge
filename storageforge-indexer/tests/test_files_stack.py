@@ -42,6 +42,20 @@ class Stack(unittest.TestCase):
             self.assertIn(f'USER {user}', image)
         self.assertEqual(self.services['scanner']['user'], '10005:10004')
 
+    def test_scanner_has_room_for_the_stream_and_expansion_and_shares_the_cap(self):
+        key = 'STORAGEFORGE_FILES_SCAN_MOST_MB'
+        for service in ('files', 'scanner'):
+            self.assertEqual(self.services[service]['environment'][key], '${' + key + ':-2000}')
+        scan = self.services['scanner']
+        self.assertIn('size=6144m', scan['tmpfs'][0])
+        self.assertEqual(scan['deploy']['resources']['limits']['memory'], '9g')
+        import os
+        import subprocess
+        for invalid in ('0', '2001', '-1', '01', '1M', '9999999999999999999999'):
+            env = dict(os.environ, STORAGEFORGE_FILES_SCAN_MOST_MB=invalid, PATH='')
+            result = subprocess.run(['/bin/sh', ROOT / 'docker/files/scanner.sh'], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 64, (invalid, result.stderr))
+
     def test_the_scanner_is_a_container_of_its_own_with_another_user_and_none_of_the_apps_volumes(self):
         self.assertIn('scanner', self.services)
         scan, app = self.services['scanner'], self.services['files']

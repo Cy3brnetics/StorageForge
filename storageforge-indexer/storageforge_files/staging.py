@@ -24,7 +24,10 @@ import time
 from pathlib import Path
 
 GiB = 1 << 30
-SCAN_MOST = int(os.environ.get('STORAGEFORGE_FILES_SCAN_MOST_MB') or 2000) << 20
+_scan_mb = os.environ.get('STORAGEFORGE_FILES_SCAN_MOST_MB') or '2000'
+if not re.fullmatch(r'[1-9][0-9]{0,3}', _scan_mb) or int(_scan_mb) > 2000:
+    raise ValueError('STORAGEFORGE_FILES_SCAN_MOST_MB must be 1 to 2000 MiB')
+SCAN_MOST = int(_scan_mb) << 20
 FILE_MOST = min(int(os.environ.get('STORAGEFORGE_FILES_UPLOAD_MOST') or SCAN_MOST), SCAN_MOST)
 USER_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_PER_USER') or 10 * GiB)
 TOTAL_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_MOST') or 100 * GiB)

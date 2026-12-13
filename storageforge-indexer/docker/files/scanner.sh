@@ -3,6 +3,14 @@
 # streams to it over /run/clamd/clamd.sock, a volume only the two containers share. It runs as its own user and holds nothing of SF
 # Files': no data, no keys, no staged file. Without signatures clamd does not start, and SF Files then refuses every upload (fail closed).
 set -eu
+limit=${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}
+case "$limit" in
+    0*|*[!0-9]*|?????*) limit=0 ;;
+esac
+if [ "$limit" -lt 1 ] || [ "$limit" -gt 2000 ]; then
+    echo 'STORAGEFORGE_FILES_SCAN_MOST_MB must be 1 to 2000 MiB' >&2
+    exit 64
+fi
 umask 007
 mkdir -p /tmp/clamd
 cat > /tmp/clamd/freshclam.conf <<CONF
@@ -17,9 +25,10 @@ LocalSocketMode 660
 DatabaseDirectory /var/lib/clamav
 TemporaryDirectory /tmp
 Foreground yes
-StreamMaxLength ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}M
-MaxFileSize ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}M
+StreamMaxLength ${limit}M
+MaxFileSize ${limit}M
 MaxScanSize 4000M
+MaxThreads 1
 AlertExceedsMax yes
 AlertEncrypted yes
 AlertBrokenExecutables yes
