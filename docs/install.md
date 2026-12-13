@@ -56,9 +56,9 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | Branch | `main`'s latest release (the default), `main`'s newest commit, `mcp` (an MCP server for AI assistants), `proxy` (SF Edge), `mcp-proxy` (both) or `sf-files` (a file browser and editor) | `--branch`, `--ref` |
 | Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
 | Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
-| Tailscale | Whether the stack joins your tailnet ([Tailscale](#tailscale)): no (the default), or an auth key, typed without being shown, and the name on the tailnet (`storageforge` by default). Not asked of an installation that joined before: its node is kept. With the sign-in service the web UI cannot be signed in to at its tailnet address yet ([Tailscale](#tailscale)) | `--tailscale-authkey-file`, `STORAGEFORGE_TS_AUTHKEY`, `--tailscale-hostname`, `--no-tailscale` |
+| Tailscale | Whether the stack joins your tailnet ([Tailscale](#tailscale)): no (the default), or an auth key, typed without being shown, and the name on the tailnet (`storageforge` by default). Not asked of an installation that joined before: its node is kept. Once it has joined, people sign in at its tailnet address too ([More than one sign-in name](#more-than-one-sign-in-name)) | `--tailscale-authkey-file`, `STORAGEFORGE_TS_AUTHKEY`, `--tailscale-hostname`, `--no-tailscale` |
 | Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
-| Sign-in | First the **sign-in name**: the name browsers open the web UI by, with a dot in it, such as `sf.home.lan`. People sign in at `https://<name>:<port>`, so your DNS, or the hosts file of each computer you browse from, must point it at this machine. The answer already chosen is this machine's full name (`hostname -f`) when it has a dot; without one you type a name. It is asked on an upgrade too, with the name `.env` has. It goes into `.env` as `STORAGEFORGE_AUTH_DOMAIN` and into `STORAGEFORGE_TLS_NAMES`, the certificate's names. Then, for a new installation, the first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--auth-domain`, `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
+| Sign-in | First the **sign-in name**: the name browsers open the web UI by, with a dot in it, such as `sf.home.lan`. People sign in at `https://<name>:<port>`, so your DNS, or the hosts file of each computer you browse from, must point it at this machine. The answer already chosen is this machine's full name (`hostname -f`) when it has a dot; without one you type a name. It is asked on an upgrade too, with the name `.env` has. It goes into `.env` as `STORAGEFORGE_AUTH_DOMAIN` and into `STORAGEFORGE_TLS_NAMES`, the certificate's names. Then **more sign-in names**, optional: other names people open the web UI by, on the same port, separated by commas (`STORAGEFORGE_AUTH_DOMAINS`; [More than one sign-in name](#more-than-one-sign-in-name)). The name on your tailnet is not typed: it is added once the stack has joined. Then, for a new installation, the first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--auth-domain`, `--auth-domains`, `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
 | Automatic updates | On or off | `--auto-update` |
 | Features | Which parts of the web UI to turn on: all but Agent and Storage network to start with, which need setting up on the hosts. [Feature switches](web-ui.md#feature-switches) | `--features` |
 
@@ -85,6 +85,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`. Nor 
 | `--localhost` | Publish the web UI on 127.0.0.1 only (`STORAGEFORGE_HTTPS_BIND`) |
 | `--port PORT` | Publish the web UI on this port (`STORAGEFORGE_HTTPS_PORT`) |
 | `--auth-domain NAME` | The name browsers open the web UI by, with a dot in it (`STORAGEFORGE_AUTH_DOMAIN`): people sign in at `https://NAME:PORT`. Also added to `STORAGEFORGE_TLS_NAMES`. Without it: the name `.env` already has, else this machine's full name when it has a dot. A version that signs in at the sign-in service does not start without one, so without any the installer stops before starting anything and asks for this option. An address is refused: the sign-in cookie is for a name |
+| `--auth-domains LIST` | More names people sign in by, on the same port, separated by commas (`STORAGEFORGE_AUTH_DOMAINS`): `nas.example.org,forge.office.example`. Each is checked as `--auth-domain` is; a name given twice, one inside another (`a.sf.home.lan` beside `sf.home.lan`) or a whole tailnet (`tail1234.ts.net`) stops the installer before it starts anything. `none` takes away the names set before; without the option they are kept. The name on your tailnet is not given here: the installer reads it from the stack once it has joined. [More than one sign-in name](#more-than-one-sign-in-name) |
 | `--no-start` | Clone and configure, but don't build or start |
 | `--auto-update` | Also install the `storageforge-update` service and an hourly timer, which install each newer signed release of this installation's branch (`main`, or the `--branch` you name). It needs systemd and an account that reaches Docker without `sudo`, and writes to `/etc/systemd/system` (through `sudo` when you are not root). With `--no-start` the timer is written but not enabled. [Updates](operations.md#updates) |
 | `--features LIST` | The features to turn on, separated by commas, or `all` or `none`; the rest are off. Default: all on. The names are `backups` (needs `moves`), `moves`, `schedule`, `planner`, `workloads`, `toolbox` (needs `workloads`), `network`, `sfnet`, `hostlogs` and `agent`. Written to `.env` as `STORAGEFORGE_FEATURES`, the default until an admin saves **Admin → Features**, and set in the running app with `storageforge-index features set` |
@@ -113,6 +114,7 @@ postgres=no
 localhost=no
 port=8443
 auth_domain=sf.home.lan
+auth_domains=nas.example.org
 display_name=Acme Lab
 admin_user=alice
 admin_email=alice@example.org
@@ -129,7 +131,7 @@ install -m 0600 /dev/null /root/ts-authkey && $EDITOR /root/ts-authkey          
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --answers /root/storageforge.answers --non-interactive
 ```
 
-The keys are `dir`, `branch` (`release`, `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files`), `ref`, `postgres`, `localhost`, `port`, `auth_domain`, `display_name`, `logo`, `site_name`, `admin_user`, `admin_email`, `admin_password_file`, `features`, `auto_update`, `tailscale`, `tailscale_hostname` and `tailscale_authkey_file`; `yes` and `no` (or `true`, `false`, `on`, `off`, `1`, `0`) for the switches. Each value is checked as its option is.
+The keys are `dir`, `branch` (`release`, `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files`), `ref`, `postgres`, `localhost`, `port`, `auth_domain`, `auth_domains`, `display_name`, `logo`, `site_name`, `admin_user`, `admin_email`, `admin_password_file`, `features`, `auto_update`, `tailscale`, `tailscale_hostname` and `tailscale_authkey_file`; `yes` and `no` (or `true`, `false`, `on`, `off`, `1`, `0`) for the switches. Each value is checked as its option is.
 
 - The file is read as text, never run as a script. Blank lines and lines starting with `#` are skipped, and a value may be put in quotes, which are not part of it. An unknown key, a key given twice or a value its option would refuse stops the installer before it changes anything, with the file and line.
 - No password or key goes in it. A key such as `admin_password` or a value that looks like a Tailscale key is refused. `admin_password_file` and `tailscale_authkey_file` name files that hold one, on their first line; each must be yours or root's, and no one else may read or write it (mode 0600). `STORAGEFORGE_ADMIN_PASSWORD` and `STORAGEFORGE_TS_AUTHKEY` win over them, and `--tailscale-authkey-file` given as an option wins over `STORAGEFORGE_TS_AUTHKEY`. An option about Tailscale (`--tailscale-authkey-file`, `--tailscale-hostname`) wins over `tailscale=no` in the file.
@@ -163,6 +165,7 @@ Put settings in a file `.env` beside `docker-compose.yml`. One is required, the 
 ```bash
 # .env
 STORAGEFORGE_AUTH_DOMAIN=storageforge.lan              # required: the name browsers open the web UI by, with a dot in it
+# STORAGEFORGE_AUTH_DOMAINS=nas.example.org            # more names people sign in by, separated by commas
 STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the self-signed certificate
 STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is published on
 # STORAGEFORGE_HTTPS_BIND=127.0.0.1                    # only this machine, for a reverse proxy in front
@@ -171,7 +174,7 @@ STORAGEFORGE_SCAN_INTERVAL=6h                          # rescan bound hosts this
 ```
 
 - **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts, and P-384 or P-256 from FIPS-mode hosts that have no X25519, each recorded as classical. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
-- **`STORAGEFORGE_AUTH_DOMAIN` is required.** People sign in at the stack's sign-in service, and its cookie is for this name, so the web UI is opened by it, not by an address: put it in your DNS (or each browser machine's hosts file) and in `STORAGEFORGE_TLS_NAMES`. It needs a dot (`forge.home.arpa`, `storageforge.lan`). The stack does not start without it.
+- **`STORAGEFORGE_AUTH_DOMAIN` is required.** People sign in at the stack's sign-in service, and its cookie is for this name, so the web UI is opened by it, not by an address: put it in your DNS (or each browser machine's hosts file) and in `STORAGEFORGE_TLS_NAMES`. It needs a dot (`forge.home.arpa`, `storageforge.lan`). The stack does not start without it. For other names beside it, and the name on your tailnet, see [More than one sign-in name](#more-than-one-sign-in-name).
 - **The certificate is made on the first start.** It names the machine's hostname and main address, plus `STORAGEFORGE_TLS_NAMES`, so set that first. To use your own certificate instead, see [Certificates](operations.md#certificates).
 - **Every other setting** is in [Operations → Configuration](operations.md#configuration).
 
@@ -363,9 +366,34 @@ docker compose exec storageforge storageforge-index vault bind --key ops --host 
 
 See [Console](console.md).
 
+### More than one sign-in name
+
+People sign in by one name, `STORAGEFORGE_AUTH_DOMAIN`, unless you give more. There are two ways to:
+
+- **`STORAGEFORGE_AUTH_DOMAINS`**: other names for this machine, on the same port, separated by commas, such as `nas.example.org,forge.office.example`. The installer's `--auth-domains` and its *More sign-in names* question write it.
+- **`STORAGEFORGE_TS_DOMAIN`**: the stack's own full name on your tailnet, `<name>.<tailnet>.ts.net`, where [the tailscale container](#tailscale) serves the web UI on port 443. The installer writes it for you once the stack has joined. By hand, the container's log says the line to add:
+
+  ```bash
+  docker compose logs tailscale | grep STORAGEFORGE_TS_DOMAIN     # tailscale: STORAGEFORGE_TS_DOMAIN=storageforge.tail1234.ts.net
+  echo STORAGEFORGE_TS_DOMAIN=storageforge.tail1234.ts.net >> .env
+  docker compose up -d
+  ```
+
+  It is the name the tailnet gave the node, which is not always the one you asked for (a second `storageforge` on a tailnet is `storageforge-1`), so it is read, never worked out. A name in `.env` that is not the node's signs nobody in, and the log says so at every start.
+
+What each name gets, and what holds for all of them:
+
+- **Its own address, portal and session.** `https://<name>:<port>` for the LAN names, `https://<name>` for the tailnet's. A browser that is not signed in is sent to the portal on the name it came by. Signing in at one name does not sign you in at another: the sign-in cookie is for that one name. The accounts, passwords and second factors are the same everywhere, except a security key (WebAuthn), which browsers tie to the name it was registered at: register it at each name you use it at, or use an authenticator app.
+- **A name is a name with a dot in it**: no address, no wildcard (`*.home.lan`). No name may be inside another (`a.sf.home.lan` beside `sf.home.lan`), as the outer one's cookie would be sent to both. A tailnet name is one machine's full name, never the tailnet itself (`tail1234.ts.net`), whose cookie every machine on the tailnet would be sent. At most 16 names. A name that breaks a rule stops the deploy at `init-secrets`, with the reason in its log, before anything starts.
+- **The certificate** the stack makes names `STORAGEFORGE_AUTH_DOMAIN` and `STORAGEFORGE_AUTH_DOMAINS`. A certificate made before a name was added does not name it, and `docker compose logs init-secrets` says so at each deploy: [make a new one](operations.md#certificates), or accept the browser's warning for that name. The tailnet's name is served with Tailscale's certificate, which browsers trust.
+- **Any other name, and any address, signs nobody in.** A page opened by one is sent to `https://<STORAGEFORGE_AUTH_DOMAIN>:<port>`, and the API there answers 421. What hosts post with their own token (job, schedule and security reports), the health check and the signed network directory still answer by any address.
+- **A change takes a deploy**: `docker compose up -d` after editing `.env` makes the server, the sign-in service and the proxy again with the new names. `docker compose exec storageforge storageforge-index authelia names` lists the addresses people sign in at.
+
+The details of what is checked are in [Security](security.md#the-sign-in-proxy).
+
 ### Tailscale
 
-**The stack on your tailnet.** Give the stack a Tailscale auth key and it joins your tailnet itself: the web UI is then also served at `https://storageforge.<your-tailnet>.ts.net` with a certificate browsers trust (but see the sign-in service, below), and StorageForge reaches hosts by their Tailscale (100.x) address over the tailnet, while LAN hosts stay on the LAN. The Docker host does not need Tailscale.
+**The stack on your tailnet.** Give the stack a Tailscale auth key and it joins your tailnet itself: the web UI is then also served at `https://storageforge.<your-tailnet>.ts.net` with a certificate browsers trust, and StorageForge reaches hosts by their Tailscale (100.x) address over the tailnet, while LAN hosts stay on the LAN. The Docker host does not need Tailscale.
 
 1. In the Tailscale admin console, turn on MagicDNS and HTTPS certificates, and make an auth key (reusable is not needed: the node is kept in the `sf-tailscale` volume after the first start; tag it if your ACLs use tags).
 2. Give the stack the key. With a deploy tool that only has the repository (Dockhand, Portainer, Komodo), set `STORAGEFORGE_TS_AUTHKEY=tskey-auth-…` in the stack's environment, deploy once, then remove it and deploy again: the node is kept in the `sf-tailscale` volume, and `docker inspect` shows the key for as long as it is set. Where compose runs on the Docker host, a file only root can read is better:
@@ -379,7 +407,7 @@ See [Console](console.md).
    `STORAGEFORGE_TS_HOSTNAME` changes the name (default `storageforge`).
 3. `docker compose logs tailscale` says where the UI is, or why not. Without a key the container joins nothing and waits.
 
-The installer does steps 2 and 3 for you: the Tailscale question, or `--tailscale-authkey-file FILE` ([Every option](#every-option)). It keeps the key in `DIR/secrets/ts-authkey`, root's and mode 0600, and prints the address on the tailnet once the node has joined. You can delete that file, and the `STORAGEFORGE_TS_AUTHKEY_FILE` line, once it has: the node is in the volume. **With the sign-in service, nobody can sign in at the tailnet address yet.** The sign-in service has one name, the sign-in name (`STORAGEFORGE_AUTH_DOMAIN`): its portal is at `https://<sign-in name>:8443/authelia` and its cookie is for that name alone. A browser at the `ts.net` address is sent to that portal, which the tailnet does not carry (only 443 comes in there), and a cookie got on the LAN is never sent to the `ts.net` name. So sign in from your LAN at `https://<sign-in name>:<port>`. Over the tailnet the stack still reaches your hosts by their 100.x address.
+The installer does steps 2 and 3 for you: the Tailscale question, or `--tailscale-authkey-file FILE` ([Every option](#every-option)). It keeps the key in `DIR/secrets/ts-authkey`, root's and mode 0600, and prints the address on the tailnet once the node has joined. You can delete that file, and the `STORAGEFORGE_TS_AUTHKEY_FILE` line, once it has: the node is in the volume. **People sign in at the tailnet address too**, once the stack knows its name there: the installer reads the name the node reports, writes it to `.env` as `STORAGEFORGE_TS_DOMAIN`, starts the stack again once to take it, and prints both addresses in its last steps. By hand, it is one line from the container's log: [More than one sign-in name](#more-than-one-sign-in-name). Until then a browser at the `ts.net` address is sent to the LAN name. The session there is its own: a sign-in on the LAN does not carry over to the `ts.net` name, nor the other way.
 
 What it does and does not do:
 
@@ -388,7 +416,7 @@ What it does and does not do:
 - The UI is still served on the LAN at port 8443. `STORAGEFORGE_HTTPS_BIND=127.0.0.1` keeps it to this machine and the tailnet.
 - People who come in over the tailnet are logged and rate-limited under the server's own address, since the tailnet connection reaches the proxy from inside the stack. Sign-in limits per account still apply.
 - With `docker/egress-firewall.sh`, tailnet traffic leaves over UDP: add `41641/udp 3478/udp` to `STORAGEFORGE_EGRESS_PORTS` for direct connections, or it falls back to Tailscale's relays over 443.
-- To leave the tailnet, remove the node in the admin console, then `docker compose down` and `docker volume rm storageforge_sf-tailscale`.
+- To leave the tailnet, remove the node in the admin console, take the `STORAGEFORGE_TS_DOMAIN` line out of `.env`, then `docker compose down` and `docker volume rm storageforge_sf-tailscale`.
 
 **Joining managed hosts to a tailnet.** To join hosts to a tailnet with a plan step, keep the auth key in the vault rather than in a plan:
 
