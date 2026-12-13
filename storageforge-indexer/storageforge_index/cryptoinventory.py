@@ -992,5 +992,6 @@ ACCOUNTED = {
     'docker/init-secrets.sh': {'nist-curve': 'tls-certificates'},
     'docker/init-volumes.sh': {'nist-curve': 'tls-certificates'},
     'docker/nginx*.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},
+    'docker/files/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},     # SF Files' own proxy: the same groups, hybrids first
     'docker/tunnel/entrypoint.sh': {'ed25519': 'ssh-host-keys', 'ssh-keygen-t': 'ssh-host-keys'},
 }

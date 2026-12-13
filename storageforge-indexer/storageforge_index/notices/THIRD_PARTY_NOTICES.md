@@ -42,6 +42,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | bash, coreutils, grep | from Wolfi | GPL-3.0-or-later | sfnet image | [gnu.org](https://www.gnu.org) |
 | iproute2 | from Wolfi | GPL-2.0-or-later | sfnet image | [kernel.org](https://git.kernel.org/pub/scm/network/iproute2/iproute2.git) |
 | wireguard-tools | from Wolfi | GPL-2.0-only | sfnet image | [wireguard.com](https://www.wireguard.com) |
+| ClamAV (`clamd`, `freshclam`) | from Wolfi | GPL-2.0-only, run as separate programs | SF Files image: scans every upload before it reaches a host | [clamav.net](https://www.clamav.net) |
 
 StorageForge runs these programs as separate programs. It does not link to the GPL ones.
 

@@ -1,0 +1,153 @@
+# SF Files: one library of every file on every host StorageForge manages (docs/files.md; the design is
+# docs/superpowers/specs/2026-12-12-sf-files-design.md). It runs on its own, with its own nginx and Authelia:
+#   STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.files.yml up -d --build
+#   docker compose -f docker-compose.files.yml exec files storageforge-files authelia user add NAME --role admin
+# It browses StorageForge's index through the main controller's read API (storageforge-files index set) and reaches a host for one
+# folder or one file at a time, over SSH with certificates of minutes from its own CA, to an account that can only run its helper.
+# Phase 1 is read-only.
+#
+#   proxy      nginx: the only published port, TLS (hybrid post-quantum key exchange first) on a self-signed certificate made at the
+#              first start. It asks Authelia about every request and passes on who the user is.
+#   authelia   the sign-in: its users file, a second factor, deny by default. Pinned by digest.
+#   files      SF Files. It believes who the user is only from the proxy (STORAGEFORGE_FILES_PROXY_HOST).
+# Every hop between them is TLS 1.3, on an internal certificate made at the first start that only they trust.
+#
+# Settings, in .env beside this file or the environment:
+#   STORAGEFORGE_FILES_DOMAIN      the name browsers use (required: the sign-in cookie is for it), e.g. files.example.net
+#   STORAGEFORGE_FILES_BIND        the address it is published on: 127.0.0.1 (the default) or one you choose
+#   STORAGEFORGE_FILES_PORT        the port (default 8480)
+#   STORAGEFORGE_FILES_TLS_NAMES   other names and addresses the self-signed certificate is made for (space-separated)
+#   STORAGEFORGE_FILES_INDEX_PIN   the main controller's certificate SHA-256, if not given to `index set --pin`
+# It is never published on the internet by itself. Where SF Edge is installed (the proxy branch), put it behind an exit as one of
+# its resources; elsewhere keep it on a LAN or VPN address.
+name: storageforge-files
+services:
+  files:
+    build:
+      context: .
+      target: files
+    image: storageforge-files:0.6.13
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      STORAGEFORGE_FILES_SCAN_MOST_MB: ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}
+      STORAGEFORGE_FILES_DOMAIN: ${STORAGEFORGE_FILES_DOMAIN:?set STORAGEFORGE_FILES_DOMAIN to the name browsers use}
+      STORAGEFORGE_FILES_PORT: ${STORAGEFORGE_FILES_PORT:-8480}
+      STORAGEFORGE_FILES_TLS_NAMES: ${STORAGEFORGE_FILES_TLS_NAMES:-}
+      STORAGEFORGE_FILES_TLS_DIR: /tls
+      STORAGEFORGE_FILES_AUTHELIA_DIR: /authelia
+      STORAGEFORGE_FILES_INTERNAL: "1"
+      STORAGEFORGE_FILES_PROXY_HOST: proxy
+      STORAGEFORGE_FILES_PROXY_SECRET_FILE: /var/lib/storageforge-files/proxy_auth
+      STORAGEFORGE_FILES_PROXY_INCLUDE_DIR: /proxy-auth
+      STORAGEFORGE_FILES_INDEX_PIN: ${STORAGEFORGE_FILES_INDEX_PIN:-}
+    volumes:
+      - sf-files-data:/var/lib/storageforge-files
+      - sf-files-tls:/tls
+      - sf-files-proxy-auth:/proxy-auth
+      - sf-files-authelia:/authelia
+      - sf-files-staging:/var/lib/storageforge-files-staging     # uploads while they are scanned, and the quarantine
+      - sf-files-clamd:/run/clamd                                # the scanner's socket: the only way to the scanner
+    tmpfs:
+      # each SSH connection's key, certificate and known_hosts live here for the minutes it lasts
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512m, pids: 128 }
+    logging: &logging
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+
+  # the virus scanner (the security review of phase 2, H1): clamd and freshclam under a user of their own, holding nothing of SF Files':
+  # SF Files streams each upload to it over the socket in sf-files-clamd. A network of its own, for freshclam's mirror only.
+  scanner:
+    build:
+      context: .
+      target: filesscan
+    image: storageforge-filesscan:0.6.13
+    restart: unless-stopped
+    user: "10005:10004"            # its own user; the group of SF Files' user, so SF Files may use the socket (0660)
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [scanner-egress]
+    environment:
+      STORAGEFORGE_FILES_SCAN_MOST_MB: ${STORAGEFORGE_FILES_SCAN_MOST_MB:-2000}
+    volumes:
+      - sf-files-clamav:/var/lib/clamav
+      - sf-files-clamd:/run/clamd
+    tmpfs:
+      # clamd spools INSTREAM (up to 2000 MiB) and extracts up to 4000 MiB. tmpfs counts against memory.
+      - /tmp:rw,noexec,nosuid,nodev,size=6144m
+    deploy:
+      resources:
+        # clamd holds its signatures in memory (about 1.2 GiB)
+        limits: { cpus: "1.0", memory: 9g, pids: 64 }
+    logging: *logging
+
+  authelia:
+    image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    restart: unless-stopped
+    user: "10004:10004"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      X_AUTHELIA_CONFIG: /config/configuration.yml
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /config/secrets/jwt
+      AUTHELIA_SESSION_SECRET_FILE: /config/secrets/session
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /config/secrets/storage_key
+    read_only: true
+    healthcheck: { disable: true }
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10004,gid=10004
+    volumes:
+      - sf-files-authelia:/config
+      - sf-files-tls:/tls:ro
+    depends_on:
+      files: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m, pids: 64 }
+    logging: *logging
+
+  proxy:
+    build:
+      context: .
+      target: filesproxy
+    image: storageforge-filesproxy:0.6.13
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${STORAGEFORGE_FILES_BIND:-127.0.0.1}:${STORAGEFORGE_FILES_PORT:-8480}:8443"
+    volumes:
+      - sf-files-tls:/tls:ro
+      - sf-files-proxy-auth:/proxy-auth:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    depends_on:
+      files: { condition: service_healthy }
+      authelia: { condition: service_started }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128m, pids: 64 }
+    logging: *logging
+
+networks:
+  scanner-egress:
+
+volumes:
+  sf-files-staging:
+  sf-files-clamav:
+  sf-files-clamd:
+  sf-files-data:
+  sf-files-proxy-auth:
+  sf-files-tls:
+  sf-files-authelia:
