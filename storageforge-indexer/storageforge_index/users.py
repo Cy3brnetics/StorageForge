@@ -256,6 +256,9 @@ def remove(conn: Conn, username: str) -> None:
     conn.execute('DELETE FROM security_webauthn WHERE lower(username) = lower(:n)', {'n': username})
     if not conn.execute('DELETE FROM users WHERE lower(username) = lower(:n)', {'n': username}).rowcount:
         raise UserError(f'no user {username!r}')
+    # and its operator devices: a later account of the same name must not download their profiles
+    from . import sfnetdevices
+    sfnetdevices.revoke_of(conn, username, f'account {username} removed')
 
 
 def _update(conn: Conn, username: str, sets: str, params: dict) -> None:
