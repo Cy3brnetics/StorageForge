@@ -169,6 +169,33 @@ the records at once, audited and alerted, without a plan ([the exit](edge-exit.m
 [domains](edge-dns.md#records-that-follow-the-exits)). The exits peer with each other on the edge network, so a remote device on any
 exit reaches every private resource it is allowed ([remote devices](edge-devices.md#private-resources)). Built, not lab-tested.
 
+## Relay paths: measured, nothing switched yet
+
+If a site could not reach one of its exits but another exit reached both, the traffic could go through that exit, which would copy
+the sealed WireGuard packets and hold no key. This release builds the measuring half of that (phase 2 of the
+[ring, relay and lockdown design](superpowers/specs/2026-12-12-ring-relay-lockdown-design.md)), the same as the storage network's
+([relay paths there](infrastructure-map.md#relay-paths-measured-nothing-switched-yet)). **Nothing is relayed and no path moves.**
+
+- **The path probe.** Every exit, site connector and the controller's link runs `storageforge-path`, the storage network's bash
+  probe, as a child of its own process, once its bundle has the edge network. Its configuration comes from the bundle's `net.json`:
+  the peers it steers for, the harder-to-reach end of each pair (a site for its exits, the link for the exits, of two exits the
+  first by name). Every 2 seconds it pings each over the edge interface and reads `wg show`. A path is down after 3 unanswered pings
+  with no bytes coming in, up again at one answer. It writes `path.json` in the node's run folder, which the node sends with its
+  status. It sets no endpoint, no route and no rule.
+- **The firewall.** An exit takes echo requests on the edge interface, at most 10 a second from each address; a site, the link and an
+  exit send them on it. Every other packet on the edge interface is dropped as before.
+- **The images.** The site connector's and the exit's images now carry `bash` and iputils' `ping`, which needs no capability in a
+  container (busybox's asks for `NET_RAW`, which they drop).
+- **The controller.** The **Network** page's **Paths** part (`GET /api/net/paths`, `view`) shows each node's probe and when it last
+  reported, the matrix (up or down, since when, the round trip, the last handshake), and per pair of the edge network whether it
+  would go through a relay and which, with the same order and timers as the storage network: 60 seconds down before a switch, 180
+  seconds up before going back, relay ports from 41000-41999. Exits may relay; a site only when it is given `relay`, which no plan
+  sets yet; the link never does.
+
+Tested with unit tests (the node's configuration, the controller's matrix and choice from statuses, the firewall lines) and in the
+site and exit images in Docker (bash, `wg`, `nft` and `ping` there, `ping` with every capability dropped, the probe run once). Not
+run on real hosts or in the KVM lab.
+
 ## A site's LAN DNS
 
 A site connector can also answer its own LAN's DNS, plain and encrypted, on the LAN address of its machine only: local resources

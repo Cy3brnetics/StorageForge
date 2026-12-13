@@ -1146,7 +1146,28 @@ loaders.network = async () => {
     } }, 'Endpoint…') : '']));
   fill($('#netpairs'), n.pairs.map((p) => [p.ends.join(' and '), p.psk ? (p.renew ? 'yes, renewal asked' : 'yes') : `none: ${p.why}`,
     p.gen ? String(p.gen) : '', when(p.made_at)]));
+  netPaths(await api('GET', '/api/net/paths'));
 };
+
+// The path probe's reports and what the controller would choose: measured only, nothing switched.
+const PATH_WHY = {
+  'no-relay': 'no node may relay for it', down: 'direct down', 'no-candidate': 'direct down, no relay reaches both ends',
+  blip: 'direct down, not for long enough yet', up: 'direct up', unknown: 'not measured yet', back: 'direct back, held long enough',
+  returning: 'direct back, not for long enough yet',
+};
+const secsAgo = (ts, now) => (ts ? `${Math.max(0, now - ts)} s ago` : 'never');
+function netPaths(p) {
+  const msg = $('#netpathsmsg');
+  msg.hidden = !(p.problems && p.problems.length);
+  if (!msg.hidden) say(msg, p.problems.join(' '), false);
+  const now = p.now || Math.floor(Date.now() / 1000);
+  fill($('#netprobes'), p.nodes.map((n) => [n.name, n.kind, n.relay ? 'yes' : 'no', n.probes.join(', ') || 'none',
+    n.probe.seen ? secsAgo(n.probe.written, now) : 'no report yet']));
+  fill($('#netmatrix'), p.matrix.map((r) => [r.by, r.by === r.a ? r.b : r.a, r.stale ? `${r.state} (stale)` : r.state,
+    r.since ? secsAgo(r.since, now) : '', r.rtt_ms == null ? '' : `${r.rtt_ms} ms`, secsAgo(r.handshake, now)]));
+  fill($('#netrelays'), p.pairs.map((c) => [`${c.a} and ${c.b}`, c.caller, c.mode === 'relay' ? 'a relay' : 'direct',
+    c.primary || '', (c.backups || []).join(', '), PATH_WHY[c.why] || c.why]));
+}
 $('#netrenew').addEventListener('click', () => plan('net-renew', {}));
 
 // ── set up hosts by hand (deploy-kit): the same questions as the main controller's wizard, files instead of a plan of steps ──

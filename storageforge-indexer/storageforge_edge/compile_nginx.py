@@ -74,7 +74,7 @@ import re
 
 from storageforge_index import accessrules
 
-from . import drops
+from . import drops, edgepath
 
 TABLE = 'storageforge_edge_exit'
 CRS = '/etc/nginx/owasp-modsecurity-crs'
@@ -1008,9 +1008,9 @@ def nft_ruleset(cfg: dict) -> str:
 
         input    what the exit opened; the operator's bans and CrowdSec's dropped; 80 from anyone; 443 and the stream ports from the addresses some
                  rule could let through (all of them when a rule allows any, a country or an ASN); the edge network's WireGuard
-                 port; on the edge interface only replies; the rest counted, logged at a limited rate and dropped
-        output   on the edge interface only to its resources' targets (the site connectors' address and port) and the controller
-                 when it is reached over it; the rest counted, logged and dropped. Elsewhere out is open: certificates, DB-IP,
+                 port; on the edge interface only replies, and echo requests from its peers at a limited rate (the path probe); the rest counted, logged at a limited rate and dropped
+        output   on the edge interface only to its resources' targets (the site connectors' address and port), the controller
+                 when it is reached over it, and echo requests (the path probe); the rest counted, logged and dropped. Elsewhere out is open: certificates, DB-IP,
                  CrowdSec's hub and the controller over the internet all need it
         forward  nothing, but one flow when the controller is on the edge network: the sites this exit relays (relay) to the
                  controller's API (controller_net), and its answers, on the edge interface only. The exit proxies, it never routes
@@ -1063,7 +1063,8 @@ def nft_ruleset(cfg: dict) -> str:
          '\tcounter banned_dropped { comment "banned by the operator" }',
          *(['\tcounter dropped_devices { comment "in from a remote device: not the proxy or its DNS" }',
             '\tcounter device_egress { comment "through, from a remote device: never" }'] if cl else []),
-         '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines()]
+         '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines(),
+         edgepath.echo_set_line()]
     banned = [ipaddress.ip_network(str(b), strict=False) for b in cfg.get('banned') or []]
     for fam in (4, 6):
         els = [str(n) for n in ipaddress.collapse_addresses(n for n in banned if n.version == fam)]
@@ -1083,6 +1084,7 @@ def nft_ruleset(cfg: dict) -> str:
             if dns else []),
           *_peer_in_lines(iface, cfg.get('peers')),
           *_worker_in_lines(cfg.get('workers')),
+          edgepath.echo_in_line(iface),
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
           *([f'\t\tiifname != "{c_if}" ip saddr {c_range} counter name "dropped_in" drop comment "the client network comes in on its interface only"',
              f'\t\tiifname "{c_if}" ip daddr {c_addr} tcp dport {{ {", ".join(map(str, c_tcp))} }} counter accept comment "remote devices: the proxy and its DNS"',
@@ -1131,7 +1133,8 @@ def nft_ruleset(cfg: dict) -> str:
     if dns:
         for proto in ('tcp', 'udp'):
             L.append(f'\t\toifname "{iface}" {d_fam} daddr {d_addr} {proto} dport {d_pport} counter accept comment "zone transfers from the hidden primary"')
-    L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn', *drops.update_lines('out', f'oifname "{iface}" '),
+    L += [edgepath.echo_out_line(iface),
+          f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn', *drops.update_lines('out', f'oifname "{iface}" '),
           f'\t\toifname "{iface}" counter name "dropped_out" drop', '\t}',
           *(['\tchain prerouting {', '\t\ttype filter hook prerouting priority raw; policy accept;',
              f'\t\tiifname "{c_if}" ip daddr != {c_addr} limit rate {LOG_RATE} log prefix "edge-exit device egress: " level warn',

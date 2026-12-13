@@ -34,7 +34,7 @@ import json
 import re
 import time
 
-from . import drops, edgenet, tokens
+from . import drops, edgenet, edgepath, tokens
 
 TARGETS_FILE = 'targets.conf'
 CHECK = ('storageforge-edge-site', 'check', '{staging}')
@@ -423,6 +423,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept']
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {wg} counter accept comment {_q("WireGuard to exit " + name)}')
+    L.append(edgepath.echo_out_line(iface))
     for f in t['forwards']:
         L.append(f'\t\t{_fam(f["address"])} daddr {f["address"]} {f["proto"]} dport {f["target_port"]} counter accept '
                  f'comment {_q(f["resource"] + ": its target")}')

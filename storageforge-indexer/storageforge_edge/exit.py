@@ -58,7 +58,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, seal, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, edgepath, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -1229,7 +1229,8 @@ def iface_in_use(state: Path) -> str | None:
 
 def ship_status(state: Path, now: float | None = None) -> dict:
     """What the exit ships with each batch: its firewall's counters and the addresses it dropped, CrowdSec's bans (the 200 that end
-    last), its certificates, its handshakes, whether it has the GeoIP databases, and the serial in use."""
+    last), its certificates, its handshakes, whether it has the GeoIP databases, the serial in use, and what its path probe saw of the
+    other exits (edgepath.py)."""
     now = now if now is not None else time.time()
     fw = drops.read(_tool('nft'), cn.TABLE)
     bans = bans_now(now)
@@ -1244,7 +1245,7 @@ def ship_status(state: Path, now: float | None = None) -> dict:
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
             'workers': exitworkers.status(files, now), 'device_dns': exitdoh.status(certs_dir(state), files),
-            'site_certs': site_certs(state, files), 'at': int(now)}
+            'site_certs': site_certs(state, files), 'paths': edgepath.read_state(run_dir()), 'at': int(now)}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──
@@ -1531,8 +1532,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     signin = Signin(state, out)
 
     secondary = doh = None
+    probe = edgepath.Agent(run_dir(), out)
 
     def _stop(*_):
+        probe.stop()
         stop_parts(proc, signin, secondary, doh, out)
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
@@ -1589,6 +1592,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         except (exitdns.DnsConfError, seal.SealError, OSError, ValueError) as exc:
             print(f'edge exit: DNS: {exc}', file=out)
         upkeep()
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'exit')
         try:
             for said in exitworkers.upkeep(state, n, transport, current_set(state, Path(n.state['root'])) or {}, logs_dir()):
                 print(f'edge exit: {said}', file=out)

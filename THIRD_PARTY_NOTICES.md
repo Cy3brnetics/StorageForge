@@ -40,7 +40,8 @@ If prebuilt images are published later, two things change, and they will be deal
 | Firecracker | v1.18.0 | Apache-2.0 | Key enclave | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) |
 | Tailscale | 1.104.7 | BSD-3-Clause | Tailscale add-on image | [tailscale/tailscale](https://github.com/tailscale/tailscale) |
 | nftables | from Wolfi | GPL-2.0-only | Tailscale add-on image | [netfilter.org](https://netfilter.org/projects/nftables/) |
-| bash, coreutils, grep | from Wolfi | GPL-3.0-or-later | sfnet image | [gnu.org](https://www.gnu.org) |
+| bash, coreutils, grep | from Wolfi | GPL-3.0-or-later | sfnet image; bash in the edge site and exit images too (the path probe) | [gnu.org](https://www.gnu.org) |
+| iputils (`ping`) | from Wolfi | BSD-3-Clause and GPL-2.0-or-later | Edge site and exit images: the path probe | [iputils/iputils](https://github.com/iputils/iputils) |
 | iproute2 | from Wolfi | GPL-2.0-or-later | sfnet image | [kernel.org](https://git.kernel.org/pub/scm/network/iproute2/iproute2.git) |
 | wireguard-tools | from Wolfi | GPL-2.0-only | sfnet image | [wireguard.com](https://www.wireguard.com) |
 | PowerDNS Authoritative Server | 5.0.10, the upstream image `powerdns/pdns-auth-50` pinned by digest, pulled, not redistributed in an image of ours | GPL-2.0-only | Edge controller: the hidden primary of the domains the exits serve (its own container) | [powerdns.com](https://github.com/PowerDNS/pdns) |
