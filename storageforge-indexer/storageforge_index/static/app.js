@@ -1221,7 +1221,7 @@ $('#export').addEventListener('click', async () => {
 });
 function alertPanel(msg) { showTab('details'); $('#summary').prepend(text('p', msg, 'st-failed')); }
 
-/* ── signed-in user (signing in happens on /login; session.js handles the session ending) ── */
+/* ── signed-in user (signing in happens at the sign-in portal; session.js handles the sign-in ending) ── */
 let user = null;
 function setUser(name, me = null) {
   user = name; sfUserName = name || '';
@@ -1230,22 +1230,9 @@ function setUser(name, me = null) {
     lock.textContent = name ? t('chrome.signout.user', { user: name }) : t('chrome.signin');
     lock.classList.toggle('locked', !name);
   }
-  $('#sessfield').hidden = !name;
-  if (me) { $('#sesslen').value = String(me.session_minutes); sfSessionEnds(me.session_ends); }
+  if (me) sfSessionEnds(me.session_ends);
 }
 
-$('#sesslen').addEventListener('change', async (ev) => {
-  try {
-    const me = await (await api('/api/me', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                                             body: JSON.stringify({ session_minutes: Number(ev.target.value) }) })).json();
-    setUser(me.username, me);
-    toast(`Sessions now last ${$('#sesslen').selectedOptions[0].textContent} after sign-in`);
-  } catch (err) {
-    const me = await getJSON('/api/me').catch(() => null);
-    if (me) setUser(me.username, me);
-    if (!/Sign in/.test(err.message)) notify(err.message, 'error');
-  }
-});
 $('#cmdk').addEventListener('click', sfPalette);
 /* The command palette (Ctrl+K) offers the views and the panels the router knows, and the Security sub-panels, to the account that may use them. */
 const routeGo = (view, panel, params = {}) => () => {          // the router's own grammar and one step in the history; pushState fires no hashchange, so the page is told here

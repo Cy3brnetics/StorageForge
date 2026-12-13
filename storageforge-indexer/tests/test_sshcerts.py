@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import serialization
 import dbfactory
 from storageforge_index import alerts, changes, server, sshca, sshcerts, steps_sshca, users, vault
 from storageforge_index.runner import ephemeral_agent
+from signin import sign_in, confirm, sign_in_page
 
 SECRET = b's' * 48
 PW = 'correct horse battery staple 9'
@@ -92,7 +93,7 @@ class Authority(Kept):
         sshcerts.ensure_ca(self.vault)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
         users.create(self.conn, 'admin', PW, 'admin')
-        c.post('/api/login', json={'username': 'admin', 'password': PW})
+        sign_in(c, 'admin')
         res = c.post('/api/keys/ssh-ca/user-certificate', json={'key_name': 'scan-key', 'user': 'alice', 'host': 'nas'})
         self.assertEqual(res.status_code, 201)
         cert = self.read(res.get_json()['certificate'])
@@ -285,12 +286,12 @@ class Authority(Kept):
         app = server.create_app(server.App(self.db), 's' * 48)
         viewer, admin = app.test_client(), app.test_client()
         for client, name in ((viewer, 'viewer'), (admin, 'admin')):
-            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+            self.assertEqual(sign_in(client, name).status_code, 200)
         writes = (('post', '/api/keys/ssh-ca', {}), ('put', '/api/keys/ssh-ca/hosts/nas', {'console': True, 'scan': True}), ('post', '/api/keys/ssh-ca/hosts/nas/certificate', {}),
                   ('post', '/api/keys/ssh-ca/certificates/7/revoke', {}), ('post', '/api/keys/ssh-ca/plan', {'kind': 'krl'}))
         for method, path, body in writes:
             self.assertEqual(getattr(viewer, method)(path, json=body).status_code, 403, path)
-        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(confirm(admin).status_code, 200)
         self.assertIsNone(admin.get('/api/keys/ssh-ca').get_json()['ca'])
         self.assertEqual(admin.post('/api/keys/ssh-ca/plan', json={'kind': 'krl'}).status_code, 400, 'no CA yet')
         made = admin.post('/api/keys/ssh-ca', json={})
@@ -615,10 +616,7 @@ class BrowserSshCa(Kept):
         page, errors = browser.new_page(), []
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         base = f'http://127.0.0.1:{http.server_port}'
-        page.goto(base + '/login')
-        page.fill('input[type=text], input[name=username], #username', 'admin')
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, base, 'admin')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
         page.goto(base + '/admin#/enclave')

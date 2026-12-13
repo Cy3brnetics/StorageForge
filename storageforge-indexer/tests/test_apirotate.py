@@ -6,6 +6,7 @@ Against the real client and the TLS server of apifake.py. The platform here tell
 each request carries, as a real one does: a route answers 401 to a token it does not know. The answers are those of
 test_apireadback.py (Proxmox VE's /access/permissions and token metadata, from pve-docs/api-viewer/apidoc.js, fetched 2026-11-20)."""
 import time
+from signin import sign_in
 
 try:
     from test_apiconn import TOKEN, TOKEN_ID, Base
@@ -164,7 +165,7 @@ class Rotation(Base):
         users.create(self.conn, 'admin', PW, 'admin')
         app = server.create_app(server.App(self.db), 's' * 48)
         c = app.test_client()
-        c.post('/api/login', json={'username': 'admin', 'password': PW})
+        sign_in(c, 'admin')
         del self.known[NEW]
         r = c.post(f'/api/keys/platforms/{self.row["conn_id"]}/token', json={'token_id': NEW_ID, 'token': NEW})
         self.assertEqual(r.status_code, 409, r.get_json())

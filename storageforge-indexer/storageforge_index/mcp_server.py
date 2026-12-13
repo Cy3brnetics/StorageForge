@@ -5,19 +5,19 @@ or a plan's report-only script (docs/mcp.md).
     storageforge-mcp stdio --user NAME        a client that starts the server itself, on the controller (docker compose exec -i ...)
     storageforge-mcp http [--listen ADDR]     streamable HTTP for clients elsewhere, 127.0.0.1:8765 unless told otherwise; every
                                               request needs a bearer token
-    storageforge-mcp token --user NAME        a bearer token for one account, after its password (--revoke ends one)
+    storageforge-mcp token --user NAME        a bearer token for one account, on the server's shell (--revoke ends one)
     storageforge-mcp tools [--json]           every tool, its group, whether it is on, and the permission it needs
 
 What it never does:
 
 - **No unauthenticated listener.** Over HTTP every request carries a bearer token that is a web session of a StorageForge account
-  (users.issue_bearer): the same rows, lifetime and sign-out as the web UI, so there is no second account system. Over stdio it acts as the
+  (users.issue_bearer), made on the server's shell: a row in web_sessions that a disabled account or a changed role ends at once. Over stdio it acts as the
   account named with --user, as trusted as the CLI on the controller is, since whoever can start it can run storageforge-index too.
 - **No permission of its own.** Each tool names the API route that does the same thing in the web UI, and permissions.allows decides
   with the account's role, as it does for the route. A tool the account may not use answers so, and the refusal is audited.
 - **Nothing that changes a host.** The tools read the index, start a scan (which reads, and is what "Scan now" does), check plans against
   the index and write a plan's script, which only reports until someone runs it with its mode flag. Deploys, applies and the console are
-  not here: they need the password typed again within five minutes (and route codes or a FIDO2 touch where set), which lives in the
+  not here: they need a fresh second factor at the sign-in service (and route codes or a FIDO2 touch where set), which lives in the
   web session, and their checks live in the web app (server.create_app). docs/mcp.md says what bringing them here would take.
 - **No secrets in answers.** Every answer goes through redact(): fields named for a secret are blanked and text is scrubbed as host logs
   are (hostlogs.scrub). Nothing here reads the vault's keys or values; only the audit MAC key is kept, as the web app keeps it.
@@ -78,10 +78,14 @@ class Principal:
         return cls(user.username, user.role, frozenset(user.permissions), via)
 
 
+def principal_user(conn, username: str) -> users.User | None:
+    rows = conn.all('SELECT user_id, session_version FROM users WHERE lower(username) = lower(:n) AND disabled_at IS NULL', {'n': username})
+    return users.load(conn, f'{rows[0][0]}:{rows[0][1]}') if rows else None
+
+
 def principal_for_user(conn, username: str, via: str = 'stdio') -> Principal | None:
     """The account stdio acts as, read again for every call so that a disabled account or a changed role counts at once."""
-    rows = conn.all('SELECT user_id, session_version FROM users WHERE lower(username) = lower(:n) AND disabled_at IS NULL', {'n': username})
-    user = users.load(conn, f'{rows[0][0]}:{rows[0][1]}') if rows else None
+    user = principal_user(conn, username)
     return Principal.of(user, via) if user else None
 
 
@@ -763,16 +767,20 @@ def cmd_token(args, db: Database) -> int:
             return 0 if ok else 1
         if not args.user:
             raise SystemExit('name the account: --user NAME (or STORAGEFORGE_MCP_USER)')
-        user = users.authenticate(conn, args.user, _read_password(f'Password for {args.user}: '))
+        # the server's shell is trusted as the CLI is (stdio acts as any account from it too); the sign-in service guards the web UI only
+        user = principal_user(conn, args.user)
         ts = load_toolset(db)
-        ts.audit(conn, f'mcp:{args.user}', 'mcp.token', 'ok' if user else 'denied', None, {'username': args.user})
+        ts.audit(conn, f'mcp:{args.user}', 'mcp.token', 'ok' if user else 'denied', None, {'username': args.user, 'minutes': args.minutes})
         if user is None:
-            print('wrong account or password, or the account is disabled', file=sys.stderr)
+            print(f'no enabled account {args.user!r}', file=sys.stderr)
             return 1
-        token = users.issue_bearer(conn, user)
+        try:
+            token = users.issue_bearer(conn, user, args.minutes)
+        except users.UserError as e:
+            raise SystemExit(str(e)) from None
         print(token)
-        print(f'a bearer token for {user.username} ({user.role}): it ends {user.session_minutes} minutes from now, at "sign out everywhere", '
-              'a password change or when the account is disabled. Keep it like a password.', file=sys.stderr)
+        print(f'a bearer token for {user.username} ({user.role}): it ends {args.minutes} minutes from now, when the account is disabled or '
+              'its role changes, or with `storageforge-mcp token --revoke`. Keep it like a password.', file=sys.stderr)
         return 0
     finally:
         conn.close()
@@ -839,8 +847,10 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument('--allowed-host', action='append', default=_env_list('STORAGEFORGE_MCP_ALLOWED_HOSTS'),
                    help='a Host header to accept besides loopback, such as sf.lan:443 behind the proxy (repeat)')
     groups(h)
-    t = sub.add_parser('token', help="a bearer token for one account, after its password (stdin when it is not a terminal)")
+    t = sub.add_parser('token', help="a bearer token for one account, made on the server's shell")
     t.add_argument('--user', default=os.environ.get('STORAGEFORGE_MCP_USER'))
+    t.add_argument('--minutes', type=int, default=users.SESSION_MINUTES,
+                   help=f'how long it lasts: {users.SESSION_MINUTES} to {users.MAX_SESSION_MINUTES} (default {users.SESSION_MINUTES})')
     t.add_argument('--revoke', action='store_true', help='end the token read from stdin instead')
     ls = sub.add_parser('tools', help='every tool, its group, whether it is on and the permission it needs')
     ls.add_argument('--json', action='store_true')

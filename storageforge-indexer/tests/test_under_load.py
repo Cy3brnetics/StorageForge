@@ -12,6 +12,7 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import folders, server, users
+from signin import sign_in
 
 PW = 'under-load-password-0123456789'
 
@@ -32,7 +33,7 @@ class Base(unittest.TestCase):
 
     def client(self):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         return c
 
 
@@ -143,7 +144,7 @@ class Server(Base):
         with mock.patch.object(server, 'FOLDER_PARALLEL', 1):
             web = server.create_app(server.App(self.db), 's' * 48)
             c = web.test_client()
-            c.post('/api/login', json={'username': 'admin', 'password': PW})
+            sign_in(c, 'admin')
             started = time.time()
             self.assertEqual(c.get('/api/filemap?folders=1&min_size=1').status_code, 200)
         self.assertLess(time.time() - started, 5)

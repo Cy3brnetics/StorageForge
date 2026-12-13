@@ -8,6 +8,7 @@ from pathlib import Path
 import dbfactory
 from storageforge_index import logrules, server, users
 from test_logrules import Db, row
+from signin import CODE, sign_in
 
 PW = 'a long enough password'
 
@@ -25,18 +26,18 @@ class RouteKeyNeedsThePassword(unittest.TestCase):
 
     def browser(self):
         c = self.web.test_client()
-        r = c.post('/api/login', json={'username': 'root', 'password': PW, 'route_code': True})
+        r = sign_in(c, 'root', route_code=True)
         self.assertEqual(r.status_code, 200)
         self.assertLess(abs(r.get_json()['now'] - time.time()), 5)
         return c, r.get_json()['route_key']
 
     def test_a_recent_sign_in_is_not_enough_and_wrong_passwords_are_limited(self):
         c, key = self.browser()
-        self.assertEqual(c.post('/api/routecode', json={}).status_code, 403, 'the password is in the request or nothing is given')
-        self.assertEqual(c.post('/api/routecode', json={'password': 'wrong one'}).status_code, 403)
-        self.assertEqual(c.post('/api/routecode', json={'password': PW}).get_json()['route_key'], key)
+        self.assertEqual(c.post('/api/routecode', json={}).status_code, 403, 'a second factor is in the request or nothing is given')
+        self.assertEqual(c.post('/api/routecode', json={'method': 'totp', 'code': '000000'}).status_code, 403)
+        self.assertEqual(c.post('/api/routecode', json={'method': 'totp', 'code': CODE}).get_json()['route_key'], key)
         for _ in range(8):
-            r = c.post('/api/routecode', json={'password': 'wrong one'})
+            r = c.post('/api/routecode', json={'method': 'totp', 'code': '000000'})
         self.assertEqual(r.status_code, 429, 'guesses are limited as /api/reauth limits them')
 
 

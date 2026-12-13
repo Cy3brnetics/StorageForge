@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from signin import sign_in
 
 try:
     import dbfactory
@@ -172,7 +173,7 @@ class Api(unittest.TestCase):
     def test_routes(self):
         for path in ('/api/hostconfigs', f'/api/hostconfigs/{self.first}', '/api/hostconfigs/script?host=nas', '/api/hostconfigs/bundle'):
             self.assertEqual(self.client.get(path).status_code, 401, path)
-        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(self.client, 'alice')
         got = self.client.get('/api/hostconfigs').json
         self.assertEqual(([v['host'] for v in got['versions']], got['not_captured']), (['nas'], ['new']))
         one = self.client.get(f'/api/hostconfigs/{self.first}').json

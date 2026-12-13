@@ -16,6 +16,7 @@ from storageforge_index import server, users
 from storageforge_index.db import Database
 from test_capacity_once import fleet
 from test_datacenter import seed
+from signin import sign_in_page
 
 PW = 'correct horse battery staple'
 SHOTS = os.environ.get('SF_DC_SHOTS')
@@ -65,10 +66,7 @@ class BrowserDatacenter(unittest.TestCase):
         page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
         page.on('console', lambda m: errors.append(m.text) if 'Content Security Policy' in m.text else None)
         base = self.base[which]
-        page.goto(base + '/login?next=' + path)
-        page.fill('input[type=text], input[name=username], #username', user)
-        page.fill('input[type=password]', PW)
-        page.press('input[type=password]', 'Enter')
+        sign_in_page(page, base, user, path)
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
         self.addCleanup(lambda: self.assertEqual(errors, []))

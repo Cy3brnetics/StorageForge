@@ -264,7 +264,6 @@ MEDIUM = {
     'test_kvm.Api',
     'test_platform.ServerTests',
     'test_remote_nodes.Lockdown',
-    'test_roles.ResetLinks',
     'test_roles.SearchOnly',
     'test_scan_signs.Signs',
     'test_scheduler.SchedulerSafetyTests',

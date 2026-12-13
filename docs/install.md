@@ -57,14 +57,14 @@ curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/insta
 | Database | SQLite or PostgreSQL. Not asked on an upgrade: an installation keeps its database. | `--postgres` |
 | Network | The port, and whether the web UI is published on every address or only on this machine, for a reverse proxy | `--port`, `--localhost` |
 | Display name and logo | Optional, the white label: the name every page shows, and an SVG or PNG logo. Set with `site init`. | `--display-name`, `--logo`, `--site-name` |
-| Sign-in | The first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
+| Sign-in | First the **sign-in name**: the name browsers open the web UI by, with a dot in it, such as `sf.home.lan`. People sign in at `https://<name>:<port>`, so your DNS, or the hosts file of each computer you browse from, must point it at this machine. The answer already chosen is this machine's full name (`hostname -f`) when it has a dot; without one you type a name. It is asked on an upgrade too, with the name `.env` has. It goes into `.env` as `STORAGEFORGE_AUTH_DOMAIN` and into `STORAGEFORGE_TLS_NAMES`, the certificate's names. Then, for a new installation, the first admin's name and email, and the password, typed twice and never shown. Leave the name empty to make the admin yourself afterwards. | `--auth-domain`, `--admin-user`, `--admin-email`, `STORAGEFORGE_ADMIN_PASSWORD` |
 | Automatic updates | On or off | `--auto-update` |
 | Features | Which parts of the web UI to turn on: all but Agent and Storage network to start with, which need setting up on the hosts. [Feature switches](web-ui.md#feature-switches) | `--features` |
 
 **The summary** lists every answer and the command that installs the same way with no questions, for example:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir /home/me/storageforge --localhost --port 9443 --display-name 'Acme Lab' --admin-user alice --admin-email alice@example.org --features backups,moves,schedule,planner,workloads,toolbox,network,hostlogs
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --non-interactive --dir /home/me/storageforge --localhost --port 9443 --auth-domain sf.home.lan --display-name 'Acme Lab' --admin-user alice --admin-email alice@example.org --features backups,moves,schedule,planner,workloads,toolbox,network,hostlogs
 ```
 
 The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
@@ -83,6 +83,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
 | `--postgres` | Use PostgreSQL: makes a `POSTGRES_PASSWORD` and sets `COMPOSE_FILE` in `.env`, so later `docker compose` commands take both files |
 | `--localhost` | Publish the web UI on 127.0.0.1 only (`STORAGEFORGE_HTTPS_BIND`) |
 | `--port PORT` | Publish the web UI on this port (`STORAGEFORGE_HTTPS_PORT`) |
+| `--auth-domain NAME` | The name browsers open the web UI by, with a dot in it (`STORAGEFORGE_AUTH_DOMAIN`): people sign in at `https://NAME:PORT`. Also added to `STORAGEFORGE_TLS_NAMES`. Without it: the name `.env` already has, else this machine's full name when it has a dot. A version that signs in at the sign-in service does not start without one, so without any the installer stops before starting anything and asks for this option. An address is refused: the sign-in cookie is for a name |
 | `--no-start` | Clone and configure, but don't build or start |
 | `--auto-update` | Also install the `storageforge-update` service and an hourly timer, which install each newer signed release of this installation's branch (`main`, or the `--branch` you name). It needs systemd and an account that reaches Docker without `sudo`, and writes to `/etc/systemd/system` (through `sudo` when you are not root). With `--no-start` the timer is written but not enabled. [Updates](operations.md#updates) |
 | `--features LIST` | The features to turn on, separated by commas, or `all` or `none`; the rest are off. Default: all on. The names are `backups` (needs `moves`), `moves`, `schedule`, `planner`, `workloads`, `toolbox` (needs `workloads`), `network`, `sfnet`, `hostlogs` and `agent`. Written to `.env` as `STORAGEFORGE_FEATURES`, the default until an admin saves **Admin → Features**, and set in the running app with `storageforge-index features set` |
@@ -90,14 +91,22 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`.
 | `--logo FILE` | An SVG or PNG logo, at most 256 KiB, on this machine |
 | `--site-name NAME` | The site's own name for `site init`. Default: the display name |
 | `--admin-user NAME` | Make the first admin with this name. The password comes from `STORAGEFORGE_ADMIN_PASSWORD`, 12 characters or more, and goes to the app on stdin, never on a command line. Without it, the last steps say how to make the admin yourself |
-| `--admin-email EMAIL` | The first admin's email, for the sign-in service when the version installed has one |
+| `--admin-email EMAIL` | The first admin's email, in the sign-in service. Optional |
 | `--interactive` | Ask, even with options, which become the answers already chosen. It needs a terminal |
 | `--non-interactive` | Ask nothing, even in a terminal |
 | `--plain` | Ask plain numbered questions, not in a dialog |
 
 Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- --branch mcp --localhost`. To read the script before it runs, download it first: `curl -fsSL …/install.sh -o install.sh && less install.sh && sh install.sh`. Then go on at [Back up the vault secret now](#back-up-the-vault-secret-now).
 
-**The first admin and sign-in.** When the version installed signs in through Authelia (`storageforge-index authelia --help` answers), the installer runs `authelia init` and makes the admin with `authelia user add`. Otherwise it makes a local account with `user add`. Either way the password goes in on stdin.
+**The first admin and sign-in.** When the version installed signs in at the sign-in service (its `docker-compose.yml` needs `STORAGEFORGE_AUTH_DOMAIN`), the installer makes the admin there and nowhere else, with the password on stdin:
+
+```bash
+printf '%s\n' "$PW" | docker compose exec -T storageforge storageforge-index authelia user add NAME --role admin --email ADDR --password-stdin
+```
+
+It does not run `authelia init`: the container's entrypoint does at each start, before the app is healthy. The last steps say to open `https://<sign-in name>:<port>`, sign in, register a second factor (an authenticator app or a security key) and read the one-time code that confirms it is you with `docker compose exec storageforge storageforge-index authelia codes`. A release from before the sign-in service (0.6.11 and older) still gets a local account with `user add`.
+
+**An upgrade into the sign-in service** (run the installer again over an installation from before it) does the rest of [Moving to the sign-in service](operations.md#moving-to-the-sign-in-service) for you: it asks for the sign-in name (or takes `--auth-domain`, `.env`'s or the machine's), writes it, starts the new release, runs `authelia migrate` and then `docker compose restart authelia`. The last steps list the accounts that moved, those whose passwords could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read) with the command that gives each a new one, `authelia user passwd NAME`, and any not moved for want of a group. Security keys registered with the old sign-in cannot move: everyone registers a second factor again at their first sign-in. The certificate was made before and does not name the sign-in name, so they also show how to make a new one. It moves them whenever the sign-in service has no accounts yet, so a run that stopped half way is caught up by the next; an upgrade where it has some moves nothing.
 
 ### Get the code
 
@@ -109,10 +118,11 @@ git checkout v0.6.11                                           # a release; main
 
 ### Choose settings before the first start
 
-Put settings in a file `.env` beside `docker-compose.yml`. All are optional. Those worth deciding now:
+Put settings in a file `.env` beside `docker-compose.yml`. One is required, the others are optional. Those worth deciding now:
 
 ```bash
 # .env
+STORAGEFORGE_AUTH_DOMAIN=storageforge.lan              # required: the name browsers open the web UI by, with a dot in it
 STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the self-signed certificate
 STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is published on
 # STORAGEFORGE_HTTPS_BIND=127.0.0.1                    # only this machine, for a reverse proxy in front
@@ -121,6 +131,7 @@ STORAGEFORGE_SCAN_INTERVAL=6h                          # rescan bound hosts this
 ```
 
 - **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts, and P-384 or P-256 from FIPS-mode hosts that have no X25519, each recorded as classical. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
+- **`STORAGEFORGE_AUTH_DOMAIN` is required.** People sign in at the stack's sign-in service, and its cookie is for this name, so the web UI is opened by it, not by an address: put it in your DNS (or each browser machine's hosts file) and in `STORAGEFORGE_TLS_NAMES`. It needs a dot (`forge.home.arpa`, `storageforge.lan`). The stack does not start without it.
 - **The certificate is made on the first start.** It names the machine's hostname and main address, plus `STORAGEFORGE_TLS_NAMES`, so set that first. To use your own certificate instead, see [Certificates](operations.md#certificates).
 - **Every other setting** is in [Operations → Configuration](operations.md#configuration).
 
@@ -136,6 +147,8 @@ The first start runs the one-shot `init-secrets` service, then exits. It makes t
 - the vault secret, which unlocks the encrypted key vault;
 - the session secret;
 - the self-signed certificate.
+
+The `storageforge` service then writes the sign-in service's configuration, secrets and internal certificate (`authelia init`, at each start), and the `authelia` service starts once it is healthy.
 
 Nothing is needed on the host for this, so a stack manager such as Portainer or Dockge can deploy the folder as it is.
 
@@ -153,7 +166,7 @@ Nothing is needed on the host for this, so a stack manager such as Portainer or 
 - **Scheduled sync and webhooks** redeploy on each push to the branch, so leave them off on `main` unless you want every commit; a migration runs on each new version.
 - **The `docker compose exec …` commands below** run from the Docker host as `docker exec storageforge-storageforge-1 …` (`-it` where it prompts), or from the tool's terminal for the `storageforge` container. The stack names its project `storageforge`; if the tool names it after the stack instead, use that name.
 
-**It worked if** `docker compose ps` shows `storageforge` and `proxy` running and healthy, and `init-secrets` exited 0. To ask the app itself:
+**It worked if** `docker compose ps` shows `storageforge` and `proxy` running and healthy, `authelia` running, and `init-secrets` exited 0. To ask the app itself:
 
 ```bash
 docker compose exec storageforge storageforge-index healthcheck
@@ -169,30 +182,30 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 
 ### Make the first admin
 
-Either:
+Accounts are the sign-in service's. Make the first one, in the group that gives `admin`:
 
 ```bash
-docker compose exec storageforge storageforge-index user add admin     # prompts for a password, 12 characters or more
+docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
+# prompts for a password, 12 characters or more; --password-stdin reads it from a pipe instead
 ```
 
-or name the site and take a one-time link instead, so no password is typed on the server:
-
-```bash
-docker compose exec storageforge storageforge-index site init --name home
-# First admin, once and within 3 days: https://<this machine>/enroll#...
-```
-
-`site init` also sets the vault to take only keys generated in it. See [Starting a new site](operations.md#starting-a-new-site).
+The sign-in service reads its users file again by itself. To name the site and set the vault to take only keys generated in it, also run `docker compose exec storageforge storageforge-index site init --name home`; see [Starting a new site](operations.md#starting-a-new-site).
 
 ### Sign in
 
-Open `https://<this machine>:8443`. The browser warns about the certificate the first time. Before you accept it, compare its fingerprint with the one the stack printed:
+Open `https://<STORAGEFORGE_AUTH_DOMAIN>:8443`. The browser warns about the certificate the first time. Before you accept it, compare its fingerprint with the one the stack printed:
 
 ```bash
 docker compose logs init-secrets | grep -i fingerprint
 ```
 
-Sign in as `admin`. Add other people from the **Audit** panel (accounts, invite links and roles), each with the role they need. See [Administration](features/administration.md#accounts-and-sign-in).
+You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server, so the one-time code that confirms it is you is written to a file instead:
+
+```bash
+docker compose exec storageforge storageforge-index authelia codes
+```
+
+Add other people with `authelia user add NAME --role viewer` (or `--group GROUP`), each with the role they need. Which group gives which role is in **Audit → Roles**. See [The sign-in service](operations.md#the-sign-in-service) and [Administration](features/administration.md#accounts-and-sign-in).
 
 ## 3. Your first host
 
@@ -382,9 +395,10 @@ pip install .                                                   # or: pip instal
 export STORAGEFORGE_VAULT_SECRET="$(openssl rand -base64 48)"   # keep it: it unlocks the vault
 export STORAGEFORGE_SESSION_SECRET="$(openssl rand -base64 48)"
 storageforge-index vault init
-storageforge-index user add admin
 storageforge-index serve --listen 127.0.0.1 --port 8080
 ```
+
+- **Signing in** takes a proxy in front that asks a sign-in service and sets `Remote-User` and `Remote-Groups` itself, as the stack's nginx and Authelia do (`docker/nginx-http.conf`; `storageforge-index authelia init` writes an Authelia configuration you can use). Without `STORAGEFORGE_PROXY_HOST`, the app believes those headers only from loopback (`STORAGEFORGE_AUTH_TRUSTED` changes that), so the proxy must run on the same machine. With nothing in front, nobody is signed in; `storageforge-index breakglass` with `STORAGEFORGE_BREAKGLASS_SOCKET` set gives an admin session over a Unix socket.
 
 - **The database** is `~/.local/share/storageforge/index.db`.
 - **The session secret:** without `STORAGEFORGE_SESSION_SECRET`, everyone is signed out at each restart.
@@ -400,9 +414,34 @@ docker compose up -d --build
 ```
 
 - **Before an upgrade,** read its *Upgrade notes* in the [changelog](../CHANGELOG.md). Some ask you to run a host's access script again.
+- **The upgrade to the sign-in service** is easiest with the installer: run it again (below). By hand, see [Upgrading to the sign-in service](#upgrading-to-the-sign-in-service).
 - **Migrations** run on start, and the web UI is unavailable while they run.
 - **To be told about releases, or have them installed,** see [Updates](operations.md#updates).
 - **Images** are tagged by version, so `--build` makes the new ones.
+
+### Upgrading to the sign-in service
+
+From the release that brings the sign-in service, the stack does not start without `STORAGEFORGE_AUTH_DOMAIN`, and the web UI's own accounts have to move into it.
+
+**With the installer:** run it again, as you installed (`curl -fsSL …/install.sh | sh`, or with your options and `--auth-domain NAME`). It asks for the sign-in name, writes it, starts the new release, moves the accounts (`authelia migrate`), restarts the sign-in service and lists what you still have to do, as [above](#it-asks-or-it-is-told).
+
+**By hand,** in the installation's `storageforge-indexer` folder:
+
+```bash
+echo STORAGEFORGE_AUTH_DOMAIN=sf.home.lan >> .env              # the name browsers will open it by, with a dot; also in your DNS
+git fetch --tags && git checkout vX.Y.Z && docker compose up -d --build
+docker compose exec storageforge storageforge-index authelia migrate --dry-run
+docker compose exec storageforge storageforge-index authelia migrate
+docker compose restart authelia
+docker compose exec storageforge storageforge-index authelia user passwd NAME   # for each account migrate lists as not carried over
+```
+
+Then open `https://sf.home.lan:8443`, sign in and register a second factor; read the one-time code with `docker compose exec storageforge storageforge-index authelia codes`. Add the name to `STORAGEFORGE_TLS_NAMES` and make a new certificate ([Certificates](operations.md#certificates)) for browsers to stop warning about the name.
+
+**With automatic updates on** (`--auto-update`), set `STORAGEFORGE_AUTH_DOMAIN` in `.env` before the release arrives, then move the accounts as above once it is installed: an automatic update does not move them. Without the setting:
+
+- `storageforge-update` from this release on refuses a release whose compose files need a setting `.env` does not have: it checks out nothing, exits with status 3, writes the reason to `.git/storageforge-update.refused` (shown by `storageforge-update check`) and to the system log at priority `err` (`journalctl -t storageforge-update`), and the running release keeps running. It installs the release at the next run after the setting is there.
+- The `storageforge-update` of an older release does not know this. Compose refuses the new release while reading its files, before any container is changed, with a message naming `STORAGEFORGE_AUTH_DOMAIN`; the script then checks out the release before and starts it again, and tries again at the next timer. Set the name, or turn the timer off (`systemctl disable --now storageforge-update.timer`) and upgrade with the installer.
 
 ## 7. Remove
 

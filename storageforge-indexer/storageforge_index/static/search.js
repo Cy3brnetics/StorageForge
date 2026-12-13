@@ -40,12 +40,3 @@ $id('sform').addEventListener('submit', async (ev) => {
     }));
   } catch (err) { msg.textContent = err.message; }
 });
-
-$id('spwform').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  try {
-    await call('/api/me/password', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: $id('spwold').value, new_password: $id('spwnew').value }) });
-    sfSignedOut('');
-  } catch (err) { $id('spwmsg').textContent = err.message; }
-});

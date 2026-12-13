@@ -1,4 +1,4 @@
-"""Permissions, custom roles and invite links."""
+"""Permissions and custom roles, and the sign-in groups that give them."""
 import re
 import sqlite3
 import tempfile
@@ -6,8 +6,9 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import deploy, permissions, preflight, scheduler, server, users
+from storageforge_index import deploy, identity, permissions, preflight, scheduler, server, users
 from storageforge_index.db import MIGRATIONS, Database
+from signin import CODE, sign_in
 
 PW = 'a long enough password'
 
@@ -15,7 +16,7 @@ PW = 'a long enough password'
 def old_required_role(method, path):
     """required_role as it was before permissions: the built-in roles must keep exactly this."""
     under = lambda roots: any(path == r or path.startswith(r + '/') for r in roots)   # noqa: E731
-    if path in ('/api/login', '/api/logout', '/api/reauth', '/api/me', '/api/me/password'):
+    if path in ('/api/logout', '/api/reauth', '/api/me'):
         return 'viewer'
     if under(('/api/users', '/api/deploy/settings', '/api/audit/verify')):
         return 'admin'
@@ -29,7 +30,7 @@ def old_required_role(method, path):
 
 # Deliberately tighter than before: these handed runnable scripts, and a report token, to viewers.
 TIGHTENED = ('/install-script', '/cron', '/api/hostconfigs/bundle')
-NEW_ROUTES = ('/api/login/webauthn/', '/api/remote/nodes', '/api/jobs/state', '/dedupe', '/api/invites', '/api/roles', '/api/search/hosts', '/api/enroll', '/api/clamav', '/api/security', '/api/map/', '/api/devices', '/api/dsl/', '/api/fleet', '/api/netscan', '/api/traffic', '/api/hostlogs', '/api/scans/signing', '/api/planner/versions', '/api/console', '/api/enclave', '/api/routecode', '/api/keys/ssh-ca', '/api/keys/nebula', '/api/keys/rotation', '/api/version/check', '/api/agents', '/export/', '/api/workloads/captures', '/api/toolbox', '/api/cloudinit', '/api/crypto/', '/api/access-rules', '/api/sfnet/rules/', '/api/sfnet/traffic', '/api/settings/branding', '/api/branding', '/api/licences', '/api/settings/features')
+NEW_ROUTES = ('/api/reauth/webauthn', '/api/remote/nodes', '/api/jobs/state', '/dedupe', '/api/roles', '/api/search/hosts', '/api/clamav', '/api/security', '/api/map/', '/api/devices', '/api/dsl/', '/api/fleet', '/api/netscan', '/api/traffic', '/api/hostlogs', '/api/scans/signing', '/api/planner/versions', '/api/console', '/api/enclave', '/api/routecode', '/api/keys/ssh-ca', '/api/keys/nebula', '/api/keys/rotation', '/api/version/check', '/api/agents', '/export/', '/api/workloads/captures', '/api/toolbox', '/api/cloudinit', '/api/crypto/', '/api/access-rules', '/api/sfnet/rules/', '/api/sfnet/traffic', '/api/settings/branding', '/api/branding', '/api/licences', '/api/settings/features')
 
 
 class Base(unittest.TestCase):
@@ -47,7 +48,7 @@ class Base(unittest.TestCase):
         if role:
             users.create(self.conn, name, PW, role)
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
 
@@ -162,11 +163,13 @@ class CustomRoles(Base):
         admin = self.as_user('root')
         admin.post('/api/roles', json={'name': 'temp', 'permissions': []})
         users.create(self.conn, 'tess', PW, 'temp')
+        identity.set_mapping(self.conn, identity.DEFAULT_GROUPS, 'test')      # the harness gave temp a group of its own: not this test's
         self.assertIn('still have', admin.delete('/api/roles/temp').json['error'])
         users.remove(self.conn, 'tess')
-        invite = admin.post('/api/invites', json={'role': 'temp'}).json
-        self.assertIn('open invite', admin.delete('/api/roles/temp').json['error'])
-        admin.delete(f'/api/invites/{invite["id"]}')
+        mapping = {g['group']: g['role'] for g in admin.get('/api/roles').json['groups']}
+        self.assertEqual(admin.put('/api/roles/groups', json={'groups': {**mapping, 'temps': 'temp'}}).status_code, 200)
+        self.assertIn('sign-in group', admin.delete('/api/roles/temp').json['error'])
+        self.assertEqual(admin.put('/api/roles/groups', json={'groups': mapping}).status_code, 200)
         self.assertEqual(admin.delete('/api/roles/temp').status_code, 200)
 
     def test_a_missing_role_allows_nothing(self):
@@ -176,15 +179,16 @@ class CustomRoles(Base):
         admin = self.as_user('root')
         admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['users.manage', 'roles.manage', 'hosts.view', 'search.files']})
         c = self.as_user('hal', 'helpdesk')
-        for r in (c.post('/api/invites', json={'role': 'admin'}),
-                  c.post('/api/users', json={'username': 'evil', 'password': PW, 'role': 'admin'}),
+        mapping = {g['group']: g['role'] for g in c.get('/api/roles').json['groups']}
+        for r in (c.put('/api/roles/groups', json={'groups': {**mapping, 'hal-friends': 'admin'}}),
+                  c.put('/api/roles/groups', json={'groups': {g: r for g, r in mapping.items() if r != 'operator'}}),
                   c.post('/api/roles', json={'name': 'mine', 'permissions': ['deploy.apply']}),
-                  c.put('/api/users/hal', json={'role': 'admin'}),
                   c.put('/api/users/root', json={'disabled': True}),
-                  c.post('/api/users/root/reset-link', json={}),
                   c.delete('/api/users/root')):
             self.assertEqual(r.status_code, 403, r.json)
-        self.assertEqual(c.post('/api/invites', json={'role': 'search'}).status_code, 200)
+        # a role is never set here: it comes from the person's groups in the sign-in service
+        self.assertEqual(c.put('/api/users/hal', json={'role': 'admin'}).status_code, 400)
+        self.assertEqual(c.put('/api/roles/groups', json={'groups': {**mapping, 'lookers': 'search'}}).status_code, 200)
         self.assertEqual(c.post('/api/roles', json={'name': 'lesser', 'permissions': ['hosts.view']}).status_code, 200)
 
 
@@ -196,77 +200,6 @@ class DeployLimits(Base):
         self.assertEqual(c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': 'x', 'mode': 'apply'}).status_code, 403)
         self.assertEqual(c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': 'x', 'destructive': True}).status_code, 403)
         self.assertNotEqual(c.post('/api/deploy/start', json={'kind': 'nope', 'ref': 'x', 'mode': 'report'}).status_code, 403)
-
-
-class Invites(Base):
-    def invite(self, role='viewer', **extra):
-        return self.as_user('root').post('/api/invites', json={'role': role, **extra}).json
-
-    def test_enroll_once(self):
-        i = self.invite()
-        anon = self.web.test_client()
-        self.assertEqual(anon.post('/api/enroll/check', json={'token': i['token']}).json['role'], 'viewer')
-        r = anon.post('/api/enroll', json={'token': i['token'], 'username': 'nina', 'password': PW, 'role': 'admin'})
-        self.assertEqual((r.status_code, r.json['role']), (200, 'viewer'))      # the link decides the role
-        self.assertEqual(self.as_user('nina').get('/api/me').json['role'], 'viewer')
-        r = anon.post('/api/enroll', json={'token': i['token'], 'username': 'two', 'password': PW})
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(self.conn.scalar("SELECT count(*) FROM users WHERE username = 'two'"), 0)
-
-    def test_a_refused_account_leaves_the_link_usable(self):
-        i = self.invite()
-        anon = self.web.test_client()
-        self.assertEqual(anon.post('/api/enroll', json={'token': i['token'], 'username': 'nina', 'password': 'short'}).status_code, 400)
-        self.assertEqual(anon.post('/api/enroll', json={'token': i['token'], 'username': 'ROOT', 'password': PW}).status_code, 400)
-        self.assertEqual(anon.post('/api/enroll', json={'token': i['token'], 'username': 'nina', 'password': PW}).status_code, 200)
-
-    def test_bad_expired_and_revoked_links(self):
-        anon = self.web.test_client()
-        self.assertEqual(anon.post('/api/enroll/check', json={'token': 'nope'}).status_code, 403)
-        i = self.invite()
-        self.conn.execute('UPDATE invites SET expires_at = :t WHERE invite_id = :i', {'t': int(time.time()) - 1, 'i': i['id']})
-        self.assertEqual(anon.post('/api/enroll', json={'token': i['token'], 'username': 'late', 'password': PW}).status_code, 403)
-        i = self.invite()
-        self.as_user('root').delete(f'/api/invites/{i["id"]}')
-        self.assertEqual(anon.post('/api/enroll', json={'token': i['token'], 'username': 'late', 'password': PW}).status_code, 403)
-
-    def test_token_is_not_stored_or_listed(self):
-        i = self.invite()
-        admin = self.as_user('root')
-        self.assertNotIn(i['token'], admin.get('/api/invites').text)
-        self.assertEqual(self.conn.scalar('SELECT count(*) FROM invites WHERE token_hash = :t', {'t': i['token']}), 0)
-
-    def test_guessing_tokens_is_limited(self):
-        anon = self.web.test_client()
-        codes = [anon.post('/api/enroll/check', json={'token': f'guess{n}'}).status_code for n in range(12)]
-        self.assertIn(429, codes)
-
-    def test_lifetime_is_bounded(self):
-        admin = self.as_user('root')
-        self.assertEqual(admin.post('/api/invites', json={'role': 'viewer', 'hours': 99999}).status_code, 400)
-        self.assertEqual(admin.post('/api/invites', json={'role': 'nope'}).status_code, 400)
-
-
-class ResetLinks(Base):
-    def test_reset_sets_the_named_account_only(self):
-        users.create(self.conn, 'vic', PW, 'viewer')
-        vic = self.as_user('vic')
-        link = self.as_user('root').post('/api/users/vic/reset-link', json={}).json
-        anon = self.web.test_client()
-        self.assertEqual(anon.post('/api/enroll/check', json={'token': link['token']}).json['reset_user'], 'vic')
-        new = 'a different long password'
-        r = anon.post('/api/enroll', json={'token': link['token'], 'username': 'root', 'password': new})
-        self.assertEqual((r.status_code, r.json['username']), (200, 'vic'))
-        self.assertEqual(vic.get('/api/me').status_code, 401)                 # every session ended
-        self.assertIsNone(users.authenticate(self.conn, 'root', new))
-        self.assertIsNotNone(users.authenticate(self.conn, 'vic', new))
-        self.assertEqual(anon.post('/api/enroll', json={'token': link['token'], 'password': PW}).status_code, 403)
-
-    def test_a_link_dies_when_the_role_changes(self):
-        users.create(self.conn, 'vic', PW, 'viewer')
-        link = self.as_user('root').post('/api/users/vic/reset-link', json={}).json
-        users.set_role(self.conn, 'vic', 'admin')
-        self.assertEqual(self.web.test_client().post('/api/enroll', json={'token': link['token'], 'password': 'x' * 16}).status_code, 403)
 
 
 class Migration(unittest.TestCase):
@@ -382,8 +315,8 @@ class PrivilegeChain(Base):
             self.assertEqual((headers, self.admin.post('/api/logout', headers=headers).status_code), (headers, 403))
         self.assertEqual(self.admin.get('/api/me', headers={'Sec-Fetch-Site': 'cross-site'}).status_code, 200)
         self.assertEqual(self.admin.post('/api/jobs/report', json={}).status_code, 401)     # no browser headers: judged by its token
-        self.assertEqual(self.admin.post('/api/reauth', json={'password': PW}, headers={'Sec-Fetch-Site': 'same-origin'}).status_code, 200)
-        self.assertEqual(self.admin.post('/api/reauth', json={'password': PW}, headers={'Origin': 'https://localhost:8443'}).status_code, 200)   # the proxy passes the Host without its port
+        self.assertEqual(self.admin.post('/api/reauth', json={'method': 'totp', 'code': CODE}, headers={'Sec-Fetch-Site': 'same-origin'}).status_code, 200)
+        self.assertEqual(self.admin.post('/api/reauth', json={'method': 'totp', 'code': CODE}, headers={'Origin': 'https://localhost:8443'}).status_code, 200)   # the proxy passes the Host without its port
 
     def test_plain_http_tells_ports_apart(self):
         """SF-42: browsers send no Sec-Fetch-Site over plain HTTP, and SameSite lets a page on another port send the cookie."""

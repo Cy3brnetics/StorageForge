@@ -723,7 +723,7 @@
   "features.turnon": "Turned on",
   "features.off.what": "is hidden, its API is refused and its background work stops. Its data is kept.",
   "features.on.what": "comes back with its data as it was.",
-  "features.confirm.what": "This changes the web UI for every account. It may ask for your password again.",
+  "features.confirm.what": "This changes the web UI for every account. It may ask you to confirm it is you with your second factor.",
   "features.confirm": "Confirm",
   "features.back": "Change the switches",
   "features.saved": "The features are saved. The page loads again.",

@@ -1,10 +1,16 @@
 """Web routes: the key enclave (roadmap section 14; enclave.py, enclave_start.py, enclave_stepup.py). Reading its state takes keys.view.
-Unlocking and locking it take keys.manage and a fresh password, and go in the audit log. The vault secret a person types crosses this
-process once, on its way in, and is checked nowhere but inside the enclave.
+Unlocking and locking it take keys.manage and a fresh confirmation (a second factor, through the sign-in service), and go in the audit
+log. The vault secret a person types crosses this process once, on its way in, and is checked nowhere but inside the enclave.
 
-Step-up: what the enclave wants a person's own proof for answers 403 with `stepup: true`. The page then asks for the password (or a
-security key) and posts it to /api/enclave/stepup; the enclave checks it and gives a token, which is kept here for that session, never
-in the cookie, and goes with what the session asks next. It runs out by itself after five minutes."""
+Step-up: what the enclave wants a person's own proof for answers 403 with `stepup: true`. The page then asks for the person's step-up
+passphrase (or a security key) and posts it to /api/enclave/stepup; the enclave checks it and gives a token, which is kept here for that
+session, never in the cookie, and goes with what the session asks next. It runs out by itself after five minutes.
+
+The step-up passphrase is the enclave's, not a sign-in password: before the sign-in moved to Authelia it was the account's own password,
+which this server could check at enrolment. Now the server knows no password, so a person enrols a passphrase of their own (12 characters
+or more) after a fresh second factor, and the enclave alone keeps and checks it. A record enrolled before the move still holds the old
+account password, which keeps working as that person's step-up passphrase. Security keys enrolled with the enclave stay as they are:
+they are the vault's hardware step-up, not a sign-in."""
 from __future__ import annotations
 
 import time
@@ -17,20 +23,6 @@ from .vault import StepUpNeeded, VaultError, VaultLocked
 
 UNLOCK_LIMIT = '6 per minute'          # the enclave's own limit is the same, and it is the one that cannot be raised
 STEPUP_LIMIT = '5 per minute'
-
-
-def follow_password(conn, core, actor: str, username: str, old: str, new: str) -> None:
-    """An account's password changed. Where that person has a step-up record, the enclave is given the new one, on the proof of the
-    old: otherwise the password it checks would stay the one from before. Best effort, and said in the audit log either way."""
-    address = enclave.address()
-    if not address or enclave_stepup.record_of(conn, username) is None:
-        return
-    try:
-        token = enclave_stepup.check(conn, address, username, password=old)['token']
-        enclave_stepup.enroll(conn, address, username, new, token=token)
-        core.audit(conn, actor, 'enclave.stepup.enroll', 'ok', None, {'user': username, 'why': 'password changed'})
-    except enclave.EnclaveError as exc:
-        core.audit(conn, actor, 'enclave.stepup.enroll', 'failed', None, {'user': username, 'why': f'password changed: {exc.code}'})
 
 
 def register(web, ctx):
@@ -134,9 +126,9 @@ def register(web, ctx):
         if not address:
             return jsonify(error='this installation has no key enclave'), 400
         password, secret = str(body.get('password') or ''), str(body.get('secret') or '').strip()
-        if not users.confirm(conn(), current_user.user_id, password):          # the enclave is given this account's own password, not another
-            core.audit(conn(), actor(), 'enclave.stepup.enroll', 'denied', None, {'why': 'not the account password'})
-            return jsonify(error='that is not your account password'), 403
+        if len(password) < users.MIN_PASSWORD:          # the enclave's own passphrase for this person: no sign-in password is known here
+            core.audit(conn(), actor(), 'enclave.stepup.enroll', 'denied', None, {'why': 'passphrase too short'})
+            return jsonify(error=f'a step-up passphrase is at least {users.MIN_PASSWORD} characters'), 400
         host, origin = rp()
         try:
             meta = vault.Vault(db, conn())._meta() if secret else None

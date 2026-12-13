@@ -4,24 +4,25 @@ The web UI is built on this API; anything it does can be scripted.
 
 ## Conventions
 
-- **Session.** Every `/api/*` route except `/api/login`, `/api/jobs/report` and `/api/jobs/state` needs a signed-in session cookie. Sign in with `POST /api/login`.
+- **Session.** Every `/api/*` route except the bearer-token reports (`/api/jobs/report`, `/api/jobs/state`, `/api/scheduler/report`, `/api/security/report`) needs a session at the [sign-in service](security.md#accounts-and-sessions): the proxy asks it about each request and tells the app who it is. A script signs in at the sign-in service's own API with a cookie jar, a password and a TOTP code (below). Without a session an API call answers 401 `{"error", "signin": "/authelia/"}`.
 - **Bodies** are JSON objects sent with `Content-Type: application/json`; anything else is refused with 400. Bodies are capped at 4 KiB, except a design (2 MiB).
-- **Re-authentication.** Routes marked 🔑 need the account password typed within the last 5 minutes. Without it they answer `403 {"error", "reauth": true}`; call `POST /api/reauth` and retry.
-- **Route codes.** A session that signed in with `"route_code": true`, as the sign-in page does, gets `route_key` and `now` in the answer and must send a code with every `POST`, `PUT` and `DELETE` under `/api/keys`, `/api/bindings`, `/api/enclave`, `/api/deploy`, `/api/console`, `/api/access` and `/api/security/webauthn`: the first 8 hex digits of `HMAC-SHA256(route_key as bytes, "METHOD /api/path|" + floor(server time / 30))`, in the path (`POST /api/~1a2b3c4d/keys`) or in an `X-SF-Code` header. Without it they answer `403 {"error", "routecode": true, "now"}`. A client that signs in without asking is not asked for codes. See [security](security.md#layers).
+- **Re-confirmation.** Routes marked 🔑 need a fresh second factor taken within the last 5 minutes. Without it they answer `403 {"error", "reauth": true}`; call `POST /api/reauth` with a TOTP code (or a security key's answer) and retry.
+- **Route codes.** A session that confirms with `"route_code": true` (`POST /api/reauth`), as the web UI does at its first confirmation, gets `route_key` and `now` in the answer and must send a code with every `POST`, `PUT` and `DELETE` under `/api/keys`, `/api/bindings`, `/api/enclave`, `/api/deploy`, `/api/console`, `/api/access` and `/api/security/webauthn`: the first 8 hex digits of `HMAC-SHA256(route_key as bytes, "METHOD /api/path|" + floor(server time / 30))`, in the path (`POST /api/~1a2b3c4d/keys`) or in an `X-SF-Code` header. Without it they answer `403 {"error", "routecode": true, "now"}`. A client that never asks is not asked for codes. See [security](security.md#layers).
 - **Errors** are `{"error": "…"}` with a status:
 
   | Status | Meaning |
   | :--- | :--- |
   | 400 | invalid input (the message says which field) |
   | 401 | not signed in, or the session ended |
-  | 403 | password confirmation needed (`reauth: true`), or a token for another job |
+  | 403 | a fresh second factor needed (`reauth: true`), a role that does not allow it, identity headers from something other than the proxy, or a token for another job |
   | 404 | no such plan, task, job or host |
   | 409 | a precondition: hosts without deploy access, a plan with deployed jobs, an installed task, or a host key to confirm (`hostkey: {…}`) |
   | 429 | rate limited (`Retry-After` is set) |
   | 502 | the host could not be reached or refused (key install, access, deploy access) |
 
 ```bash
-curl -c jar -H 'Content-Type: application/json' -d '{"username":"admin","password":"…"}' https://sf.lan:8443/api/login
+curl -c jar -b jar -H 'Content-Type: application/json' -d '{"username":"admin","password":"…","keepMeLoggedIn":false}' https://sf.lan:8443/authelia/api/firstfactor
+curl -c jar -b jar -H 'Content-Type: application/json' -d '{"token":"123456"}' https://sf.lan:8443/authelia/api/secondfactor/totp
 curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 ```
 
@@ -29,30 +30,26 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 
 | Method | Path | |
 | :--- | :--- | :--- |
-| GET | `/login` | sign-in page; the only page served without a session |
-| GET | `/` | main page; without a session, a redirect to `/login?next=/` |
+| GET | `/authelia/` | the sign-in service's portal; a page asked for without a session is redirected here by the proxy |
+| GET | `/` | main page |
+| GET | `/sign-in/locales/<language>/<namespace>.json`, `/sign-in/manifest.json` | no session needed: the portal's text and web app manifest without the sign-in service's own name (the proxy serves them as `/authelia/locales/…` and `/authelia/manifest.json`) |
 | GET | `/planner` | planner; likewise |
 | GET | `/datacenter` | the Datacenter overview page (`hosts.view`); likewise |
 | GET | `/search` | the plain search page; without a session, a redirect to sign in |
-| GET | `/enroll#<token>` | the page an invite or reset link opens; no session needed |
-| POST | `/api/me/password` | `{"password", "new_password"}`: change your own password; your sessions end |
-| GET, POST | `/api/users` | accounts (admin, password confirmed); POST `{"username", "password", "role"}` |
-| PUT, DELETE | `/api/users/<name>` | `{"role", "disabled"}`; the last enabled admin can't be removed, disabled or demoted |
-| GET, POST | `/api/invites` | single-use sign-up links (`users.manage`); POST `{"role", "hours"?, "note"?}` returns the token once |
-| DELETE | `/api/invites/<id>` | revoke an open link |
+| GET | `/api/users` | the people who have used the web UI, with the role their groups give (`users.manage`); accounts are the sign-in service's |
+| PUT, DELETE | `/api/users/<name>` | `{"disabled"}`: turn a person off here whatever the sign-in service says; DELETE forgets the row. The last enabled admin can't be removed or disabled |
 | GET, POST | `/api/roles` | built-in and custom roles and the permission catalogue; POST `{"name", "description", "permissions"}` adds a custom role |
-| PUT, DELETE | `/api/roles/<name>` | change or remove a custom role; built-in roles stay as they are |
-| POST | `/api/enroll/check` | `{"token"}`: what the link gives; no session needed |
-| POST | `/api/enroll` | `{"token", "username", "password"}`: use the link to make the account or set its new password; no session needed |
+| PUT, DELETE | `/api/roles/<name>` | change or remove a custom role; built-in roles stay as they are, and a role a group gives can't be removed |
+| PUT | `/api/roles/groups` | `{"groups": {"GROUP": "ROLE", …}}`: which sign-in group gives which role (`users.manage`, 🔑); one must give `admin`. Writes the sign-in service's access rule again |
 | GET | `/healthz` | `{"status"}`; also version, database, vault, worker and user count from inside the container or when signed in |
 
 ## Session
 
 | Method | Path | Body | |
 | :--- | :--- | :--- | :--- |
-| POST | `/api/login` | `{"username", "password"}` | start a session; rate limited (see [Security](security.md#sign-in-limits)) |
-| POST | `/api/logout` | | end it, server-side too |
-| POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
+| POST | `/api/logout` | | end this session, server-side too; the page then signs out at `/authelia/logout` |
+| POST | `/api/reauth` | `{"method": "totp", "code"}` or `{"method": "webauthn", "credential"}`, `"route_code"?` | a fresh second factor, checked by the sign-in service, for 5 minutes; returns `until`, `username`, `role` (and `route_key`, `now` with `route_code`). 5 a minute per person |
+| POST | `/api/reauth/webauthn` | | the sign-in service's security-key challenge for the `/api/reauth` that follows |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, its `channel` (`STORAGEFORGE_UPDATE_CHANNEL`), the newest release of that channel in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
 | POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |

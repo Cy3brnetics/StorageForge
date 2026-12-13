@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from signin import sign_in
 
 try:
     import dbfactory
@@ -59,7 +60,7 @@ class PartitionManagerAndSecureErase(unittest.TestCase):
         users.create(self.conn, 'alice', 'a long enough password')
         client = server.create_app(server.App(self.db), 's' * 48).test_client()
         self.assertIn(client.get('/api/disks').status_code, (302, 401))
-        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        sign_in(client, 'alice')
         got = client.get('/api/disks?host=nas').get_json()
         self.assertEqual(len(got['hosts']), 1)
         disks = {d['name']: d for d in got['hosts'][0]['disks']}

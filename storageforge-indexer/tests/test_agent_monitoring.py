@@ -20,6 +20,7 @@ from storageforge_index import agentmonitor, deploy, pqsign, server, sfagent, us
 from storageforge_index.db import Database
 from storageforge_index.remote import known_host_keys
 from storageforge_index.runner import known_hosts_path
+from signin import sign_in_page
 
 
 class Adopt(test_agent.Base):
@@ -146,7 +147,7 @@ class BrowserMonitoring(unittest.TestCase):
                 browser = pw.chromium.launch()
                 try:
                     page = browser.new_page()
-                    self.assertTrue(page.request.post(base + '/api/login', data={'username': 'admin', 'password': password}).ok)
+                    sign_in_page(page, base, 'admin', route_code=False)       # as it signed in through the API: no route codes
                     page.goto(base + '/admin#/enclave')
                     box = page.locator('#agentbox')
                     box.get_by_text('Register a monitoring-only Linux host').click()

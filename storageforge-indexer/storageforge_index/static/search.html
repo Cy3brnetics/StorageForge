@@ -33,14 +33,7 @@
 <main class="searchmain">
   <p id="smsg" class="muted" role="status"></p>
   <ol id="sresults" class="list"></ol>
-  <details class="searchaccount">
-    <summary data-i18n="search.your_password">Your password</summary>
-    <form id="spwform" class="row wrap">
-      <input id="spwold" type="password" autocomplete="current-password" placeholder="current password" aria-label="Current password" required data-i18n-attr="placeholder:search.current_password;aria-label:search.current_password_2">
-      <input id="spwnew" type="password" autocomplete="new-password" placeholder="new password" aria-label="New password" required data-i18n-attr="placeholder:search.new_password;aria-label:search.new_password_2">
-      <button class="btn" type="submit" data-i18n="search.change_password">Change password</button><span id="spwmsg" class="muted"></span>
-    </form>
-  </details>
+  <p class="searchaccount small"><a href="/authelia/settings" data-i18n="search.your_password">Your password</a></p>
 </main>
 <script src="/locales.js"></script>
 <script src="/i18n.js"></script>

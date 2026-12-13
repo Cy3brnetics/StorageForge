@@ -16,7 +16,7 @@ The code lives in [`storageforge-indexer/`](../storageforge-indexer). Its [READM
 | Page | What it covers |
 | :--- | :--- |
 | [Install and set up](install.md) | The full guide: what you need, settings, certificates, the first admin, a first host with read-only and deploy access, libvirt, the console, Tailscale, alerts, backups, remote nodes, without Docker, upgrading and removing |
-| [Getting started](getting-started.md) | Install with Docker or pip, create an account, add a key, scan your first host, run the demo |
+| [Getting started](getting-started.md) | Install with Docker or pip, create an account at the sign-in service, add a key, scan your first host, run the demo |
 | [Concepts](concepts.md) | How the parts fit together, and the rules every feature follows |
 
 ## Every feature
@@ -48,9 +48,9 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 
 | Page | What it covers |
 | :--- | :--- |
-| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions, host identity, container hardening |
+| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions at the sign-in service (Authelia), re-confirmation, break-glass, host identity, container hardening |
 | [Ransomware defense](ransomware-defense.md) | The Security panel: decoys, retention holds, the host-side brake, quarantine, playbooks, evidence and what has and has not been tested |
-| [Operations](operations.md) | Configuration, backups, certificates, retention, logs, upgrades, dependency updates |
+| [Operations](operations.md) | Configuration, the sign-in service and moving accounts into it, backups, certificates, retention, logs, upgrades, dependency updates |
 | [Disaster recovery](disaster-recovery.md) | What to keep elsewhere, and rebuilding on a new machine |
 | [MCP server](mcp.md) | StorageForge for AI assistants and other MCP clients: the index, scans and report-only plan scripts over stdio or streamable HTTP in the controller container, as an account with its role, with bearer tokens that are web sessions, and nothing that changes a host. Built, not lab-tested |
 | [Console](console.md) | A terminal on a host or VM in the browser: SSH over LAN or Tailscale, or a VM's serial console, with every session audited and optionally recorded in full |

@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import test_secretstore
@@ -638,7 +639,7 @@ class InternalKind(test_secretstore.Db):
     def client(self):
         users.create(self.conn, 'admin', PW, 'admin')
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, 'admin').status_code, 200)
         return c
 
     def test_the_web_refuses_the_kind_and_says_which_kinds_there_are(self):

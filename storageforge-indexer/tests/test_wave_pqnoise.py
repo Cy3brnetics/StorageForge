@@ -28,6 +28,7 @@ from storageforge_index import agenttunnel as t, agentwatch, enclave, server, us
 import test_agent_receiver
 import test_agent_trust
 import test_wave_agent
+from signin import sign_in
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -439,7 +440,7 @@ class AgentLine(test_agent_trust.Base):
 
     def client(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': test_agent_trust.PW}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def test_the_agent_list_names_an_agent_that_predates_the_post_quantum_tunnel(self):

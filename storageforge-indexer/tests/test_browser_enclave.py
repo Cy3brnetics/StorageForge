@@ -23,6 +23,7 @@ except ImportError:
 from storageforge_index import enclave, server, users, vault
 from storageforge_index.db import Database
 from test_enclave import SECRET, build
+from signin import sign_in_page
 
 PW = 'correct horse battery staple'
 
@@ -81,10 +82,7 @@ class BrowserEnclave(unittest.TestCase):
         self.page.on('request', lambda r: self.sent.append((r.method, r.url.split('/', 3)[3])) if r.method != 'GET' else None)
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
         self.page.on('console', lambda m: self.errors.append(m.text) if 'Content Security Policy' in m.text else None)
-        self.page.goto(self.base + '/login')
-        self.page.fill('input[type=text], input[name=username], #username', 'admin')
-        self.page.fill('input[type=password]', PW)
-        self.page.press('input[type=password]', 'Enter')
+        sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_url(self.base + '/**')
         self.page.wait_for_selector('.tabs button')
         pagewait.ready(self, self.page, self.errors, 'the main page')
@@ -117,11 +115,11 @@ class BrowserEnclave(unittest.TestCase):
         self.page.click('#genform button[type=submit]')
         self.page.wait_for_function('() => [...document.querySelectorAll("#keys li")].some((li) => li.textContent.includes("before"))')
         self.page.click('#adnav button[data-sec="enclave"]')
-        self.page.click('#enclavebox button:has-text("Enroll your password with the enclave")')
+        self.page.click('#enclavebox button:has-text("Enroll a step-up passphrase with the enclave")')
         self.page.fill('dialog[open] input[type=password]', PW)
         self.page.click('dialog[open] button[type=submit]')
         self.page.wait_for_function('() => document.querySelector("#enclavebox").textContent.includes("Step-up is on")')
-        self.assertIn('Your password is enrolled', self.page.inner_text('#enclavebox'))
+        self.assertIn('Your step-up passphrase is enrolled', self.page.inner_text('#enclavebox'))
         # now the enclave wants the person: the page asks, the enclave checks, and the key is made
         self.page.click('#adnav button[data-sec="keys"]')
         self.page.fill('#genname', 'after')

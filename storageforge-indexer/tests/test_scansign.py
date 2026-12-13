@@ -15,6 +15,7 @@ from storageforge_index import access, scansign
 from storageforge_index.remote import RemoteError, Transport
 from storageforge_index.scanner import ScanOptions, scan_host
 from storageforge_index.scansign import BadSignature, HashingReader, Signing
+from signin import sign_in, confirm
 
 HAVE_SIGN = shutil.which('ssh-keygen') and subprocess.run(['ssh-keygen', '-Y', 'sign'], capture_output=True).returncode != 127
 
@@ -304,7 +305,7 @@ class Routes(unittest.TestCase):
 
     def client(self, name):
         c = self.web.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': name, 'password': self.pw}).status_code, 200)
+        self.assertEqual(sign_in(c, name).status_code, 200)
         return c
 
     def test_the_state_is_read_and_the_policy_set_by_whom_it_should_be(self):
@@ -317,7 +318,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(op.delete('/api/scans/signing/nas').status_code, 403)
         r = root.put('/api/scans/signing', json={'require': True})
         if r.status_code == 403 and (r.get_json() or {}).get('reauth'):                              # a security policy may want the password again
-            root.post('/api/reauth', json={'password': self.pw})
+            confirm(root)
             r = root.put('/api/scans/signing', json={'require': True})
         self.assertEqual(r.get_json(), {'require': True})
         self.assertTrue(scansign.required(self.conn))

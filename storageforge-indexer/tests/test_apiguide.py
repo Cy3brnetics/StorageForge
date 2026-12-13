@@ -3,6 +3,7 @@ recommends the least that works, never root, an admin key or a full-access role;
 certificate is shown for a person to accept."""
 import shlex
 import unittest
+from signin import sign_in
 
 try:
     from test_apiconn import TOKEN, TOKEN_ID, Base
@@ -91,7 +92,7 @@ class Web(Base):
     def client(self, role):
         users.create(self.conn, role, PW, role)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()
-        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(c, role).status_code, 200)
         return c
 
     def test_guide_then_token_then_certificate_then_remove(self):

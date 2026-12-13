@@ -1,7 +1,7 @@
 # Add this file to the production stack to serve the MCP endpoint (docs/mcp.md) from inside the controller container, beside the web
 # app, with its database, vault secret and known_hosts:
 #   docker compose -f docker-compose.yml -f docker-compose.mcp.yml up -d --build
-#   docker compose exec -T storageforge storageforge-mcp token --user NAME      # the account's password on stdin; prints a bearer token
+#   docker compose exec -T storageforge storageforge-mcp token --user NAME --minutes 480   # prints a bearer token
 # The image is built with the MCP SDK (EXTRAS=mcp; postgres-mcp beside docker-compose.postgres.yml). The endpoint listens in the
 # container's own network namespace, and its port is published on this machine's loopback only unless STORAGEFORGE_MCP_BIND says
 # otherwise. Other containers on the compose network can reach it too: every request still needs a bearer token.

@@ -17,6 +17,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from signin import sign_in
 
 try:
     import dbfactory
@@ -183,7 +184,7 @@ class BackupRouteFailure(unittest.TestCase):
         users.create(c, 'admin', PW, role='admin')
         c.close()
         self.client = server.create_app(server.App(self.db), session_secret='s' * 48).test_client()
-        self.assertEqual(self.client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(self.client, 'admin').status_code, 200)
 
     def test_back_up_now_answers_a_failure_with_json_and_audits_it(self):
         r = self.client.post('/api/backups', json={'kind': 'essentials'})
@@ -278,7 +279,7 @@ class ComposeOverlay(unittest.TestCase):
     def test_compose_accepts_the_merged_stack(self):
         res = subprocess.run(['docker', 'compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.postgres.yml', '--profile', 'admin',
                               'config', '--format', 'json'], cwd=ROOT, capture_output=True, text=True, timeout=60,
-                             env={**os.environ, 'POSTGRES_PASSWORD': 'x' * 24})
+                             env={**os.environ, 'POSTGRES_PASSWORD': 'x' * 24, 'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan'})
         if res.returncode != 0 and 'docker compose' in res.stderr and 'not a docker command' in res.stderr:
             self.skipTest('no compose plugin')
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -348,7 +349,7 @@ class RetireLeftovers(unittest.TestCase):
         users.create(self.conn, 'admin', PW, role='admin')
         web = server.create_app(server.App(self.db), session_secret='s' * 48)
         client = web.test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         listed = client.get('/api/planner/hosts').get_json()
         names = [h['host'] for h in (listed['hosts'] if isinstance(listed, dict) else listed)]
         self.assertNotIn('nas', [n.lower() for n in names])
@@ -564,7 +565,7 @@ class RealPg(PgSite):
         self.admin()
         app = server.App(self.db)
         client = server.create_app(app, session_secret='s' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         r = client.post('/api/backups', json={'kind': 'full'})
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         self.assertTrue(r.get_json()['path'].endswith('.dump'))
@@ -589,7 +590,7 @@ class RealPg(PgSite):
     def test_the_backup_routes_when_pg_dump_fails_or_is_missing(self):
         self.admin()
         client = server.create_app(server.App(self.db), session_secret='s' * 48).test_client()
-        self.assertEqual(client.post('/api/login', json={'username': 'admin', 'password': PW}).status_code, 200)
+        self.assertEqual(sign_in(client, 'admin').status_code, 200)
         with mock.patch.dict(os.environ, self.standin_path(fail=True)):
             r = client.post('/api/backups', json={'kind': 'essentials'})
         self.assertEqual(r.status_code, 500)
