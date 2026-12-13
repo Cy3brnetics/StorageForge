@@ -212,7 +212,7 @@ class Redaction(Base):
 
 class BearerTokens(Base):
     def token(self, name='ann'):
-        return users.issue_bearer(self.conn, users.authenticate(self.conn, name, PW))
+        return users.issue_bearer(self.conn, m.principal_user(self.conn, name))
 
     def test_a_token_is_a_session_of_its_account_and_only_its_hash_is_kept(self):
         tok = self.token()
@@ -230,30 +230,40 @@ class BearerTokens(Base):
         for bad in ('', None, 'Bearer x', tok + 'x', tok.replace('sfmcp_', 'sfmcq_')):
             self.assertIsNone(m.principal_for_token(self.conn, bad))
 
-    def test_a_password_change_or_a_disabled_account_ends_its_tokens_at_once(self):
+    def test_a_changed_role_or_a_disabled_account_ends_its_tokens_at_once(self):
         tok = self.token()
-        users.set_password(self.conn, 'ann', PW + '!')
+        users.set_role(self.conn, 'ann', 'viewer')
         self.assertIsNone(m.principal_for_token(self.conn, tok))
         tok = self.token('olaf')
         users.set_disabled(self.conn, 'olaf', True)
         self.assertIsNone(m.principal_for_token(self.conn, tok))
 
-    def test_a_token_older_than_the_accounts_session_length_is_ended(self):
+    def test_a_token_lasts_the_minutes_it_was_made_for_and_no_longer(self):
         tok = self.token()
         self.conn.execute('UPDATE web_sessions SET created_at = :t', {'t': int(time.time()) - users.SESSION_MINUTES * 60 - 5})
         self.assertIsNone(m.principal_for_token(self.conn, tok))
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM web_sessions'), 0)
+        tok = users.issue_bearer(self.conn, m.principal_user(self.conn, 'ann'), 240)
+        self.conn.execute('UPDATE web_sessions SET created_at = :t', {'t': int(time.time()) - 239 * 60})
+        self.assertEqual(m.principal_for_token(self.conn, tok).username, 'ann')
+        self.conn.execute('UPDATE web_sessions SET created_at = :t', {'t': int(time.time()) - 241 * 60})
+        self.assertIsNone(m.principal_for_token(self.conn, tok))
+        for bad in (users.SESSION_MINUTES - 1, users.MAX_SESSION_MINUTES + 1):
+            with self.assertRaises(users.UserError):
+                users.issue_bearer(self.conn, m.principal_user(self.conn, 'ann'), bad)
 
-    def test_the_token_command_asks_for_the_password_and_audits_both_outcomes(self):
+    def test_the_token_command_takes_no_password_and_audits_both_outcomes(self):
         out = io.StringIO()
-        with mock.patch('sys.stdin', io.StringIO('wrong password here\n')), mock.patch('sys.stderr', io.StringIO()):
-            self.assertEqual(m.main(['--db', self.db.url, 'token', '--user', 'ann']), 1)
-        with mock.patch('sys.stdin', io.StringIO(PW + '\n')), mock.patch('sys.stdout', out), mock.patch('sys.stderr', io.StringIO()):
-            self.assertEqual(m.main(['--db', self.db.url, 'token', '--user', 'ann']), 0)
+        with mock.patch('sys.stdin', io.StringIO('')), mock.patch('sys.stderr', io.StringIO()):
+            self.assertEqual(m.main(['--db', self.db.url, 'token', '--user', 'nobody']), 1)
+        with mock.patch('sys.stdin', io.StringIO('')), mock.patch('sys.stdout', out), mock.patch('sys.stderr', io.StringIO()):
+            self.assertEqual(m.main(['--db', self.db.url, 'token', '--user', 'ann', '--minutes', '120']), 0)
         tok = out.getvalue().strip()
         self.assertEqual(m.principal_for_token(self.conn, tok).username, 'ann')
         self.assertEqual([o for _, o, _ in self.audit_rows('mcp.token')], ['denied', 'ok'])
-        self.assertFalse(any(tok in d or PW in d for _, _, d in self.audit_rows('mcp.token')))
+        self.assertFalse(any(tok in d for _, _, d in self.audit_rows('mcp.token')))
+        with mock.patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+            m.main(['--db', self.db.url, 'token', '--user', 'ann', '--minutes', '9999'])
         with mock.patch('sys.stdin', io.StringIO(tok + '\n')), mock.patch('sys.stderr', io.StringIO()):
             self.assertEqual(m.main(['--db', self.db.url, 'token', '--revoke']), 0)
         self.assertIsNone(m.principal_for_token(self.conn, tok))
@@ -327,14 +337,14 @@ class Http(Base):
     def test_a_client_that_keeps_guessing_is_held_off(self):
         with self.client() as c:
             codes = [self.rpc(c, 'tools/list', token=f'sfmcp_1_1_{i:043d}').status_code for i in range(m.AUTH_FAILURES_PER_MINUTE + 2)]
-            tok = users.issue_bearer(self.conn, users.authenticate(self.conn, 'ann', PW))
+            tok = users.issue_bearer(self.conn, m.principal_user(self.conn, 'ann'))
             held = self.rpc(c, 'tools/list', token=tok).status_code
         self.assertEqual(codes[:m.AUTH_FAILURES_PER_MINUTE], [401] * m.AUTH_FAILURES_PER_MINUTE)
         self.assertEqual(codes[-1], 429)
         self.assertEqual(held, 429)
 
     def test_a_token_lists_the_tools_and_calls_them_as_its_account(self):
-        tok = users.issue_bearer(self.conn, users.authenticate(self.conn, 'ann', PW))
+        tok = users.issue_bearer(self.conn, m.principal_user(self.conn, 'ann'))
         with self.client() as c:
             self.init(c, tok)
             tools = {t['name']: t for t in self.rpc(c, 'tools/list', token=tok).json()['result']['tools']}
@@ -353,7 +363,7 @@ class Http(Base):
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM scan_jobs'), 0)
 
     def test_a_group_switched_off_is_not_offered(self):
-        tok = users.issue_bearer(self.conn, users.authenticate(self.conn, 'ada', PW))
+        tok = users.issue_bearer(self.conn, m.principal_user(self.conn, 'ada'))
         with self.client(m.Toolset(self.db, frozenset({'scan', 'plans'}))) as c:
             self.init(c, tok)
             names = {t['name'] for t in self.rpc(c, 'tools/list', token=tok).json()['result']['tools']}
@@ -362,7 +372,7 @@ class Http(Base):
         self.assertTrue('error' in r or r['result'].get('isError'))
 
     def test_a_host_header_from_elsewhere_is_refused(self):
-        tok = users.issue_bearer(self.conn, users.authenticate(self.conn, 'ann', PW))
+        tok = users.issue_bearer(self.conn, m.principal_user(self.conn, 'ann'))
         with TestClient(m.http_app(self.ts, '127.0.0.1', 8765), base_url='http://evil.example:8765') as c:
             self.assertIn(self.rpc(c, 'tools/list', token=tok).status_code, (403, 421))
 
