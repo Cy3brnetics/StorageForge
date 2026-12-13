@@ -71,7 +71,7 @@ class NoProductName(unittest.TestCase):
             monitor.sync(e.ctl, conn, send=lambda *a: sent.append(a))
         self.assertTrue(sent)
         self.assertEqual(hits(json.dumps(sent)), [], 'an alert names no product')
-        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net',
+        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net', '/api/net/paths',
                      '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
                      '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json', '/api/domains',
                      '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org', '/api/exits'):

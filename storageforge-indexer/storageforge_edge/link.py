@@ -43,7 +43,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import drops, edgenet, keys, logship, node as edgenode
+from . import drops, edgenet, edgepath, keys, logship, node as edgenode
 
 TABLE = 'storageforge_edge_link'
 CHECK = ('storageforge-edge-site', 'link', 'check', '{staging}')
@@ -214,6 +214,7 @@ def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tupl
     if s:
         for name, addr, port in sorted(s['peers']):
             L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {s["port"]} counter accept comment "WireGuard to exit {name}"')
+        L.append(edgepath.echo_out_line(s['iface']))
     if zones:
         for addr in zones['from']:
             L.append(f'\t\toifname "{s["iface"]}" {_fam(addr)} daddr {addr} udp dport {DNS_PORT} counter accept comment "NOTIFY to a nameserver exit"')
@@ -365,7 +366,7 @@ def ship_status(state: Path) -> dict:
     except (OSError, ValueError):
         iface = None
     return {**drops.read(site._tool('nft'), TABLE), 'handshakes': site.handshakes(iface), 'applied': n.state.get('last_applied'),
-            'at': int(time.time())}
+            'paths': edgepath.read_state(site.run_dir()), 'at': int(time.time())}
 
 
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
@@ -389,11 +390,13 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         print(f'edge link: joined; the controller\'s key {n.state["controller_fingerprint"][:16]}… is pinned', file=out)
     n = edgenode.Node(state)
     proc = site.start_nginx(out)
+    probe = edgepath.Agent(site.run_dir(), out)
     import signal
 
     def _stop(*_):
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
+        probe.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -418,6 +421,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                 moved = moved or (_page_up() or (None,))[0] != _RENDERED['page']
         if moved and (Path(n.state['root']) / 'current').exists():
             print(f'edge link: the controller beside it moved: {reload(state, Path(n.state["root"]))[1]}', file=out)
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'controller')
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)

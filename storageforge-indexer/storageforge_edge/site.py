@@ -17,7 +17,8 @@ the edge network up, and forwards to the targets of the resources it serves, and
 The firewall is made from targets.conf and nothing else (edgesites.nft_ruleset): whatever nginx is told, the only ways in are
 WireGuard from the exits and, on the edge interface, each exit to the ports of its own targets; the only ways out are the targets,
 the controller and DNS. Everything else is dropped, counted and logged at a limited rate, its address noted in the table's drop sets
-(drops.py), which the connector ships to the controller with its status.
+(drops.py), which the connector ships to the controller with its status. The path probe (edgepath.py) runs beside it, observing
+only: it pings its exits over the edge interface, and what it saw goes with the status.
 
 With site/dns.json in the set (sitedns.py), the connector also runs the LAN's DNS (SiteDns: clientdns.Resolver and exitdoh.Service
 with front direct): plain DNS, DNS over TLS and DNS over HTTPS on 10053, 10853 and 10443 inside the container, which
@@ -40,7 +41,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import clientdns, drops, edgenet, edgesites, exitdns, exitdoh, keys, logship, node as edgenode, sitedns, tokens
+from . import clientdns, drops, edgenet, edgepath, edgesites, exitdns, exitdoh, keys, logship, node as edgenode, sitedns, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-site'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -620,11 +621,13 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                                   file=out)
     proc = start_nginx(out)
     dns = SiteDns(state, out)
+    probe = edgepath.Agent(run_dir(), out)
 
     def _stop(*_):
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
         dns.stop()
+        probe.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -637,6 +640,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
 
     def ship():
         dns.sync(Path(n.state['root']) / 'current', n.name)
+        probe.sync(Path(n.state['root']) / 'current', n.name, 'site')
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
@@ -659,14 +663,15 @@ def handshakes(iface: str | None) -> list[dict]:
 
 def ship_status(state: Path, dns: SiteDns | None = None) -> dict:
     """What the connector ships after each pull (logship.py): its firewall's counters, the addresses it dropped coming in and the
-    destinations it refused going out (the design's egress drops), its handshakes with its exits, and its LAN's DNS."""
+    destinations it refused going out (the design's egress drops), its handshakes with its exits, its LAN's DNS, and what its path
+    probe saw of its exits (edgepath.py)."""
     n = edgenode.Node(state)
     try:
         iface = json.loads((Path(n.state['root']) / 'current' / edgenet.NET_FILE).read_text()).get('iface')
     except (OSError, ValueError):
         iface = None
     return {**drops.read(_tool('nft'), edgesites.TABLE), 'handshakes': handshakes(iface), 'applied': n.state.get('last_applied'),
-            **({sitedns.STATUS: dns.status()} if dns is not None else {}), 'at': int(time.time())}
+            **({sitedns.STATUS: dns.status()} if dns is not None else {}), 'paths': edgepath.read_state(run_dir()), 'at': int(time.time())}
 
 
 def status(state: Path) -> dict:

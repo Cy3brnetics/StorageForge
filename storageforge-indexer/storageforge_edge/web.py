@@ -31,8 +31,8 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors,
-               edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
+from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath,
+               edgesites, edgevisitors, edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -278,6 +278,11 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/net', 'view')
     def api_net():
         return jsonify(edgenet.status(conn()))
+
+    @route('/api/net/paths', 'view')
+    def api_net_paths():
+        # measured only: each node's path probe, the matrix, and which pairs would go through a relay; nothing is switched
+        return jsonify(edgepath.paths(conn()))
 
     @route('/api/crypto', 'view')
     def api_crypto():

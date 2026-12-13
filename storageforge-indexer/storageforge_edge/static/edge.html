@@ -512,6 +512,16 @@
     <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th>Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
     <h2>Pairs</h2>
     <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
+    <h2>Paths</h2>
+    <p class="muted">Measured only: each node pings the peers it would steer for every few seconds, and this shows what it saw and
+      which pairs would go through a relay if their direct path failed. Nothing is switched yet.</p>
+    <p id="netpathsmsg" class="msg" hidden></p>
+    <h3>Probes</h3>
+    <table id="netprobes"><thead><tr><th>Node</th><th>Kind</th><th>May relay</th><th>Pings</th><th>Last report</th></tr></thead><tbody></tbody></table>
+    <h3>Matrix</h3>
+    <table id="netmatrix"><thead><tr><th>From</th><th>To</th><th>State</th><th>Since</th><th>Round trip</th><th>Handshake</th></tr></thead><tbody></tbody></table>
+    <h3>Would-be relays</h3>
+    <table id="netrelays"><thead><tr><th>Pair</th><th>Steered by</th><th>Would use</th><th>Relay</th><th>Backups</th><th>Why</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-setup" class="tab-body" hidden>

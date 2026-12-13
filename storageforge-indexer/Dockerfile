@@ -405,12 +405,14 @@ RUN cd /src \
 # NET_ADMIN (its WireGuard interface and its own nftables table, in its own network namespace) and SETUID and SETGID (nginx's
 # workers run as nobody), and no other capability. Its keys stay in its state volume; the bundles it applies in its root volume.
 # The firewall it makes from each bundle's targets.conf drops and logs everything but the exits, its targets, the controller and DNS.
+# bash and iputils' ping are for the path probe (edgepath.py), which pings its exits; iputils' ping needs no capability, as
+# the container's ping_group_range lets every group open an ICMP socket, where busybox's asks for NET_RAW.
 FROM ${BASE_IMAGE} AS edgesite
 ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="Edge site connector" \
       org.opencontainers.image.description="Calls out to its exits over WireGuard and forwards only to the targets it is given" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools bash iputils \
  && install -d -m 0700 /var/lib/storageforge-edge-site /etc/storageforge-edge /run/storageforge-edge-site \
  && install -d -m 0755 /usr/local/etc/storageforge-edge-site \
  && apk del --no-cache wolfi-base apk-tools \
@@ -432,6 +434,8 @@ RUN ["/opt/venv/bin/storageforge-edge-site", "--help"]
 RUN ["/usr/bin/nginx", "-V"]
 RUN ["/usr/sbin/nft", "--version"]
 RUN ["/usr/bin/wg", "--version"]
+RUN ["/bin/bash", "--version"]
+RUN ["/usr/bin/ping", "-V"]
 VOLUME ["/var/lib/storageforge-edge-site", "/etc/storageforge-edge"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-site-entrypoint"]
@@ -491,13 +495,13 @@ FROM docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6
 # 127.0.0.1 only; nginx asks it (auth_request) and publishes its portal.
 # The image checks itself before it is done: `storageforge-edge-exit selftest` compiles a sample of resources and rules, a sign-in
 # portal among them, and runs nginx -t and authelia validate-config on the result, so a configuration the compiler makes that this
-# nginx or this Authelia would refuse fails the build.
+# nginx or this Authelia would refuse fails the build. bash and iputils' ping are for the path probe, as in edgesite.
 FROM ${BASE_IMAGE} AS edgeexit
 ARG VERSION=0.6.13
 LABEL org.opencontainers.image.title="Edge exit" \
       org.opencontainers.image.description="Reverse proxy and WAF: serves published resources, deny by default, and forwards only over its tunnel" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools bash iputils \
         modsecurity modsecurity-config owasp-modsecurity-crs-4 libmaxminddb acme.sh openssl curl nsd \
         so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
  && install -d -m 0700 /var/lib/storageforge-edge-exit /etc/storageforge-edge /run/storageforge-edge-exit \
@@ -531,6 +535,8 @@ RUN ["/usr/bin/nginx", "-V"]
 RUN ["/usr/sbin/nft", "--version"]
 RUN ["/usr/sbin/nsd", "-v"]
 RUN ["/usr/bin/wg", "--version"]
+RUN ["/bin/bash", "--version"]
+RUN ["/usr/bin/ping", "-V"]
 RUN ["/usr/bin/authelia", "--version"]
 RUN ["/opt/venv/bin/storageforge-edge-exit", "selftest"]
 VOLUME ["/var/lib/storageforge-edge-exit", "/etc/storageforge-edge", "/var/log/storageforge-edge-exit"]
