@@ -68,6 +68,7 @@ storageforge-index search [PATTERN] [options]
 | `hosts` | indexed hosts |
 | `hosts packages HOST [--against HOST] [--script [-o FILE]] [--json]` | the packages a host was given on purpose, from its last scan: list them, compare two hosts (exit 1 if they differ), or write a script that installs them on another machine with the same package manager (reports unless `--apply`) |
 | `hosts rekey NAME [--port P]` | forget a host's pinned SSH host keys after a reinstall; scan it right after |
+| `hosts paths HOST [list\|add ADDRESS[:PORT]\|remove PATH\|order PATH…\|test PATH] [--port P] [--json]` | the addresses a host is reached at, in the order they are tried, with when each last worked and failed ([host paths](security.md#host-paths)). `add` keeps a path unused until `test` logs in there and finds the pinned key; `order` may name the host's own address too, and with no path goes back to the default order; `add` and `test` are refused while the host requires the StorageForge network |
 | `access status [--host H]` | folders the latest scans could not read |
 | `access script [--host H \| --user U] [--remove]` | the read-only scan access setup script; pipe it to `ssh admin@host sudo sh` |
 | `access signing [--require on\|off] [--forget ADDRESS]` | signed scan payloads: each host's last scan (signed, partly, unsigned), the pinned keys (each with its ML-DSA-87 key, or why it has none), and whether unsigned payloads are refused |

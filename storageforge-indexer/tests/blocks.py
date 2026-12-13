@@ -228,6 +228,7 @@ MEDIUM = {
     'test_release_channels.Installer',         # install.sh --auto-update against a local repository, with stand-in docker and systemctl
     'test_sfnetwork.InterfaceStep',
     'test_sfnet_paths.RealSsh',     # a real sshd on a loopback address, and real ssh to it
+    'test_hostpaths.RealSsh',       # a real sshd on a second loopback address: the walk to it, and a host key there that is not the host's
     'test_selfupdate.Repository',
     'test_console.Session',
     'test_console_open.Open',

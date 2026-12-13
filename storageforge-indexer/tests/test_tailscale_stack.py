@@ -23,7 +23,9 @@ sleep 1
     'tailscale': '''#!/bin/sh
 echo "tailscale $*" >> "$LOG"
 case " $* " in *" ip "*) echo 100.64.0.9 ;; esac
-case " $* " in *" up "*) [ -z "${FAIL_UP:-}" ] || exit 1 ;; esac
+case " $* " in *" up "*)
+  for a in "$@"; do case $a in --auth-key=file:*) f=${a#--auth-key=file:}; echo "keyfile $(stat -c %a "$f") $(cat "$f")" >> "$LOG"; echo "$f" > "$LOG.keypath" ;; esac; done
+  [ -z "${FAIL_UP:-}" ] || exit 1 ;; esac
 exit 0
 ''',
     'nft': '#!/bin/sh\necho "nft $*" >> "$LOG"\nsed "s/^/nft< /" >> "$LOG"\n',
@@ -51,7 +53,7 @@ class Entrypoint(unittest.TestCase):
         kf = self.tmp / 'authkey'
         kf.write_text(keyfile)
         e = {'PATH': f'{self.bin}:{os.environ["PATH"]}', 'LOG': str(self.log), 'TS_STATE_DIR': str(self.tmp / 'state'),
-             'TS_SOCKET': str(self.tmp / 'ts.sock'), 'TS_AUTHKEY_PATH': str(kf), 'STORAGEFORGE_TS_AUTHKEY': key, **env}
+             'TS_SOCKET': str(self.tmp / 'ts.sock'), 'TMPDIR': str(self.tmp), 'TS_AUTHKEY_PATH': str(kf), 'STORAGEFORGE_TS_AUTHKEY': key, **env}
         r = subprocess.run(['sh', str(SCRIPT)], env=e, capture_output=True, text=True, timeout=30)
         return r, self.log.read_text()
 
@@ -64,11 +66,25 @@ class Entrypoint(unittest.TestCase):
         r, log = self.run_it(keyfile='tskey-auth-abc123\n')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         up = next(line for line in log.splitlines() if ' up ' in f' {line} ')
-        for flag in ('--accept-dns=false', '--accept-routes=false', '--netfilter-mode=off', '--hostname=storageforge', '--authkey=tskey-auth-abc123'):
+        for flag in ('--accept-dns=false', '--accept-routes=false', '--netfilter-mode=off', '--hostname=storageforge', '--auth-key=file:'):
             self.assertIn(flag, up)
+        self.assertIn('keyfile 600 tskey-auth-abc123', log, 'up reads the key from a 0600 file')
         self.assertNotIn('exit-node', up)
         self.assertIn('serve --bg --https=443 https+insecure://proxy:8444', log)   # nginx's listener for the sidecar (net-6)
         self.assertNotIn('tskey', r.stdout + r.stderr, 'the key is never printed')
+
+    def test_the_key_is_never_on_a_command_line(self):
+        # ps shows any local user the argv of `up` while it waits for the control server
+        for kw in ({'keyfile': 'tskey-auth-file1\n'}, {'key': 'tskey-auth-env1'}):
+            self.log.write_text('')
+            r, log = self.run_it(**kw)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            argv = [line for line in log.splitlines() if line.startswith(('tailscale ', 'tailscaled ', 'nft '))]
+            self.assertTrue(any(' up ' in f' {line} ' for line in argv))
+            self.assertNotIn('tskey', '\n'.join(argv), kw)
+            self.assertIn('keyfile 600 tskey-auth-', log, kw)
+            self.assertFalse(Path(Path(f'{self.log}.keypath').read_text().strip()).exists(), 'the key file is removed after up')
+        self.assertNotIn('--authkey="$key"', SCRIPT.read_text())
 
     def test_only_the_web_ui_comes_in_from_the_tailnet(self):
         if not Path('/dev/net/tun').is_char_device():

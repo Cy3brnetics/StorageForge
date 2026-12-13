@@ -1771,6 +1771,8 @@ def cmd_hosts(args) -> int:
         return _host_keys(args, db, conn)
     if getattr(args, 'hosts_cmd', None) == 'packages':
         return _host_packages(args, conn)
+    if getattr(args, 'hosts_cmd', None) == 'paths':
+        return _host_paths(args, db, conn)
     if getattr(args, 'hosts_cmd', None) == 'remove':
         from .retire import retire
         from .vault import Vault, VaultError
@@ -1808,6 +1810,54 @@ def cmd_hosts(args) -> int:
     return 0
 
 
+def _host_paths(args, db, conn) -> int:
+    """`hosts paths HOST [add|remove|order|test]` (hostpaths.py): the addresses a host is reached at, in the order they are tried."""
+    from . import hostpaths
+    from .vault import VaultError, actor_name
+    try:
+        if args.verb in ('add', 'remove', 'test') and not args.args:
+            raise ValueError(f'{args.verb}: name the path (an address, address:port or its id)')
+        if args.verb == 'add':
+            address, _, port = args.args[0].rpartition(':') if args.args[0].count(':') == 1 else (args.args[0], '', '')
+            res = hostpaths.add(conn, args.host, address, int(port) if port else args.port, actor_name())
+            _audit_any(db, conn, 'host.path.add', host=res['host'], address=res['address'], port=res['port'])
+            print(f'added {res["label"]} {res["address"]}:{res["port"]} to {res["host"]}: test it before it is used '
+                  f'(storageforge-index hosts paths {res["host"]} test {res["path_id"]})')
+            return 0
+        if args.verb == 'remove':
+            res = hostpaths.remove(conn, args.host, args.args[0])
+            _audit_any(db, conn, 'host.path.remove', host=res['host'], address=res['address'], port=res['port'])
+            print(f'removed {res["address"]}:{res["port"]} from {res["host"]}')
+            return 0
+        if args.verb == 'order':
+            res = hostpaths.reorder(conn, args.host, args.args)
+            _audit_any(db, conn, 'host.path.order', host=res['host'], order=res['order'])
+            print('order set' if res['order'] else 'back to the default order')
+            return 0
+        if args.verb == 'test':
+            res = hostpaths.test(db, conn, args.host, args.args[0], actor_name())
+            print(f'{res["address"]}:{res["port"]}: ' + ('the pinned host key answered and the login worked; the path is used from now on' if res['ok']
+                                                          else f'{res["failure"]}: {res["error"]}'))
+            return 0 if res['ok'] else 1
+        got = hostpaths.listing(conn, args.host)
+    except (LookupError, ValueError, VaultError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(got, indent=2))
+        return 0
+    print(f'{got["host"]}' + ('  (storage network only)' if got['require_sfnet'] else ''))
+    for n, p in enumerate(got['paths'], 1):
+        state = ('own address' if p['own'] else p['source']) + ('' if p['usable'] else ', not used: ' + ('untested' if not p['verified'] else 'not now'))
+        last = f'ok {when(p["last_ok_at"])}' if p['last_ok_at'] else 'never ok'
+        fail = f'; failed {when(p["last_fail_at"])}: {p["last_fail"]}' if p['last_fail_at'] else ''
+        print(f'{n:>2}. {p["label"]:<18} {p["address"]}:{p["port"]:<6} id {p["path_id"] or "-":<5} {state}; {last}{fail}'
+              + ('  [cooling]' if p['cooling'] else '') + ('  [last scan]' if p['last_scan'] else ''))
+    for c in got['candidates']:
+        print(f'    candidate {c["label"]:<12} {c["address"]} on {c["interface"]}: hosts paths {got["host"]} add {c["address"]}, then test it')
+    return 0
+
+
 def _rekey_host(args) -> int:
     """A host was reinstalled (new SSH host keys) or moved: forget its pinned identity and its known_hosts lines, so
     the next scan that claims the name pins it again. Until then a scan from anywhere may claim it: scan it now."""
@@ -1817,14 +1867,17 @@ def _rekey_host(args) -> int:
     from .runner import known_hosts_path
     from .vault import Vault, VaultError
     db, conn = open_db(args)
+    # its other paths go with the keys: so do the lines a direct scan at each of them left
+    paths = conn.all("""SELECT p.address, p.port FROM host_paths p JOIN hosts h ON h.host_id = p.host_id
+                        WHERE lower(h.hostname) = lower(:n) AND p.kind != 'sfnet'""", {'n': args.name})
     try:
         name, addr = Database.rekey_host(conn, args.name)
     except LookupError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
-    if addr:
-        for entry in (addr, f'[{addr}]:{args.port}'):
-            subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
+    entries = [e for a, p in ([(addr, args.port)] if addr else []) + [tuple(r) for r in paths] for e in (a, f'[{a}]:{p}')]
+    for entry in dict.fromkeys(entries):
+        subprocess.run(['ssh-keygen', '-R', entry, '-f', str(known_hosts_path())], capture_output=True, env=child_env())
     try:
         with Vault(db, conn).unlock() as v:
             _audit(db, conn, v, 'host.rekey', host=name, address=addr)
@@ -3658,6 +3711,12 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument('--script', action='store_true', help='write a script that installs them on the machine it runs on (reports unless --apply)')
     pk.add_argument('-o', '--output', help='with --script: write it to this file')
     pk.add_argument('--json', action='store_true')
+    hp = hs.add_parser('paths', help='the addresses a host is reached at (LAN, Tailscale, the storage network, others), in the order they are tried')
+    hp.add_argument('host')
+    hp.add_argument('verb', nargs='?', choices=('list', 'add', 'remove', 'order', 'test'), default='list')
+    hp.add_argument('args', nargs='*', help='add/remove/test: ADDRESS[:PORT] or a path id; order: path ids or addresses, first first (none: the default order)')
+    hp.add_argument('--port', type=int, help='add: the SSH port there (default: the host\'s)')
+    hp.add_argument('--json', action='store_true')
     rk = hs.add_parser('rekey', help='a host was reinstalled or moved: forget its pinned SSH host keys (scan it right after)')
     rk.add_argument('name')
     rk.add_argument('--port', type=int, default=22, help='its SSH port, to drop that known_hosts line too')

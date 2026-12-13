@@ -98,6 +98,10 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | DELETE | `/api/datacenter/locations/<host>` | clear it (`map.edit`, audited as `datacenter.location.clear`); 404 when none was set |
 | GET | `/api/file-changes?host=&scan=&limit=` | what a scan found changed, grouped by folder |
 | GET | `/api/dupes?host=&min_size=&limit=` | identical files from checksum scans, with the same fields per group, and over all groups `total_groups`, `reclaimable` and `across_hosts` (`groups`, `bytes`). The limit is shared between the two classes |
+| GET | `/api/hosts/<name>/paths` | the host's [paths](security.md#host-paths) in the order they are tried, each with its state (`verified`, `usable`, `last_ok_at`, `last_fail_at`, `last_fail`, `cooling`, `last_scan`), `require_sfnet`, and `candidates` from its last network reading. Connects to nothing |
+| POST, DELETE | `/api/hosts/<name>/paths`, `/api/hosts/<name>/paths/<id>` | add `{"address", "port"}` (unused until tested) or remove a path; `access.manage`, fresh second factor, audited |
+| PUT | `/api/hosts/<name>/paths/order` | `{"order": [id, …]}` first first; `[]` goes back to the default order |
+| POST | `/api/hosts/<name>/paths/<id>/test` | logs in over that path with the scan key, running no command; 200 and the path is used from now on, or 409 with `failure` (`connect`, `hostkey`, `auth`, `kex`) |
 | GET, PUT | `/api/hosts/<name>/schedule` | the host's own scan interval and quiet hours: `{"interval": "1d", "quiet_hours": "22-6"}`; empty uses the global interval, no quiet hours |
 | POST | `/api/scan` | `{"host"}`: queue a vault-backed scan (202, `{"job_id"}`); duplicates collapse |
 | POST | `/api/scan/all` | `{}`: queue a scan of every host bound by name for scanning (202, `{"jobs": {host: job_id}}`); duplicates collapse |

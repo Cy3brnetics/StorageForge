@@ -270,6 +270,8 @@ Siehe [Konsole](../console.md).
    `STORAGEFORGE_TS_HOSTNAME` ändert den Namen (Standard `storageforge`).
 3. `docker compose logs tailscale` sagt, wo die Oberfläche erreichbar ist oder warum nicht. Ohne Schlüssel tritt der Container nirgends bei und wartet.
 
+**Mit dem Installationsskript.** `install.sh` erledigt die Schritte 2 und 3: die Frage Tailscale, oder ohne Fragen `--tailscale-authkey-file DATEI` (eine Datei von Ihnen oder root mit Modus 0600) bzw. `STORAGEFORGE_TS_AUTHKEY`, dazu `--tailscale-hostname NAME` und `--no-tailscale`. Der Schlüssel landet in `DIR/secrets/ts-authkey` (0600, root gehörend), nie in `.env`, und die letzten Schritte nennen die Adresse im Tailnet. Alle Antworten auf einmal nimmt `--answers DATEI` (`KEY=VALUE`-Zeilen, ohne Passwörter oder Schlüssel). Ein Name (`--tailscale-hostname`) ohne Schlüssel tritt nirgends bei: eine neue Installation bricht dann ab. `STORAGEFORGE_TS_AUTHKEY` hat Vorrang vor `tailscale_authkey_file` aus der Antwortdatei, `--tailscale-authkey-file` vor beiden. Mit dem Anmeldedienst kann sich an der Tailnet-Adresse (`ts.net`) noch niemand anmelden: melden Sie sich im LAN unter dem Anmeldenamen an. Einzelheiten im [englischen Original](../install.md#an-answers-file).
+
 Was es tut und was nicht:
 
 - Es läuft in einem Container `tailscale`, der sich das Netzwerk mit dem Server teilt, so wie der Tunnel für Remote-Knoten. Nur dieser Container hat `NET_ADMIN`; der Server behält keine solche Berechtigung. Er übernimmt keine Subnetz-Routen, keinen Exit-Node und kein Tailnet-DNS, sodass ein Host im LAN auf LAN-Weg erreicht wird und die Compose-eigenen Namen weiter funktionieren. Fügen Sie Tailnet-Hosts über ihre 100.x-Adresse hinzu: Tailnet-Namen werden innerhalb des Stacks nicht aufgelöst.
