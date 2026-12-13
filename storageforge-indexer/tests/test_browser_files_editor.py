@@ -34,6 +34,16 @@ class BrowserFilesEditor(unittest.TestCase):
         ctx = self.browser.new_context(extra_http_headers={'Remote-User': 'erin', 'Remote-Groups': 'files-editors'})
         self.page = ctx.new_page()
 
+    def test_list_and_grid_are_mutually_exclusive(self):
+        page = self.page
+        page.goto(f'http://127.0.0.1:{self.srv.server_port}/#/h/nas/{paths.b64(b"/srv")}')
+        page.locator('#entries .open').first.wait_for()
+        for mode in ('List', 'Grid', 'List'):
+            page.get_by_role('button', name=mode, exact=True).click()
+            self.assertEqual(page.locator('#entries').is_visible(), mode == 'List')
+            self.assertEqual(page.locator('#grid').is_visible(), mode == 'Grid')
+            self.assertEqual(page.get_by_role('button', name='notes.txt').count(), 1)
+
     def test_type_undo_multi_cursor_and_save_with_the_diff_first(self):
         port = self.srv.server_port
         self.page.goto(f'http://127.0.0.1:{port}/#/h/nas/{paths.b64(b"/srv")}')
