@@ -58,7 +58,7 @@ def config_text(api_key: str, notify_to: str | None = None) -> str:
         'primary=yes', 'secondary=no', 'dnsupdate=no',
         'api=yes', f'api-key={api_key}', 'webserver=yes', 'webserver-address=127.0.0.1', f'webserver-port={API_PORT}',
         'webserver-allow-from=127.0.0.0/8,::1/128',
-        'default-api-rectify=yes', 'default-soa-edit-api=DEFAULT', 'default-ttl=3600',
+        'default-api-rectify=yes', 'default-ttl=3600',  # SOA-EDIT-API is set when the controller makes a zone
         # transfers only with a zone's TSIG key or from the addresses its ALLOW-AXFR-FROM names; NOTIFY only to its ALSO-NOTIFY
         'allow-axfr-ips=', 'disable-axfr=no', f'only-notify={notify_to or PRIVATE}',
         'outgoing-axfr-expand-alias=yes', 'expand-alias=yes', 'resolver=127.0.0.11',

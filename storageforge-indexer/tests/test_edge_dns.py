@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 import dnsfakes
-from storageforge_edge import dnsprimary, dnsrecords as dr, edgedevices, edgedns, edgenet, lanpush, monitor, plans, seal, store
+from storageforge_edge import dnsprimary, dnsrecords as dr, edgedevices, edgedns, edgenet, exitdns, lanpush, monitor, plans, seal, store
 
 from test_edge_sites import ALL, SiteCase
 
@@ -270,6 +270,56 @@ class Keys(DnsCase):
         body = {'rrsets': [{'changetype': 'REPLACE', 'name': 'files.example.org.', 'type': 'A', 'ttl': 60,
                             'records': [{'content': '192.0.2.66', 'disabled': False}]}]}
         self.assertEqual(self.api('PATCH', '/api/v1/servers/localhost/zones/example.org.', key, body).status_code, 409)
+
+
+    def test_a_key_is_told_when_the_zones_host_did_not_take_its_change(self):
+        # acme.sh then fails at once, rather than waiting for a TXT record nobody serves; the record is kept for the monitor's push
+        self.provider_domain()
+        key = self.key([{'zone': 'example.net', 'names': ['_acme-challenge'], 'types': ['TXT']}])
+
+        def down(*_a, **_k):
+            raise OSError('connection refused')
+        edgedns.SENDS['desec'] = down
+        body = {'rrsets': [{'changetype': 'REPLACE', 'name': '_acme-challenge.example.net.', 'type': 'TXT', 'ttl': 60,
+                            'records': [{'content': '"abc"', 'disabled': False}]}]}
+        r = self.api('PATCH', '/api/v1/servers/localhost/zones/example.net.', key, body)
+        self.assertEqual(r.status_code, 502, r.get_data(as_text=True))
+        self.assertIn('did not take it', r.get_data(as_text=True))
+        self.assertIn(('_acme-challenge', 'TXT'), self.recs('example.net'))
+        self.assertTrue(self.dom('example.net')['sync_error'])
+
+
+class ExitNameserver(unittest.TestCase):
+    CFG = {'version': 1, 'primary': ['172.22.208.254', 5300],
+           'tsig': {'name': 'xfr-exit1', 'algorithm': 'hmac-sha256', 'secret': {'sealed': 'x'}},
+           'zones': [{'name': 'example.org', 'secondary': None}, {'name': 'example.net', 'secondary': '192.0.2.53'}]}
+    SECRET = 'c2VjcmV0LXNlY3JldC1zZWNyZXQtMzItYnl0ZXMhIQ=='
+
+    def test_notify_and_transfers_from_the_primary_need_the_exits_key(self):
+        conf = exitdns.conf_text(exitdns.parse(json.dumps(self.CFG)), self.SECRET, '/run/x/nsd/zones')
+        self.assertIn('allow-notify: 172.22.208.254 xfr-exit1', conf, 'PowerDNS signs its NOTIFY with the zone\'s TSIG key')
+        self.assertIn('request-xfr: 172.22.208.254@5300 xfr-exit1', conf)
+        self.assertNotIn('172.22.208.254 NOKEY', conf)
+        # an external secondary is the one place without a key (it is the domain owner's own, named in the plan)
+        self.assertIn('provide-xfr: 192.0.2.53 NOKEY', conf)
+        self.assertEqual(conf.count('provide-xfr'), 1)
+        for line in ('hide-version: yes', 'refuse-any: yes', 'control-enable: no'):
+            self.assertIn(line, conf)
+        with self.assertRaises(exitdns.DnsConfError):
+            exitdns.conf_text(exitdns.parse(json.dumps(self.CFG)), 'c2hvcnQ=', '/run/x/nsd/zones')
+
+    def test_the_zones_are_kept_where_nsds_own_user_can_reach_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = exitdns.Secondary(os.path.join(tmp, 'state'), os.path.join(tmp, 'run'))
+            self.assertEqual(s.zonesdir(), s.run / 'nsd' / 'zones', 'not under the state folder, which is root\'s alone')
+
+    def test_a_bad_file_is_refused(self):
+        for bad in ({**self.CFG, 'extra': 1}, {**self.CFG, 'primary': ['nowhere', 53]},
+                    {**self.CFG, 'zones': [{'name': 'exa mple.org', 'secondary': None}]},
+                    {**self.CFG, 'tsig': {**self.CFG['tsig'], 'algorithm': 'hmac-md5'}}):
+            with self.assertRaises(exitdns.DnsConfError):
+                exitdns.parse(json.dumps(bad))
+        self.assertIsNone(exitdns.parse(''))
 
 
 class Certificates(DnsCase):

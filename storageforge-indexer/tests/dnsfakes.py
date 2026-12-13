@@ -99,6 +99,8 @@ class FakePowerDNS(Fake):
             return _j(200, {'result': 'Notification queued'})
         m = re.fullmatch(r'/metadata/([A-Z-]+)', sub)
         if m:
+            if m.group(1) in ('SOA-EDIT-API', 'NSEC3PARAM', 'PRESIGNED', 'LUA-AXFR-SCRIPT', 'API-RECTIFY'):
+                return _j(422, {'error': f"Unsupported metadata kind '{m.group(1)}'"})  # as PowerDNS 5 answers: zone properties
             self.meta[(z, m.group(1))] = p['metadata']
             return _j(200, p)
         if sub == '/cryptokeys':

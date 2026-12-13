@@ -870,7 +870,6 @@ def _ensure_primary_zone(conn, host, d: dict) -> None:
         host.set_metadata(zone, 'TSIG-ALLOW-AXFR', tsig)
         host.set_metadata(zone, 'ALSO-NOTIFY', notify)
         host.set_metadata(zone, 'ALLOW-AXFR-FROM', allow)
-        host.set_metadata(zone, 'SOA-EDIT-API', ['DEFAULT'])
 
 
 def _dnssec(host, d: dict) -> list[str] | None:
@@ -1014,7 +1013,11 @@ def key_change(ctl, conn, k: dict, zone: str, upsert: list[dict], delete: list[t
         conn.execute('UPDATE edge_dns_keys SET last_used = ?, uses = uses + 1 WHERE name = ?', (now, k['name']))
         ctl.audit(conn, label, 'dns-key-change', 'ok', zone, {'set': [dr.text(r) for r in upsert][:50],
                                                                'removed': [f'{n} {t}' for n, t in delete][:50], 'from': client})
-    return push(ctl, conn, zone, now)
+    out = push(ctl, conn, zone, now)
+    if out.get('error'):
+        # kept, and pushed again by the monitor; but an ACME client must not wait for a record that is not being served
+        raise DnsError(f'saved, but the zone\'s host did not take it yet: {out["error"]}', 502)
+    return out
 
 
 # ── certificates by DNS-01 (exit.py's hook calls the controller: app.py /api/v1/acme-dns) ──

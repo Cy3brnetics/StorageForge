@@ -158,8 +158,8 @@ def _dns_rows(conn) -> list[dict]:
            row('dns-tsig', 'Domains', 'Zone transfers and NOTIFY between the hidden primary and the exits', 'TSIG HMAC-SHA256, inside the '
                'edge network\'s WireGuard (X25519 + a preshared key)', 'classical-exception',
                f'Each exit has its own 256-bit TSIG key, sealed to it with X25519 + ML-KEM-1024. HMAC is symmetric, which a quantum '
-               f'computer does not break; recorded as an exception because DNS defines no post-quantum transfer protection, and NOTIFY '
-               f'itself is unsigned (accepted from the primary\'s tunnel address only). Domains on exits: {", ".join(exits) or "none"}.'),
+               f'computer does not break; recorded as an exception because DNS defines no post-quantum transfer protection. The primary signs its NOTIFY with '
+               f'the same key, and the exit takes none without it. Domains on exits: {", ".join(exits) or "none"}.'),
            row('dns-primary-api', 'Domains', 'The controller to the hidden primary\'s API', f'TLS 1.3, {first} first; a self-signed '
                'ECDSA P-256 certificate, pinned', 'hybrid',
                'The link (nginx) offers the hybrid groups first; the controller pins the certificate the link\'s volume holds. The '
@@ -270,7 +270,7 @@ ACCOUNTED = {
     'storageforge_edge/plans.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
-    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
+    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
     'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target', 'exit-signin'), 'ecdh': 'exit-tls',
                                            'nist-curve': ('exit-tls', 'exit-to-target')},
     'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
@@ -279,6 +279,7 @@ ACCOUNTED = {
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
     'storageforge_edge/dnsproviders.py': {'x25519': 'dns-provider-tls', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
     'storageforge_edge/edgedns.py': {'x25519': ('dns-tsig', 'dns-provider-tls'), 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
+    'storageforge_edge/static/edge.html': {'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},  # the Domains form's DNSSEC box says what it signs with
     'storageforge_edge/link.py': {'x25519': 'dns-primary-api', 'nist-curve': 'dns-primary-api'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

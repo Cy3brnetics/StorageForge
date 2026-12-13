@@ -90,7 +90,7 @@ def conf_text(cfg: dict, secret: str, zonesdir: str) -> str:
          'key:', f'    name: "{t["name"]}"', f'    algorithm: {t["algorithm"]}', f'    secret: "{secret}"']
     for z in cfg['zones']:
         L += ['zone:', f'    name: "{z["name"]}"', f'    zonefile: "{z["name"]}.zone"',
-              f'    allow-notify: {a} NOKEY', f'    request-xfr: {a}@{port} {t["name"]}', '    allow-axfr-fallback: yes']
+              f'    allow-notify: {a} {t["name"]}', f'    request-xfr: {a}@{port} {t["name"]}', '    allow-axfr-fallback: yes']
         if z['secondary']:
             L += [f'    provide-xfr: {z["secondary"]} NOKEY', f'    notify: {z["secondary"]} NOKEY']
     return '\n'.join(L) + '\n'
@@ -112,7 +112,9 @@ class Secondary:
         self.state, self.run, self.out, self.proc, self.digest = Path(state), Path(run), out, None, None
 
     def zonesdir(self) -> Path:
-        return self.state / 'nsd'
+        # on the run tmpfs, under the config's folder: the state folder is root's alone (0700) and NSD runs as its own user. A
+        # secondary transfers its zones again when it starts, so nothing is lost with the tmpfs.
+        return self.run / 'nsd' / 'zones'
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -145,11 +147,11 @@ class Secondary:
             if seal_key is None:
                 raise DnsConfError('this exit has no seal key: its TSIG key cannot be opened')
             secret = seal_key.open(cfg['tsig']['secret'], f'dns-tsig:{node}').decode()
+            conf_dir = self.run / 'nsd'
+            conf_dir.mkdir(mode=0o750, exist_ok=True)
             zd = self.zonesdir()
             zd.mkdir(mode=0o700, exist_ok=True)
             (zd / 'xfr').mkdir(mode=0o700, exist_ok=True)
-            conf_dir = self.run / 'nsd'
-            conf_dir.mkdir(mode=0o750, exist_ok=True)
             conf = conf_dir / 'nsd.conf'
             fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
             with os.fdopen(fd, 'w') as f:
