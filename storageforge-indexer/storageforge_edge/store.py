@@ -462,6 +462,72 @@ MIGRATIONS: list[str] = [
     UPDATE edge_resources SET relay_port = 39000 + (SELECT count(*) FROM edge_resources r2 WHERE r2.name < edge_resources.name);
     CREATE UNIQUE INDEX edge_resources_relay ON edge_resources (relay_port);
     """,
+    # 12: workers on the exits (edgeworkers.py, compile_workers.py). A worker and its versions (each the whole definition, its
+    # SHA-256 over the canonical JSON); one attachment per HTTP resource: the worker, fail open or closed, the time and memory
+    # limits, its Durable Objects' namespace key, their home exit and epoch; the last snapshot of each resource's Durable Objects
+    # taken on its home, and the parts of one being sent; the worker's console lines and exceptions, per resource and exit.
+    """
+    CREATE TABLE edge_workers (
+        name TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,                -- the current version: what every attachment runs
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL
+    );
+    CREATE TABLE edge_worker_versions (
+        worker TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,                    -- over the canonical JSON of definition_json
+        definition_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        plan_id INTEGER,
+        PRIMARY KEY (worker, version)
+    );
+    CREATE TABLE edge_worker_attach (
+        resource TEXT PRIMARY KEY,
+        worker TEXT NOT NULL,
+        fail TEXT NOT NULL DEFAULT 'closed' CHECK (fail IN ('closed', 'open')),
+        timeout_ms INTEGER NOT NULL DEFAULT 5000,
+        memory_mb INTEGER NOT NULL DEFAULT 128,
+        do_key TEXT NOT NULL,                    -- the Durable Object namespaces' uniqueKey prefix: 32 hex digits, kept for good
+        home TEXT,                               -- the exit that holds its Durable Objects
+        epoch INTEGER NOT NULL DEFAULT 0,        -- one more each time the home moves
+        home_since INTEGER,
+        attached_at INTEGER NOT NULL,
+        attached_by TEXT NOT NULL
+    );
+    CREATE TABLE edge_worker_state (
+        resource TEXT PRIMARY KEY,
+        exit TEXT NOT NULL,                      -- the home that took it
+        epoch INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        data BLOB NOT NULL,                      -- tar.gz of the namespaces' SQLite files
+        taken_at INTEGER NOT NULL
+    );
+    CREATE TABLE edge_worker_state_parts (
+        resource TEXT NOT NULL,
+        exit TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        epoch INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (resource, exit, sha256, idx)
+    );
+    CREATE TABLE edge_worker_logs (
+        id INTEGER PRIMARY KEY,
+        resource TEXT NOT NULL,
+        exit TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        msg TEXT NOT NULL
+    );
+    CREATE INDEX edge_worker_logs_resource ON edge_worker_logs (resource, id);
+    """,
 ]
 
 

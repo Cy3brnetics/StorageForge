@@ -759,6 +759,159 @@ lab-tested.
 - **The wizards**: the main wizard's resource step gives each exit a role (all active by default) and `edge-configure` carries
   `exits` (`name:role`); "Standby of" is gone from both wizards.
 
+### Workers on the exits (edge functions)
+
+The owner's request of 2026-12-12: "yet another feature set for the edge/proxy system: https://github.com/cloudflare/workerd",
+"directly useful across the system and make everything more durable", built on `proxy` first and on `main` later. This section is
+the `proxy` part: **workers on the exits**. An admin attaches a worker (JavaScript modules and WebAssembly, written to the Workers
+API) to an HTTP resource; every exit that serves the resource runs it, in front of the resource's targets. What it is for:
+redirects and rewrites, headers added or taken away, a check of its own before a request goes on, maintenance and error pages, A/B
+routing, answers cached at the edge. The user's guide is [docs/edge-workers.md](../../edge-workers.md). Every word a browser sees
+says *Workers* or *Edge functions*; workerd and its maker are named in code and in the repository's docs only (white-label).
+
+**What upstream says, and what it means here** (read on 2026-12-12 from the repository at tag `v1.20261210.1`):
+
+- workerd's README: "`workerd` is not a hardened sandbox", and "Run possibly-malicious code inside a virtual machine or another
+  secure sandbox." A worker's code is the admin's, but it is code that reads what visitors send: it runs in a container of its own
+  (below), never in the exit's container, where the keys are.
+- The configuration is Cap'n Proto text (`src/workerd/server/workerd.capnp`): services (`worker`, `network`, `external`, `disk`),
+  sockets, `globalOutbound` (default the service called `internet`), `durableObjectNamespaces` with `uniqueKey`, and
+  `durableObjectStorage = (localDisk = "<a disk service>")`, marked experimental upstream, one SQLite file per object under a
+  folder named by the namespace's `uniqueKey`. `tails` names tail workers, which get each request's console lines and exceptions.
+  A `network` service with `allow = []` reaches nothing (tried: `fetch()` answers "connecting to example.com:443 is not allowed").
+- workerd has **no CPU time limit and no memory limit of its own** (none in the schema). Tried: a worker in a busy loop stops the
+  whole process from answering anything. So the limits are the container's and ours (below).
+- Releases are GitHub assets with no checksum file; the GitHub API gives each asset's SHA-256, and the downloaded
+  `workerd-linux-64.gz` of `v1.20261210.1` has that digest (`8b8b12e0…0c3d`, checked here). The binary is linked against glibc
+  (libc, libm, libdl, librt, libpthread), which Wolfi has. **Wolfi does not package workerd** (checked on 2026-12-12 against the
+  wolfi-base apk index): it is pinned by version and checksum from the release, a recorded supply-chain exception as CrowdSec's
+  image is. Licence: Apache-2.0.
+- Outbound TLS: upstream's own words (PR #9009, open on 2026-12-12): "Self-hosted workerd currently offers only classical key
+  exchange for outbound TLS." workerd never makes a TLS connection here (below), so that does not reach the PQ directive.
+
+**The containers.** The exit gets a third container, `worker` (image `storageforge-edgeworker`, Dockerfile target `edgeworker`:
+the Wolfi base, busybox, and the workerd binary, nothing else; no Python, no package manager):
+
+- uid 10007, read-only root, every capability dropped, `no-new-privileges`, limits on memory (768 MiB for every worker together),
+  CPU (1) and pids (256); a tmpfs for `/tmp`; no port published, no environment, no secret.
+- its only network is `workers`, a Docker network of its own with `internal: true` (no way out of the host), a /29 shared with the
+  exit container and nothing else. Fixed addresses (`10.255.255.250` the exit, `.251` the worker, both settable).
+- two volumes: the configuration (written by the exit, read-only here) and the Durable Objects' data (written here; the exit
+  snapshots it and writes a restore into a new folder as uid 10007, in a child process of its own). The exit container joins group
+  10007 (`group_add`) to gather the log lines and read a snapshot, since it has no `DAC_OVERRIDE`.
+- it never sees a secret: no token, no key, no Authelia secret is in its volumes or environment. The exit's state volume is not
+  mounted in it.
+
+A small supervisor (busybox `sh`, `docker/edge-worker/run.sh`) runs **one workerd process per attached resource**, each with its own
+configuration, so one worker's busy loop or crash stops that resource's worker only. Before it starts one it checks every file's
+SHA-256 against the manifest the exit wrote (the exit checked them already against the signed bundle: this is the second look, in
+the container that runs them). Each process answers a health socket; one that does not answer three times in a row (about 15 s) is
+killed and started again. V8's heap is capped per process (`v8Flags = ["--max-old-space-size=N"]`, the attachment's memory
+limit): a worker over it dies, and only it is restarted.
+
+**The path of a request.** Nothing in front of the worker moves:
+
+```
+visitor → nftables (bans, CrowdSec, the gate) → nginx: access rules → ModSecurity + CRS → Authelia (when a rule needs it)
+        → the worker (workerd, http on the workers network) → env.ORIGIN.fetch() → nginx's origin listener for the resource
+        → the resource's targets over the edge network, as before
+```
+
+The worker replaces the `proxy_pass` of the resource's location and nothing else; a request it sees has passed every check, and
+its answer goes back out through the same nginx (the access log line, the WAF's response phases as the resource has them). Its `env.ORIGIN` is a service binding to an nginx listener on the exit's workers address that only the
+worker's address may use, which proxies to the resource's upstream. Of the identity, the worker is told the user and the groups only: `Remote-User` and
+`Remote-Groups` are Authelia's answer when the resource forwards the identity, `Remote-Name` and `Remote-Email` are always empty,
+and none is ever what the visitor sent. The origin listener passes on the user and groups the worker sends (empty when the resource
+forwards no identity), so the targets behind a worker get those two and not the name and email. `Authorization` and `Cookie` reach
+it as they reach a target today (they are the visitor's own).
+
+**Outbound: nothing by default.** `globalOutbound` is a `network` service that allows nothing. A worker may reach only the hosts
+its definition lists (`outbound`: `host` or `host:port`, HTTPS, at most 16, a name and never an address or an internal name), each
+shown in the plan's review. A small router worker of ours is the worker's `globalOutbound`; it holds one service binding per listed
+host, so the worker just calls `fetch("https://api.example.net/...")`: a listed host goes to an nginx listener on the exit for it, and nginx makes the TLS connection (TLS 1.3 and 1.2, the hybrid
+groups first, `X25519MLKEM768`, the CA bundle, the name checked), and logs it. Anything else is refused inside workerd. So the TLS
+to an outside host is nginx's, with the exit's PQ groups; whether a host speaks a hybrid group is up to it. The edge inventory (and
+so the main one) has the row `exit-worker-outbound`, a recorded classical exception for the fallback a host without ML-KEM gets.
+
+**Fail open or closed, per resource** (`fail`: `closed` by default). nginx gives the worker the attachment's time limit
+(`timeout_ms`, 100 to 30000, default 5000; the entry module races the worker against it, nginx's own timeouts are a second
+longer). A refused connection or nginx's timeout (502, 504, caught by an `error_page` first in the location), or an exception the
+worker did not catch or the time limit (the entry module answers with `X-Accel-Redirect: @sfe_worker_failed`, a named location;
+it takes any `X-Accel-*` header out of the worker's own answers, so only ours reaches nginx) is:
+
+- `closed`: a 503 with a plain page that names nothing ("Not available");
+- `open`: the request goes to the resource's targets directly, as it would with no worker (with the WAF again on that path, and
+  without the rate limit, which the request passed once).
+
+The worker's own error pages (a 404 it returns, a 500 it makes) pass through as they are: there is no `proxy_intercept_errors`.
+
+**Distribution.** A worker is stored on the controller (`edge_workers`, `edge_worker_versions`): each version's modules, its SHA-256
+(over the canonical JSON of its modules), who made it and when. A worker is changed only through a plan (`worker-set`,
+`worker-remove`, `worker-attach`, `worker-detach`), with review and re-confirm; the review of `worker-set` shows the unified diff
+of every module against the version before, its outbound hosts, its Durable Objects and the resources and exits that run it.
+Limits: 1 MiB per worker (all modules), 32 modules, module names `[A-Za-z0-9_.-]`, kinds `esm`, `wasm` (base64 in the
+plan), `json`, `text`; one `esm` main module that has a default export; a compatibility date. An attachment runs the worker's
+current version; going back is a `worker-set` with an old version's modules (each version's code is shown under Versions).
+
+It reaches the exits in the existing bundle, signed as every bundle is (Ed25519 and ML-DSA-87): `exit/workers.json` (the
+attachments on this exit, each with the worker, its version's SHA-256, each module's SHA-256, its limits, its outbound hosts, its
+Durable Objects and their home) and `exit/workers/<worker>/<version>/<module>` (the code; wasm as base64). The exit checks each
+module against its SHA-256 and the version's SHA-256 before it writes anything to the worker's volume, and refuses the whole set
+otherwise. The bundle's limit (8 MiB) bounds how many workers one exit can carry.
+
+**Durable Objects and failover.** A worker declares its Durable Objects (`durable_objects`: binding and class, at most 8). Their
+storage is `localDisk` on the worker's data volume, so it survives a restart. With several exits a resource's objects would
+otherwise be split, one copy per exit; instead:
+
+- each attached resource's objects have **one home exit**: its first active exit that is up, chosen when the worker is attached
+  and **sticky**: it moves only when its home is down (exithealth.py), never back by itself when the old home returns.
+- on every other exit of the resource, the entry module replaces each Durable Object binding with one that sends the request to
+  the home: the worker on exit B calls `env.ROOM.get(id).fetch(req)`, which goes to B's nginx, over the edge network to the home's
+  nginx on port 8482 (open only to the other exits' edge addresses, as the relay ports are), and to a gateway worker in the home's
+  workerd process that holds the real binding. Only `fetch()` crosses exits: RPC methods on a stub, `newUniqueId()` and alarms
+  work on the home exit only, and a worker that uses them off the home gets an exception (fail open or closed applies).
+- the home exit takes a **snapshot** of each namespace's SQLite files every 5 minutes when they changed (SQLite's backup API, as
+  uid 10007), packs them (tar, gzip, at most 8 MiB) and sends them to the controller with a signed request (`worker-state`). The
+  controller keeps the last one per resource, with its SHA-256 and time.
+- when the home moves (or the first home is chosen), the controller makes a new **epoch** and writes the last snapshot's SHA-256
+  into the new home's bundle; the new home fetches it with a signed request (`worker-restore`), checks it against the signed
+  SHA-256, and unpacks it into a new folder for that epoch, which its workerd then uses. The old folder is left alone (removing it
+  is by hand for now: see the open items below).
+- **What can be lost: every write since the last snapshot the controller took** (up to 5 minutes, more if the controller was not
+  reachable), when the home exit is lost. A home that comes back after the move keeps its folder, but it is no longer the home: its
+  writes are not merged, and it forwards to the new home from its next bundle. A request in flight at the move can be served by
+  either home. This is failover, not replication.
+- a resource with one exit has nothing to forward; its snapshots still let it come back on another exit if it is moved.
+
+**Logs and errors.** A tail worker (ours) in each process gets the console lines and exceptions of every request and writes them,
+each line cut to 2 KiB and at most 50 per request, never a request or response body, to a log folder on its data volume.
+The exit gathers them into `worker.json` beside its other logs (rotated, 14 days), and ships them in its batches (a new kind,
+`worker`, at most 2000 lines a batch as the others); the controller keeps the last 2000 per resource for 14 days, shown per exit.
+The supervisor's own restarts are lines there too.
+
+**Test.** The controller's page has no "Test" button: running a worker on the controller would put workerd in the controller's
+container (where the controller's keys are), against the isolation rule above, or need the controller to start containers. Left
+out; `storageforge-edge worker test` is not built either.
+
+**What it touches.** Tables `edge_workers`, `edge_worker_versions`, `edge_worker_attach` (resource, worker, fail, timeout, memory,
+home, epoch), `edge_worker_logs`, `edge_worker_state` (migration 12). Modules: `edgeworkers.py` (the controller's side: checks,
+plans, the bundle's part, homes, snapshots), `compile_workers.py` (pure: workerd's configuration, the entry, tail, router and
+gateway modules, nginx's listeners), `exitworkers.py` (the exit's side). nginx: the resource's location and `http/_workers.conf`.
+The firewall: the workers network's addresses and ports only, and 8482 on the edge interface for the other exits. The page: a
+Workers tab. The CLI: `storageforge-edge worker add|list|show|attach|detach|remove|logs`.
+
+**As built, and open items** (2026-12-12, branch `edge-workerd`). Built and tested in containers on one machine, not lab-tested:
+tests/test_edge_workers.py (unit) and the heavy block's test_edge_worker_image (the image, a hello-world worker behind the exit's
+nginx, a WAF-blocked request that never reaches it). The text above is as built; still open:
+
+- the old epoch folders of Durable Objects are not removed by themselves;
+- Durable Objects are not exercised across two exits in any test: the forwarding (`__SFE_DO_HOME`, the gateway, port 8482) is
+  checked as configuration only, and so are the snapshot's send and the restore's fetch (their pure halves are unit-tested);
+- a home that comes back is not told its folder is stale before its next bundle; a write it took between losing its home and that
+  bundle is lost with the rest since the last snapshot;
+- workerd's `localDisk` is marked experimental upstream;
+- one exit carries at most 200 attachments and 400 outbound hosts (their ports), and its bundle's 8 MiB.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,

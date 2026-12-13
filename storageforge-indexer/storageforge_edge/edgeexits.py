@@ -27,7 +27,7 @@ import time
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx as cn, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
+from . import brand, compile_nginx as cn, compile_workers as cw, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
 
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
@@ -326,9 +326,13 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     rows = [resource_row(conn, r) for r in on] + [{**resource_row(conn, r), 'audience': 'private'} for r in relayed]
     clients = edgedevices.exit_clients(conn, network, name, rows, admin=admin)
     client = {'address': clients['cfg']['address'], 'range': clients['cfg']['range']} if clients else None
+    from . import edgeworkers
+    atts = edgeworkers.on_exit(conn, network, name, [*on, *relayed])
     for rname in [*on, *relayed]:
         via = relayed.get(rname)
         res = model(conn, network, links_, rname, name, relay=via)
+        if rname in atts and res['protocol'] in cn.HTTP_PROTOCOLS:
+            res['worker'] = atts[rname]
         role = 'relay' if via is not None else (resourceexits.role_on(conn, rname, name) or 'active')
         public = res['audience'] in ('public', 'both')
         try:
@@ -348,6 +352,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         except (cn.CompileError, accessrules.AccessError, ValueError) as exc:
             files.pop(f'http/{rname}.conf', None)
             files.pop(f'stream/{rname}.conf', None)
+            atts.pop(rname, None)
             skipped.append({'name': rname, 'why': str(exc)[:300]})
             continue
         models.append(res)
@@ -356,7 +361,9 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                        'audience': res['audience'], **({'private_name': cn.private_name(rname)} if res['audience'] != 'public' else {}),
                        **({'passed_on_to': res['relayed']} if via is not None else {}),
                        'waf': cn.waf_mode(res, now) if res['protocol'] in cn.HTTP_PROTOCOLS else 'none (not HTTP)', 'targets': len(res['targets']),
-                       'access': cn.access_summary(res['rules'])})
+                       'access': cn.access_summary(res['rules']),
+                       **({'worker': {'name': res['worker']['worker'], 'version': res['worker']['version'], 'fail': res['worker']['fail']}}
+                          if res.get('worker') else {})})
     # what other exits pass on through this one, for their remote devices
     relays, relay_tcp, relay_udp = [], set(), set()
     for rname, froms in sorted(relays_from(conn, network, name).items()):
@@ -405,7 +412,15 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         if admin:
             files['stream/_admin.conf'] = cn.admin_conf(client, edgedevices.admin_addresses(conn, name, staff),
                                                         (ctl['address'], edgedevices.ADMIN_PORT) if ctl else None)
-    mine_tcp = {443} | {int(p) for proto, p in stream_ports if proto == 'tcp'}
+    # workers: their files, the workers network let in (its addresses are the exit's own settings), the Durable Object calls
+    # between the exits of a resource: in to its home from the other exits, out from them to it
+    atts = {r: a for r, a in atts.items() if f'http/{r}.conf' in files}
+    files.update(edgeworkers.exit_files(conn, atts, models, network, name))
+    do_home = any(a['durable_objects'] and a['do'].get('home') for a in atts.values())
+    for a in atts.values():
+        if a['durable_objects'] and not a['do'].get('home') and a['do'].get('home_address'):
+            target_ports.add((a['do']['home_address'], cw.DO_PORT))
+    mine_tcp = {443} | {int(p) for proto, p in stream_ports if proto == 'tcp'} | ({cw.DO_PORT} if do_home else set())
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
                                          'targets': sorted([a, p] for a, p in target_ports),
@@ -421,7 +436,9 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                                          'controller_net': [ctl['address'], edgenet.api_port(network)] if ctl else None,
                                          # and its page, passed on from the remote devices of its staff (stream/_admin.conf)
                                          'controller_page': [ctl['address'], edgedevices.ADMIN_PORT] if ctl and clients and admin else None,
-                                         'relay': edgenet.relayed(network, links_, name)}, sort_keys=True)
+                                         'relay': edgenet.relayed(network, links_, name),
+                                         # the worker container on the workers network: its addresses are this exit's own
+                                         'workers': bool(atts)}, sort_keys=True)
     if probes:
         files['probes.json'] = json.dumps({'version': 1, 'every': exithealth.settings(conn)['probe_every'], 'probes': probes}, sort_keys=True)
     from . import edgedns

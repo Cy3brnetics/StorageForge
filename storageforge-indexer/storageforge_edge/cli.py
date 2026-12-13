@@ -35,6 +35,11 @@
                                                               taken out of DNS for everything it serves, or given it back (a plan);
                                                               health observed and the records followed now (serve does it every
                                                               15 seconds)
+    storageforge-edge worker add NAME --main FILE [--module FILE[:TYPE]]... [--outbound HOST]... [--var K=V]... [--durable-object B=Class]...
+                             | list | show NAME [--version V] | attach RESOURCE WORKER [--fail closed|open] [--timeout-ms N]
+                               [--memory-mb N] | detach RESOURCE | remove NAME | logs [--resource R] [--exit E]
+                                                              edge functions (edgeworkers.py, docs/edge-workers.md): each change a
+                                                              plan, shown with its code diff, applied with --apply or plan apply
     storageforge-edge plan new KIND [--set KEY=VALUE]... [--apply] | list [--json] | apply ID | discard ID
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
@@ -461,6 +466,11 @@ def _show_plan(plan: dict) -> None:
         keys_ = sorted({*(c['before'] or {}), *(c['after'] or {})})
         for k in keys_:
             b, a = (c['before'] or {}).get(k), (c['after'] or {}).get(k)
+            if k == 'code diff' and isinstance(a, list):        # a worker's new version: the unified diff, a line each
+                print(f'    {k}:')
+                for line in a:
+                    print(f'      {line}')
+                continue
             print(f'      {k}: {a}' if a == b else f'    - {k}: {b}\n    + {k}: {a}' if c['before'] else f'    + {k}: {a}')
 
 
@@ -478,6 +488,99 @@ def _applied(done: dict) -> int:
         made = done['published'].get('made') or {}
         print(f'published: {", ".join(f"{n} bundle {s}" for n, s in sorted(made.items())) or "no bundle changed"}', file=sys.stderr)
     return 0
+
+
+_TYPES = {'.js': 'esm', '.mjs': 'esm', '.wasm': 'wasm', '.json': 'json', '.txt': 'text'}
+
+
+def _worker_module(path: str) -> dict:
+    """FILE[:TYPE] as a module: its file name, its type (from the extension unless given), its content (wasm as base64)."""
+    from . import compile_workers as cw
+    file, _, typ = path.partition(':') if ':' in os.path.basename(path) else (path, '', '')
+    name = os.path.basename(file)
+    typ = typ or _TYPES.get(os.path.splitext(name)[1].lower(), '')
+    if typ not in cw.TYPES:
+        raise ValueError(f'{path}: the type is one of {", ".join(cw.TYPES)} (FILE:TYPE), or the file ends .js, .mjs, .wasm, .json or .txt')
+    data = Path(file).read_bytes()
+    if len(data) > cw.MAX_WORKER_BYTES:
+        raise ValueError(f'{path}: over {cw.MAX_WORKER_BYTES // 1024} KiB')
+    return {'name': name, 'type': typ, 'content': base64.b64encode(data).decode('ascii') if typ == 'wasm' else data.decode('utf-8')}
+
+
+def _worker(args, ctl: Controller) -> int:
+    """storageforge-edge worker ...: each change is a plan, shown with its diff; --apply applies it at once as cli, otherwise it waits
+    for `plan apply ID` or the page."""
+    from . import edgeworkers
+
+    def planned(kind, params):
+        with ctl.connect() as conn:
+            plan = plans.make(ctl, conn, kind, params, _actor(), ALL)
+            if not args.apply:
+                _show_plan(plan)
+                print(f'apply it with: storageforge-edge plan apply {plan["id"]}', file=sys.stderr)
+                return 0
+            return _applied(plans.apply(ctl, conn, plan['id'], _actor(), ALL, reconfirm='cli'))
+    if args.sub == 'add':
+        if args.definition:
+            d = json.loads(Path(args.definition).read_text())
+        else:
+            if not args.main:
+                raise ValueError('worker add needs --main FILE (or --definition FILE)')
+            mods = [_worker_module(args.main)] + [_worker_module(m) for m in args.module or []]
+            d = {'main': mods[0]['name'], 'modules': mods, 'compatibility_date': args.compatibility_date,
+                 'compatibility_flags': args.flag or [], 'outbound': args.outbound or [],
+                 'vars': dict(v.partition('=')[::2] for v in args.var or []),
+                 'durable_objects': [dict(zip(('binding', 'class'), o.partition('=')[::2])) for o in args.durable_object or []]}
+        return planned('worker-set', {'name': args.name, 'definition': d})
+    if args.sub == 'attach':
+        return planned('worker-attach', {'resource': args.resource, 'worker': args.worker, 'fail': args.fail,
+                                         **({'timeout_ms': args.timeout_ms} if args.timeout_ms else {}),
+                                         **({'memory_mb': args.memory_mb} if args.memory_mb else {})})
+    if args.sub == 'detach':
+        return planned('worker-detach', {'resource': args.resource})
+    if args.sub == 'remove':
+        return planned('worker-remove', {'name': args.name})
+    with ctl.connect() as conn:
+        if args.sub == 'list':
+            rows = edgeworkers.listing(conn)
+            if args.json:
+                print(json.dumps(rows, indent=1))
+                return 0
+            if not rows:
+                print('no worker yet: storageforge-edge worker add NAME --main FILE')
+            for r in rows:
+                print(f'{r["name"]:<24} v{r["version"]:<4} {r["sha256"][:16]}  on: {", ".join(r["resources"]) or "nothing"}'
+                      + (f'  outbound: {", ".join(r["outbound"])}' if r['outbound'] else ''))
+            return 0
+        if args.sub == 'show':
+            d = edgeworkers.detail(conn, args.name)
+            if not d:
+                raise ValueError(f'no worker {args.name}')
+            if args.version:
+                v = edgeworkers.version_definition(conn, args.name, args.version)
+                if not v:
+                    raise ValueError(f'worker {args.name} has no version {args.version}')
+                d = {**d, 'version': args.version, 'definition': v}
+            if args.json:
+                print(json.dumps(d, indent=1))
+                return 0
+            print(f'worker {d["name"]}, version {d["version"]} (newest {d["versions"][0]["version"]}), sha256 {d["sha256"]}')
+            for m in d['definition']['modules']:
+                print(f'  module {m["name"]} ({m["type"]}{", main" if m["name"] == d["definition"]["main"] else ""})')
+            print(f'  outbound: {", ".join(d["definition"]["outbound"]) or "none"}')
+            for a in d['attachments']:
+                print(f'  on {a["resource"]}: fail {a["fail"]}, {a["timeout_ms"]} ms, {a["memory_mb"]} MiB, exits {", ".join(a["exits"]) or "none"}'
+                      + (f', Durable Objects at home on {a["home"]} (epoch {a["epoch"]})' if d['definition']['durable_objects'] else ''))
+            for v in d['versions']:
+                print(f'  version {v["version"]}  {v["sha256"][:16]}  by {v["created_by"]}  plan {v["plan"]}')
+            return 0
+        rows = edgeworkers.logs(conn, args.resource, args.exit, args.limit)
+        if args.json:
+            print(json.dumps(rows, indent=1))
+            return 0
+        for r in reversed(rows):
+            print(f'{time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["at"]))} {r["exit"]:<16} {r["resource"]:<20} {r["level"]:<7} {r["msg"]}')
+        return 0
 
 
 def _plan_cmd(args, ctl: Controller) -> int:
@@ -941,6 +1044,42 @@ def build_parser() -> argparse.ArgumentParser:
     bnew.add_argument('--file', action='append', default=[], help='DEST=SRC[:MODE]: DEST relative to the node\'s root, MODE octal')
     bnew.add_argument('--check', help='the command that checks the new files before they are swapped in ({staging} is their folder)')
     bnew.add_argument('--reload', help='the command run once they are in')
+    wk = sub.add_parser('worker', help='edge functions: add, list, show, attach, detach, remove, logs').add_subparsers(dest='sub', required=True)
+    wa = wk.add_parser('add', help='a worker, or its next version: a plan with its code diff (--apply: applied at once)')
+    wa.add_argument('name')
+    wa.add_argument('--main', help='the main module, an ES module (.js or .mjs)')
+    wa.add_argument('--module', action='append', help='another module, FILE[:esm|wasm|json|text]')
+    wa.add_argument('--definition', help='the whole definition as JSON instead (main, modules, compatibility_date, ...)')
+    wa.add_argument('--compatibility-date', default='2025-09-01')
+    wa.add_argument('--flag', action='append', help='a compatibility flag')
+    wa.add_argument('--var', action='append', help='a text binding NAME=VALUE (no secret: the code and its vars are shown to viewers)')
+    wa.add_argument('--outbound', action='append', help='a host its fetch() may reach, name[:port]; nothing else is reachable')
+    wa.add_argument('--durable-object', action='append', help='a Durable Object namespace BINDING=Class')
+    wa.add_argument('--apply', action='store_true')
+    wk.add_parser('list', help='the workers and where each runs').add_argument('--json', action='store_true')
+    ws = wk.add_parser('show', help='a worker: its modules, attachments and versions')
+    ws.add_argument('name')
+    ws.add_argument('--version', type=int)
+    ws.add_argument('--json', action='store_true')
+    wt = wk.add_parser('attach', help='run a worker on a resource (a plan)')
+    wt.add_argument('resource')
+    wt.add_argument('worker')
+    wt.add_argument('--fail', choices=('closed', 'open'), default='closed',
+                    help='when it fails: closed answers 503 (the default), open passes the request straight to the targets')
+    wt.add_argument('--timeout-ms', type=int)
+    wt.add_argument('--memory-mb', type=int)
+    wt.add_argument('--apply', action='store_true')
+    wd = wk.add_parser('detach', help='take a resource\'s worker off it (a plan)')
+    wd.add_argument('resource')
+    wd.add_argument('--apply', action='store_true')
+    wr = wk.add_parser('remove', help='remove a worker that runs nowhere, and its versions (a plan)')
+    wr.add_argument('name')
+    wr.add_argument('--apply', action='store_true')
+    wl = wk.add_parser('logs', help='what workers wrote to their console and their errors, newest last')
+    wl.add_argument('--resource')
+    wl.add_argument('--exit')
+    wl.add_argument('--limit', type=int, default=100)
+    wl.add_argument('--json', action='store_true')
     pl = sub.add_parser('plan', help='the page\'s plans, from the host').add_subparsers(dest='sub', required=True)
     pn = pl.add_parser('new', help='make a plan (and with --apply, apply it at once)')
     pn.add_argument('kind', choices=plans.KINDS)
@@ -1049,7 +1188,7 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
+                'plan': _plan_cmd, 'worker': _worker, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:

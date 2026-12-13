@@ -31,7 +31,7 @@ class Migration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             conn = store.connect(Path(tmp) / 'edge.db')
             self.addCleanup(conn.close)
-            before = len(store.MIGRATIONS) - 1
+            before = 10                          # migration 11 is the one this tests
             for number, sql in enumerate(store.MIGRATIONS[:before], start=1):
                 conn.executescript(f'BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {number};\nCOMMIT;')
             for n in ('exit1', 'exit2'):

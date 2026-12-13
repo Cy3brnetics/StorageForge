@@ -90,6 +90,38 @@ def _exit_rows(conn) -> list[dict]:
         row('exit-to-target', 'Exits', 'From the exit to a target (protocol https)', f'TLS 1.2 and 1.3, {first} first', 'hybrid',
             'Inside the edge network\'s WireGuard tunnel; the exit offers the hybrid groups to a target that speaks TLS. The target\'s '
             'certificate is not checked: the tunnel, with its preshared key, is what carries trust there.'),
+        *_worker_rows(conn, first),
+    ]
+
+
+# workerd's own outbound TLS offers classical key exchange only (its project's issue on post-quantum key exchange for self-hosted
+# workerd was open on 2026-12-12), so a worker never makes TLS itself: its fetch() reaches only the exit's nginx, which makes it.
+WORKER_OUTBOUND_EXCEPTION = (
+    'Exception recorded on 2026-12-12, when workers on the exits were built at the owner\'s direction. A worker\'s fetch() to an '
+    'outbound host named for it goes to the exit\'s nginx over the internal workers network (plain HTTP between two containers on '
+    'one host), and nginx makes the TLS: {first} and the other hybrid groups first, the host\'s certificate and name checked. '
+    'Why: a host that has no hybrid group gets the classical fallback (X25519, P-384, P-256), or workers could not reach most '
+    'APIs at all; workerd\'s own TLS, which is classical only, is never used (its globalOutbound is none or the exit). Until: '
+    'the fallback goes when the outbound hosts a worker needs all take ML-KEM; nginx logs the group it got.')
+
+
+def _worker_rows(conn, first: str) -> list[dict]:
+    """Workers on the exits: their code travels in the hybrid-signed bundle; their outbound TLS is the exit's."""
+    try:
+        n = conn.execute('SELECT count(*) FROM edge_worker_attach').fetchone()[0]
+        hosts = sorted({h for (d,) in conn.execute('SELECT v.definition_json FROM edge_worker_attach a JOIN edge_workers w ON w.name = a.worker '
+                                                   'JOIN edge_worker_versions v ON v.worker = w.name AND v.version = w.version').fetchall()
+                        for h in (json.loads(d).get('outbound') or [])})
+    except Exception:          # a database from before workers (migration 12): no worker anywhere
+        n, hosts = 0, []
+    return [
+        row('exit-worker-code', 'Exits', 'Workers\' code, sent to the exits', 'in the signed bundle: Ed25519 + ML-DSA-87; each module and '
+            'the version by SHA-256', 'hybrid',
+            f'The exit checks every module and the whole version against the SHA-256 the signed bundle names before it writes anything, '
+            f'and the worker container checks the sums again before it runs it. {n} resource(s) with a worker.'),
+        row('exit-worker-outbound', 'Exits', 'Workers to their outbound hosts', f'TLS 1.2 and 1.3 made by the exit\'s nginx, {first} first, '
+            'then classical', 'classical-exception', WORKER_OUTBOUND_EXCEPTION.format(first=first)
+            + (f' Outbound hosts in use: {", ".join(hosts[:20])}{" and more" if len(hosts) > 20 else ""}.' if hosts else ' No outbound host is in use.')),
     ]
 
 

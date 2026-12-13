@@ -63,7 +63,7 @@ usage() {
 Usage: install.sh [options]
 
   --dir DIR            where to clone (default: /opt/storageforge as root, ~/storageforge otherwise)
-  --branch NAME        run a branch instead of the latest release: main, mcp, proxy or mcp-proxy
+  --branch NAME        run a branch instead of the latest release: main, mcp, proxy, mcp-proxy or sf-files
   --ref REF            run this tag or commit instead of the latest release
   --postgres           use PostgreSQL instead of SQLite (adds a PostgreSQL container)
   --localhost          publish the web UI on 127.0.0.1 only, for a reverse proxy in front
@@ -151,7 +151,7 @@ main() {
         esac
     done
     [ -n "$branch" ] && [ -n "$ref" ] && die "give --branch or --ref, not both"
-    case $branch in ''|main|mcp|proxy|mcp-proxy) ;; *) die "unknown branch '$branch': main, mcp, proxy or mcp-proxy" ;; esac
+    case $branch in ''|main|mcp|proxy|mcp-proxy|sf-files) ;; *) die "unknown branch '$branch': main, mcp, proxy, mcp-proxy or sf-files" ;; esac
     case $port in ''|*[!0-9]*) [ -z "$port" ] || die "--port takes a number" ;; esac
     if [ -n "$port" ] && { [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; }; then die "--port takes a number from 1 to 65535"; fi
     if [ "$edge" -eq 1 ]; then
@@ -250,7 +250,7 @@ main() {
     if [ -n "$branch" ]; then
         channel=$branch
     else
-        case $target in v*-mcp-proxy) channel=mcp-proxy ;; v*-mcp) channel=mcp ;; v*-proxy) channel=proxy ;; esac
+        case $target in v*-mcp-proxy) channel=mcp-proxy ;; v*-mcp) channel=mcp ;; v*-proxy) channel=proxy ;; v*-sf-files) channel=sf-files ;; esac
     fi
 
     if [ "$edge" -eq 1 ]; then
@@ -999,7 +999,7 @@ prefill() {
     v=$(env_get STORAGEFORGE_AUTH_DOMAIN "$e"); [ -z "$v" ] || [ -n "$auth_domain" ] || auth_domain=$v
     v=$(grep '^STORAGEFORGE_FEATURES=' "$e" | tail -n 1 | cut -d= -f2); [ -z "$v" ] || features=$(features_check "$v" 2>/dev/null || true)
     v=$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true)
-    case $v in main|mcp|proxy|mcp-proxy) branch=$v ;; esac
+    case $v in main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;; esac
     v=$(grep '^STORAGEFORGE_EDGE_DOMAIN=' "$e" | tail -n 1 | cut -d= -f2)
     if [ -n "$v" ]; then          # SF Edge's controller alone (--edge)
         edge=1; domain=$v
@@ -1019,6 +1019,7 @@ step_edition() {
         mcp 'mcp: main plus an MCP server for AI assistants (read-only)' \
         proxy 'proxy: main plus SF Edge, publishing services via an exit node' \
         mcp-proxy 'mcp-proxy: both the MCP server and SF Edge' \
+        sf-files 'sf-files: main plus a file browser and editor for every managed host' \
         edge 'Edge controller only (standalone): SF Edge without StorageForge'
     edge=0
     case $ans in

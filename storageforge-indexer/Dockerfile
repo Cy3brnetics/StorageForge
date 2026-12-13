@@ -232,8 +232,8 @@ RUN ["/usr/bin/tailscale", "version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-tailscale"]
 
 # ── proxy-check: both proxy configurations through nginx -t, with the nginx just built, before the proxy stage takes them. The
-# proxy stage has no shell, and its certificate is in /run/secrets only at runtime, so the check runs here against a throwaway
-# certificate made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
+# proxy stage has no shell, and its certificate and the line with the proxy's secret (proxy_auth.conf) are in /run/secrets only at
+# runtime, so the check runs here against a throwaway certificate and secret made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
 # that passed fills: a group name the OpenSSL here does not know, or any other mistake, fails the build.
 FROM nginx AS proxy-check
 RUN apk add --no-cache openssl \
@@ -245,11 +245,14 @@ RUN cd /check \
         -keyout /check/key.pem -out /check/cert.pem 2>/dev/null \
  && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' nginx-http.conf > /check/try-http.conf \
  && sed -i 's#/run/authelia-tls/authelia.crt#/check/cert.pem#' nginx-authelia-hop.conf \
+ && cp nginx-app-hop.conf /check/app-hop.orig \
+ && printf 'proxy_set_header X-SF-Proxy-Auth "proxy-check";\n' > /check/proxy_auth.conf \
+ && sed -i 's#/run/secrets/proxy_auth.conf#/check/proxy_auth.conf#' nginx-app-hop.conf \
  && for c in nginx.conf nginx-pq-only.conf; do \
       sed 's#include nginx-http.conf;#include try-http.conf;#' "$c" > "/check/try-$c" \
       && /out/usr/bin/nginx -e /dev/stderr -t -c "/check/try-$c" || exit 1; \
     done \
- && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-app-hop.conf /ok/ \
+ && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf /ok/ && cp app-hop.orig /ok/nginx-app-hop.conf \
  && sed 's#/check/cert.pem#/run/authelia-tls/authelia.crt#' nginx-authelia-hop.conf > /ok/nginx-authelia-hop.conf
 
 # ── proxy: nginx with its config inside, so a deploy does not need the repo's files on the Docker host ─
@@ -493,13 +496,18 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables
         modsecurity modsecurity-config owasp-modsecurity-crs-4 libmaxminddb acme.sh openssl curl nsd \
         so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
  && install -d -m 0700 /var/lib/storageforge-edge-exit /etc/storageforge-edge /run/storageforge-edge-exit \
- && install -d -m 0755 /var/log/storageforge-edge-exit \
+ && install -d -m 0755 /var/log/storageforge-edge-exit /var/lib/storageforge-edge-worker \
+ && install -d -o 0 -g 0 -m 0755 /var/lib/storageforge-edge-worker/conf \
+ && install -d -o 10007 -g 10007 -m 0770 /var/lib/storageforge-edge-worker/data \
  && echo 'signin:x:10005:' >> /etc/group \
  && echo 'signin:x:10005:10005::/nonexistent:/sbin/nologin' >> /etc/passwd \
  && echo 'signin:!::0:::::' >> /etc/shadow \
  && echo 'nsd-exit:x:10006:' >> /etc/group \
  && echo 'nsd-exit:x:10006:10006::/nonexistent:/sbin/nologin' >> /etc/passwd \
  && echo 'nsd-exit:!::0:::::' >> /etc/shadow \
+ && echo 'worker:x:10007:' >> /etc/group \
+ && echo 'worker:x:10007:10007::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'worker:!::0:::::' >> /etc/shadow \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -524,6 +532,47 @@ VOLUME ["/var/lib/storageforge-edge-exit", "/etc/storageforge-edge", "/var/log/s
 EXPOSE 80 443
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-exit-entrypoint"]
+
+# ── edgeworker: the workers on an exit (docker/edge-exit/compose.yml, service worker; docs/edge-workers.md). workerd, the
+# Workers runtime, released by its project under Apache-2.0 as a program linked against glibc, which Wolfi has. Wolfi does not
+# package workerd: the release binary is pinned by version and by SHA-256 (taken from the release's asset digest; the project
+# publishes no checksum file and does not sign releases), a recorded supply-chain exception. When bumping, read its release notes,
+# take the new digest from the release, and run the heavy block (test_edge_worker_image). README "Updating dependencies".
+# workerd's own README says it is not a hardened sandbox: the container is the sandbox (read-only, every capability dropped, its
+# own uid, limits, and an internal network that reaches only the exit). It holds no secret and fetches nothing.
+FROM ${BASE_IMAGE} AS edgeworker-bin
+ARG WORKERD_VERSION=v1.20261210.1
+ADD --checksum=sha256:8b8b12e0c0d65815b62b357c08be4accbea0da92247329dc8246e16e0fff0c3d \
+    https://github.com/cloudflare/workerd/releases/download/${WORKERD_VERSION}/workerd-linux-64.gz /src/workerd.gz
+ADD --checksum=sha256:0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594 \
+    https://raw.githubusercontent.com/cloudflare/workerd/${WORKERD_VERSION}/LICENSE /src/LICENSE
+RUN gunzip /src/workerd.gz \
+ && install -D -m 0755 /src/workerd /out/usr/bin/workerd \
+ && install -D -m 0644 /src/LICENSE /out/usr/share/licenses/workerd/LICENSE
+
+FROM ${BASE_IMAGE} AS edgeworker
+ARG VERSION=0.6.12
+LABEL org.opencontainers.image.title="Edge functions" \
+      org.opencontainers.image.description="Runs the edge functions an exit serves in front of its targets, isolated, behind the exit's WAF" \
+      org.opencontainers.image.version="${VERSION}"
+# netcat (OpenBSD's) for the supervisor's health probe on 127.0.0.1: Wolfi's busybox has no wget or nc
+RUN apk add --no-cache busybox ca-certificates-bundle netcat-openbsd \
+ && echo 'worker:x:10007:' >> /etc/group \
+ && echo 'worker:x:10007:10007::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'worker:!::0:::::' >> /etc/shadow \
+ && install -d -o 0 -g 0 -m 0755 /conf \
+ && install -d -o 10007 -g 10007 -m 0770 /data \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=edgeworker-bin /out/ /
+COPY --chmod=0755 docker/edge-worker/run.sh /usr/local/bin/storageforge-edge-worker
+RUN ["/usr/bin/workerd", "--version"]
+RUN ["/bin/sh", "-n", "/usr/local/bin/storageforge-edge-worker"]
+RUN ["/usr/bin/nc", "-h"]
+USER 10007:10007
+VOLUME ["/data"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/storageforge-edge-worker"]
 
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime

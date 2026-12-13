@@ -30,6 +30,7 @@
       <button data-tab="visitors" class="tab">Visitors</button>
       <button data-tab="lists" class="tab">Rule lists</button>
       <button data-tab="devices" class="tab">Devices</button>
+      <button data-tab="workers" class="tab">Workers</button>
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="domains" class="tab">Domains <span id="dnsbadge" class="badge" hidden></span></button>
       <button data-tab="network" class="tab">Network</button>
@@ -283,6 +284,63 @@
           name without .conf). With NetworkManager: <code>nmcli connection import type wireguard file device.conf</code>.</dd>
       </dl>
     </div>
+  </section>
+
+  <section id="tab-workers" class="tab-body" hidden>
+    <p class="muted">A worker is your own code (JavaScript modules, WebAssembly) that answers a resource's requests on every exit that
+      serves it, after the firewall, the access rules, the WAF and the sign-in. It reaches the resource's targets as env.ORIGIN and
+      nothing else but the outbound hosts you name. It is told who signed in (user and groups) and nothing of the exits. A worker
+      that is not reached in time or throws fails closed (a plain 503 page) or open (the targets answer as if there were no worker),
+      as you choose per resource. Its code and vars are shown to everyone who may view this page: put no secret in them.</p>
+    <form id="workerform" class="card grid" data-need="settings">
+      <b>Add a worker, or its next version</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,39}" placeholder="hello"></label>
+      <label class="field">Main module's file name <input name="main" required value="index.js" pattern="[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}"></label>
+      <label class="field">Main module (an ES module with a default export that has fetch())
+        <textarea name="code" rows="14" spellcheck="false" required placeholder="export default {&#10;  async fetch(request, env) {&#10;    return env.ORIGIN.fetch(request);&#10;  },&#10;};"></textarea></label>
+      <label class="field">More modules (.js, .mjs, .wasm, .json, .txt; kept as they are) <input name="files" type="file" multiple></label>
+      <label class="check"><input type="checkbox" name="keepmods" checked> keep the other modules of the version before</label>
+      <label class="field">Compatibility date <input name="date" required pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" value="2025-09-01"></label>
+      <label class="field">Compatibility flags <input name="flags" placeholder="nodejs_compat (optional)"></label>
+      <label class="field">Outbound hosts, one per line: the only places its fetch() may reach (the certificate is checked)
+        <textarea name="outbound" rows="2" placeholder="api.example.net&#10;hooks.example.org:8443"></textarea></label>
+      <label class="field">Vars, NAME=value, one per line (text, shown here: no secrets)
+        <textarea name="vars" rows="2" placeholder="GREETING=hello"></textarea></label>
+      <label class="field">Durable Objects, BINDING=ClassName, one per line (the class is exported by the main module)
+        <textarea name="dos" rows="2" placeholder="COUNTER=Counter"></textarea></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <table id="workers"><thead><tr><th>Worker</th><th>Version</th><th>SHA-256</th><th>Runs on</th><th>Outbound hosts</th><th>Changed</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="workerdetail" class="card" hidden>
+      <h2>Worker <span id="workername"></span></h2>
+      <table id="workerversions"><thead><tr><th>Version</th><th>SHA-256</th><th>Made</th><th>By</th><th>Plan</th><th></th></tr></thead><tbody></tbody></table>
+      <p id="workercodetitle" class="muted"></p>
+      <pre id="workercode" class="diff"></pre>
+    </div>
+    <h2>Where workers run</h2>
+    <form id="attachform" class="card row" data-need="settings">
+      <label class="field">Resource <select name="resource" required></select></label>
+      <label class="field">Worker <select name="worker" required></select></label>
+      <label class="field">When it fails <select name="fail"><option value="closed">closed: a 503 page</option><option value="open">open: the targets answer</option></select></label>
+      <label class="field">Time limit, ms <input name="timeout" inputmode="numeric" placeholder="5000"></label>
+      <label class="field">Memory, MiB <input name="memory" inputmode="numeric" placeholder="128"></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <table id="workerattach"><thead><tr><th>Resource</th><th>Worker</th><th>When it fails</th><th>Limits</th><th>Exits</th><th>Durable Objects</th><th></th></tr></thead><tbody></tbody></table>
+    <p class="muted small">Durable Objects live on one exit of the resource (their home); the others pass fetch() calls on to it. Their
+      storage is copied to this controller every 5 minutes when it changed. If the home goes down another exit becomes the home and
+      starts from the last copy: what was written since that copy is lost, and while there is no home the objects cannot be reached.</p>
+    <h2>On each exit</h2>
+    <table id="workerruntime"><thead><tr><th>Exit</th><th>Workers container</th><th>Running</th><th>Waiting for a restore</th></tr></thead><tbody></tbody></table>
+    <h2>Logs and errors</h2>
+    <form id="workerlogform" class="card row">
+      <label class="field">Resource <input name="resource" placeholder="all"></label>
+      <label class="field">Exit <input name="exit" placeholder="all"></label>
+      <button class="btn">Show</button>
+    </form>
+    <p class="muted small">What workers write with console.log and console.error, and their uncaught errors: never a request or a
+      response body. The last 2000 lines per resource, for 14 days.</p>
+    <table id="workerlogs"><thead><tr><th>When</th><th>Exit</th><th>Resource</th><th>Level</th><th>Message</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-sites" class="tab-body" hidden>

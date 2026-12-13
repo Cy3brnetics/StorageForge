@@ -17,7 +17,7 @@ StorageForge is meant as a good building block. You don't have to send anything 
 
 ## Branches
 
-Four branches are maintained, each pushed to both GitHub (`github`) and Forgejo (`origin`):
+Five branches are maintained, each pushed to both GitHub (`github`) and Forgejo (`origin`):
 
 | Branch | Holds | Kept in step by |
 | :--- | :--- | :--- |
@@ -25,6 +25,7 @@ Four branches are maintained, each pushed to both GitHub (`github`) and Forgejo 
 | `mcp` | `main` + the MCP server | merging `main` in |
 | `proxy` | `main` + SF Edge | merging `main` in |
 | `mcp-proxy` | `mcp` + `proxy` | merging `mcp` and `proxy` in |
+| `sf-files` | `main` + SF Files (a file browser and editor) | merging `main` in |
 
 A fix to anything `main` has goes to `main`, then flows out by those merges, never the other way. Work on the MCP server goes to `mcp`, on SF Edge to `proxy`, and only what needs both to `mcp-proxy`. Merge rather than rebase a maintained branch: each is pushed, and others build on it.
 
@@ -44,7 +45,7 @@ don't submit code an assistant reproduced from somewhere else under a licence th
 
 ## Making a release
 
-Each of the four maintained branches is released, with its own signed tag, so an installation of any of them can update itself ([Updates](docs/operations.md#updates)):
+Each of the five maintained branches is released, with its own signed tag, so an installation of any of them can update itself ([Updates](docs/operations.md#updates)):
 
 | Branch | Tag |
 | :--- | :--- |
@@ -52,8 +53,9 @@ Each of the four maintained branches is released, with its own signed tag, so an
 | `mcp` | `vX.Y.Z-mcp` |
 | `proxy` | `vX.Y.Z-proxy` |
 | `mcp-proxy` | `vX.Y.Z-mcp-proxy` |
+| `sf-files` | `vX.Y.Z-sf-files` |
 
-`X.Y.Z` is the same version on all four. The release workflow refuses a tag that is not on its branch, or whose version is not the one in the code it tags, and `storageforge-update` installs only a tag signed by the key in [`docker/update/release_signers`](storageforge-indexer/docker/update/release_signers), so sign every tag with `git tag -s` and the SSH signing key (`git config gpg.format ssh` and `user.signingkey` pointing at it).
+`X.Y.Z` is the same version on all five. The release workflow refuses a tag that is not on its branch, or whose version is not the one in the code it tags, and `storageforge-update` installs only a tag signed by the key in [`docker/update/release_signers`](storageforge-indexer/docker/update/release_signers), so sign every tag with `git tag -s` and the SSH signing key (`git config gpg.format ssh` and `user.signingkey` pointing at it).
 
 1. On `main`, set the version in `storageforge_index/__init__.py`, `pyproject.toml`, the Dockerfile's `ARG VERSION` and every compose file's image tag (`test_bughunt_rest_a` checks they agree), turn the changelog's *Unreleased* heading into `## X.Y.Z — YYYY-MM-DD`, commit and push `main` to both forges.
 2. Tag in this order, main first, then `mcp` and `proxy` once `main` is merged into them, then `mcp-proxy` once both are merged into it, so each branch carries the release's version and changelog. With `V=X.Y.Z`:
@@ -67,7 +69,9 @@ Each of the four maintained branches is released, with its own signed tag, so an
    done
    git switch mcp-proxy && git pull --ff-only origin mcp-proxy && git merge --no-edit mcp && git merge --no-edit proxy
    git tag -s "v$V-mcp-proxy" -m "StorageForge $V (mcp-proxy)"
-   for t in "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy"; do
+   git switch sf-files && git pull --ff-only origin sf-files && git merge --no-edit main
+   git tag -s "v$V-sf-files" -m "StorageForge $V (sf-files)"
+   for t in "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy" "v$V-sf-files"; do
      git verify-tag "$t" && git cat-file tag "$t" | sed -n 's/^tag //p'    # signed, and the name inside is the tag's own
    done
    ```
@@ -76,8 +80,8 @@ Each of the four maintained branches is released, with its own signed tag, so an
 
    ```bash
    for r in github origin; do
-     git push "$r" main mcp proxy mcp-proxy
-     git push "$r" "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy"
+     git push "$r" main mcp proxy mcp-proxy sf-files
+     git push "$r" "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy" "v$V-sf-files"
    done
    ```
 3. On GitHub, [the release workflow](.github/workflows/release.yml) makes a **draft** release for each tag: the changelog section of `X.Y.Z` as its notes, a source tarball and its `SHA256SUMS`, titled `StorageForge X.Y.Z` for `main` and `StorageForge X.Y.Z (mcp)` and so on for the others. Only `main`'s is marked the latest release. It fails if the tag is not on its branch, isn't the version in the code, or the changelog has no section for it (`python tools/release_notes.py X.Y.Z` shows what it will use).

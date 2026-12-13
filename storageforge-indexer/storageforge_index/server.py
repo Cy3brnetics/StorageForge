@@ -665,10 +665,13 @@ class _FromProxy:
 
     LOOKUP_SECS = 2.0
 
-    def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False):
+    def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False, loopback_ok: bool = False):
         # Proto from the nearest proxy only: it is the one that terminated TLS
         self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
         self.hops = hops
+        # A name that comes to resolve to loopback (an /etc/hosts line, a resolver that answers so) would make every local process
+        # the proxy: without the proxy's secret, such an address is never the proxy (serve() refuses one at start, identity.check_start)
+        self.loopback_ok = loopback_ok
         # X-SF-TLS-Group and -Protocol are safe only from a proxy that overwrites them, which the stack's nginx does and Caddy,
         # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one.
         # Only from the proxy that met the client, too (one hop). pqtls.headers_trusted is that condition, which the crypto
@@ -724,7 +727,7 @@ class _FromProxy:
         if now - self.at > 30 or (peer not in self.addrs and now - self.at > 5):
             self.at = now                           # stamped now, so a slow lookup is not started again by every request
             threading.Thread(target=self._refresh, name='proxy-lookup', daemon=True).start()
-        return peer in self.addrs
+        return peer in self.addrs and (self.loopback_ok or not identity.is_loopback(peer))
 
     def __call__(self, environ, start_response):
         # /healthz uses no forwarded header and needs no lookup: compose starts the proxy only once the app is healthy, so
@@ -827,15 +830,22 @@ def _finite(v, path: set):
 
 
 def create_app(core: App, session_secret: str, secure_cookies: bool = False, proxy_hops: int = 0,
-               proxy_host: str = '', proxy_tls_headers: bool = False, auth_trusted: str | None = None, breakglass_mode: bool = False) -> Flask:
+               proxy_host: str = '', proxy_tls_headers: bool = False, auth_trusted: str | None = None, breakglass_mode: bool = False,
+               trusted: identity.Trusted | None = None) -> Flask:
     """breakglass_mode: the copy of the web UI the break-glass socket serves (breakglass.py), where a one-time code from the machine's
     shell signs in and no identity header is believed. auth_trusted: the addresses identity headers are believed from besides the named
-    proxy (identity.default_trusted)."""
+    proxy (STORAGEFORGE_AUTH_TRUSTED when None; nothing by default). trusted: those and the proxy's secret, as serve() read them once;
+    when None, from the environment here (identity.from_env, STORAGEFORGE_AUTH_PROXY_SECRET_FILE)."""
     web = Flask(__name__, static_folder=None)
     web.json = StrictJSON(web)                # never NaN or Infinity in an answer
     web.extensions['storageforge.core'] = core
+    if trusted is None:
+        trusted = identity.Trusted('') if breakglass_mode else identity.from_env(proxy_host, auth_trusted)
+    trusted.named = bool(proxy_hops and proxy_host)
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
-        web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers)
+        web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers, loopback_ok=trusted.secret is not None)
+    # outside everything else: the proxy's secret leaves the request here, before any route, log or error page could see it
+    web.wsgi_app = identity.ProxyProof(web.wsgi_app, trusted)
     web.config.update(
         SECRET_KEY=session_secret, MAX_CONTENT_LENGTH=MAX_BODY,
         # __Host-: browsers only accept it over https, for Path=/ and without Domain, so no other site or subdomain can set it
@@ -846,12 +856,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
     )
     db = core.db
-    trusted = identity.Trusted(identity.default_trusted(proxy_host) if auth_trusted is None else auth_trusted)
     login = LoginManager(web)
     login.session_protection = None           # nothing to protect: the session is not what says who is signed in
     limiter = Limiter(get_remote_address, app=web, storage_uri='memory://', headers_enabled=True)
 
     request_db = db.lean()                    # a request reads: a small page cache, so many at once don't each hold 256 MiB
+
+    # The break-glass sessions open now, {session id: when it ends}, kept here and not only in the cookie: signing out removes the id, so a
+    # copy of the cookie taken before is worth nothing after. In memory on purpose: the break-glass copy's cookie key is new at each
+    # start (breakglass_listener), so no session outlives the process anyway.
+    bg_sessions: dict[str, int] = {}
 
     def conn():
         if 'conn' not in g:
@@ -882,9 +896,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def refuse_spoofed_identity():
         """Identity headers from anywhere but the trusted proxy: refused outright, whatever the route (identity.py). The break-glass
         socket believes none at all."""
-        if identity.carries(request.headers) and (breakglass_mode or not identity.from_trusted(request.environ, trusted)):
-            errlog.say(f'refused: identity headers from {identity.peer(request.environ)} {request.method} {request.path}')
-            return jsonify(error='refused: identity headers from an address that is not the trusted proxy'), 403
+        if not identity.carries(request.headers):
+            return None
+        why = 'the break-glass socket believes no identity header' if breakglass_mode else identity.refusal(request.environ, trusted)
+        if why:
+            errlog.say(f'refused: {why}: from {identity.peer(request.environ)} {request.method} {request.path}')
+            return jsonify(error=f'refused: {why}'), 403
         return None
 
     @login.request_loader
@@ -892,7 +909,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         """Who this request is from: the person the sign-in service vouches for (identity.py), or on the break-glass socket the
         break-glass admin while its code's time lasts. This browser's session here starts again when the person changes."""
         if breakglass_mode:
-            until = session.get('bg_until', 0)
+            until = bg_sessions.get(session.get('sid') or '', 0)      # this process's record, not the cookie's word: sign-out ends it
             return breakglass.user(until) if until > time.time() else None
         try:
             who = identity.identity(request.environ, request.headers, trusted)
@@ -1265,7 +1282,10 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.post('/api/logout')
     def api_logout():
         """Ends this browser's session here (its confirmation and route key). The sign-in service's session is ended at SIGN_OUT."""
-        users.end_session(conn(), session.get('sid'))
+        if breakglass_mode:
+            bg_sessions.pop(session.get('sid') or '', None)
+        else:
+            users.end_session(conn(), session.get('sid'))
         session.clear()
         return jsonify(ok=True, signout='/login' if breakglass_mode else SIGN_OUT)
 
@@ -1321,7 +1341,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             if not until:
                 return jsonify(error='that code is not valid: it may have run out or been used. Make a new one on the machine'), 403
             session.clear()
-            session.update(bg_until=until, who=breakglass.USERNAME, sid=secrets.token_urlsafe(32), login_at=int(time.time()),
+            sid = secrets.token_urlsafe(32)
+            for old_sid in [k for k, end in bg_sessions.items() if end <= time.time()]:
+                del bg_sessions[old_sid]
+            bg_sessions[sid] = int(until)
+            session.update(bg_until=until, who=breakglass.USERNAME, sid=sid, login_at=int(time.time()),
                            auth_at=int(time.time()), rc=0)
             return jsonify(username=breakglass.USERNAME, until=until)
 
@@ -3696,8 +3720,28 @@ def start_loops(core: App, web, scan_interval: int | None, rotation: tuple) -> N
         threading.Thread(target=loop, name=name, daemon=True).start()
 
 
+def trust_at_start(host: str) -> tuple[identity.Trusted, str]:
+    """Who identity headers are believed from, read once, before anything else starts: (the trusted set with the proxy's secret, the
+    Unix socket's path or ''). SystemExit when loopback would be believed without the secret (identity.check_start); the loud warning
+    when no proxy can sign anyone in."""
+    proxy_host = os.environ.get('STORAGEFORGE_PROXY_HOST', '')
+    hops = int(os.environ.get('STORAGEFORGE_PROXY_HOPS', '0'))
+    socket_path = prepare_socket(host[len('unix:'):]) if host.startswith('unix:') else ''
+    try:
+        trusted = identity.from_env(proxy_host)          # the secret file is read here, once
+        from .vault import resolve_ips
+        proxy_addresses = {ip.compressed for ip in resolve_ips(proxy_host, timeout=2.0)} if proxy_host and hops else set()
+        signin = (authelia.folder() / 'configuration.yml').exists() or bool(proxy_host)
+        for why in identity.check_start(trusted, proxy_addresses, via_socket=bool(socket_path), signin=signin, named=bool(proxy_host and hops)):
+            print(f'warning: {why}', file=sys.stderr)
+    except identity.IdentityError as exc:
+        raise SystemExit(str(exc)) from None
+    return trusted, socket_path
+
+
 def serve(db: Database, host: str, port: int, scan_interval: int | None, parallel: int = 4):
     from waitress import serve as waitress_serve
+    trusted, socket_path = trust_at_start(host)
     server_lock = reset.hold_server_lock(db)     # noqa: F841  a reset refuses while this is held; freed when the process ends
     conn = db.connect()
     try:
@@ -3748,12 +3792,7 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     if tls_headers and not (proxy_host and hops == 1):
         print('warning: STORAGEFORGE_PROXY_TLS_HEADERS takes STORAGEFORGE_PROXY_HOST and STORAGEFORGE_PROXY_HOPS=1: '
               'the TLS group of each session and host report shows as not known', file=sys.stderr)
-    try:
-        auth_trusted = identity.default_trusted(proxy_host)
-        identity.Trusted(auth_trusted)
-    except identity.IdentityError as exc:
-        raise SystemExit(str(exc)) from None
-    web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, auth_trusted=auth_trusted)
+    web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, trusted=trusted)
     breakglass_listener(web_core)
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731
@@ -3762,11 +3801,46 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     except Exception:
         errlog.trace()
     start_loops(web_core, web, scan_interval, (session_master, rotate_audit))
-    print(f'StorageForge {__version__} listening on http://{host}:{port}', file=sys.stderr, flush=True)
     # 8 for the app, and room for the open consoles, each of which holds a thread while it waits for output. Waitress takes 100 connections
     # by default and keeps an idle one 120 s, so the 101st browser tab waited, unanswered, for someone else to leave (tests/stress/hammer.py at
     # 128 clients): 500, and an idle connection closed after 30 s, which a browser reopens without anyone seeing
-    waitress_serve(web, host=host, port=port, threads=14, connection_limit=500, channel_timeout=30, ident='StorageForge', _quiet=True)
+    tuning = dict(threads=14, connection_limit=500, channel_timeout=30, ident='StorageForge', _quiet=True)
+    if socket_path:
+        print(f'StorageForge {__version__} listening on unix:{socket_path}', file=sys.stderr, flush=True)
+        waitress_serve(on_socket(web), unix_socket=socket_path, unix_socket_perms='660', **tuning)
+        return
+    print(f'StorageForge {__version__} listening on http://{host}:{port}', file=sys.stderr, flush=True)
+    waitress_serve(web, host=host, port=port, **tuning)
+
+
+def prepare_socket(path: str) -> str:
+    """serve --listen unix:PATH: the socket is 0660, so this account and the folder's group open it, and nobody else. The folder must
+    be this account's and closed to others (0750 or tighter; setgid to the proxy's group is how the proxy gets in), or it refuses: a
+    folder anyone can write in lets anyone put their own socket there first."""
+    sock = Path(path)
+    if not sock.is_absolute():
+        raise SystemExit(f'--listen unix:{path}: give an absolute path')
+    try:
+        st = sock.parent.stat()
+    except OSError:
+        raise SystemExit(f'--listen unix:{path}: the folder {sock.parent} is not there. Make it: '
+                         f'install -d -m 2750 -o $(id -un) -g <the proxy\'s group, such as www-data> {sock.parent}') from None
+    if st.st_uid != os.geteuid() or st.st_mode & 0o027:
+        raise SystemExit(f'--listen unix:{path}: {sock.parent} must be this account\'s and closed to others (mode 2750 or tighter, '
+                         f'now {st.st_mode & 0o7777:04o}, owner uid {st.st_uid})')
+    if sock.is_socket():
+        sock.unlink()              # left by the last process
+    elif sock.exists():
+        raise SystemExit(f'--listen unix:{path} is there and is not a socket')
+    return str(sock)
+
+
+def on_socket(app):
+    """Every request on serve's Unix socket comes from whoever could open it: the proxy (identity.VIA_SOCKET)."""
+    def marked(environ, start_response):
+        environ[identity.VIA_SOCKET] = True
+        return app(environ, start_response)
+    return marked
 
 
 def breakglass_listener(web_core: App, path: str | None = None):

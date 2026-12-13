@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', workers: 'Workers', sites: 'Sites', domains: 'Domains', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -140,6 +140,11 @@ function diffText(changes) {
     for (const k of keys) {
       const b = c.before && k in c.before ? c.before[k] : undefined;
       const a = c.after && k in c.after ? c.after[k] : undefined;
+      if (k === 'code diff' && Array.isArray(a)) {      // a worker's new version: its unified diff, a line each
+        lines.push(`    ${k}:`);
+        for (const line of a) lines.push(line.startsWith('+') || line.startsWith('-') ? line : `    ${line}`);
+        continue;
+      }
       if (b === a) lines.push(`    ${k}: ${a}`);
       else {
         if (b !== undefined) lines.push(`-   ${k}: ${b}`);
@@ -515,6 +520,118 @@ $('#listform').addEventListener('submit', (ev) => {
   const f = ev.target;
   plan('list-set', { name: f.elements.name.value, entries: splitList(f.entries.value), comment: f.comment.value });
 });
+
+// ── workers: the code, its versions, where it runs, its logs ───────
+const WORKERS = { list: [], detail: null };
+const lines = (text) => String(text || '').split('\n').map((x) => x.trim()).filter(Boolean);
+const pairs = (text) => lines(text).map((x) => { const i = x.indexOf('='); return i < 0 ? [x, ''] : [x.slice(0, i).trim(), x.slice(i + 1)]; });
+const MOD_TYPES = { js: 'esm', mjs: 'esm', wasm: 'wasm', json: 'json', txt: 'text' };
+
+loaders.workers = async () => {
+  const data = await api('GET', '/api/workers');
+  WORKERS.list = data.workers;
+  fill($('#workers'), data.workers.map((w) => [w.name, String(w.version), el('code', {}, w.sha256.slice(0, 16)), w.resources.join(', ') || 'nothing',
+    w.outbound.join(', ') || 'none', `${when(w.updated_at)} by ${w.updated_by || ''}`,
+    el('span', { class: 'row' },
+      el('button', { class: 'btn sm', onclick: () => openWorker(w.name) }, 'Versions…'),
+      may('settings') ? el('button', { class: 'btn sm', onclick: () => editWorker(w.name) }, 'Change…') : '',
+      may('settings') && !w.resources.length ? el('button', { class: 'btn sm danger', onclick: () => plan('worker-remove', { name: w.name }) }, 'Remove…') : '')]));
+  const f = $('#attachform');
+  f.elements.resource.replaceChildren(...data.resources.map((r) => el('option', { value: r }, r)));
+  f.elements.worker.replaceChildren(...data.workers.map((w) => el('option', { value: w.name }, w.name)));
+  const atts = [];
+  for (const w of data.workers) {
+    if (!w.resources.length) continue;
+    const d = await api('GET', `/api/workers/${encodeURIComponent(w.name)}`);
+    for (const a of d.attachments) atts.push({ ...a, dos: d.definition.durable_objects });
+  }
+  fill($('#workerattach'), atts.map((a) => [a.resource, `${a.worker}`, a.fail === 'open' ? 'open: the targets answer' : 'closed: a 503 page',
+    `${a.timeout_ms} ms, ${a.memory_mb} MiB`, a.exits.join(', ') || 'none yet',
+    a.dos.length ? `home ${a.home || 'none'} (epoch ${a.epoch}); last copy ${a.snapshot ? `${when(a.snapshot.taken_at)} from ${a.snapshot.exit}` : 'none yet'}` : 'none',
+    may('settings') ? el('button', { class: 'btn sm danger', onclick: () => plan('worker-detach', { resource: a.resource }) }, 'Detach…') : '']));
+  fill($('#workerruntime'), Object.entries(data.runtime).map(([x, r]) => [x,
+    !r.network ? 'not set up: its compose file has no workers container' : r.runtime ? 'answers' : 'does not answer',
+    Object.entries(r.running || {}).map(([res, st]) => `${res}: ${st}`).join(', ') || (r.attached ? 'nothing yet' : 'none attached'),
+    (r.waiting || []).join(', ') || '']));
+  await loadWorkerLogs();
+};
+
+async function openWorker(name) {
+  const d = await api('GET', `/api/workers/${encodeURIComponent(name)}`);
+  WORKERS.detail = d;
+  $('#workerdetail').hidden = false;
+  $('#workername').textContent = name;
+  fill($('#workerversions'), d.versions.map((v) => [String(v.version), el('code', {}, v.sha256), when(v.created_at), v.created_by, v.plan ? `#${v.plan}` : '',
+    el('button', { class: 'btn sm', onclick: () => showVersion(name, v.version) }, 'Code')]));
+  await showVersion(name, d.version);
+  $('#workerdetail').scrollIntoView();
+}
+
+async function showVersion(name, version) {
+  const v = await api('GET', `/api/workers/${encodeURIComponent(name)}/versions/${version}`);
+  const d = v.definition;
+  $('#workercodetitle').textContent = `Version ${version}: main ${d.main}, compatibility date ${d.compatibility_date}`
+    + (d.outbound.length ? `, outbound ${d.outbound.join(', ')}` : '') + (d.durable_objects.length ? `, Durable Objects ${d.durable_objects.map((o) => `${o.binding}=${o.class}`).join(', ')}` : '');
+  $('#workercode').textContent = d.modules.map((m) => `// ── ${m.name} (${m.type})\n${m.type === 'wasm' ? `(WebAssembly, ${Math.round(m.content.length * 0.75 / 1024)} KiB)` : m.content}`).join('\n\n');
+}
+
+async function editWorker(name) {
+  const v = (await api('GET', `/api/workers/${encodeURIComponent(name)}`)).definition;
+  const f = $('#workerform');
+  const main = v.modules.find((m) => m.name === v.main);
+  f.elements.name.value = name;
+  f.elements.main.value = v.main;
+  f.elements.code.value = main ? main.content : '';
+  f.elements.date.value = v.compatibility_date;
+  f.elements.flags.value = v.compatibility_flags.join(' ');
+  f.elements.outbound.value = v.outbound.join('\n');
+  f.elements.vars.value = Object.entries(v.vars).map(([k, x]) => `${k}=${x}`).join('\n');
+  f.elements.dos.value = v.durable_objects.map((o) => `${o.binding}=${o.class}`).join('\n');
+  WORKERS.editing = { name, modules: v.modules.filter((m) => m.name !== v.main) };
+  f.scrollIntoView();
+}
+
+async function loadWorkerLogs() {
+  const f = $('#workerlogform');
+  const q = new URLSearchParams();
+  if (f.elements.resource.value.trim()) q.set('resource', f.elements.resource.value.trim());
+  if (f.elements.exit.value.trim()) q.set('exit', f.elements.exit.value.trim());
+  const data = await api('GET', `/api/worker-logs?${q}`);
+  fill($('#workerlogs'), data.logs.map((x) => [when(x.at), x.exit, x.resource, x.level, el('code', {}, x.msg)]));
+}
+
+$('#workerform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const name = f.elements.name.value.trim();
+    const modules = [{ name: f.elements.main.value.trim(), type: 'esm', content: f.elements.code.value }];
+    const added = new Set(modules.map((m) => m.name));
+    for (const file of f.elements.files.files) {
+      const type = MOD_TYPES[(file.name.split('.').pop() || '').toLowerCase()];
+      if (!type) throw new Error(`${file.name}: a module ends .js, .mjs, .wasm, .json or .txt`);
+      modules.push({ name: file.name, type, content: type === 'wasm' ? await readB64(file) : await file.text() });
+      added.add(file.name);
+    }
+    if (f.elements.keepmods.checked && WORKERS.editing && WORKERS.editing.name === name) {
+      for (const m of WORKERS.editing.modules) if (!added.has(m.name)) modules.push(m);
+    }
+    plan('worker-set', { name, definition: {
+      main: modules[0].name, modules, compatibility_date: f.elements.date.value.trim(), compatibility_flags: splitList(f.elements.flags.value),
+      outbound: lines(f.elements.outbound.value), vars: Object.fromEntries(pairs(f.elements.vars.value)),
+      durable_objects: pairs(f.elements.dos.value).map(([binding, cls]) => ({ binding, class: cls.trim() })) } });
+  } catch (err) { say($('#banner'), err.message); }
+});
+$('#attachform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const params = { resource: f.elements.resource.value, worker: f.elements.worker.value, fail: f.elements.fail.value };
+  if (f.elements.timeout.value.trim()) params.timeout_ms = Number(f.elements.timeout.value);
+  if (f.elements.memory.value.trim()) params.memory_mb = Number(f.elements.memory.value);
+  plan('worker-attach', params);
+});
+$('#workerlogform').addEventListener('submit', (ev) => { ev.preventDefault(); loadWorkerLogs().catch((err) => say($('#banner'), err.message)); });
+// ── end of workers ──────────────────────────────────────────────────
 
 const targetText = (t) => `${t.address.includes(':') ? `[${t.address}]` : t.address}:${t.port}/${t.proto}`;
 

@@ -297,7 +297,8 @@ class Controller:
         if not isinstance(envelope, dict) or set(envelope) != {'request', 'signature'} or not isinstance(envelope['request'], dict):
             raise Refused(400, 'a signed request has exactly request and signature')
         req = envelope['request']
-        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs', 'acme-dns') else set())
+        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs', 'acme-dns', 'worker-state',
+                                                                                          'worker-restore') else set())
         if set(req) != allowed or req['purpose'] != purpose:
             raise Refused(400, f'a {purpose} request has exactly {", ".join(sorted(allowed))}')
         if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \
@@ -380,6 +381,8 @@ class Controller:
             counted = edgevisitors.ingest(conn, node['name'], batch, now)
             if node.get('kind') == 'exit':
                 edgedevices.take_status(conn, node['name'], batch.get('status') or {})
+                from . import edgeworkers
+                counted = {**counted, 'worker': edgeworkers.take_logs(conn, node['name'], (batch.get('lines') or {}).get('worker'), now)}
                 from . import exithealth
                 exithealth.take_probes(conn, node['name'], batch.get('status') or {}, now)
             conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',

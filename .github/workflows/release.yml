@@ -1,6 +1,6 @@
 # A GitHub release for each release tag of the four maintained branches. Each branch has its own series of tags:
 #
-#   main  vX.Y.Z (or vX.Y.Z.N)    mcp  vX.Y.Z-mcp    proxy  vX.Y.Z-proxy    mcp-proxy  vX.Y.Z-mcp-proxy
+#   main  vX.Y.Z (or vX.Y.Z.N)    mcp  vX.Y.Z-mcp    proxy  vX.Y.Z-proxy    mcp-proxy  vX.Y.Z-mcp-proxy    sf-files  vX.Y.Z-sf-files
 #
 # A tag must be on its branch, and its X.Y.Z must be the version in the code it tags. Pushing one makes a *draft* release: its
 # notes are that version's section of CHANGELOG.md, and it carries the source as a tarball with its SHA-256. Only main's release
@@ -31,9 +31,10 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          # vX.Y.Z or vX.Y.Z.N is a release of main; the same with -mcp, -proxy or -mcp-proxy is one of that branch. Nothing else is.
+          # vX.Y.Z or vX.Y.Z.N is a release of main; the same with -mcp, -proxy, -mcp-proxy or -sf-files is one of that branch. Nothing else is.
           case "$TAG" in
             *-mcp-proxy) branch=mcp-proxy ;;
+            *-sf-files) branch=sf-files ;;
             *-mcp) branch=mcp ;;
             *-proxy) branch=proxy ;;
             *) branch=main ;;
@@ -41,7 +42,7 @@ jobs:
           version=${TAG#v}
           [ "$branch" = main ] || version=${version%"-$branch"}
           if ! printf '%s\n' "$version" | grep -Eqx '[0-9]{1,5}(\.[0-9]{1,5}){2,3}'; then
-            echo "$TAG is not a release tag: vX.Y.Z or vX.Y.Z.N, alone or with -mcp, -proxy or -mcp-proxy"; exit 1
+            echo "$TAG is not a release tag: vX.Y.Z or vX.Y.Z.N, alone or with -mcp, -proxy, -mcp-proxy or -sf-files"; exit 1
           fi
           code=$(sed -n "s/^__version__ = ['\"]\(.*\)['\"]$/\1/p" storageforge-indexer/storageforge_index/__init__.py)
           if [ "$version" != "$code" ]; then

@@ -2,8 +2,8 @@
 (storageforge_index/steps_edgeexit.py, steps_edge.py) and the edge controller's own wizard (standalone.py, for an install with no
 main controller) write the same thing.
 
-    exit_compose     the exit and CrowdSec in its network namespace, as the edge-exit step writes it (docker/edge-exit/compose.yml
-                     with its settings filled in)
+    exit_compose     the exit, CrowdSec in its network namespace and the edge functions' container on their own internal
+                     network, as the edge-exit step writes it (docker/edge-exit/compose.yml with its settings filled in)
     controller_compose  the edge controller, the sign-in service, the proxy and the controller's link to the edge network, as
                      the edge-controller step writes it (docker-compose.edge.yml with images instead of builds)
     site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml)
@@ -45,16 +45,35 @@ class DnatError(ValueError):
 
 # ── the exit's compose file ─────────────────────────────────────────
 DNS_PORT = 5300                      # the exit's nameserver inside its container (exitdns.py); published as 53
+WORKERS_NET = '10.255.255.248/29'    # the exit and its edge functions' container only (compile_workers.DEFAULT_*_ADDR)
+WORKER_ADDR, WORKER_EXIT_ADDR = '10.255.255.251', '10.255.255.250'
+
+
+def worker_image(exit_image: str) -> str:
+    """The edge functions' image beside an exit image: the same registry, name and tag with edgeworker for edgeexit (a digest
+    pins the exit's image only, so it is left out); storageforge-edgeworker with the same tag when the name has no edgeexit."""
+    ref = exit_image.split('@', 1)[0]
+    name, _, tag = ref.rpartition(':') if ':' in ref.rsplit('/', 1)[-1] else (ref, '', '')
+    from storageforge_index import __version__
+    tag = tag or __version__
+    if 'edgeexit' in name.rsplit('/', 1)[-1]:
+        head, _, last = name.rpartition('/')
+        return (head + '/' if head else '') + last.replace('edgeexit', 'edgeworker') + ':' + tag
+    return f'storageforge-edgeworker:{tag}'
 
 
 def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None,
-                 dns: bool = False) -> str:
+                 dns: bool = False, worker: str | None = None) -> str:
     """The compose file edge-exit writes: docker/edge-exit/compose.yml with its settings filled in, its token and CrowdSec's key in
     files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits). devices_port: the
     remote devices' UDP port, published too when the exit has devices. url: the controller's URL, only for a token that enrols there
     (sfe1); empty when the token enrols over the edge network. dns: the exit is a nameserver of a domain (edgedns.py): 53, udp and
     tcp, is published to its nameserver's port inside. It forwards (ip_forward) for the sites it relays to the controller
-    only: its firewall's forward chain drops everything else."""
+    only: its firewall's forward chain drops everything else. worker: the edge functions' image (worker_image(image) when None); its
+    container idles until a worker is attached."""
+    worker = worker or worker_image(image)
+    if not IMAGE.fullmatch(worker):
+        raise ValueError('the exit\'s settings are not valid')
     if (url and not EDGE_URL.fullmatch(url)) or not IMAGE.fullmatch(image) or not 1024 <= int(wg_port) <= 65535 or int(wg_port) in NEVER:
         raise ValueError('the exit\'s settings are not valid')
     if devices_port is not None and (not 1024 <= int(devices_port) <= 65535 or int(devices_port) in NEVER or int(devices_port) == int(wg_port)):
@@ -64,17 +83,24 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
     lines = [
         '# the edge exit, written by StorageForge (edge-exit step). It publishes 80 and 443 and the edge network\'s WireGuard port only',
         f'name: {PROJECT}', 'services:', '  exit:', f'    image: {image}', '    restart: unless-stopped', '    read_only: true', '    user: "0:0"',
-        '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    security_opt: ["no-new-privileges:true"]',
+        '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    group_add: ["10007"]', '    security_opt: ["no-new-privileges:true"]',
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1", net.ipv4.ip_forward: "1", '
         'net.ipv4.conf.all.send_redirects: "0"}',
         f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}'
         + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + ']',
         '    environment:', *([f'      STORAGEFORGE_EDGE_URL: "{url}"'] if url else []), '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
-        '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key', '      TZ: "${TZ:-UTC}"',
+        '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key',
+        f'      STORAGEFORGE_EDGE_WORKER_ADDR: {WORKER_ADDR}', f'      STORAGEFORGE_EDGE_WORKER_EXIT_ADDR: {WORKER_EXIT_ADDR}', '      TZ: "${TZ:-UTC}"',
+        f'    networks: {{default: {{}}, workers: {{ipv4_address: {WORKER_EXIT_ADDR}}}}}',
         '    secrets: [edge-exit-token, crowdsec-bouncer-key]',
-        '    volumes: ["state:/var/lib/storageforge-edge-exit", "root:/etc/storageforge-edge", "logs:/var/log/storageforge-edge-exit"]',
+        '    volumes: ["state:/var/lib/storageforge-edge-exit", "root:/etc/storageforge-edge", "logs:/var/log/storageforge-edge-exit", '
+        '"worker-conf:/var/lib/storageforge-edge-worker/conf", "worker-data:/var/lib/storageforge-edge-worker/data"]',
         '    tmpfs: ["/run/storageforge-edge-exit:rw,noexec,nosuid,nodev,size=64m,mode=0711", "/tmp:rw,noexec,nosuid,nodev,size=64m"]',
         '    deploy: {resources: {limits: {cpus: "2", memory: 1g, pids: 256}}}', log,
+        '  worker:', f'    image: {worker}', '    restart: unless-stopped', '    read_only: true', '    user: "10007:10007"',
+        '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]', f'    networks: {{workers: {{ipv4_address: {WORKER_ADDR}}}}}',
+        '    volumes: ["worker-conf:/conf:ro", "worker-data:/data"]', '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
+        '    deploy: {resources: {limits: {cpus: "1", memory: 768m, pids: 256}}}', log,
         '  crowdsec:', f'    image: {CROWDSEC_IMAGE}', '    restart: unless-stopped', '    network_mode: service:exit', '    depends_on: [exit]',
         '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]', '    environment:',
         '      COLLECTIONS: crowdsecurity/nginx crowdsecurity/modsecurity crowdsecurity/http-cve',
@@ -84,8 +110,9 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         '    deploy: {resources: {limits: {cpus: "1", memory: 512m, pids: 128}}}', log,
         'configs:', '  crowdsec-acquis:', '    content: |', '      filenames: [/var/log/edge-exit/access.log, /var/log/edge-exit/error.log]',
         '      labels: {type: nginx}',
+        'networks:', '  workers:', '    internal: true', f'    ipam: {{config: [{{subnet: {WORKERS_NET}}}]}}',
         'secrets:', '  edge-exit-token:', f'    file: {folder}/token', '  crowdsec-bouncer-key:', '    environment: STORAGEFORGE_EDGE_CROWDSEC_KEY',
-        'volumes:', '  state:', '  root:', '  logs:', '  crowdsec-data:', '  crowdsec-config:']
+        'volumes:', '  state:', '  root:', '  logs:', '  crowdsec-data:', '  crowdsec-config:', '  worker-conf:', '  worker-data:']
     return '\n'.join(lines) + '\n'
 
 

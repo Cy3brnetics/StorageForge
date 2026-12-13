@@ -45,7 +45,7 @@ DNAT_ARGS = ('state', 'rollback')
 # The compose file and the forwards are pure text, shared with the edge controller's own wizard (storageforge_edge/composefiles.py,
 # which needs no main controller): one source for both.
 from storageforge_edge.composefiles import (CROWDSEC_IMAGE, DNAT_TABLE, IFACE, NEVER, TCP_PORTS, DnatError, dnat_ruleset,  # noqa: E402,F401
-                                            exit_compose, parse_udp_ports)
+                                            exit_compose, parse_udp_ports, worker_image)
 
 
 # ── what runs on the host ───────────────────────────────────────────

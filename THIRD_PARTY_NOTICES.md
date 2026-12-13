@@ -29,6 +29,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | :--- | :--- | :--- | :--- | :--- |
 | Wolfi base packages (Python 3.14, OpenSSL, ca-certificates, tzdata, zlib, libstdc++) | rolling | Various permissive (PSF-2.0, Apache-2.0, MPL-2.0, public domain, GPL with runtime exception) | Every image | [wolfi.dev](https://github.com/wolfi-dev/os) |
 | BusyBox | from Wolfi | GPL-2.0-only | Shells in the images | [busybox.net](https://busybox.net) |
+| netcat (OpenBSD) | from Wolfi | BSD-3-Clause | Edge functions' container: its supervisor's health probe | [libressl/openbsd](https://github.com/openbsd/src/tree/master/usr.bin/nc) |
 | tini | from Wolfi | MIT | Init in the controller image | [krallin/tini](https://github.com/krallin/tini) |
 | PostgreSQL client tools | 17, from Wolfi | PostgreSQL Licence | Controller image, PostgreSQL build only | [postgresql.org](https://www.postgresql.org) |
 | net-snmp (`snmpwalk`) | from Wolfi | BSD-style (net-snmp licence) | Controller image | [net-snmp.org](http://www.net-snmp.org) |
@@ -44,6 +45,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | wireguard-tools | from Wolfi | GPL-2.0-only | sfnet image | [wireguard.com](https://www.wireguard.com) |
 | PowerDNS Authoritative Server | 5.0.10, the upstream image `powerdns/pdns-auth-50` pinned by digest, pulled, not redistributed in an image of ours | GPL-2.0-only | Edge controller: the hidden primary of the domains the exits serve (its own container) | [powerdns.com](https://github.com/PowerDNS/pdns) |
 | NSD | from Wolfi | BSD-3-Clause | Edge exit: the secondary nameserver of the domains it serves | [nlnetlabs.nl](https://github.com/NLnetLabs/nsd) |
+| workerd | v1.20261210.1, the project's release binary pinned by SHA-256 (Wolfi does not package it); its LICENSE in the image at /usr/share/licenses/workerd | Apache-2.0 | Edge exit: the edge functions' container, which runs the workers attached to the resources an exit serves | [cloudflare/workerd](https://github.com/cloudflare/workerd) |
 | DB-IP Lite country and ASN databases (data, not a program) | monthly, fetched by each exit at run time, not in the image | CC BY 4.0: "IP Geolocation by DB-IP" | Edge exit: the country and network of a visitor's address, shown on the edge controller's Visitors page | [db-ip.com](https://db-ip.com/db/lite.php) |
 
 StorageForge runs these programs as separate programs. It does not link to the GPL ones.

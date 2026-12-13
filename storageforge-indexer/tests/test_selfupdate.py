@@ -79,7 +79,7 @@ class Versions(unittest.TestCase):
         self.assertEqual(selfupdate.releases(body, 'mcp-proxy'), ['0.7.0', '0.8.0'])
         self.assertEqual(selfupdate.releases(body, 'edge'), [])
         for tag, want in (('v0.7.0', ('0.7.0', 'main')), ('v0.7.0.3', ('0.7.0.3', 'main')), ('v0.7.0-mcp', ('0.7.0', 'mcp')),
-                          ('v0.7.0.1-proxy', ('0.7.0.1', 'proxy')), ('v0.7.0-mcp-proxy', ('0.7.0', 'mcp-proxy'))):
+                          ('v0.7.0.1-proxy', ('0.7.0.1', 'proxy')), ('v0.7.0-mcp-proxy', ('0.7.0', 'mcp-proxy')), ('v0.7.0-sf-files', ('0.7.0', 'sf-files'))):
             self.assertEqual(selfupdate.tag_channel(tag), want, tag)
         for bad in names[8:] + ['v0.7.0-mcp\n', ' v0.7.0', 'v٠.7.0', None]:
             self.assertIsNone(selfupdate.tag_channel(bad), bad)

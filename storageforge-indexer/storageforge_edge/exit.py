@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, keys, logship, node as edgenode, seal, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, exitdns, exitworkers, keys, logship, node as edgenode, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -65,7 +65,7 @@ LETSENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
 RENEW_DAYS = 30
 RETRY_AFTER = 3600                  # seconds before a failed certificate is tried again (6 hours on a standby)
 KEEP_DAYS = 14                      # owner's answer 17
-LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json')
+LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json', 'worker.json')
 DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
 MMDB_MARKER = b'\xab\xcd\xefMaxMind.com'
 CROWDSEC_LAPI = 'http://127.0.0.1:8080'
@@ -211,8 +211,10 @@ def firewall(files: dict, state: Path) -> str:
         dns = exitdns.firewall_part(exitdns.parse(files.get(exitdns.FILE)))
     except exitdns.DnsConfError:
         dns = None
+    w, e = exitworkers.addresses()
     cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + ([page] if page else []) + other,
-           'controller_net': net, 'api_only': net[1] if net and not other else None, 'dns': dns}
+           'controller_net': net, 'api_only': net[1] if net and not other else None, 'dns': dns,
+           'workers': {'worker': w, 'exit': e} if cfg.get('workers') else None}
     return cn.nft_ruleset(cfg)
 
 
@@ -250,6 +252,19 @@ def detect_ended(text: str, now: float) -> str:
     return text
 
 
+def resolver() -> str:
+    """The address nginx asks names of (the outbound hosts of workers): the first nameserver of /etc/resolv.conf."""
+    try:
+        for line in Path(_env('STORAGEFORGE_EDGE_EXIT_RESOLV', '/etc/resolv.conf')).read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == 'nameserver':
+                a = ipaddress.ip_address(parts[1].split('%')[0])
+                return f'[{a}]' if a.version == 6 else str(a)
+    except (OSError, ValueError):
+        pass
+    return '127.0.0.11'
+
+
 def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None = None, conf_path: Path | None = None) -> Path:
     """The set written to out with this exit's paths filled in, plus what the exit writes itself (GeoIP, the day). conf_path is
     where it will be read from (out, unless it is moved there after). Returns the nginx.conf to run."""
@@ -259,6 +274,8 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
     acme = run / 'acme'
     subs = {'@AUDIT@': f'http://127.0.0.1:{audit_port()}/audit', '@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
             '@GROUPS@': _env('STORAGEFORGE_EDGE_EXIT_GROUPS', cn.GROUPS),
+            '@WORKER@': exitworkers.addresses()[0], '@WORKER_EXIT@': exitworkers.addresses()[1],
+            '@CABUNDLE@': _env('STORAGEFORGE_EDGE_EXIT_CABUNDLE', '/etc/ssl/certs/ca-certificates.crt'), '@RESOLVER@': resolver(),
             '@USER@': f'user {_env("STORAGEFORGE_EDGE_EXIT_NGINX_USER", "nobody nobody")};' if ids else ''}
     if out.exists():
         shutil.rmtree(out)
@@ -274,6 +291,10 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
         _write(out / rel, text, 0o644)
     for sub in ('http', 'stream'):
         (out / sub).mkdir(mode=0o755, exist_ok=True)
+    if (out / 'http' / '_workers.conf').exists() and not exitworkers.network_ready():
+        # not on the workers network (a compose file from before workers): nginx could not listen there, so it does not try; each
+        # resource's worker is not reached, and its fail setting decides
+        _write(out / 'http' / '_workers.conf', '# this exit is not on the workers network: no worker runs here\n')
     country, asn = geoip_files(state)
     _write(out / 'geoip.conf', cn.geoip_conf(country, asn))
     _write(out / 'geoip-stream.conf', cn.geoip_conf(country, asn, stream=True))
@@ -522,12 +543,15 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         rules = firewall(files, state)
         ensure_placeholders(files, state)
         clients = check_clients(files, state)
-    except (ExitError, cn.CompileError, OSError, ValueError, KeyError) as exc:
+        workers = exitworkers.check(files)
+    except (ExitError, cn.CompileError, exitworkers.ExitWorkerError, OSError, ValueError, KeyError) as exc:
         return False, str(exc)
     said = [f'exit: {len([f for f in files if f.startswith("http/")])} http and {len([f for f in files if f.startswith("stream/")])} '
             f'stream resource(s)']
     if clients:
         said.append(clients)
+    if workers:
+        said.append(workers)
     work = run_dir() / f'.check-{os.getpid()}'
     try:
         conf = render(files, work, state)
@@ -695,7 +719,11 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     if not ok:
         return False, said
     ok2, said2 = nginx_reload()
-    return ok2, '; '.join(x for x in (said0, said, said2) if x)
+    try:
+        said3 = exitworkers.sync(files)
+    except (exitworkers.ExitWorkerError, OSError, ValueError) as exc:
+        said3 = f'workers: {exc}'
+    return ok2, '; '.join(x for x in (said0, said, said2, said3) if x)
 
 
 def lockdown(boot: dict | None = None) -> tuple[bool, str]:
@@ -1117,7 +1145,7 @@ def ship_status(state: Path, now: float | None = None) -> dict:
                                                for d in _json(files, 'certs.json', {}).get('domains') or []],
             'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
-            'at': int(now)}
+            'workers': exitworkers.status(files, now), 'at': int(now)}
 
 
 # ── probes of the other exits (exithealth.py on the controller judges them) ──
@@ -1436,6 +1464,11 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
             print(f'edge exit: DNS: {exc}', file=out)
         upkeep()
         try:
+            for said in exitworkers.upkeep(state, n, transport, current_set(state, Path(n.state['root'])) or {}, logs_dir()):
+                print(f'edge exit: {said}', file=out)
+        except (exitworkers.ExitWorkerError, OSError, ValueError, edgenode.NodeError) as exc:
+            print(f'edge exit: workers: {exc}', file=out)
+        try:
             shipped = shipper.once(n, transport)
             if shipped is not None and not shipped['ok']:
                 print(f'{n.name}: its logs were not taken ({shipped["status"]}): {shipped["error"]}', file=out)
@@ -1479,7 +1512,26 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     portal = {'portal': 'signin.example.test', 'cookie_domain': 'example.test'}
     web['signin'] = app['signin'] = portal
     app['forward_identity'] = True
+    # workers: web's fails open, with an outbound host and its Durable Objects at home here; app's fails closed and forwards its
+    # Durable Objects to another exit (exitworkers.py, compile_workers.py)
+    from . import compile_workers as cw
+    hello = {'main': 'index.js', 'compatibility_date': '2026-11-01', 'outbound': ['api.example.test'],
+             'modules': [{'name': 'index.js', 'type': 'esm', 'content': 'export class Counter { async fetch() { return new Response("1"); } }\n'
+                          'export default { async fetch(req, env) { return env.ORIGIN.fetch(req); } };\n'},
+                         {'name': 'data.json', 'type': 'json', 'content': '{"a": 1}'}],
+             'durable_objects': [{'binding': 'COUNTER', 'class': 'Counter'}], 'vars': {'GREETING': 'hello'}}
+    web['worker'] = cw.attachment('web', 0, 'hello', 1, hello, 'open', 3000, 64, {'key': '0' * 32, 'epoch': 1, 'home': True, 'restore': None})
+    app['worker'] = cw.attachment('app', 1, 'hello', 1, hello, 'closed', 5000, 128,
+                                  {'key': '0' * 32, 'epoch': 1, 'home': False, 'home_address': '10.99.0.9'}, egress_first=1)
     files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages('')}
+    files['workers.json'] = json.dumps({'version': 1, 'attachments': [web['worker'], app['worker']]})
+    for m in hello['modules']:
+        files[f'workers/hello/1/{m["name"]}'] = m['content']
+    files['http/_workers.conf'] = cw.workers_conf(
+        [web['worker'], app['worker']],
+        {'web': {'scheme': 'http', 'stem': cn.var('web'), 'sni': 'web.example.test', 'identity': False},
+         'app': {'scheme': 'https', 'stem': cn.var('app'), 'sni': 'app.example.test', 'identity': True}},
+        {'web': ['10.99.0.9'], 'app': ['10.99.0.9']})
     for r in (web, app, empty, nas):
         files[f'http/{r["name"]}.conf'] = cn.http_conf(r, lists, now, client)
         files[f'modsec/{r["name"]}.conf'] = cn.modsec_conf(r, now)
@@ -1490,7 +1542,7 @@ def sample_set(now: int | None = None) -> dict[str, str]:
                                          'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]],
                                          'clients': {'iface': 'sfc-0123abcd', 'address': client['address'], 'range': '172.29.160.0/20',
                                                      'port': 51821, 'tcp': [2223], 'udp': []},
-                                         'controller_net': ['10.99.0.1', 8470], 'relay': ['10.99.0.2', '10.99.0.3']})
+                                         'controller_net': ['10.99.0.1', 8470], 'relay': ['10.99.0.2', '10.99.0.3'], 'workers': True})
     files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test',
                                                                             'signin.example.test')]
                                       + [{'domain': 'nas.edge.internal', 'role': 'private', 'private': True}]})
@@ -1511,6 +1563,10 @@ def selftest(out=sys.stdout) -> int:
     os.chmod(tmp, 0o711)                       # the sign-in's uid passes through to the sample's state, as it does to the real one
     try:
         os.environ.setdefault('STORAGEFORGE_EDGE_EXIT_RUN', str(tmp / 'run'))
+        # nginx -t binds what it listens on: the workers' listeners on loopback, which every build and test has, so http/_workers.conf
+        # is checked as it is rather than left out for want of the workers network
+        os.environ['STORAGEFORGE_EDGE_WORKER_EXIT_ADDR'] = '127.0.0.1'
+        os.environ.setdefault('STORAGEFORGE_EDGE_WORKER_ADDR', '127.0.0.2')
         os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
         state = tmp / 'state'
         state.mkdir()

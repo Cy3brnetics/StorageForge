@@ -32,7 +32,7 @@ import re
 import time
 from pathlib import Path
 
-KINDS = (('waf', 'modsec_audit.json'), ('access', 'access.json'), ('stream', 'stream.json'))
+KINDS = (('waf', 'modsec_audit.json'), ('access', 'access.json'), ('stream', 'stream.json'), ('worker', 'worker.json'))
 MAX_LINES = 2000
 MAX_BYTES = 256 * 1024
 MAX_LINE = 8192
@@ -76,6 +76,10 @@ def clean(kind: str, obj) -> dict | None:
     """One log line as it is shipped: only the fields the controller counts, each checked and cut to length; None when it is not one."""
     if not isinstance(obj, dict):
         return None
+    if kind == 'worker':
+        # what a worker wrote to its console, or its uncaught exception (exitworkers.gather_logs): no client, no body
+        return {'time': _s(obj.get('time'), 40), 'at': _i(obj.get('at')), 'resource': _s(obj.get('resource'), 63),
+                'level': _s(obj.get('level'), 10), 'msg': _s(obj.get('msg'), 2048)}
     client = _addr(obj.get('client'))
     if client is None:
         return None

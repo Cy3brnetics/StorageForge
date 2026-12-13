@@ -8,13 +8,15 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
     POST /api/v1/logs      a node sends a batch of its log lines and its status, by a signed request (logship.py)
     POST /api/v1/acme-dns  an exit's DNS-01 proof for a certificate it gets over DNS-01, by a signed request (edgedns.acme_txt)
+    POST /api/v1/worker-state    a home exit's snapshot of a resource's Durable Objects, one part, by a signed request (edgeworkers.py)
+    POST /api/v1/worker-restore  a new home exit fetches that snapshot, one part, by a signed request
     /api/v1/servers/...    the PowerDNS-compatible API, with a scoped key, from private networks only (pdnsapi.py)
     POST /api/v1/admin/adopt   a main controller redeems a one-time admin token and has its key pinned (admin.py)
     POST /api/v1/admin     a main controller's signed request: status, a backup, or a plan of the few kinds a deploy needs (admin.py)
 
-The nodes' own listener (create_app(..., nodes_only=True), `serve --nodes-listen`) has the first six and nothing else: it is what the
-controller's link forwards to from the controller's edge network address (link.py), so it is where every node calls once it has
-enrolled, and where they enrol over the edge network (tokens.py, sfe2). A pull that comes to the controller's own address instead is
+The nodes' own listener (create_app(..., nodes_only=True), `serve --nodes-listen`) has the first six and the two worker routes, and
+nothing else: it is what the controller's link forwards to from the controller's edge network address (link.py), so it is where every
+node calls once it has enrolled, and where they enrol over the edge network (tokens.py, sfe2). A pull that comes to the controller's own address instead is
 noted (the node-public-url alert), and once a node has called over the edge network, the controller's own address refuses it.
 
 A node proves itself by its signature on every request; no cookie is read for these routes, and the proxy in front strips the
@@ -28,7 +30,7 @@ from werkzeug.exceptions import HTTPException
 
 from storageforge_index import __version__
 
-from . import access, admin, bundles, edgedns, pdnsapi, tls, web
+from . import access, admin, bundles, edgedns, pdnsapi, store, tls, web
 from .controller import Controller, Refused
 
 MAX_BODY = 1024 * 1024
@@ -123,6 +125,31 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None, no
             try:
                 return jsonify(edgedns.acme_txt(controller, conn, node['name'], a['op'], a['name'], a['value']))
             except edgedns.DnsError as exc:
+                raise Refused(exc.status, str(exc)) from None
+
+    @node_route('/api/v1/worker-state', ('POST',))
+    def worker_state():
+        from . import edgeworkers
+        with controller.connect() as conn:
+            req, node = controller.check_request(conn, body(), 'worker-state', via=via)
+            if node['kind'] != 'exit':
+                raise Refused(403, 'a snapshot of Durable Objects comes from an exit')
+            try:
+                with store.tx(conn):
+                    return jsonify(edgeworkers.take_state(controller, conn, node['name'], req['worker-state']))
+            except edgeworkers.WorkerPlanError as exc:
+                raise Refused(exc.status, str(exc)) from None
+
+    @node_route('/api/v1/worker-restore', ('POST',))
+    def worker_restore():
+        from . import edgeworkers
+        with controller.connect() as conn:
+            req, node = controller.check_request(conn, body(), 'worker-restore', via=via)
+            if node['kind'] != 'exit':
+                raise Refused(403, 'a restore is for an exit')
+            try:
+                return jsonify(edgeworkers.give_state(conn, node['name'], req['worker-restore']))
+            except edgeworkers.WorkerPlanError as exc:
                 raise Refused(exc.status, str(exc)) from None
 
     pdnsapi.install(app, controller, limiter, trusted)

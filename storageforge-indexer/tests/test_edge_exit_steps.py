@@ -83,17 +83,25 @@ class Compose(unittest.TestCase):
         mine = yaml.safe_load(se.exit_compose(URL, IMG, 53311))
         theirs = yaml.safe_load((ROOT / 'docker' / 'edge-exit' / 'compose.yml').read_text())
         self.assertEqual(sorted(mine['services']), sorted(theirs['services']))
-        for svc in ('exit', 'crowdsec'):
+        for svc in ('exit', 'crowdsec', 'worker'):
             a, b = mine['services'][svc], theirs['services'][svc]
-            for key in ('cap_drop', 'cap_add', 'security_opt', 'network_mode', 'profiles', 'read_only', 'user', 'deploy'):
+            for key in ('cap_drop', 'cap_add', 'group_add', 'security_opt', 'network_mode', 'profiles', 'read_only', 'user', 'deploy',
+                        'networks', 'tmpfs'):
                 self.assertEqual(a.get(key), b.get(key), f'{svc}.{key}')
-            if svc != 'exit':
+            if svc == 'crowdsec':
                 self.assertEqual(a['image'], b['image'], f'{svc} is pinned to the same digest')
         e = mine['services']['exit']
         self.assertEqual(e['ports'], ['80:80/tcp', '443:443/tcp', '53311:53311/udp'])
         self.assertEqual(e['image'], IMG)
         self.assertEqual(sorted(e['sysctls']), sorted(theirs['services']['exit']['sysctls']))
         self.assertEqual(mine['secrets']['edge-exit-token'], {'file': '/etc/storageforge-edge-exit/token'})
+        self.assertEqual(mine['networks'], theirs['networks'], 'the workers network: internal, the same addresses')
+        w = mine['services']['worker']
+        self.assertEqual(w['image'], se.worker_image(IMG))
+        self.assertNotIn('ports', w)
+        self.assertEqual(sorted(w['volumes']), ['worker-conf:/conf:ro', 'worker-data:/data'])
+        self.assertEqual(se.worker_image('registry.example.net/sf/storageforge-edgeexit:1.2.3@sha256:' + 'a' * 64),
+                         'registry.example.net/sf/storageforge-edgeexit:1.2.3'.replace('edgeexit', 'edgeworker'))
         self.assertNotIn('ports', mine['services']['crowdsec'])
         self.assertIn('@sha256:', mine['services']['crowdsec']['image'])
         for bad in (('http://x', IMG, 53311), (URL, 'img;rm', 53311), (URL, IMG, 22), (URL, IMG, 8006), (URL, IMG, 80)):
