@@ -96,6 +96,9 @@ storageforge-files host add nas --address 192.0.2.10 --host-key 'ssh-ed25519 AAA
 storageforge-files host-script --root /srv --root /mnt/media > files-access.sh     # read it, then run it on nas as root
 ```
 
+For saves, install `flock` (util-linux) and Python 3 (standard library only) on the host alongside Bash, GNU coreutils and findutils.
+The helper uses Linux directory file descriptors for atomic replacement. Without these dependencies saves fail closed.
+
 The script makes the `sf-files` account, its one `authorized_keys` line (this CA, for this account, only the helper), the helper at
 `/usr/local/libexec/storageforge-files-helper`, one sudoers line (checked with `visudo -cf`) and `/etc/storageforge-files/roots`.
 `--remove` writes the script that takes it all away. The helper serves only paths under its roots, never through a symlink, never

@@ -1,6 +1,6 @@
 #!/bin/bash
 # storageforge-files-helper: what SF Files may do on this host, and nothing else. Written by StorageForge (SF Files, the
-# files-access step or `storageforge-files host-script`); whole by itself: bash and coreutils/findutils.
+# files-access step or `storageforge-files host-script`); whole by itself: bash and coreutils/findutils; saves also need flock and Python 3.
 #
 # It is the forced command of the sf-files account's certificate line, run as root through one sudoers line. It reads ONE request
 # on standard input, never from its command line, so no value it is given is ever parsed by a shell:
@@ -96,10 +96,13 @@ unwatch() {   # the open's watchdog stopped, and its sleep with it
   if [ -n "${watchdog:-}" ]; then kill -TERM -- "-$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; watchdog=; fi
 }
 
-cleanup() {   # every way out: the watchdog stopped, and a temporary or a half-made trash copy removed (tmp and partial are names in
-  unwatch      # the folder this helper stands in)
+stage= tmp=
+cleanup() {   # the payload is always addressed through the private directory fd
+  unwatch
   if [ -n "${tmp:-}" ]; then rm -f -- "$tmp"; fi
-  if [ -n "${partial:-}" ]; then rm -f -- "$partial"; fi
+  if [ -n "${stage:-}" ] && [ ! -L "$stage" ] && [ "$stage" -ef /proc/self/fd/7 ]; then
+    rmdir -- "$stage" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -145,6 +148,7 @@ decode() {   # base64 → the path in P; refused when it does not decode, holds 
 denied() {   # never served, whatever the roots say
   case "$1/" in /proc/*|/sys/*|/dev/*|/run/*) return 0 ;; esac
   case "$1" in
+    */.sff-write.*) return 0 ;;
     /etc/shadow|/etc/shadow-|/etc/gshadow|/etc/gshadow-|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*) return 0 ;;
     /etc/ssh/ssh_host_*|*/.ssh|*/.ssh/*) return 0 ;;
     /etc/storageforge|/etc/storageforge/*|/etc/storageforge-*|/var/lib/storageforge|/var/lib/storageforge/*|/var/lib/storageforge-*) return 0 ;;
@@ -271,14 +275,26 @@ case "$op" in
     else
       [ "$want" = new ] || die conflict 'the file is gone since it was loaded'
     fi
-    # the temporary file: made new (noclobber: O_EXCL for a name that is not there), then checked through the fd we hold, which is
-    # what everything after uses: a name swapped for a symlink or a device meanwhile is never followed
-    name_tmp=.sff-write.$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
-    tmp=$name_tmp                       # cleanup removes it from here on, whatever ends this helper
+    # Pin a private directory on the destination filesystem. Even if its parent is
+    # writable, renaming that directory cannot substitute the source of renameat.
+    # Defer termination until cleanup has the directory descriptor.
+    pending=0
+    trap 'pending=129' HUP
+    trap 'pending=130' INT
+    trap 'pending=143' TERM
+    stage=$(mktemp -d -- .sff-write.XXXXXXXXXXXX) || die io 'no private staging directory'
+    exec 7< "$stage/." || die io 'cannot open staging directory'
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    (( pending == 0 )) || exit "$pending"
+    [[ $(stat -L -c '%u %a %d' /proc/self/fd/7) =~ ^$EUID[[:space:]]2?700[[:space:]]$(stat -c %d .)$ ]] \
+      && [ ! -L "$stage" ] && [ "$stage" -ef /proc/self/fd/7 ] || die denied 'unsafe staging directory'
+    tmp=/proc/self/fd/7/payload
     set -o noclobber
     { exec 4> "$tmp"; } 2>/dev/null || { tmp=; die io 'no temporary file in that folder'; }
     set +o noclobber
-    [ -f /proc/self/fd/4 ] && [ "$(readlink /proc/self/fd/4)" = "${dir%/}/$tmp" ] \
+    [ -f /proc/self/fd/4 ] && [ "$(readlink /proc/self/fd/4)" = "${dir%/}/$stage/payload" ] \
       && [ "$(stat -L -c '%u %h %s' /proc/self/fd/4)" = "$(id -u) 1 0" ] || die io 'the temporary file is not the one made'
     room_for . "$size"
     head -c "$size" >&4 || die io 'the content could not be written'
@@ -301,9 +317,26 @@ case "$op" in
       chown --reference=. /proc/self/fd/4 && chmod 0644 /proc/self/fd/4 || die io 'owner and mode could not be set'
     fi
     sync /proc/self/fd/4 || die io 'the content could not be flushed'
-    mv -f -T -- "$tmp" "$name" || die io 'the file could not be replaced'
-    tmp=
-    [ "$(stat -c %i -- "$name")" = "$(stat -L -c %i /proc/self/fd/4)" ] || die io 'the file was swapped while it was saved'
+    # No cross-device copy fallback. For creation, linkat refuses an occupied name
+    # atomically; cleanup drops the private link. Check the result without following links.
+    python3 -IS - "$dir" "$stage" "$name" "$want" <<'PYCOMMIT' || die io 'the file moved or could not be committed'
+import os, sys
+folder, stage, name, want = sys.argv[1:]
+
+def same(directory, entry, fd):
+    return os.path.samestat(os.stat(entry, dir_fd=directory, follow_symlinks=False), os.fstat(fd))
+
+if os.getcwd() != folder or not same(5, stage, 7) or not same(7, 'payload', 4):
+    sys.exit(1)
+if want == 'new':
+    os.link('payload', name, src_dir_fd=7, dst_dir_fd=5, follow_symlinks=False)
+else:
+    if not same(5, name, 3):
+        sys.exit(1)
+    os.replace('payload', name, src_dir_fd=7, dst_dir_fd=5)
+if not same(5, name, 4):
+    sys.exit(1)
+PYCOMMIT
     sync . 2>/dev/null || true
     printf 'OK write %s %s %s\n' "$size" "$new" "$(printf '%s' "$backup" | base64 -w0)"
     exit 0

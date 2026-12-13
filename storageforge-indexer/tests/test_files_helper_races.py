@@ -57,7 +57,7 @@ class Races(unittest.TestCase):
     def temp_of(self, folder: Path) -> str:
         for _ in range(200):
             found = [p.name for p in folder.iterdir() if p.name.startswith('.sff-write')]
-            if found:
+            if found and ((folder / found[0]).is_file() or (folder / found[0] / 'payload').is_file()):
                 return found[0]
             time.sleep(0.02)
         self.fail('the helper made no temporary file')
@@ -67,6 +67,19 @@ class Races(unittest.TestCase):
         proc.stdin.close()
         proc.stdin = None
         return proc.communicate(timeout=30)[0]
+
+    def test_save_stages_privately_and_commits_the_requested_content(self):
+        target = self.root / 'home' / 'notes'
+        target.write_bytes(b'old')
+        proc = self.start(target, 3, hashlib.sha256(b'old').hexdigest())
+        stage = target.parent / self.temp_of(target.parent)
+        private = stage.is_dir() and stage.stat().st_mode & 0o7777 == 0o700
+        out = self.finish(proc, b'new')
+        self.assertTrue(private)
+        self.assertTrue(out.startswith(b'OK write '), out)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), b'new')
+        self.assertFalse(stage.exists())
 
     def test_a_temporary_file_swapped_for_a_symlink_does_not_hand_root_another_file(self):
         target = self.root / 'home' / 'notes.txt'
@@ -79,7 +92,10 @@ class Races(unittest.TestCase):
         tmp = self.temp_of(self.root / 'home')
         os.rename(self.root / 'home' / tmp, self.root / 'home' / 'stolen')
         os.symlink(victim, self.root / 'home' / tmp)
-        self.finish(proc, b'new content\n')
+        out = self.finish(proc, b'new content\n')
+        self.assertTrue(out.startswith(b'ERR '), out)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), b'old content\n')
         self.assertEqual(oct(victim.stat().st_mode & 0o777), '0o600')
         self.assertEqual(victim.read_bytes(), b'VICTIM-1234\n')
 
@@ -89,7 +105,9 @@ class Races(unittest.TestCase):
         self.temp_of(self.root / 'home')
         os.rename(self.root / 'home', self.root / 'home-moved')
         os.symlink(self.outside, self.root / 'home')
-        self.finish(proc, b'* * *')
+        out = self.finish(proc, b'* * *')
+        self.assertTrue(out.startswith(b'ERR '), out)
+        self.assertFalse((self.root / 'home-moved' / 'cron').exists())
         self.assertEqual(list(self.outside.iterdir()), [])
 
     def test_a_root_owned_folder_others_may_write_in_is_refused_unless_sticky(self):
