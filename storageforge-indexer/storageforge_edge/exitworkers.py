@@ -171,13 +171,15 @@ def _own(path: Path) -> None:
 
 
 def _mkdir_worker(path: Path) -> None:
-    """A folder of the worker's data, its own (uid 10007), made with its parents."""
+    """A folder of the worker's data, its own (uid and group 10007), made with its parents. 0770: the exit, which is in the group and
+    has no DAC_OVERRIDE, removes the log files it gathered and writes a restore's archive."""
     for p in [*reversed(path.relative_to(data_root()).parents), path.relative_to(data_root())]:
         full = data_root() / p
         if str(p) == '.':
             continue
         if not full.exists():
-            full.mkdir(mode=0o750)
+            full.mkdir()
+            os.chmod(full, 0o770)
             _own(full)
 
 
@@ -279,7 +281,8 @@ def _as_worker(args: list[str]) -> tuple[int, str]:
         except (OSError, ValueError, sqlite3.Error, tarfile.TarError) as exc:
             return 1, str(exc)
     got = subprocess.run([sys.executable, '-m', 'storageforge_edge.exitworkers', *args], capture_output=True, text=True, timeout=300,
-                         user=u, group=u, extra_groups=[], env={'PATH': '/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1'})
+                         user=u, group=u, extra_groups=[], umask=0o007,       # what it makes, the exit (group 10007) reads
+                         env={'PATH': '/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1'})
     return got.returncode, (got.stderr or got.stdout)[-500:]
 
 

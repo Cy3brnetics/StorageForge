@@ -291,7 +291,7 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
         _write(out / rel, text, 0o644)
     for sub in ('http', 'stream'):
         (out / sub).mkdir(mode=0o755, exist_ok=True)
-    if (out / 'http' / '_workers.conf').exists() and not exitworkers.network_ready() and not os.environ.get('STORAGEFORGE_EDGE_EXIT_SELFTEST'):
+    if (out / 'http' / '_workers.conf').exists() and not exitworkers.network_ready():
         # not on the workers network (a compose file from before workers): nginx could not listen there, so it does not try; each
         # resource's worker is not reached, and its fail setting decides
         _write(out / 'http' / '_workers.conf', '# this exit is not on the workers network: no worker runs here\n')
@@ -1563,7 +1563,10 @@ def selftest(out=sys.stdout) -> int:
     os.chmod(tmp, 0o711)                       # the sign-in's uid passes through to the sample's state, as it does to the real one
     try:
         os.environ.setdefault('STORAGEFORGE_EDGE_EXIT_RUN', str(tmp / 'run'))
-        os.environ['STORAGEFORGE_EDGE_EXIT_SELFTEST'] = '1'          # nginx -t reads http/_workers.conf as it is, workers network or not
+        # nginx -t binds what it listens on: the workers' listeners on loopback, which every build and test has, so http/_workers.conf
+        # is checked as it is rather than left out for want of the workers network
+        os.environ['STORAGEFORGE_EDGE_WORKER_EXIT_ADDR'] = '127.0.0.1'
+        os.environ.setdefault('STORAGEFORGE_EDGE_WORKER_ADDR', '127.0.0.2')
         os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
         state = tmp / 'state'
         state.mkdir()

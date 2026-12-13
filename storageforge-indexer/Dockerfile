@@ -551,7 +551,8 @@ ARG VERSION=0.6.12
 LABEL org.opencontainers.image.title="Edge functions" \
       org.opencontainers.image.description="Runs the edge functions an exit serves in front of its targets, isolated, behind the exit's WAF" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add --no-cache busybox ca-certificates-bundle \
+# netcat (OpenBSD's) for the supervisor's health probe on 127.0.0.1: Wolfi's busybox has no wget or nc
+RUN apk add --no-cache busybox ca-certificates-bundle netcat-openbsd \
  && echo 'worker:x:10007:' >> /etc/group \
  && echo 'worker:x:10007:10007::/nonexistent:/sbin/nologin' >> /etc/passwd \
  && echo 'worker:!::0:::::' >> /etc/shadow \
@@ -563,6 +564,7 @@ COPY --from=edgeworker-bin /out/ /
 COPY --chmod=0755 docker/edge-worker/run.sh /usr/local/bin/storageforge-edge-worker
 RUN ["/usr/bin/workerd", "--version"]
 RUN ["/bin/sh", "-n", "/usr/local/bin/storageforge-edge-worker"]
+RUN ["/usr/bin/nc", "-h"]
 USER 10007:10007
 VOLUME ["/data"]
 STOPSIGNAL SIGTERM

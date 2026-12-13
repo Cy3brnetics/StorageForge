@@ -29,6 +29,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | :--- | :--- | :--- | :--- | :--- |
 | Wolfi base packages (Python 3.14, OpenSSL, ca-certificates, tzdata, zlib, libstdc++) | rolling | Various permissive (PSF-2.0, Apache-2.0, MPL-2.0, public domain, GPL with runtime exception) | Every image | [wolfi.dev](https://github.com/wolfi-dev/os) |
 | BusyBox | from Wolfi | GPL-2.0-only | Shells in the images | [busybox.net](https://busybox.net) |
+| netcat (OpenBSD) | from Wolfi | BSD-3-Clause | Edge functions' container: its supervisor's health probe | [libressl/openbsd](https://github.com/openbsd/src/tree/master/usr.bin/nc) |
 | tini | from Wolfi | MIT | Init in the controller image | [krallin/tini](https://github.com/krallin/tini) |
 | PostgreSQL client tools | 17, from Wolfi | PostgreSQL Licence | Controller image, PostgreSQL build only | [postgresql.org](https://www.postgresql.org) |
 | net-snmp (`snmpwalk`) | from Wolfi | BSD-style (net-snmp licence) | Controller image | [net-snmp.org](http://www.net-snmp.org) |

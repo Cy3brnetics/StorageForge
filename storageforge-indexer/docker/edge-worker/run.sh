@@ -36,6 +36,10 @@ log_line() {      # resource level message: one line in the resource's log folde
   printf '{"t":%s,"level":"%s","msg":"%s"}\n' "$now" "$2" "$msg" > "$d/sup-$now-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ').jsonl" 2>/dev/null || :
 }
 
+healthy() {       # port: the worker's health socket answers 200 within 2 seconds (a busy loop accepts, and never answers)
+  printf 'GET / HTTP/1.0\r\nHost: health\r\n\r\n' | timeout 3 nc -w 2 127.0.0.1 "$1" 2>/dev/null | head -n 1 | grep -q ' 200 '
+}
+
 stop_one() {
   pidf="$RUN/$1.pid"
   [ -f "$pidf" ] || return 0
@@ -113,7 +117,7 @@ check_all() {     # the health of each: a dead process or HEALTH_FAILS failed pr
 starting $r"
       continue
     fi
-    if wget -q -T 2 -O /dev/null "http://127.0.0.1:$port/" 2>/dev/null; then
+    if healthy "$port"; then
       echo 0 > "$RUN/$r.fails"
       out="$out
 ok $r"
