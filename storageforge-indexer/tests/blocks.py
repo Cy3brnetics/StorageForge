@@ -171,6 +171,7 @@ MEDIUM = {
     'test_wave_net.Steps',           # shellcheck over a plan of NAT, list and drop steps, and their playbook
     'test_fwrules_v2.Units',         # storageforge-fwrules' rollback units and the reboot that undoes them, in the real nft of a network namespace
     'test_fwrules_v2.ForwardDrop',   # frames injected across sf0 and sfe-* in a network namespace, counted by the sfnet forward chain
+    'test_ringpath.AgentInBash',     # the path probe in bash: its vectors, rounds against stand-in ping and wg, and the step against a stand-in systemctl
     'test_sfnetdevices.NftCheck',    # nft reading every member's table with an access hub's forward rules, in a network namespace of its own
     'test_sfnetdevices.GuardOnAHost',    # an access hub's sfnet-rules step and its way back, in the real nft and sysctl of a network namespace
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl

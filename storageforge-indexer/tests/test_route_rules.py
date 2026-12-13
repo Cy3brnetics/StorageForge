@@ -167,6 +167,8 @@ FRESH_PASSWORD = {
     ('POST', '/api/sfnet/controller'),
     ('POST', '/api/sfnet/controller/apply'),
     ('POST', '/api/sfnet/psk'),
+    ('POST', '/api/ring/measure'),              # whether every member runs the path probe
+    ('POST', '/api/ring/member'),               # a member's relay role and failure domain
     ('POST', '/api/sfnet/devices'),                        # an operator device: its addresses, hubs and key
     ('POST', '/api/sfnet/devices/<int:device_id>/revoke'),
     ('POST', '/api/sfnet/devices/<int:device_id>/profile'),   # carries the pair's preshared key
