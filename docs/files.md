@@ -1,5 +1,7 @@
 # SF Files
 
+[Development status and next steps](sf-files-handoff.md) · Development branch: `sf-files`.
+
 **Implemented in source, not lab-tested.** SF Files combines the phase 1 explorer with parts of phase 2: a multi-host workspace, text editing,
 guarded saves, and APIs for scanned uploads and quarantine. The repository includes automated tests with local and simulated
 hosts. They do not establish that the complete Compose stack, sign-in, scanner and managed hosts work together in a lab.

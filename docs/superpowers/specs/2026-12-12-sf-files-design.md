@@ -1,8 +1,6 @@
 # SF Files: one library of every file on every host StorageForge manages
 
-Date: 2026-12-12. A new add-on, asked for by the owner on 2026-12-12. It lives on **`main`** (answer 13); it was first built on a
-branch from `proxy` (kept as `files-on-proxy`) and ported. It ships as it is developed, with no version of its own, like SF Edge
-(edge answer 16). File names are from `main` at `8cfc017`.
+Date: 2026-12-12. **Current branch: `sf-files`**, the fifth release channel. See the [development handoff](../../sf-files-handoff.md) for status, verification and next steps. Earlier answers about `main` describe the original base, not the current release branch.
 
 **Revision (2026-12-12, second pass).** The first pass of this design (`6eee605f`) made SF Files a live file browser that lists
 folders over SSH and never uses the index. The owner's answers 6 to 8 say otherwise: SF Files browses **StorageForge's index**,
@@ -70,7 +68,7 @@ In the order they came, verbatim, with what each decides.
 13. "file browser goes to main"
    SF Files moves from the `proxy` branch to `main`. On `main` it runs on its own, with its own nginx and Authelia
    (`docker-compose.files.yml`); being published through SF Edge applies only where `proxy` is installed. What it took from the
-   edge controller is now `storageforge_common` on `main` (section *Shared with SF Edge*).
+   edge controller is now `storageforge_common` on `sf-files` (section *Shared with SF Edge*).
 14. "authelia will be ported to the main branch"
    Authelia's support (the edge's `authelia.py` and the trusted-proxy identity of its `access.py`) comes to `main` in a port of
    its own. Until it lands, SF Files keeps what it needs of it behind one temporary adapter, `storageforge_files/authn.py`, and no
@@ -145,7 +143,7 @@ Two ways out of the container, for two different things:
 | When the other side is down | no browsing from the index and no search (open question 6: a cached copy); verifying and opening still work | the index view stays, marked "could not check"; the file cannot be opened |
 
 **Published on its own, or through SF Edge where it is installed** (answers 2 and 13). The compose file publishes its proxy on an
-address the operator chooses (loopback by default): a LAN or VPN address on `main`. Where the `proxy` branch is installed, it can
+address the operator chooses (loopback by default): a LAN or VPN address on `sf-files`. Where the `proxy` branch is installed, it can
 become a resource of SF Edge instead, with its own domain, behind the exit's WAF and an access rule. The proxy in front of SF Files
 does its own forward-auth either way, so it never depends on an exit to keep it closed.
 
@@ -193,9 +191,9 @@ Authelia configuration for a service of its own (domain, port, mapped groups, se
 
 ### Shared with SF Edge: `storageforge_common` (answer 13)
 
-The parts of the edge controller SF Files uses that are not Authelia were written into `storageforge_common` on `main`, with the
+The parts of the edge controller SF Files uses that are not Authelia were written into `storageforge_common` on `sf-files`, with the
 same behaviour and every edge name made a parameter: `audit`, `keyfiles`, `brand` and `tls`. **The edge is not touched** (it is not
-on `main`). When `main` is next merged into `proxy`, the edge should switch to the shared package and delete its own copies, each old
+on `main`). If the common package moves upstream to `main`, the edge can switch to the shared package and delete its own copies, each old
 name kept as an alias (rule 4). The mapping, mechanically:
 
 | `storageforge_edge` (proxy) | becomes |
@@ -679,12 +677,12 @@ The helper is whole by itself (rule 16): bash and coreutils/findutils, nothing o
 `list` (one folder, not recursive, capped), `stat` and `read` (offset and length, capped); it has no operation that writes. Until the
 step exists, `storageforge-files host-script` prints the same setup as a script to read and run by hand.
 
-## Installing it (open question 13; on `main`, answer 13)
+## Installing it (open question 13; on `sf-files`, based on `main`)
 
 - **From the main controller (preferred, phase 7):** a wizard picks where the container runs and which hosts get `files-access`
   with which roots, makes the read token, and hands SF Files its inventory (each host's name, SSH address and port, sfnet address,
   pinned host keys, key-exchange mode) as a document signed with the controller's key.
-- **Standalone (phase 1, on `main`):** `STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.files.yml up -d`,
+- **Standalone (on `sf-files`):** `STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.files.yml up -d`,
   which brings its own nginx and Authelia and needs nothing of SF Edge, then `storageforge-files host add NAME --address A
   --host-key 'ssh-ed25519 …'` per host (or `inventory import` of an unsigned document), `storageforge-files index set --url URL
   --token-file F --pin SHA256`, and the helper's script on each host.
