@@ -574,7 +574,7 @@ CLI:
 Migrations (sqlite and postgres, after rebasing onto `origin/main`; host_users renumbered to 098):
 - `101_ring_paths.sql`: `sfnet_path_events(id, host, peer, from_via, to_via, cause, at)`.
 - `102_lockdown.sql`:
-  - `hosts.require_sfnet INTEGER DEFAULT 0`;
+  - `hosts.require_sfnet INTEGER DEFAULT 0`: already added by `104_host_paths.sql` (host paths), which honours it in `hostpaths.open_transport` and the console; 102 sets it and must not add the column again;
   - `lockdown(host PK, mode, ports_json, exempt_json, breakglass_json, since, plan_id, confirmed_at, lifeline_at)`.
 - `103_sfnet_operators.sql`: `sfnet_operators(id, username, name, public_key, address_a, address_b, hub_a, hub_b, created, revoked)`.
 

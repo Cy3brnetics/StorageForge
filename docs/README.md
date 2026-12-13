@@ -56,7 +56,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 
 | Page | What it covers |
 | :--- | :--- |
-| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions at the sign-in service (Authelia), re-confirmation, break-glass, host identity, container hardening |
+| [Security](security.md) | Key vault, the key enclave and its kernel with the VEX that goes with it, audit log, accounts and sessions at the sign-in service (Authelia), re-confirmation, break-glass, host identity and host paths, container hardening |
 | [Ransomware defense](ransomware-defense.md) | The Security panel: decoys, retention holds, the host-side brake, quarantine, playbooks, evidence and what has and has not been tested |
 | [Operations](operations.md) | Configuration, the sign-in service and moving accounts into it, backups, certificates, retention, logs, upgrades, dependency updates |
 | [Disaster recovery](disaster-recovery.md) | What to keep elsewhere, and rebuilding on a new machine |

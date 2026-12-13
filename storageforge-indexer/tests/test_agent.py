@@ -211,7 +211,7 @@ class Base(unittest.TestCase):
             self.setups.append((ref, script, p))
             return {'status': 'ok' if p.returncode == 0 else 'failed', 'exit_code': p.returncode, 'output': (p.stdout + p.stderr).decode()}
 
-        def fake_send(_vault, _conn, _name, req, _timeout):
+        def fake_send(_vault, _conn, _name, req, _timeout, log=None):
             p = self.host.send(req)
             return p.returncode, p.stdout, p.stderr
         for target, name, fn in ((deploy, 'run', fake_run), (sfagent, '_send', fake_send)):
@@ -728,8 +728,8 @@ class Lifecycle(Base):
                 sfagent.read_reply(answer)
         real_send = sfagent._send
 
-        def lying(v, conn, name, req, timeout):
-            rc, out, err = real_send(v, conn, name, req, timeout)
+        def lying(v, conn, name, req, timeout, log=None):
+            rc, out, err = real_send(v, conn, name, req, timeout, log)
             got = json.loads(out)
             if got.get('op') == 'enroll':        # the host says another key than the agent made, in a shape no key has
                 got['public_key'] = 'ssh-ed25519 AAAA$(id) storageforge-agent'

@@ -71,6 +71,10 @@ FRESH_PASSWORD = {
     ('POST', '/api/clamav/detections/<int:did>/restore'),
     ('POST', '/api/clamav/detections/<int:did>/ignore'),
     ('POST', '/api/hostkey/confirm'),
+    ('POST', '/api/hosts/<name>/paths'),                    # where connections to a host go (hostpaths.py)
+    ('DELETE', '/api/hosts/<name>/paths/<int:path_id>'),
+    ('PUT', '/api/hosts/<name>/paths/order'),
+    ('POST', '/api/hosts/<name>/paths/<int:path_id>/test'),  # logs in to the host with its scan key
     ('DELETE', '/api/hosts/<name>'),
     ('DELETE', '/api/keys/<name>'),
     ('POST', '/api/keys/install'),
@@ -367,6 +371,7 @@ NO_FRESH_PASSWORD = {
 }
 # Writes no audit row in its own view, and why that is fine. Anything else must call audit() or git_call().
 AUDITED_ELSEWHERE = {
+    'api_host_path_test': 'hostpaths.test writes host.path.test, with the key that logged in',
     'api_console_input': 'the session is: console.open and console.close, and every keystroke in the recording when it is on',
     'api_console_resize': 'part of the session, and of its recording',
     'api_console_close': 'console.close, written as the session ends',
