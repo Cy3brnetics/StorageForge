@@ -232,17 +232,23 @@ ENTRYPOINT ["/usr/local/bin/storageforge-tailscale"]
 
 # ── proxy-check: both proxy configurations through nginx -t, with the nginx just built, before the proxy stage takes them. The
 # proxy stage has no shell, and its certificate and the line with the proxy's secret (proxy_auth.conf) are in /run/secrets only at
-# runtime, so the check runs here against a throwaway certificate and secret made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
+# runtime, as are the lines with the sign-in names (signin_names.conf, signin_tail.conf, signin_else.conf), so the check runs here against a throwaway
+# certificate, secret and names made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
 # that passed fills: a group name the OpenSSL here does not know, or any other mistake, fails the build.
 FROM nginx AS proxy-check
 RUN apk add --no-cache openssl \
  && echo 'nginx:x:101:' >> /etc/group \
  && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
-COPY docker/nginx.conf docker/nginx-pq-only.conf docker/nginx-http.conf docker/nginx-app-hop.conf docker/nginx-authelia-hop.conf /check/
+COPY docker/nginx.conf docker/nginx-pq-only.conf docker/nginx-http.conf docker/nginx-shared.conf docker/nginx-signin.conf docker/nginx-app-hop.conf docker/nginx-authelia-hop.conf /check/
 RUN cd /check \
  && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=proxy-check \
         -keyout /check/key.pem -out /check/cert.pem 2>/dev/null \
- && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' nginx-http.conf > /check/try-http.conf \
+ && long=$(head -c 61 /dev/zero | tr '\0' a) \
+ && printf 'server_name sf.check.test other.check.test %s.%s.%s.%s.check;\n' "$long" "$long" "$long" "$long" > /check/signin_names.conf \
+ && printf 'server_name %s.%s.%s.%s.tsnet;\n' "$long" "$long" "$long" "$long" > /check/signin_tail.conf \
+ && printf 'return 302 https://sf.check.test:8443$request_uri;\n' > /check/signin_else.conf \
+ && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' \
+        -e 's#/run/secrets/signin_#/check/signin_#' nginx-http.conf > /check/try-http.conf \
  && sed -i 's#/run/authelia-tls/authelia.crt#/check/cert.pem#' nginx-authelia-hop.conf \
  && cp nginx-app-hop.conf /check/app-hop.orig \
  && printf 'proxy_set_header X-SF-Proxy-Auth "proxy-check";\n' > /check/proxy_auth.conf \
@@ -251,7 +257,7 @@ RUN cd /check \
       sed 's#include nginx-http.conf;#include try-http.conf;#' "$c" > "/check/try-$c" \
       && /out/usr/bin/nginx -e /dev/stderr -t -c "/check/try-$c" || exit 1; \
     done \
- && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf /ok/ && cp app-hop.orig /ok/nginx-app-hop.conf \
+ && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf nginx-shared.conf nginx-signin.conf /ok/ && cp app-hop.orig /ok/nginx-app-hop.conf \
  && sed 's#/check/cert.pem#/run/authelia-tls/authelia.crt#' nginx-authelia-hop.conf > /ok/nginx-authelia-hop.conf
 
 # ── proxy: nginx with its config inside, so a deploy does not need the repo's files on the Docker host ─

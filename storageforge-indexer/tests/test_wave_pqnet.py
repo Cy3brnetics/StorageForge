@@ -177,7 +177,8 @@ class ProxyTls(unittest.TestCase):
         work.mkdir(exist_ok=True)
         http = (DOCKER / 'nginx-http.conf').read_text().replace('/run/secrets/tls_cert', str(self.dir / 'cert.pem')).replace('/run/secrets/tls_key', str(self.dir / 'key.pem'))
         (work / 'nginx-http.conf').write_text(http.replace('/tmp/', f'{work}/'))
-        (work / 'nginx-app-hop.conf').write_text((DOCKER / 'nginx-app-hop.conf').read_text())
+        for name in ('nginx-app-hop.conf', 'nginx-shared.conf', 'nginx-signin.conf'):
+            (work / name).write_text((DOCKER / name).read_text())
         (work / 'nginx-authelia-hop.conf').write_text((DOCKER / 'nginx-authelia-hop.conf').read_text().replace('/run/authelia-tls/authelia.crt', str(self.dir / 'cert.pem')))
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
             (work / name).write_text((DOCKER / name).read_text().replace('/tmp/', f'{work}/'))

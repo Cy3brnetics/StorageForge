@@ -899,6 +899,34 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=f'refused: {why}'), 403
         return None
 
+    # The names people sign in by, each with its port (authelia.sites_from_env: STORAGEFORGE_AUTH_DOMAIN, STORAGEFORGE_AUTH_DOMAINS and
+    # the tailnet's STORAGEFORGE_TS_DOMAIN), read once. The proxy answers the sign-in to these and no other (its server_name), and the
+    # sign-in service keeps a cookie for each; here, a person is believed signed in only on a request for one of them. Empty where no
+    # name is set (a server behind a proxy of your own that names none): then the Host is the proxy's to check, as before. Names
+    # that are not names (None) sign nobody in, rather than anybody by any name.
+    try:
+        signin_names = [] if breakglass_mode else authelia.sites_from_env()
+    except authelia.AutheliaError as exc:
+        errlog.say(f'the sign-in names are not valid, so nobody is signed in by any name: {exc}')
+        signin_names = None
+
+    @web.before_request
+    def signin_names_only():
+        """A request that says who is signed in (the proxy's identity headers, already known to be the proxy's) counts only for a Host
+        that is one of the sign-in names, the name itself and nothing inside or around it; and one that changes something only from
+        a page of that same name, when the browser says where it came from. What needs no sign-in (a host's report with its own
+        token, the health check) is not asked: hosts post by whatever address they were given."""
+        if signin_names == [] or not identity.carries(request.headers):
+            return None
+        site = authelia.site_of(request.host, signin_names or [])
+        if site is None:
+            errlog.say(f'refused: a signed-in request for {authelia.host_name(request.host)[:80]!r}, which is not a sign-in name: {request.method} {request.path}')
+            return jsonify(error='this address is not one people sign in by here: open the web UI by its sign-in name'), 403
+        origin = request.headers.get('Origin')
+        if origin and request.method not in ('GET', 'HEAD', 'OPTIONS') and authelia.origin_of(origin, signin_names or []) != site:
+            return jsonify(error='this request came from another site'), 403
+        return None
+
     @login.request_loader
     def signed_in(_req):
         """Who this request is from: the person the sign-in service vouches for (identity.py), or on the break-glass socket the
@@ -949,11 +977,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def elevation() -> authelia.Elevation:
         where = authelia.folder()
         s = authelia.site(where)
-        domain = os.environ.get('STORAGEFORGE_AUTH_DOMAIN') or s.get('domain') or request.host.split(':')[0]
-        port = int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or s.get('port') or 443)
         ca = authelia.tls_folder(where) / 'authelia.crt'
-        return authelia.Elevation(public=authelia.public_url(domain, port) if authelia.DOMAIN.fullmatch(domain) else f'https://{request.host}',
-                                  send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
+        # the sign-in service keeps one session per sign-in name: the one this browser has is the one of the name it came by
+        site = authelia.site_of(request.host, signin_names or [])
+        if site:
+            public = authelia.public_url(*site)
+        else:
+            domain = os.environ.get('STORAGEFORGE_AUTH_DOMAIN') or s.get('domain') or request.host.split(':')[0]
+            port = int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or s.get('port') or 443)
+            public = authelia.public_url(domain, port) if authelia.DOMAIN.fullmatch(domain) else f'https://{request.host}'
+        return authelia.Elevation(public=public, send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
 
     def handed_on(resp, el: authelia.Elevation):
         """Authelia's new session cookie, to the browser: it gives the session a new id when it takes a second factor."""
@@ -1229,7 +1262,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     def portal_name() -> str:
         """What the sign-in portal is called: the operator's name, else the address browsers open (as Authelia's own config has it)."""
-        return branding.name(conn()) or authelia.site(authelia.folder()).get('domain') or request.host.split(':')[0]
+        here = authelia.site_of(request.host, signin_names or [])
+        return branding.name(conn()) or (here[0] if here else '') or authelia.site(authelia.folder()).get('domain') or request.host.split(':')[0]
 
     @web.get('/sign-in/locales/<lang>/<ns>.json')
     def portal_locale(lang, ns):
