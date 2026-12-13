@@ -255,7 +255,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/dns-names', 'audit')
     def api_dns_names():
         # the names the remote devices asked, only where an exit's log_names is on: as the audit log, for those who read it
-        return jsonify(names=devicedns.names(conn(), request.args.get('device') or None, request.args.get('limit', 200, type=int) or 200))
+        kind = 'site' if request.args.get('kind') == 'site' else 'exit'       # a site's LAN only when asked for, never mixed in
+        return jsonify(names=devicedns.names(conn(), request.args.get('device') or None, request.args.get('limit', 200, type=int) or 200, kind))
 
     @route('/api/sites', 'view')
     def api_sites():
@@ -295,7 +296,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_monitor():
         c = conn()
         return jsonify(resources=monitor.resources(c), nodes=monitor.health(c), now=int(time.time()), keep_days=edgevisitors.KEEP_DAYS,
-                       device_dns=devicedns.counts(c, int(time.time()) - devicedns.KEEP_MAX * 86400))
+                       device_dns=devicedns.counts(c, int(time.time()) - devicedns.KEEP_MAX * 86400, 'exit'))
 
     @route('/api/monitor/<name>', 'view')
     def api_monitor_resource(name: str):

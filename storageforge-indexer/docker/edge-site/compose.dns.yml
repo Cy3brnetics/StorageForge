@@ -7,7 +7,8 @@
 # machine's, other than systemd-resolved's stub on 127.0.0.53) makes docker compose up fail: give the machine a second LAN address.
 #
 # Settings, in .env beside this file or the environment:
-#   STORAGEFORGE_EDGE_SITE_DNS_BIND   the LAN address of this machine the DNS is published on (required)
+#   STORAGEFORGE_EDGE_SITE_DNS_BIND   the LAN address of this machine the DNS is published on (required; IPv4: the connector
+#                                     answers IPv4 only)
 #   STORAGEFORGE_EDGE_SITE_DOH_PORT   DNS over HTTPS's port (default 8853)
 services:
   site:
@@ -18,4 +19,4 @@ services:
       - "${STORAGEFORGE_EDGE_SITE_DNS_BIND}:${STORAGEFORGE_EDGE_SITE_DOH_PORT:-8853}:10443/tcp"
     deploy:
       resources:
-        limits: { cpus: "0.5", memory: 192m, pids: 96 }
+        limits: { cpus: "0.5", memory: 192m, pids: 160 }

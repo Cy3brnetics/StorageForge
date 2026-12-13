@@ -2,11 +2,12 @@
 DNS the exits give remote devices (clientdns.py, exitdoh.py), run inside a site's connector for that site's own LAN, with DNS over
 TLS and DNS over HTTPS. Opt-in per site: a site without it opens no port, as before.
 
-    who            the site's LAN ranges (private ranges only: RFC 1918 or ULA, never the edge network's, the client network's or a
-                   Docker bridge's). An outside source only with any_with_token, only from the sources listed (never 0/0), and only
-                   with a token of the site's (dns-site-client: 160 random bits, kept as SHA-256, shown once), in the DoH path
-                   (/dns-query/<token>) or as the first label of the DoT name (<token>.<site>.dns.<zone>). Plain DNS on 53 is the
-                   LAN's only. Remote devices keep their exit's resolver; the site never serves the storage network's names
+    who            the site's LAN ranges (private IPv4 ranges only: RFC 1918, never the edge network's, the client network's or a
+                   Docker bridge's; IPv4 only, as listen is: the connector's network and listeners are IPv4, so an IPv6 question
+                   would come from Docker's own address and never be answered). An outside source only with any_with_token,
+                   only from the sources listed (never 0/0), and only with a token of the site's (dns-site-client: 160 random
+                   bits, kept as SHA-256, shown once), in the DoH path (/dns-query/<token>) or as the first label of the DoT name
+                   (<token>.<site>.dns.<zone>). Plain DNS on 53 is the LAN's only. Remote devices keep their exit's resolver; the site never serves the storage network's names
     names          split horizon: <resource>.edge.internal, and the internal domains' records, of resources with a target on this
                    site (or its pair) answer with that target's LAN address, so the LAN does not go out through an exit and back.
                    Another site's private resource is NXDOMAIN; <site>.dns.<zone> answers with listen. Every other name goes to the
@@ -20,14 +21,19 @@ TLS and DNS over HTTPS. Opt-in per site: a site without it opens no port, as bef
                    it and hands it to one exit of the site, whose acme.sh has it signed over DNS-01 (the controller writes the TXT,
                    as for the exits' own names); the exit sends the certificate back with its status, the controller checks it is
                    for that request's key and names, and the site gets it in its bundle (site/cert.pem). The key never leaves the
-                   connector. Otherwise, and until that certificate comes: the connector's own authority (exitdoh.ensure_cert),
+                   connector. The controller takes a new request (a new key) at most once a CSR_GAP, and the exit has one
+                   signed at most once a CSR_GAP too, so a connector that keeps changing its key cannot spend the ACME
+                   authority's limits; the exit sends a chain back only until the controller holds it (held). Otherwise, and
+                   until that certificate comes: the connector's own authority (exitdoh.ensure_cert),
                    name-constrained to <site>.dns.<zone> with every IP address excluded, checked and pinned here as an exit's is
                    (ca_reset). The leaf names the site's name only, no IP address: an address in it would need one in the
                    authority's constraint, which is what the exclusion closes; clients find listen by the name
     keeps going    the connector keeps the last set (node.restore) and answers from it with the controller away. After valid_days
                    without hearing from the controller it says stale in its status and logs, and still answers: never SERVFAIL for
                    being stale
-    pair           two connectors on one LAN (an HA pair: two sites, each naming the other) answer the same names; DHCP lists both
+    pair           two connectors on one LAN (an HA pair: two sites, each naming the other) answer the same names; DHCP lists both,
+                   so plain DNS fails over. Encrypted DNS does not: each connector has its own name, certificate and tokens, and a
+                   device set up for one (setup) names that one only
 
 What a site gets: site/dns.json (0600: the settings and the tokens' hashes), site/internal.json (the internal domains' records as this
 site answers them) and, once issued, site/cert.pem. Plans dns-site-set (settings permission) and dns-site-client (change), each
@@ -47,6 +53,8 @@ from . import compile_nginx as cn, devicedns, edgedevices, edgenet, store
 KEY = 'site_dns'                       # {site: settings}
 CERTS = 'site_dns_certs'               # {site: {pem, sha256, not_after, exit, at}}: certificates the exits had signed
 CA_PINS = 'site_dns_ca'                # {site: {name, sha256, at}}: the connector's own authority first accepted
+CSRS = 'site_dns_csrs'                 # {site: {pem, at}}: the request (the connector's key) an exit has signed, and when it was taken
+CSR_GAP = 86400                        # a new request taken at most once a day
 KINDS = ('dns-site-set', 'dns-site-client')
 PERMISSION = {'dns-site-set': 'settings', 'dns-site-client': 'change'}
 PUBLISHES = KINDS
@@ -63,6 +71,7 @@ DEFAULT = {'on': False, 'listen': None, 'lan_ranges': [], 'zone': SUFFIX, 'dot':
            'fallback_plain': False, 'any_with_token': False, 'token_sources': [], 'log_names': False, 'keep_days': devicedns.KEEP_DEFAULT,
            'valid_days': 7, 'pair': None}
 CLIENT_LABEL = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+IPV4_ONLY = 'IPv4 only: the connector\'s network and listeners are IPv4, so a question over IPv6 would never be answered'
 RATE = '50/second'
 
 
@@ -171,11 +180,16 @@ def check_set(conn, p: dict) -> dict:
             raise SiteDnsError('listen is the LAN address of the connector\'s machine the DNS is published on') from None
         if not any(a in n for n in PRIVATE):
             raise SiteDnsError(f'{a} is not a private address: the site\'s DNS is for its LAN only, never the internet')
+        if a.version != 4:
+            raise SiteDnsError(f'{a}: {IPV4_ONLY}')
         s['listen'] = str(a)
     if 'lan_ranges' in p:
         s['lan_ranges'] = _ranges(p['lan_ranges'], 'lan_ranges')
     if 'token_sources' in p:
         s['token_sources'] = _ranges(p['token_sources'], 'token_sources')
+    for r in (s['lan_ranges'] if 'lan_ranges' in p else []) + (s['token_sources'] if 'token_sources' in p else []):
+        if ':' in r:
+            raise SiteDnsError(f'{r}: {IPV4_ONLY}')
     for k, lo, hi in (('doh_port', 1, 65535), ('keep_days', 1, devicedns.KEEP_MAX), ('valid_days', 1, 30)):
         if k in p:
             if type(p[k]) is not int or not lo <= p[k] <= hi:
@@ -275,7 +289,8 @@ def text(conn, site: str, s: dict | None = None, ca_reset: bool = False) -> dict
                        else f'counts only (questions, NXDOMAIN, refused), no name, kept {s["keep_days"]} days'),
            'without the controller': f'answers from the last set; says stale after {s["valid_days"]} days, and still answers'}
     if s['pair']:
-        out['pair'] = f'{s["pair"]}: both answer the same names; DHCP hands out both'
+        out['pair'] = (f'{s["pair"]}: both answer the same names over plain DNS, and DHCP hands out both. Encrypted DNS does not fail '
+                       'over: each connector has its own name, certificate and tokens, and a device set up for this one names it only')
     if c['kind'] == 'private':
         st = ca_state(conn, site)
         out['the connector\'s own authority'] = ('pin reset: the next one the connector reports is checked and pinned' if ca_reset
@@ -368,6 +383,7 @@ def forget(conn, site: str) -> None:
         store.set_setting(conn, KEY, json.dumps(allv, sort_keys=True))
     devicedns._set_pin(conn, site, None, CA_PINS)
     _drop_cert(conn, site)
+    _set_csr(conn, site, None)
     conn.execute('DELETE FROM edge_site_dns_clients WHERE site = ?', (site,))
     conn.execute('DELETE FROM edge_dns_counts WHERE node = ?', (site,))
     conn.execute('DELETE FROM edge_dns_names WHERE node = ?', (site,))
@@ -399,24 +415,66 @@ def check_csr(pem, name: str):
     return csr
 
 
+def _csrs(conn) -> dict:
+    try:
+        v = json.loads(store.get_setting(conn, CSRS) or '{}')
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _set_csr(conn, site: str, held: dict | None) -> None:
+    allv = _csrs(conn)
+    if held is None:
+        if allv.pop(site, None) is None:
+            return
+    else:
+        allv[site] = held
+    store.set_setting(conn, CSRS, json.dumps(allv, sort_keys=True))
+
+
+def take_csr(conn, site: str, now: int) -> bool:
+    """The request in the connector's last status taken as the one to sign, inside the caller's transaction: when there is none
+    yet, when the one held is not for the site's name now (its zone changed), or CSR_GAP after the last was taken. A connector
+    sending a new key every round changes nothing more than once a day. Returns whether the one to sign changed."""
+    s = of(conn, site)
+    if not s['on'] or cert_kind(conn, s)['kind'] != 'acme':
+        return False
+    name = name_of(site, s['zone'])
+    pem = _status(conn, site).get('csr')
+    if check_csr(pem, name) is None:
+        return False
+    held = _csrs(conn).get(site) or {}
+    if held.get('pem') == pem:
+        return False
+    if check_csr(held.get('pem'), name) is not None and now - int(held.get('at') or 0) < CSR_GAP:
+        return False
+    _set_csr(conn, site, {'pem': pem, 'at': int(now)})
+    return True
+
+
 def csr_of(conn, site: str) -> str | None:
-    """The connector's request for its certificate, from its last status, when it is one to sign."""
+    """The connector's request for its certificate, as take_csr took it, when it is one to sign."""
     s = of(conn, site)
     if not s['on'] or cert_kind(conn, s)['kind'] != 'acme':
         return None
-    pem = _status(conn, site).get('csr')
+    pem = (_csrs(conn).get(site) or {}).get('pem')
     return pem if check_csr(pem, name_of(site, s['zone'])) is not None else None
 
 
 def acme_certs(conn, exit_: str, network=None) -> list[dict]:
-    """The sites' certificates this exit has signed over DNS-01 (edgedns.dns_certs): [{domain, names, zone, csr, site}]."""
-    out = []
+    """The sites' certificates this exit has signed over DNS-01 (edgedns.dns_certs): [{domain, names, zone, csr, site, held}]; held:
+    the SHA-256 of the certificate the controller has for that request, so the exit sends a chain back only until it is here."""
+    out, certs = [], _certs(conn)
     for site in sorted(_all(conn)):
         s = of(conn, site)
         csr = csr_of(conn, site)
         if csr and _is_site(conn, site) and issuer(conn, site, network) == exit_:
             name = name_of(site, s['zone'])
-            out.append({'domain': name, 'names': [name, f'*.{name}'], 'zone': cert_kind(conn, s)['txt_zone'], 'csr': csr, 'site': site})
+            held = certs.get(site) or {}
+            ok = check_chain(held['pem'], csr, name, time.time()) if held.get('pem') else None
+            out.append({'domain': name, 'names': [name, f'*.{name}'], 'zone': cert_kind(conn, s)['txt_zone'], 'csr': csr, 'site': site,
+                        'held': ok['sha256'] if ok else None})
     return out
 
 
@@ -536,6 +594,8 @@ def parse(text: str | None, node: str | None = None, avoid=()) -> dict | None:
         raise SiteDnsError('listen is an address, ranges and token_sources are networks') from None
     if not any(listen in n for n in PRIVATE) or not 1 <= len(ranges) <= MAX_RANGES or len(sources) > MAX_SOURCES:
         raise SiteDnsError('listen is a private address, and there are 1 to 16 LAN ranges')
+    if listen.version != 4 or any(n.version != 4 for n in ranges + sources):
+        raise SiteDnsError(IPV4_ONLY)
     for r in ranges:
         if not any(r.version == p.version and r.subnet_of(p) for p in PRIVATE):
             raise SiteDnsError(f'{r} is not a private range')
@@ -585,8 +645,10 @@ def files_of(folder) -> dict[str, str]:
 
 # ── what LAN devices set ────────────────────────────────────────────
 def setup(conn, site: str, token: str | None = None) -> dict:
-    """What the LAN's devices and DHCP are set to: the addresses (the pair's too), the DoH URL and DoT name, the authority when it is
-    the connector's own, and the lines for Apple, Android, Windows and Linux (devicedns's, which name no product)."""
+    """What the LAN's devices and DHCP are set to: the addresses (DHCP's, plain DNS, has the pair's too), the DoH URL and DoT name,
+    the authority when it is the connector's own, and the lines for Apple, Android, Windows and Linux (devicedns's, which name no
+    product). The encrypted settings name this connector only: the pair has another name, certificate and tokens, so a device
+    sent to its address with this one's name would fail the TLS check (pair_note says so)."""
     s = of(conn, site)
     name = name_of(site, s['zone'])
     pair = of(conn, s['pair']) if s['pair'] else None
@@ -599,7 +661,9 @@ def setup(conn, site: str, token: str | None = None) -> dict:
     return {'site': site, 'name': name, 'addresses': addrs, 'doh_url': doh, 'dot_host': dot, 'dot_port': cn.DNS_DOT_PORT,
             'token_included': bool(token), 'certificate': c['kind'], 'ca_pem': st['pem'] or '', 'ca_problem': st['problem'] or '',
             'dhcp': f'DNS servers: {", ".join(addrs)}, then the LAN\'s own resolver last',
-            'mobileconfig': devicedns.mobileconfig(f'{site}-lan', doh, addrs, [], st['pem']),
+            'pair_note': (f'plain DNS fails over to {s["pair"]}; encrypted DNS does not: set a device up for {s["pair"]} from its own setup '
+                          'to use that one' if len(addrs) > 1 else ''),
+            'mobileconfig': devicedns.mobileconfig(f'{site}-lan', doh, [s['listen']], [], st['pem']),
             'android': devicedns.android_text(dot, True, c['kind']),
             'windows': devicedns.windows_text(doh, s['listen'], None),
             'linux': devicedns.linux_text(dot, s['listen'], [], c['kind'])}

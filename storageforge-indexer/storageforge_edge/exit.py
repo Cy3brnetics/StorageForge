@@ -18,9 +18,9 @@ its own nftables table. Deny by default at every layer: the firewall, the access
 
 What the bundle holds, under exit/: nginx.conf, common/, errors/, http/<resource>.conf, stream/<resource>.conf,
 modsec/<resource>.conf (compiled on the controller, with @...@ where this exit's own paths go), firewall.json (from which the table
-is made here, with the controller's address added when it is reached over the edge network), certs.json (the domains and the ACME
-settings) and authelia/access_control.yml (phase 6 hands it to the sign-in). The exit fills the @...@ in and writes the tree to its
-run folder: that is what nginx reads.
+is made here, with the controller's address added when it is reached over the edge network), certs.json (the domains, the ACME
+settings, and site_csrs: the sites' requests it has signed for their own keys) and authelia/access_control.yml (phase 6 hands it
+to the sign-in). The exit fills the @...@ in and writes the tree to its run folder: that is what nginx reads.
 
 Remote devices (edgedevices.py, phase 6a): with clients.json in the set, reload first brings the client interface (sfc-*) to it with
 `wg syncconf` (the devices that stay keep their sessions; a revoked one is gone), then the firewall and nginx; and the run loop
@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -66,6 +67,8 @@ DEFAULT_LOGS = '/var/log/storageforge-edge-exit'
 LETSENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
 RENEW_DAYS = 30
 RETRY_AFTER = 3600                  # seconds before a failed certificate is tried again (6 hours on a standby)
+SITE_SIGN_GAP = 86400               # a site's request signed at most once a day, however often its key changes
+MAX_SITE_CERTS = 32768              # bytes of sites' chains in one status; the rest go with the next ones
 KEEP_DAYS = 14                      # owner's answer 17
 LOGS = ('access.json', 'access.log', 'stream.json', 'error.log', 'modsec_audit.json', 'worker.json', 'dns.json')
 DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
@@ -915,15 +918,31 @@ def issue_csr(state: Path, d: dict, cfg: dict, force: bool = False) -> tuple[boo
     return True, f'site {d.get("site")}\'s certificate for {name} (DNS-01) is signed: it goes back with the status'
 
 
+def _leaf_sha256(chain: str) -> str | None:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    try:
+        return hashlib.sha256(x509.load_pem_x509_certificate(chain.encode('ascii')).public_bytes(serialization.Encoding.DER)).hexdigest()
+    except (ValueError, UnicodeError):
+        return None
+
+
 def site_certs(state: Path, files: dict) -> dict:
-    """{site: chain} of the sites' certificates signed here, for the status: only those for the key of the request in use."""
-    out = {}
-    for d in _json(files, 'certs.json', {}).get('domains') or []:
+    """{site: chain} of the sites' certificates signed here, for the status (certs.json's site_csrs): only those for the key of the
+    request in use, only until the controller holds that one (held: its SHA-256), and at most MAX_SITE_CERTS bytes of them."""
+    out, size = {}, 0
+    for d in _json(files, 'certs.json', {}).get('site_csrs') or []:
         if d.get('csr') and d.get('site') and csr_key_matches(state, d):
             try:
-                out[str(d['site'])] = (certs_dir(state) / cn._domain(d['domain']) / 'fullchain.pem').read_text()[:16384]
+                chain = (certs_dir(state) / cn._domain(d['domain']) / 'fullchain.pem').read_text()[:16384]
             except OSError:
                 continue
+            if d.get('held') and _leaf_sha256(chain) == d['held']:
+                continue
+            if size + len(chain) > MAX_SITE_CERTS:
+                break
+            out[str(d['site'])] = chain
+            size += len(chain)
     return out
 
 
@@ -949,7 +968,7 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
     cfg = _json(files, 'certs.json', {})
     meta = _json(files, 'exit.json', {})
     st, said = _cert_state(state), []
-    for d in cfg.get('domains') or []:
+    for d in (cfg.get('domains') or []) + (cfg.get('site_csrs') or []):
         if d.get('private'):
             continue          # <name>.edge.internal: no authority issues it; its own self-signed certificate stays (ensure_placeholders)
         domain, role = d['domain'], d.get('role', 'exit')
@@ -966,6 +985,8 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
         if not last.get('ok', True) and now - last.get('at', 0) < wait and domain not in (force or []):
             continue
         if d.get('csr'):
+            if last.get('ok') and now - last.get('at', 0) < SITE_SIGN_GAP and domain not in (force or []):
+                continue      # signed less than a day ago: a connector changing its key often waits
             ok, text = issue_csr(state, d, cfg, force=info['state'] != 'none')
             st[domain] = {'ok': ok, 'at': int(now), 'why': text.splitlines()[0][:300]}
             said.append(text.splitlines()[0])

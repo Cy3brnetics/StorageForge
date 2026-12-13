@@ -18,7 +18,9 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -129,6 +131,42 @@ class Settings(SiteDnsCase):
         self.assertEqual(a_of(r.reply(query(NAME))), '192.168.1.2', 'the site\'s own name: the address it is published on')
         self.assertEqual(rcode(r.reply(query('example.com'))), 2, 'no upstream set on this resolver and never in the clear')
 
+    def test_ipv6_is_refused_until_the_connector_answers_it(self):
+        for more in ({'listen': 'fd00::5'}, {'lan_ranges': ['192.168.1.0/24', 'fd00:1::/64']}):
+            with self.subTest(more), self.assertRaisesRegex(plans.PlanError, 'IPv4 only'):
+                self.turn_on(**more)
+        with self.assertRaisesRegex(sitedns.SiteDnsError, 'IPv4 only'):
+            sitedns.parse(json.dumps(node_cfg(listen='192.168.1.2', ranges=['192.168.1.0/24', 'fd00:1::/64'])), 'home')
+        with self.assertRaisesRegex(ValueError, 'IPv4'):
+            composefiles.site_dns_ports('fd00::5')
+
+    def test_a_pair_shares_plain_dns_and_each_device_is_set_up_for_one_connector(self):
+        self.turn_on('office', listen='192.168.1.3', lan_ranges=['192.168.1.0/24'], pair='home')
+        self.turn_on(pair='office')
+        with self.e.ctl.connect() as conn, conn:
+            x = sitedns.setup(conn, 'home')
+            text = sitedns.text(conn, 'home')
+        self.assertIn('192.168.1.2, 192.168.1.3', x['dhcp'], 'plain DNS: both, so it fails over')
+        self.assertIn('192.168.1.2', x['mobileconfig'])
+        self.assertNotIn('192.168.1.3', x['mobileconfig'], 'the encrypted settings name this connector only: the pair has another name')
+        self.assertIn('encrypted DNS does not', x['pair_note'])
+        self.assertIn('Encrypted DNS does not fail over', text['pair'])
+
+    def test_a_sites_lan_is_never_mixed_into_the_remote_devices_views(self):
+        self.turn_on(log_names=True)
+        now = int(time.time())
+        lan = [{'kind': 'counts', 'at': now, 'device': 'lan', 'queries': 4, 'nxdomain': 0, 'refused': 0, 'servfail': 0},
+               {'kind': 'name', 'at': now, 'device': 'lan', 'name': 'printer.lan', 'type': '1', 'rcode': '0'}]
+        with self.e.ctl.connect() as conn:
+            devicedns.take_logs(conn, 'home', lan, now, 'site', sitedns.of(conn, 'home'))
+            conn.commit()
+            self.assertEqual(devicedns.names(conn, 'lan', kind='exit'), [])
+            self.assertEqual([r['name'] for r in devicedns.names(conn, 'lan', kind='site')], ['printer.lan'])
+        admin = self.e.browser('alice', 'admin')
+        self.assertEqual(admin.get('/api/monitor').get_json()['device_dns'], [], 'the remote devices\' table has no site in it')
+        self.assertEqual(admin.get('/api/dns-names?device=lan').get_json()['names'], [])
+        self.assertEqual([r['name'] for r in admin.get('/api/dns-names?device=lan&kind=site').get_json()['names']], ['printer.lan'])
+
     def test_the_site_and_its_logs_are_forgotten_with_it_and_logs_are_kept_as_a_sites(self):
         self.turn_on()
         now = int(time.time())
@@ -220,10 +258,73 @@ class Certificate(SiteDnsCase):
         self.addCleanup(shutil.rmtree, self.certs, True)
         self.csr = site.ensure_csr(self.certs, NAME)
 
-    def report(self, csr):
-        with self.e.ctl.connect() as conn:
+    def report(self, csr, now=None):
+        """The connector's status with csr, taken as the controller's take_logs takes it. Returns whether the one to sign changed."""
+        with self.e.ctl.connect() as conn, conn:
             conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (json.dumps({'site_dns': {'csr': csr}}), 'home'))
-            conn.commit()
+            return sitedns.take_csr(conn, 'home', int(now if now is not None else time.time()))
+
+    def test_a_connector_changing_its_key_is_signed_for_at_most_once_a_day(self):
+        now = int(time.time())
+        self.assertTrue(self.report(self.csr, now))
+        other = site.ensure_csr(Path(tempfile.mkdtemp()), NAME)
+        for later in (2, 600, 86000):
+            self.assertFalse(self.report(other, now + later), 'a new key within the day: the one taken stays')
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(sitedns.csr_of(conn, 'home'), self.csr)
+        self.assertTrue(self.report(other, now + 86400 + 1), 'a day later: taken')
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(sitedns.csr_of(conn, 'home'), other)
+        # through the controller: a status with a request republishes once, the same again does not
+        line = {'seq': 1, 'at': now, 'lines': {}, 'skipped': {}, 'status': {'site_dns': {'state': 'ok', 'csr': self.csr}}}
+        with mock.patch.object(type(self.e.ctl), 'publish', autospec=True) as pub:
+            code, ans = self.e.transport('/api/v1/logs', self.home.signed('logs', now, logs=line))
+        self.assertEqual(code, 200, ans)
+        self.assertEqual(pub.call_count, 0, 'another key within the day: nothing published')
+
+    def test_an_exit_from_before_never_sees_a_sites_request_and_a_held_chain_is_not_sent_again(self):
+        from cryptography import x509
+        from storageforge_edge import exit as ex
+        self.report(self.csr)
+        self.plan('exit-endpoint', name='exit1', endpoint='203.0.113.8')        # a publish, with the request in it
+        certs = json.loads(next(f['content'] for f in self.files_of('exit1')['files'] if f['path'].endswith('certs.json')))
+        self.assertFalse(any(d.get('csr') or d['domain'] == NAME for d in certs['domains']), 'an old exit reads domains only')
+        self.assertEqual([(d['domain'], d['site'], d['held']) for d in certs['site_csrs']], [(NAME, 'home', None)])
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, True)
+        chain, _ = test_ca_and_leaf(self.certs, NAME, x509.load_pem_x509_csr(self.csr.encode()).public_key())
+        (state / 'certs' / NAME).mkdir(parents=True)
+        (state / 'certs' / NAME / 'fullchain.pem').write_text(chain)
+        with mock.patch.object(ex, 'certs_dir', return_value=state / 'certs'):
+            self.assertEqual(ex.site_certs(state, {'certs.json': json.dumps(certs)}), {'home': chain})
+            with self.e.ctl.connect() as conn, conn:
+                self.assertEqual(sitedns.take_certs(conn, 'exit1', {'site_certs': {'home': chain}}, int(time.time())), ['home'])
+                held = sitedns.acme_certs(conn, 'exit1')[0]['held']
+            self.assertTrue(held)
+            certs['site_csrs'][0]['held'] = held
+            self.assertEqual(ex.site_certs(state, {'certs.json': json.dumps(certs)}), {}, 'the controller holds it: not sent again')
+            many = {'site_csrs': [{**certs['site_csrs'][0], 'site': f's{i}', 'held': None} for i in range(40)]}
+            got = ex.site_certs(state, {'certs.json': json.dumps(many)})
+        self.assertLessEqual(sum(map(len, got.values())), ex.MAX_SITE_CERTS, 'a status never carries more than this of them')
+        self.assertTrue(got)
+
+    def test_the_exit_signs_a_sites_request_at_most_once_a_day(self):
+        from storageforge_edge import exit as ex
+        self.report(self.csr)
+        with self.e.ctl.connect() as conn:
+            d = {**sitedns.acme_certs(conn, 'exit1')[0], 'dns': True, 'role': 'exit'}
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, True)
+        files = {'certs.json': json.dumps({'domains': [], 'site_csrs': [d]}), 'exit.json': '{}'}
+        signed = []
+        with mock.patch.object(ex, 'current_set', return_value=files), mock.patch.object(ex, 'csr_key_matches', return_value=False), \
+                mock.patch.object(ex, 'issue_csr', side_effect=lambda *a, **k: (signed.append(1), (True, 'signed'))[1]):
+            now = time.time()
+            ex.certs_once(state, now)
+            ex.certs_once(state, now + 600)            # the key changed again (csr_key_matches False): not within the day
+            self.assertEqual(len(signed), 1)
+            ex.certs_once(state, now + 86400 + 1)
+            self.assertEqual(len(signed), 2)
 
     def test_the_request_goes_to_the_issuer_and_only_a_chain_for_its_key_comes_back(self):
         from cryptography import x509
@@ -280,10 +381,10 @@ class Certificate(SiteDnsCase):
         self.assertEqual(argv[1:3], ['--sign-csr', '--csr'])
         self.assertEqual(argv[argv.index('--dns') + 1], ex.DNS_HOOK, 'proved over DNS-01, through the controller')
         self.assertFalse(any('key' in a for a in argv), 'no key here: the request only')
-        files = {'certs.json': json.dumps({'domains': [d]})}
+        files = {'certs.json': json.dumps({'domains': [], 'site_csrs': [d]})}
         self.assertEqual(ex.site_certs(state, files), {'home': chain})
         other = site.ensure_csr(Path(tempfile.mkdtemp()), NAME)
-        self.assertEqual(ex.site_certs(state, {'certs.json': json.dumps({'domains': [{**d, 'csr': other}]})}), {},
+        self.assertEqual(ex.site_certs(state, {'certs.json': json.dumps({'domains': [], 'site_csrs': [{**d, 'csr': other}]})}), {},
                          'the connector made a new key: the chain held is for the old one')
 
 
@@ -382,6 +483,16 @@ class Firewall(unittest.TestCase):
         self.assertIn('ip saddr { 100.64.0.0/24 } tcp dport { 10853, 10443 }', tok, 'a listed source reaches DoT and DoH only')
         self.assertNotIn('ip saddr { 100.64.0.0/24 } udp', tok)
 
+    def test_udp_is_metered_before_the_established_accept(self):
+        lines = [x.strip() for x in self.ruleset().splitlines()]
+        est = lines.index('ct state established,related accept')
+        for bits in (4, 6):
+            meter = next(i for i, x in enumerate(lines) if f'@dns_rate_v{bits}' in x and 'udp dport' in x)
+            self.assertLess(meter, est, 'a client asking from one port is an established flow after its first answer: metered before')
+        tcp = next(i for i, x in enumerate(lines) if '@dns_rate_v4' in x and 'tcp dport' in x)
+        self.assertGreater(tcp, est, 'TCP is metered on new connections')
+        self.assertEqual(sum('udp dport { 10053 } counter accept' in x for x in lines), 2, 'the accept stays where it was')
+
     @unittest.skipUnless(shutil.which('unshare') and shutil.which('nft') and nft_namespace(), 'needs nft in a user namespace')
     def test_nft_takes_it(self):
         text = self.ruleset(any_with_token=True, token_sources=['100.64.0.0/24'])
@@ -474,24 +585,45 @@ class Listeners(unittest.TestCase):
         self.assertIsNone(self.udp('nas.edge.internal', src='127.0.0.3'), 'plain DNS is the LAN\'s only')
 
     def test_the_hybrid_group_is_offered_first(self):
-        self.assertEqual(exitdoh.DIRECT_GROUPS.split(':')[0], 'SecP384r1MLKEM1024')
+        self.assertEqual(exitdoh.DIRECT_GROUPS.split('/')[0], 'SecP384r1MLKEM1024', 'ML-KEM-1024 alone in the first tuple')
+        cnf = (ROOT / 'storageforge-indexer' / 'docker' / 'edge-site' / 'openssl.cnf').read_text()
+        self.assertEqual(re.findall(r'(?m)^Groups = (\S+)$', cnf), [exitdoh.DIRECT_GROUPS], 'the image sets the same list')
+        dockerfile = (ROOT / 'storageforge-indexer' / 'Dockerfile').read_text()
+        stage = dockerfile[dockerfile.index('AS edgesite'):]
+        stage = stage[:stage.index('\nFROM ')]
+        self.assertIn('docker/edge-site/openssl.cnf /usr/local/etc/storageforge-edge-site/openssl.cnf', stage)
+        self.assertIn('OPENSSL_CONF=/usr/local/etc/storageforge-edge-site/openssl.cnf', stage)
+        self.assertIn('install -d -m 0755 /usr/local/etc/storageforge-edge-site', stage, 'a folder COPY makes is 0644: no capability can enter it')
         self.write()
         seen = []
         with mock.patch.object(ssl.SSLContext, 'set_groups', create=True, new=lambda ctx, g: seen.append(g)):
             self.dns.sync(self.set, 'home', time.time())
             self.dns.service.context()
-        self.assertEqual(seen, [exitdoh.DIRECT_GROUPS], 'where Python can set them: this list, ML-KEM-1024 first')
-        openssl = shutil.which('openssl')
-        if not openssl:
-            return
-        for group in ('X25519MLKEM768', 'SecP384r1MLKEM1024'):
-            got = subprocess.run([openssl, 's_client', '-connect', f'127.0.0.1:{self.ports["doh"]}', '-servername', NAME, '-groups', group,
+        self.assertEqual(seen, [exitdoh.DIRECT_GROUPS], 'where Python can set them (3.15): this list')
+
+    @unittest.skipUnless(shutil.which('openssl') and ssl.OPENSSL_VERSION_INFO >= (3, 5), 'needs openssl and an OpenSSL 3.5 here')
+    def test_a_client_offering_both_hybrids_gets_ml_kem_1024(self):
+        """The connector's own context() under the image's openssl.cnf, in a process of its own: a client that offers X25519MLKEM768
+        first (its key share) and SecP384r1MLKEM1024 after it is moved to ML-KEM-1024."""
+        exitdoh.ensure_cert(self.d / 'certs', NAME)
+        port = free_port()
+        serve = (f'import socket, sys\nfrom pathlib import Path\nfrom storageforge_edge import exitdoh\n'
+                 f'svc = exitdoh.Service(None, Path({str(self.d / "certs")!r}), None, front="direct")\nsvc.cfg = {{"name": {NAME!r}}}\n'
+                 f'ctx = svc.context()\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n'
+                 f's.bind(("127.0.0.1", {port}))\ns.listen(4)\nprint("ready", flush=True)\n'
+                 f'for _ in range(2):\n    c, _ = s.accept()\n    try:\n        ctx.wrap_socket(c, server_side=True).close()\n'
+                 f'    except OSError:\n        pass\n')
+        env = {**os.environ, 'OPENSSL_CONF': str(ROOT / 'storageforge-indexer' / 'docker' / 'edge-site' / 'openssl.cnf'),
+               'PYTHONPATH': str(ROOT / 'storageforge-indexer')}
+        proc = subprocess.Popen([sys.executable, '-c', serve], env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), 'ready')
+        for offer in ('X25519MLKEM768:SecP384r1MLKEM1024', 'SecP384r1MLKEM1024:X25519MLKEM768'):
+            got = subprocess.run([shutil.which('openssl'), 's_client', '-connect', f'127.0.0.1:{port}', '-servername', NAME, '-groups', offer,
                                   '-tls1_3', '-brief'], input='', capture_output=True, text=True, timeout=20)
-            said = got.stdout + got.stderr
-            if 'Negotiated TLS1.3 group' in said:
-                self.assertIn(f'Negotiated TLS1.3 group: {group}', said)
-            elif group == 'X25519MLKEM768' and ssl.OPENSSL_VERSION_INFO >= (3, 5):
-                self.fail(f'no hybrid group agreed: {said[-400:]}')
+            self.assertIn('group: SecP384r1MLKEM1024', got.stdout + got.stderr, offer)
 
     def test_it_keeps_answering_without_the_controller_and_says_stale(self):
         self.write(valid_days=1)
@@ -507,6 +639,33 @@ class Listeners(unittest.TestCase):
         self.dns.heard(now + 2 * 86400)
         self.dns.sync(self.set, 'home', now + 2 * 86400 + 1)
         self.assertEqual(self.dns.status()['state'], 'ok')
+
+    def test_a_restart_keeps_when_the_controller_last_answered(self):
+        self.write(valid_days=1)
+        now = time.time()
+        os.utime(self.set / sitedns.FILE, (now - 10 * 86400, now - 10 * 86400))      # the set came long ago, unchanged since
+        reach = mock.Mock(side_effect=[(200, {}), (503, {})])
+        transport = site.heard_transport(reach, self.dns)
+        transport('/api/v1/pull')
+        self.dns.sync(self.set, 'home', now)
+        self.assertEqual(self.dns.status()['state'], 'ok')
+        self.dns.stop()
+        again = site.SiteDns(self.d / 'state', self.out, bind='127.0.0.1', ports=self.ports)        # the container restarted
+        self.addCleanup(again.stop)
+        site.heard_transport(reach, again)('/api/v1/pull')        # the controller away (503): not heard
+        again.sync(self.set, 'home', now + 60)
+        self.assertEqual(again.status()['state'], 'ok', 'the controller answered a minute before the restart: not stale')
+        again.sync(self.set, 'home', now + 2 * 86400)
+        self.assertEqual(again.status()['state'], 'stale')
+
+    def test_plain_dns_alone_is_counted(self):
+        self.write()
+        self.dns.sync(self.set, 'home', time.time())
+        self.assertEqual(a_of(self.udp('nas.edge.internal')), '192.168.1.10')
+        self.assertEqual(rcode(self.udp('wiki.edge.internal')), 3)
+        self.dns.service.flush(force=True)
+        lines = [json.loads(x) for x in (site.logs_dir(self.d / 'state') / 'dns.json').read_text().splitlines()]
+        self.assertEqual([(x['device'], x['queries'], x['nxdomain']) for x in lines if x['kind'] == 'counts'], [(exitdoh.LAN, 2, 1)])
 
     def test_off_closes_every_listener(self):
         self.write()
@@ -530,6 +689,87 @@ class Listeners(unittest.TestCase):
         self.assertEqual(batch['lines']['dns'][0]['device'], exitdoh.LAN)
         self.assertGreaterEqual(batch['lines']['dns'][0]['queries'], 1)
         self.assertNotIn(self.token, json.dumps(batch))
+
+
+class ResolverBounds(unittest.TestCase):
+    """The plain resolver a site opens to its LAN: its TCP connections and passed-on questions capped, its loops kept when no thread
+    can be had, a connection's time bounded, and fallback_plain."""
+
+    def setUp(self):
+        self.port = free_port()
+        self.r = site.clientdns.Resolver(servers=['127.0.0.1'], plain=True, max_tcp=2, max_forwards=2)
+        self.r.sync({'names': {'nas.edge.internal': '192.168.1.10'}, 'ranges': ['127.0.0.2/32'], 'address': '127.0.0.1'}, self.port)
+        self.addCleanup(self.r.stop)
+
+    def conn(self):
+        return socket.create_connection(('127.0.0.1', self.port), timeout=3, source_address=('127.0.0.2', 0))
+
+    def ask_tcp(self, c, name='nas.edge.internal'):
+        q = query(name)
+        try:
+            c.sendall(len(q).to_bytes(2, 'big') + q)
+            head = c.recv(2)
+            return c.recv(int.from_bytes(head, 'big')) if len(head) == 2 else None
+        except ConnectionResetError:
+            return None
+
+    def ask_udp(self, name):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(('127.0.0.2', 0))
+            s.settimeout(3)
+            s.sendto(query(name), ('127.0.0.1', self.port))
+            try:
+                return s.recv(4096)
+            except socket.timeout:
+                return None
+
+    def test_tcp_connections_past_the_cap_are_closed_and_the_loops_outlive_a_thread_refused(self):
+        held = [self.conn(), self.conn()]
+        for c in held:
+            self.assertEqual(a_of(self.ask_tcp(c)), '192.168.1.10')
+        with self.conn() as third:
+            self.assertIsNone(self.ask_tcp(third), 'a third at once: closed before any thread')
+        for c in held:
+            c.close()
+        time.sleep(0.3)
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            self.assertEqual(rcode(self.ask_udp('example.com')), 2, 'no thread for it: SERVFAIL, at once')
+            with self.conn() as c:
+                self.assertIsNone(self.ask_tcp(c), 'no thread for it: closed')
+        self.assertEqual(a_of(self.ask_udp('nas.edge.internal')), '192.168.1.10', 'the UDP loop goes on')
+        with self.conn() as c:
+            self.assertEqual(a_of(self.ask_tcp(c)), '192.168.1.10', 'the TCP loop goes on, its slots given back')
+        with self.conn() as c:
+            self.assertEqual(a_of(self.ask_tcp(c)), '192.168.1.10')
+
+    def test_a_connection_trickling_bytes_is_closed_when_its_time_is_up(self):
+        with mock.patch.object(site.clientdns, 'CONNECTION_SECONDS', 1), self.conn() as c:
+            q = query('nas.edge.internal')
+            c.sendall(len(q).to_bytes(2, 'big') + q[:1])
+            start = time.monotonic()
+            for b in q[1:4]:
+                time.sleep(0.4)
+                try:
+                    c.sendall(bytes([b]))
+                except OSError:
+                    break
+            self.assertEqual(c.recv(2), b'', 'closed, however slowly bytes still came')
+            self.assertLess(time.monotonic() - start, 3)
+
+    def test_fallback_plain_takes_over_when_the_upstreams_over_tls_do_not_answer(self):
+        r = site.clientdns.Resolver(servers=['127.0.0.1'], plain=False)
+        r.tls_upstreams = [{'address': '192.0.2.1', 'port': 853, 'name': 'dns.example.net'}]
+        clear = mock.Mock(return_value=b'\x00\x00\x81\x80' + b'\x00' * 8)
+        with mock.patch.object(site.clientdns, 'forward_tls', return_value=None), mock.patch.object(site.clientdns, 'forward', clear):
+            self.assertEqual(rcode(r.reply(query('example.com'))), 2, 'without fallback_plain: never in the clear')
+            clear.assert_not_called()
+            r.plain = r.fallback_plain = True
+            self.assertEqual(r.reply(query('example.com')), clear.return_value)
+            exit_ = site.clientdns.Resolver(servers=['127.0.0.1'])       # an exit's: plain, but its upstreams over TLS only
+            exit_.tls_upstreams = r.tls_upstreams
+            clear.reset_mock()
+            self.assertEqual(rcode(exit_.reply(query('example.com'))), 2)
+            clear.assert_not_called()
 
 
 class ConnectorCerts(unittest.TestCase):
@@ -612,6 +852,22 @@ class Step(unittest.TestCase):
                         create=True):
             steps_edge.dns_check(object(), {'name': 'nas'}, {'dns_bind': '192.168.1.2'}, say)
         self.assertNotIn('crit', [lvl for lvl, _ in said], 'systemd-resolved\'s stub is not on the address')
+
+    def test_dns_check_takes_its_own_listeners_when_the_doh_port_changes(self):
+        from storageforge_index import steps_edge
+        own = [{'proto': pr, 'port': po, 'addr': '192.168.1.5'} for pr, po in (('udp', 53), ('tcp', 53), ('tcp', 853), ('tcp', 8853))]
+        for listeners, why in ((own, 'a new DoH port'), (own[1:], 'a reading that missed one')):
+            said = []
+            with mock.patch('storageforge_index.netfacts.reading', return_value={'listeners': listeners}, create=True):
+                steps_edge.dns_check(object(), {'name': 'nas'}, {'dns_bind': '192.168.1.5', 'doh_port': 9443}, lambda lvl, t: said.append((lvl, t)))
+            with self.subTest(why):
+                self.assertNotIn('crit', [lvl for lvl, _ in said], said)
+                self.assertIn('this connector\'s own', ' '.join(t for _, t in said))
+        said = []
+        other = [{'proto': 'udp', 'port': 53, 'addr': '192.168.1.5'}, {'proto': 'tcp', 'port': 53, 'addr': '192.168.1.5'}]
+        with mock.patch('storageforge_index.netfacts.reading', return_value={'listeners': other}, create=True):
+            steps_edge.dns_check(object(), {'name': 'nas'}, {'dns_bind': '192.168.1.5'}, lambda lvl, t: said.append((lvl, t)))
+        self.assertIn('crit', [lvl for lvl, _ in said], 'a resolver of the host on the address, with no 853: not this connector')
 
 
 if __name__ == '__main__':

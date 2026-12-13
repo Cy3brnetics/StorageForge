@@ -454,9 +454,12 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     if probes:
         files['probes.json'] = json.dumps({'version': 1, 'every': exithealth.settings(conn)['probe_every'], 'probes': probes}, sort_keys=True)
     from . import edgedns
-    # certificates proved over DNS-01: a domain's wildcard, and names in internal domains (the controller writes the TXT)
-    domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit', **{k: c[k] for k in ('csr', 'site') if k in c}}
-                for c in edgedns.dns_certs(conn, name, network)]
+    # certificates proved over DNS-01: a domain's wildcard, and names in internal domains (the controller writes the TXT). A site's
+    # request (sitedns.acme_certs) goes in site_csrs, never domains: an exit from before it would take it for a name of its own
+    proved = edgedns.dns_certs(conn, name, network)
+    domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit'} for c in proved if 'csr' not in c]
+    site_csrs = [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit', **{k: c[k] for k in ('csr', 'site', 'held')}}
+                 for c in proved if 'csr' in c]
     have = {d['domain'] for d in domains}
     for m in models:                     # a name in an internal domain with no external one above: self-signed, as edge.internal's
         for _n, cert in m.get('private_names') or []:
@@ -464,7 +467,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                 domains.append({'domain': cert, 'role': 'private', 'private': True})
                 have.add(cert)
     files.update(edgedns.exit_files(conn, network, name))
-    files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
+    files['certs.json'] = json.dumps({**acme(conn), 'domains': domains, **({'site_csrs': site_csrs} if site_csrs else {})}, sort_keys=True)
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,
                                      'devices': len(clients['cfg']['peers']) if clients else 0,

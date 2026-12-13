@@ -154,6 +154,21 @@ def dns_ports() -> dict:
     return {k: int(_env(f'STORAGEFORGE_EDGE_SITE_{k.upper()}_PORT', str(v))) for k, v in sitedns.PORTS.items()}
 
 
+def dns_address() -> str:
+    """Where the LAN's DNS listens inside the container: $STORAGEFORGE_EDGE_SITE_DNS_ADDRESS, else the container's address on its
+    default route (the Docker network the host's published ports are passed on to), never the edge interface. Asked of the kernel
+    with a UDP socket connected to a documentation address: nothing is sent. 0.0.0.0 only when there is no route at all."""
+    got = os.environ.get('STORAGEFORGE_EDGE_SITE_DNS_ADDRESS')
+    if got:
+        return got
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 9))
+            return s.getsockname()[0]
+    except OSError:
+        return '0.0.0.0'
+
+
 def own_networks(run=None) -> list[str]:
     """The networks of the container's own interfaces but loopback and the edge network's (its Docker networks): no LAN range may
     meet one."""
@@ -437,19 +452,27 @@ def rotate_dns_log(logs: Path, keep: int, today: dt.date | None = None) -> list[
 
 class SiteDns:
     """The LAN's DNS beside the connector: the resolver (plain DNS) and the DoT and DoH listeners, from the set in use. sync() each
-    round; heard(): the controller answered. Never stops answering for want of the controller: stale is said, not acted on."""
+    round; heard(): the controller answered, kept in the state volume (HEARD) so a restart does not count from when the set came.
+    Never stops answering for want of the controller: stale is said, not acted on.
+
+    Its threads fit the container's pids limit (composefiles.SITE_DNS_LIMITS) with nginx's beside them: CAPS connections at once
+    for plain DNS over TCP, questions passed on, DoT and DoH each; past them one is closed or answered SERVFAIL as it comes."""
 
     LABEL = 'the LAN\'s encrypted DNS'
+    HEARD = 'dns-heard'
+    CAPS = {'tcp': 16, 'forwards': 32, 'tls': 24}
 
     def __init__(self, state: Path, out=sys.stderr, bind: str | None = None, ports: dict | None = None):
         self.state, self.out = Path(state), out
-        self.bind = bind or _env('STORAGEFORGE_EDGE_SITE_DNS_ADDRESS', '0.0.0.0')
+        self.bind = bind or dns_address()
         self.ports = ports or dns_ports()
         self.certs = self.state / 'dns-certs'
         self.logs = logs_dir(self.state)
-        self.resolver = clientdns.Resolver(plain=False)
+        self.resolver = clientdns.Resolver(plain=False, max_tcp=self.CAPS['tcp'], max_forwards=self.CAPS['forwards'])
         self.service = exitdoh.Service(self.resolver, self.certs, self.logs, out, front='direct', bind=self.bind,
-                                       ports=(self.ports['dot'], self.ports['doh']), label=self.LABEL)
+                                       ports=(self.ports['dot'], self.ports['doh']), label=self.LABEL, max_conns=self.CAPS['tls'])
+        # plain DNS from the LAN is counted as the encrypted is, as lan (its source is the LAN's: the resolver let no other in)
+        self.resolver.counted = lambda q, got: self.service.count(exitdoh.LAN, got[3] & 0xF, q.name, q.qtype)
         self.cfg: dict | None = None
         self.error: str | None = None
         self.last_heard: float | None = None
@@ -457,7 +480,26 @@ class SiteDns:
         self.day = None
 
     def heard(self, now: float | None = None) -> None:
-        self.last_heard = now if now is not None else time.time()
+        now = now if now is not None else time.time()
+        kept = self.last_heard
+        self.last_heard = now
+        if kept is None or now - kept >= 60:
+            try:
+                self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                exitdoh._write(self.state / self.HEARD, f'{int(now)}\n'.encode(), 0o600)
+            except OSError:
+                pass
+
+    def _heard_before(self, folder: Path, now: float) -> float:
+        """When the controller last answered, from before a restart: the state volume's note, else when the set came."""
+        try:
+            return min(float((self.state / self.HEARD).read_text().strip()), now)
+        except (OSError, ValueError):
+            pass
+        try:
+            return (Path(folder) / sitedns.FILE).stat().st_mtime
+        except OSError:
+            return now
 
     def _say(self, text: str | None) -> None:
         if text:
@@ -482,14 +524,11 @@ class SiteDns:
             self.cfg = None
             return
         if self.last_heard is None:
-            try:
-                self.last_heard = (Path(folder) / sitedns.FILE).stat().st_mtime      # when the set came: the controller then answered
-            except OSError:
-                self.last_heard = now
+            self.last_heard = self._heard_before(folder, now)
         self.cert(cfg, files, now)
         r = self.resolver
         r.zones, r.service, r.service_address = zones, cfg['name'], cfg['listen']
-        r.tls_upstreams, r.plain = cfg['upstream'], cfg['fallback_plain']
+        r.tls_upstreams, r.plain, r.fallback_plain = cfg['upstream'], cfg['fallback_plain'], cfg['fallback_plain']
         self._say(r.sync({'names': cfg['names'], 'ranges': cfg['ranges'], 'address': self.bind}, self.ports['dns']))
         self._say(self.service.sync(cfg, {'ranges': cfg['ranges'], 'address': cfg['listen']}))
         self.cfg = cfg
@@ -553,6 +592,16 @@ class SiteDns:
         self.resolver.stop()
 
 
+def heard_transport(reach, dns: SiteDns):
+    """The node's transport, telling dns each time the controller answered (the set in use is not stale)."""
+    def transport(*a, **k):
+        got = reach(*a, **k)
+        if got and isinstance(got[0], int) and got[0] < 500:
+            dns.heard()
+        return got
+    return transport
+
+
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
     joined = (state / 'node.json').exists()
@@ -583,13 +632,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         print(f'edge site: the set in use: {back[1]}', file=out)
     if (Path(n.state['root']) / 'current' / edgesites.TARGETS_FILE).exists():
         print(f'edge site: {reload(state, Path(n.state["root"]))[1]}', file=out)
-    reach = n.transport()
-
-    def transport(*a, **k):
-        got = reach(*a, **k)
-        if got and isinstance(got[0], int) and got[0] < 500:
-            dns.heard()                   # the controller answered: the set in use is not stale
-        return got
+    transport = heard_transport(n.transport(), dns)
     shipper = logship.Shipper(state, logs_dir(state), lambda: ship_status(state, dns))
 
     def ship():

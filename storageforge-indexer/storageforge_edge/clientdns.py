@@ -14,7 +14,8 @@ certificates checked, instead of to the exit's resolver in the clear.
 
 Why other names are passed on: the WireGuard apps send every DNS question to the tunnel's DNS server when one is set, so a phone
 whose tunnel names this one asks it for everything. The exit forwards only those questions: no other traffic of a device leaves
-it (its firewall drops and logs the rest). Only the client network's addresses are answered; nothing here is cached or logged.
+it (its firewall drops and logs the rest). Only the client network's addresses are answered; nothing here is cached or logged
+(a site connector counts its LAN's questions through counted: site.py).
 
 edge.internal is Python's standard library only; the internal domains' answers are dnspython's, from the records the controller sent.
 """
@@ -26,12 +27,16 @@ import random
 import socket
 import struct
 import threading
+import time
 
 SUFFIX = 'edge.internal'
 TYPE_A, CLASS_IN = 1, 1
 NOERROR, SERVFAIL, NXDOMAIN, REFUSED = 0, 2, 3, 5
 TTL = 60
 MAX_FORWARDS = 64                    # questions passed on at once; past that, SERVFAIL until one returns
+MAX_TCP = 32                         # TCP connections served at once; past that one is closed as it comes
+MAX_PER_CONNECTION = 1000            # questions on one TCP connection
+CONNECTION_SECONDS = 120             # and how long it may stay open, however busy
 FORWARD_TIMEOUT = 3.0
 UPSTREAM_PORT = 53
 
@@ -289,11 +294,18 @@ class Resolver:
 
     A site connector's (sitedns.py) is the same resolver for its LAN: cfg has ranges (several LAN networks) in place of range, it
     binds where the container listens and answers its service name with the LAN address it is published on (service_address), and
-    with plain off, a name it does not hold goes over DNS over TLS or nowhere (SERVFAIL), never in the clear."""
+    with plain off, a name it does not hold goes over DNS over TLS or nowhere (SERVFAIL), never in the clear; with fallback_plain,
+    one the upstreams over TLS did not answer goes to the connector's own resolver in the clear.
 
-    def __init__(self, servers: list[str] | None = None, plain: bool = True):
+    Bounded: at most max_tcp connections and max_forwards questions passed on at once, a connection closed after MAX_PER_CONNECTION
+    questions or CONNECTION_SECONDS; when no thread can be had, that question or connection is dropped and the loop goes on.
+    counted, when set, is called with (question, answer) for each one answered (a site counts its LAN's plain DNS)."""
+
+    def __init__(self, servers: list[str] | None = None, plain: bool = True, max_tcp: int = MAX_TCP, max_forwards: int = MAX_FORWARDS):
         self.servers = servers
         self.plain = plain                               # other names to the resolv.conf servers in the clear when no upstream is set
+        self.fallback_plain = False                      # and when the upstreams over TLS gave no answer
+        self.counted = None
         self.service_address: str | None = None          # what the service name answers, when not the address it binds
         self.ranges: list = []                           # a site's LAN ranges; an exit has its one range
         self.names: dict[str, str] = {}
@@ -303,7 +315,9 @@ class Resolver:
         self.address: str | None = None
         self.range = None
         self.socks: list[socket.socket] = []
-        self.slots = threading.BoundedSemaphore(MAX_FORWARDS)
+        self.slots = threading.BoundedSemaphore(max_forwards)
+        self.udp_slots = threading.BoundedSemaphore(max_forwards)     # a thread each, for questions passed on from UDP
+        self.tcp_slots = threading.BoundedSemaphore(max_tcp)
         self.stopping = threading.Event()
 
     def sync(self, cfg: dict | None, bind_port: int | None = None) -> str | None:
@@ -380,11 +394,27 @@ class Resolver:
         if not self.slots.acquire(blocking=False):
             return failure(q, SERVFAIL)
         try:
-            got = forward_tls(packet, self.tls_upstreams) if self.tls_upstreams else \
-                forward(packet, self.servers if self.servers is not None else upstreams())
+            got = forward_tls(packet, self.tls_upstreams) if self.tls_upstreams else None
+            if got is None and (not self.tls_upstreams or self.fallback_plain):
+                got = forward(packet, self.servers if self.servers is not None else upstreams())
         finally:
             self.slots.release()
         return got if got is not None else failure(q, SERVFAIL)
+
+    def _answer(self, packet: bytes) -> bytes | None:
+        got = self.reply(packet)
+        if got is not None and self.counted is not None and len(got) >= 12:
+            try:
+                self.counted(parse(packet), got)
+            except Exception:             # noqa: BLE001 - a count lost never stops an answer
+                pass
+        return got
+
+    def _forward_udp(self, s: socket.socket, packet: bytes, src) -> None:
+        try:
+            self._send(s, fit(packet, self._answer(packet)), src)
+        finally:
+            self.udp_slots.release()
 
     def _udp(self, s: socket.socket) -> None:
         while not self.stopping.is_set():
@@ -397,10 +427,19 @@ class Resolver:
             if not self.allowed(src[0]):
                 continue
             q = parse(packet)
-            if q is not None and (ours(q.name) or under(q.name, self.service) or zone_of(q.name, self.zones)):
-                self._send(s, fit(packet, self.reply(packet)), src)
-            else:
-                threading.Thread(target=lambda p=packet, a=src: self._send(s, fit(p, self.reply(p)), a), daemon=True).start()
+            if q is None:
+                continue
+            if ours(q.name) or under(q.name, self.service) or zone_of(q.name, self.zones) or (not self.tls_upstreams and not self.plain):
+                self._send(s, fit(packet, self._answer(packet)), src)
+                continue
+            if not self.udp_slots.acquire(blocking=False):
+                self._send(s, failure(q, SERVFAIL), src)      # as many passed on as it takes at once: no thread for more
+                continue
+            try:
+                threading.Thread(target=self._forward_udp, args=(s, packet, src), daemon=True).start()
+            except RuntimeError:          # no thread to be had: this one failed, the loop kept
+                self.udp_slots.release()
+                self._send(s, failure(q, SERVFAIL), src)
 
     @staticmethod
     def _send(s: socket.socket, data: bytes | None, to) -> None:
@@ -416,30 +455,43 @@ class Resolver:
                 c, src = s.accept()
             except OSError:
                 return
-            if not self.allowed(src[0]):
-                c.close()
+            if not self.allowed(src[0]) or not self.tcp_slots.acquire(blocking=False):
+                c.close()                 # not the LAN's, or as many as it takes at once: closed before any thread
                 continue
-            threading.Thread(target=self._conn, args=(c,), daemon=True).start()
+            try:
+                threading.Thread(target=self._conn, args=(c,), daemon=True).start()
+            except RuntimeError:          # no thread to be had: this one closed, the loop kept
+                self.tcp_slots.release()
+                c.close()
 
     def _conn(self, c: socket.socket) -> None:
-        with c:
-            c.settimeout(10)
-            try:
-                while True:
-                    head = _read(c, 2)
+        end = time.monotonic() + CONNECTION_SECONDS
+        try:
+            with c:
+                c.settimeout(10)
+                for _ in range(MAX_PER_CONNECTION):
+                    head = _read(c, 2, end)
                     if not head:
                         return
-                    data = self.reply(_read(c, struct.unpack('!H', head)[0]))
+                    data = self._answer(_read(c, struct.unpack('!H', head)[0], end))
                     if not data:
                         return
                     c.sendall(struct.pack('!H', len(data)) + data)
-            except (OSError, struct.error):
-                return
+        except (OSError, struct.error):
+            return
+        finally:
+            self.tcp_slots.release()
 
 
-def _read(c: socket.socket, n: int) -> bytes:
+def _read(c: socket.socket, n: int, deadline: float | None = None) -> bytes:
+    """n bytes, or b'' when the other end closed. deadline (time.monotonic()): past it, a timeout however slowly bytes still come."""
     out = b''
     while len(out) < n:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise socket.timeout('the connection\'s time is up')
+            c.settimeout(min(10.0, left))
         got = c.recv(n - len(out))
         if not got:
             return b''

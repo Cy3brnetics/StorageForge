@@ -423,7 +423,7 @@ class Step(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         for name in ('bin', 'secrets', 'site', 'fake', 'sys'):
             (self.d / name).mkdir()
-        for tool in ('cat', 'chmod', 'mkdir', 'mv', 'rm', 'tr', 'grep', 'sleep', 'uname', 'env', 'touch', 'ls'):
+        for tool in ('cat', 'chmod', 'cp', 'mkdir', 'mv', 'rm', 'tr', 'grep', 'sleep', 'uname', 'env', 'touch', 'ls'):
             src = shutil.which(tool)
             if src:
                 (self.d / 'sys' / tool).symlink_to(src)
@@ -436,7 +436,8 @@ case "$1 $2" in
   "volume rm") rm -f {fake}/vol-$3 ;;
   compose*) case " $* " in
       *" ps "*) [ -e {fake}/running ] && echo abc123; exit 0 ;;
-      *" up "*) [ -e {fake}/up-fails ] && exit 1; [ -e {fake}/falls-over ] || touch {fake}/running; touch {fake}/vol-sf-edge-site_state {fake}/vol-sf-edge-site_root ;;
+      *" up "*) [ -e {fake}/up-fails ] && exit 1; [ -e {fake}/ports-taken ] && grep -q 10053 "$5" && {{ rm -f {fake}/running; exit 1; }}
+        [ -e {fake}/falls-over ] || touch {fake}/running; touch {fake}/vol-sf-edge-site_state {fake}/vol-sf-edge-site_root ;;
       *" down "*) rm -f {fake}/running ;;
     esac ;;
 esac
@@ -523,6 +524,30 @@ esac
         self.assertEqual(code, 0, out)
         self.assertIn('volume rm sf-edge-site_state', self.calls())
         self.assertIn('no volume of the site connector', self.step(True, 't_edge_site_purge', 'sf-edge-site')[1])
+
+    def test_with_dns_bind_it_says_the_ports_it_opens_and_puts_the_previous_file_back_when_they_are_taken(self):
+        (self.d / 'secrets' / 'edge-token').write_text(self.TOKEN + '\n')
+        self.assertEqual(self.present()[0], 0)
+        before = (self.d / 'site' / 'compose.yml').read_text()
+        dns = ('edge-token', 'https://edge.example.net:8470', 'registry.example.net/edgesite:1', 'present', '192.168.1.5', '8853')
+        code, out = self.step(False, 't_edge_site', *dns)
+        self.assertIn('publishes the LAN DNS on 192.168.1.5: 53 (udp, tcp), 853 and 8853 (tcp)', out)
+        self.assertNotIn('opens no port', out)
+        (self.d / 'fake' / 'ports-taken').touch()
+        code, out = self.step(True, 't_edge_site', *dns)
+        self.assertEqual(code, 1)
+        self.assertIn('docker compose up failed', out)
+        self.assertIn('the previous compose file is back', out)
+        self.assertEqual((self.d / 'site' / 'compose.yml').read_text(), before, 'the file that ran is back')
+        self.assertFalse((self.d / 'site' / 'compose.yml.prev').exists())
+        self.assertTrue((self.d / 'fake' / 'running').exists(), 'and its connector runs again')
+        (self.d / 'fake' / 'ports-taken').unlink()
+        code, out = self.step(True, 't_edge_site', *dns)
+        self.assertEqual(code, 0, out)
+        self.assertIn('192.168.1.5:53:10053/udp', (self.d / 'site' / 'compose.yml').read_text())
+        self.assertFalse((self.d / 'site' / 'compose.yml.prev').exists(), 'kept only until the new one runs')
+        code, out = self.step(True, 't_edge_site', *dns[:4], 'fd00::5', '8853')
+        self.assertIn('IPv4', out)
 
     def test_without_docker_it_says_so(self):
         (self.d / 'secrets' / 'edge-token').write_text(self.TOKEN + '\n')

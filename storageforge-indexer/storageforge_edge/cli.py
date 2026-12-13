@@ -635,7 +635,7 @@ def _dns_client(args, ctl: Controller) -> int:
         return planned('dns-client-token', {'device': args.device})
     with ctl.connect() as conn:
         if args.sub == 'names':
-            rows = devicedns.names(conn, args.device, args.limit)
+            rows = devicedns.names(conn, args.device, args.limit, 'exit')
             if args.json:
                 print(json.dumps(rows, indent=1))
                 return 0
@@ -676,6 +676,8 @@ def _site_dns(args, ctl: Controller) -> int:
                 print(x['ca_pem'], end='')
             if x['ca_problem']:
                 print(x['ca_problem'], file=sys.stderr)
+            if x['pair_note']:
+                print(x['pair_note'])
             return 0
         data = sitedns.listing(conn)
         if args.json:

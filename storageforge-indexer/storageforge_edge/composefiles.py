@@ -238,21 +238,24 @@ def ui_guard_ruleset(port: int, nets) -> str:
 # ── the site connector's compose file ───────────────────────────────
 SITE_DNS_PORTS = (10053, 10853, 10443)          # the LAN's DNS inside the container: plain, DoT, DoH (sitedns.PORTS)
 SITE_LIMITS = '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}'
-SITE_DNS_LIMITS = '    deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 96}}}'
+SITE_DNS_LIMITS = '    deploy: {resources: {limits: {cpus: "0.5", memory: 192m, pids: 160}}}'
 
 
 def site_dns_ports(bind: str, doh_port: int = 8853) -> list[str]:
     """The site service's port lines for its LAN's DNS (sitedns.py): 53 (udp, tcp), 853 and doh_port, on bind only: the LAN address
-    of the connector's machine, a private one, never the internet's."""
+    of the connector's machine, a private IPv4 one, never the internet's. IPv4 only: the connector's network and listeners are
+    IPv4, so a question to an IPv6 address would reach it from Docker's own address and never be answered."""
     try:
         a = ipaddress.ip_address(bind)
     except ValueError:
         raise ValueError('the LAN\'s DNS is published on an IP address of this host on the LAN') from None
+    if a.version != 4:
+        raise ValueError('the LAN\'s DNS is published on an IPv4 address: the connector answers IPv4 only')
     if a.is_unspecified or a.is_loopback or not any(a in ipaddress.ip_network(n) for n in PRIVATE_NETS if n != '100.64.0.0/10'):
         raise ValueError('the LAN\'s DNS is published on a private address of this host only, never every address or the internet')
     if type(doh_port) is not int or doh_port in (53, 853) or not (doh_port == 443 or 1024 <= doh_port <= 65535):
         raise ValueError('DNS over HTTPS is on 8853 (the default), 443, or another port from 1024')
-    host = f'[{a}]' if a.version == 6 else str(a)
+    host = str(a)
     dns, dot, doh = SITE_DNS_PORTS
     return [f'      - "{host}:53:{dns}/udp"', f'      - "{host}:53:{dns}/tcp"', f'      - "{host}:853:{dot}/tcp"', f'      - "{host}:{doh_port}:{doh}/tcp"']
 

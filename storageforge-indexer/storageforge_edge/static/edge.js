@@ -838,6 +838,7 @@ function showSiteDns(x) {
     el('span', { class: 'row' }, download(x.mobileconfig, `${x.site}-dns.mobileconfig`, 'application/x-apple-aspen-config'),
       x.ca_pem ? download(x.ca_pem, `${x.site}-dns-ca.crt`, 'application/x-x509-ca-cert') : '')];
   if (x.ca_problem) kids.push(el('p', { class: 'bad' }, x.ca_problem));
+  if (x.pair_note) kids.push(el('p', { class: 'muted small' }, x.pair_note));
   for (const [title, text] of [['Android', x.android], ['Windows 11', x.windows], ['Linux (systemd-resolved)', x.linux]]) kids.push(el('h4', {}, title), el('pre', {}, text));
   if (x.token_included) kids.push(el('p', { class: 'muted small' }, 'These hold the token: it is shown only now and kept here as a hash only.'));
   box.replaceChildren(...kids);

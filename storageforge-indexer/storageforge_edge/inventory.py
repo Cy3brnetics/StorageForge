@@ -264,7 +264,7 @@ def inventory(ctl, conn) -> dict:
     out += _device_rows(conn)
     from . import compile_nginx, devicedns, exitdoh, sitedns
     out += devicedns.inventory_rows(conn, row, compile_nginx.GROUPS.split(':')[0])
-    out += sitedns.inventory_rows(conn, row, exitdoh.DIRECT_GROUPS.split(':')[0])
+    out += sitedns.inventory_rows(conn, row, exitdoh.DIRECT_GROUPS.replace('/', ':').split(':')[0])
     out += _monitor_rows(conn)
     out += _dns_rows(conn)
 

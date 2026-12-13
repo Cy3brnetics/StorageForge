@@ -24,9 +24,9 @@ the end). The CA's certificate goes to the controller with the status, for the d
 
 front='direct' is the same service in a site connector (sitedns.py, site.py), with no nginx in front: it terminates TLS itself for
 DNS over HTTPS too (HTTP/1.1, RFC 8484), takes the asker's address from the socket (no PROXY line, X-Real-IP never read), binds
-where the container listens, caps its own connections (MAX_DOT each for DoT and DoH, the rest closed before any handshake), and
-offers SecP384r1MLKEM1024 first. Who is answered there: an address of the site's LAN ranges, or, only with any_with_token, a listed
-outside source with a token of the site's (sitedns.py), checked again at every question.
+where the container listens, caps its own connections (max_conns each for DoT and DoH, the rest closed before any handshake), and
+prefers SecP384r1MLKEM1024 (DIRECT_GROUPS). Who is answered there: an address of the site's LAN ranges, or, only with
+any_with_token, a listed outside source with a token of the site's (sitedns.py), checked again at every question.
 """
 from __future__ import annotations
 
@@ -63,8 +63,11 @@ CA_DIR = '_dns-ca'
 CA_DAYS, LEAF_DAYS, RENEW_DAYS = 3650, 397, 30
 NOERROR, SERVFAIL, NXDOMAIN, REFUSED = 0, 2, 3, 5
 FRONTS = ('nginx', 'direct')
-# a site's own listeners (front direct): ML-KEM-1024 first, then the other hybrids, then classical for clients without one
-DIRECT_GROUPS = 'SecP384r1MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768/X25519:secp384r1:secp256r1'
+# a site's own listeners (front direct): ML-KEM-1024 first, then the other hybrids, then classical for clients without one. Each
+# '/' starts a tuple the server prefers over the next, even when the client's key share is for a later one (a HelloRetryRequest), so
+# ML-KEM-1024 stands alone: a client offering it beside X25519MLKEM768 gets it. Python before 3.15 cannot set this list
+# (SSLContext.set_groups): the edgesite image sets it for the whole process from docker/edge-site/openssl.cnf (OPENSSL_CONF)
+DIRECT_GROUPS = 'SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768/X25519:secp384r1:secp256r1'
 LAN = 'lan'                           # who a site's LAN asker is in the counts, when it gave no token
 
 
@@ -267,7 +270,8 @@ class Service:
     front='direct': a site connector's, with no nginx (the module's text): bind is the address it listens on, ports (DoT, DoH)."""
 
     def __init__(self, resolver: clientdns.Resolver, certs: Path, logs: Path | None, out=sys.stderr, front: str = 'nginx',
-                 bind: str = '127.0.0.1', ports: tuple[int, int] | None = None, label: str = 'the devices\' encrypted DNS'):
+                 bind: str = '127.0.0.1', ports: tuple[int, int] | None = None, label: str = 'the devices\' encrypted DNS',
+                 max_conns: int = MAX_DOT):
         if front not in FRONTS:
             raise ValueError(f'front is one of {", ".join(FRONTS)}')
         self.resolver, self.certs, self.logs, self.out = resolver, Path(certs), Path(logs) if logs else None, out
@@ -277,7 +281,7 @@ class Service:
         self.ranges: list = []
         self.outside: list = []           # direct: the outside sources a token is taken from (any_with_token)
         self.address: str | None = None
-        self.http_slots = threading.BoundedSemaphore(MAX_DOT)
+        self.http_slots = threading.BoundedSemaphore(max_conns)
         self.lock = threading.Lock()
         self.counts: dict[str, list[int]] = {}
         self.names: list[dict] = []
@@ -286,7 +290,7 @@ class Service:
         self.http: ThreadingHTTPServer | None = None
         self.dot: socket.socket | None = None
         self.stopping = threading.Event()
-        self.slots = threading.BoundedSemaphore(MAX_DOT)
+        self.slots = threading.BoundedSemaphore(max_conns)
         self._ctx: ssl.SSLContext | None = None
         self._ctx_stamp = None
 

@@ -727,9 +727,12 @@ def counts(conn, since: int | None = None, kind: str | None = None) -> list[dict
     return [dict(zip(('exit', 'device', 'queries', 'nxdomain', 'refused', 'servfail', 'node', 'kind'), r)) for r in rows]
 
 
-def names(conn, device: str | None = None, limit: int = 200) -> list[dict]:
-    rows = conn.execute('SELECT exit, device, at, name, type, rcode, coalesce(node, exit), kind FROM edge_dns_names' + (' WHERE device = ?' if device else '')
-                        + ' ORDER BY id DESC LIMIT ?', (*((device,) if device else ()), min(max(int(limit), 1), 2000))).fetchall()
+def names(conn, device: str | None = None, limit: int = 200, kind: str | None = None) -> list[dict]:
+    """The names logged, newest first: kind exit (the remote devices') or site (a site's LAN, its device lan or a token's label)."""
+    where = [w for w, on in ((' device = ?', bool(device)), (' kind = ?', bool(kind))) if on]
+    rows = conn.execute('SELECT exit, device, at, name, type, rcode, coalesce(node, exit), kind FROM edge_dns_names'
+                        + (' WHERE' + ' AND'.join(where) if where else '') + ' ORDER BY id DESC LIMIT ?',
+                        (*((device,) if device else ()), *((kind,) if kind else ()), min(max(int(limit), 1), 2000))).fetchall()
     return [dict(zip(('exit', 'device', 'at', 'name', 'type', 'rcode', 'node', 'kind'), r)) for r in rows]
 
 

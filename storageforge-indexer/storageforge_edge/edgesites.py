@@ -358,9 +358,13 @@ def dns_part(cfg: dict | None, ports: dict) -> dict | None:
             'token_tcp': [ports[k] for k in ('dot', 'doh') if cfg[k]], 'upstream': [(u['address'], u['port']) for u in cfg['upstream']]}
 
 
-def _dns_lines(iface: str, dns: dict) -> list[str]:
+def _dns_lines(iface: str, dns: dict, udp_meter: bool = False) -> list[str]:
     """The input rules of a site's DNS: on the LAN side only (never the edge interface), from the LAN ranges, and from the listed
-    outside sources to DoT and DoH only (their token is checked by the listener); RATE a second per source, the rest dropped."""
+    outside sources to DoT and DoH only (their token is checked by the listener); RATE_DNS a second per source, the rest dropped.
+
+    udp_meter: only the UDP meter, which goes before the established accept. Conntrack calls a UDP flow established once it was
+    answered, so a client asking from one port would pass that accept on every later question and never be metered. TCP is metered
+    on new connections, after it: a connection's questions are bounded by the listener (clientdns, exitdoh)."""
     out = []
     for fam, bits in (('ip', 4), ('ip6', 6)):
         ranges = [r for r in dns['ranges'] if (':' in r) == (bits == 6)]
@@ -372,8 +376,11 @@ def _dns_lines(iface: str, dns: dict) -> list[str]:
                 if not ports:
                     continue
                 m = f'iifname != "{iface}" {fam} saddr {{ {", ".join(nets)} }} {proto} dport {{ {", ".join(str(x) for x in ports)} }}'
-                out += [f'\t\t{m} update @dns_rate_v{bits} {{ {fam} saddr limit rate over {RATE_DNS} }} counter name "dns_limited" drop',
-                        f'\t\t{m} counter accept comment {_q("DNS from " + who)}']
+                meter = f'\t\t{m} update @dns_rate_v{bits} {{ {fam} saddr limit rate over {RATE_DNS} }} counter name "dns_limited" drop'
+                if udp_meter:
+                    out += [meter] if proto == 'udp' else []
+                    continue
+                out += ([] if proto == 'udp' else [meter]) + [f'\t\t{m} counter accept comment {_q("DNS from " + who)}']
     return out
 
 
@@ -398,7 +405,8 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
          *(['\tcounter dns_limited { comment "DNS: over the rate from one source" }',
             *[f'\tset dns_rate_v{b} {{ type ipv{b}_addr; size 65535; flags dynamic,timeout; timeout 1m; }}' for b in (4, 6)]] if dns else []),
          '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
-         '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
+         '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop',
+         *(_dns_lines(iface, dns, udp_meter=True) if dns else []), '\t\tct state established,related accept',
          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept']
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {wg} counter accept comment {_q("WireGuard from exit " + name)}')

@@ -4,11 +4,12 @@ block):
     SiteDns     the connector's listeners (site.SiteDns) and its firewall (edgesites.nft_ruleset with the DNS part, loaded by the
                 kernel's nft) from a set in /set with no controller at all. A router container stands in for the Docker host's
                 published ports: it passes 53, 853 and 8853 on its LAN address on to the connector's 10053, 10853 and 10443 without
-                rewriting the source, as Docker's own DNAT does. From the LAN: kdig over 53, kdig +tls and openssl s_client with the
-                group SecP384r1MLKEM1024 only, and curl --doh-url on 8853, each trusting the connector's own authority. From the
-                outside network: dropped by nft; with any_with_token and that network listed, DoH with a token answers and plain DNS
-                is still dropped. Time moved past valid_days: the status says stale and the LAN is still answered. No listener but on
-                the bind address. The counts ship as kind dns.
+                rewriting the source, as Docker's own DNAT does. From the LAN: kdig over 53, kdig +tls and openssl s_client offering
+                X25519MLKEM768 first and SecP384r1MLKEM1024 after it (ML-KEM-1024 agreed, through the image's openssl.cnf), and
+                curl --doh-url on 8853, each trusting the connector's own authority. From the outside network: dropped by nft; with
+                any_with_token and that network listed, DoH with a token answers and plain DNS is still dropped. Time moved past
+                valid_days: the status says stale and the LAN is still answered. No listener but on the container's own address,
+                found as site.run finds it (no bind given). The counts ship as kind dns.
 
 The images are the caller's: the connector's built before, the client's (alpine with knot-utils, curl and openssl) built here and
 skipped when it cannot be:
@@ -49,7 +50,8 @@ folder, state = pathlib.Path('/set'), pathlib.Path('/var/lib/storageforge-edge-s
 for net in json.loads(sys.argv[3]):
     subprocess.run(['ip', 'route', 'add', net, 'via', router], check=True)
 T = {'site': 'home', 'iface': 'sfe-test0', 'address': '172.22.208.3', 'listen': 51830, 'off': False, 'exits': {}, 'forwards': []}
-dns = site.SiteDns(state, sys.stdout, bind=bind)
+dns = site.SiteDns(state, sys.stdout)            # where site.run has it listen: no bind given (site.dns_address)
+assert dns.bind == bind, (dns.bind, bind)
 dns.heard(time.time())
 loaded = None
 while True:
@@ -96,7 +98,7 @@ r=$1; token=$2
 plain=$(kdig +short +time=2 +retry=0 @$r nas.edge.internal A 2>&1 | head -1)
 tcp=$(kdig +short +tcp +time=2 +retry=0 @$r nas.edge.internal A 2>&1 | head -1)
 dot=$(kdig +short +time=3 +retry=0 +tls-ca=/ca/ca.pem +tls-hostname=${token:+$token.}home.dns.edge.internal @$r -p 853 nas.edge.internal A 2>&1 | head -1)
-group=$(echo | timeout 10 openssl s_client -connect $r:853 -servername home.dns.edge.internal -CAfile /ca/ca.pem -groups SecP384r1MLKEM1024 -brief 2>&1 | grep -o 'group: [A-Za-z0-9]*' | head -1)
+group=$(echo | timeout 10 openssl s_client -connect $r:853 -servername home.dns.edge.internal -CAfile /ca/ca.pem -groups X25519MLKEM768:SecP384r1MLKEM1024 -brief 2>&1 | grep -o 'group: [A-Za-z0-9]*' | head -1)
 doh=$(curl -sv --max-time 5 --connect-timeout 2 --cacert /ca/ca.pem --resolve home.dns.edge.internal:8853:$r --doh-url https://home.dns.edge.internal:8853/dns-query${token:+/$token} http://nas.edge.internal:9/ 2>&1 | grep -o 'Trying [0-9.]*' | head -1)
 printf '{"plain":"%s","tcp":"%s","dot":"%s","group":"%s","doh":"%s"}\n' "$plain" "$tcp" "$dot" "$group" "$doh"
 '''
@@ -217,7 +219,8 @@ class SiteDns(unittest.TestCase):
         self.assertEqual(lan['plain'], nas, lan)
         self.assertEqual(lan['tcp'], nas, lan)
         self.assertEqual(lan['dot'], nas, lan)
-        self.assertEqual(lan['group'], 'group: SecP384r1MLKEM1024', 'a client offering ML-KEM-1024 only gets it')
+        self.assertEqual(lan['group'], 'group: SecP384r1MLKEM1024', 'a client offering X25519MLKEM768 first and ML-KEM-1024 after gets '
+                         'ML-KEM-1024 (the image\'s openssl.cnf)')
         self.assertEqual(lan['doh'], f'Trying {nas}', 'curl --doh-url found the name over DoH on 8853')
 
         out = self.ask('out', self.token)

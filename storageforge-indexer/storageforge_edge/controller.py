@@ -381,13 +381,13 @@ class Controller:
                 raise Refused(429, f'at most one batch every {SHIP_GAP} seconds')
             counted = edgevisitors.ingest(conn, node['name'], batch, now)
             if node.get('kind') == 'site':
-                # the site's DNS (sitedns.py): its counts, and a new certificate request goes to the exit that has it signed
+                # the site's DNS (sitedns.py): its counts, and a new certificate request goes to the exit that has it signed (at
+                # most once a day: sitedns.take_csr)
                 from . import devicedns, sitedns
                 counted = {**counted, 'dns': devicedns.take_logs(conn, node['name'], (batch.get('lines') or {}).get('dns'), now, 'site',
                                                                   sitedns.of(conn, node['name']))}
-                before = sitedns.csr_of(conn, node['name'])
                 conn.execute('UPDATE edge_nodes SET status_json = ? WHERE name = ?', (status, node['name']))
-                republish = sitedns.csr_of(conn, node['name']) != before
+                republish = sitedns.take_csr(conn, node['name'], now)
             if node.get('kind') == 'exit':
                 edgedevices.take_status(conn, node['name'], batch.get('status') or {})
                 from . import edgeworkers

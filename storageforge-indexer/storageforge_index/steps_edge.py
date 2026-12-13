@@ -10,7 +10,10 @@ compose file hands to the container as a secret. The connector's keys are made i
                       rerun with the same settings and the connector running changes nothing. absent: `docker compose down` and the
                       two files removed, the volumes kept: the connector's keys, so it comes back as the same node. With dns_bind,
                       the site's LAN DNS (the edge controller's dns-site-set, sitedns.py) is published on that LAN address only:
-                      53, 853 and doh_port (8853 by default); the check refuses ports another listener of the host holds there
+                      53, 853 and doh_port (8853 by default), an IPv4 address only; the check says when another listener of the
+                      host held those ports at its last reading. The compose file it replaces is kept (compose.yml.prev) until the
+                      new one runs: when `up -d` fails or the connector does not stay running (a port taken since), the previous
+                      file is put back and started again, so a connector that ran keeps running
     edge-site-purge   destructive: removes the two volumes (its keys and the bundles it applied). The site then has to be added
                       again on the controller and enrol with a new token
 
@@ -39,9 +42,8 @@ edge_site_compose() { # $1 the URL (empty: the token enrols over the edge networ
   local env=("    environment:") ports=() head="it opens no port on this host" h=${4:-} limits="    deploy: {resources: {limits: {cpus: \"0.5\", memory: 128m, pids: 64}}}"
   [[ -n $1 ]] && env+=("      STORAGEFORGE_EDGE_URL: \"$1\"")
   if [[ -n ${4:-} ]]; then
-    [[ $h == *:* ]] && h="[$h]"
     ports=("    ports:" "      - \"$h:53:10053/udp\"" "      - \"$h:53:10053/tcp\"" "      - \"$h:853:10853/tcp\"" "      - \"$h:${5:-8853}:10443/tcp\"")
-    head="it publishes its LAN DNS on $4 only"; limits="    deploy: {resources: {limits: {cpus: \"0.5\", memory: 192m, pids: 96}}}"
+    head="it publishes its LAN DNS on $4 only"; limits="    deploy: {resources: {limits: {cpus: \"0.5\", memory: 192m, pids: 160}}}"
   fi
   printf "%s\n" "# the edge site connector, written by StorageForge (edge-site step): $head" \
     "name: sf-edge-site" "services:" "  site:" "    image: $2" "    restart: unless-stopped" "    read_only: true" "    user: \"0:0\"" \
@@ -55,7 +57,17 @@ edge_site_compose() { # $1 the URL (empty: the token enrols over the edge networ
 }
 edge_site_running() { [[ -n $(docker compose -p sf-edge-site -f "$1" ps --status running -q site 2>/dev/null) ]]; }
 
-t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} dns_bind=${5:-} doh_port=${6:-8853} d=${SF_EDGE_SITE_DIR:-/etc/storageforge-edge-site} f compose want rc i
+edge_site_back() { # $1 the compose file, $2 why: the compose file this run replaced put back and started again, when there was one
+  local c=$1 said=
+  if [[ -e $c.prev ]]; then
+    mv -f "$c.prev" "$c"
+    if docker compose -p sf-edge-site -f "$c" up -d >/dev/null 2>&1; then said="the previous compose file is back in $c and its connector started again"
+    else said="the previous compose file is back in $c, but it did not start either: docker compose -p sf-edge-site -f $c up -d says why"; fi
+  fi
+  conflict "$2${said:+; $said}"
+}
+
+t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} dns_bind=${5:-} doh_port=${6:-8853} d=${SF_EDGE_SITE_DIR:-/etc/storageforge-edge-site} f compose want rc i opens
   f=$(tun_secret_file "$secret"); compose=$d/compose.yml
   if ! command -v docker >/dev/null; then
     if [[ $state == absent ]]; then ok "Docker is not installed, so no site connector runs here from it"; return 0; fi
@@ -65,33 +77,38 @@ t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} dns_bind=${5
     if [[ ! -e $compose ]]; then ok "no site connector started by StorageForge is here"; return 0; fi
     act "stop the site connector and remove its compose file and token file. Its volumes stay, with its keys: edge-site-purge removes them" || return 0
     if ! docker compose -p sf-edge-site -f "$compose" down >/dev/null 2>&1; then conflict "docker compose down failed: docker compose -p sf-edge-site -f $compose down says why"; return 0; fi
-    rm -f "$d/token" "$compose"
+    rm -f "$d/token" "$compose" "$compose.prev"
     ok "the site connector no longer runs here: what its site served through it is no longer reached. Its keys stay in the volume sf-edge-site_state"
     return 0
   fi
   docker compose version >/dev/null 2>&1 || { conflict "the docker compose plugin is not installed"; return 0; }
+  if [[ $dns_bind == *:* ]]; then conflict "the LAN DNS is published on an IPv4 address: the connector answers IPv4 only"; return 0; fi
   want=$(edge_site_compose "$url" "$image" "$d/token" "$dns_bind" "$doh_port")
   if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token ]] && edge_site_running "$compose"; then
     ok "the site connector runs here ($image), for ${url:-its edge controller over the edge network}"; return 0
   fi
   if [[ ! -r $f && ! -s $d/token ]]; then tun_secret_missing "$f" "$secret" "site enrolment token"; return 0; fi
-  act "run the site connector ($image) for ${url:-its edge controller, which it reaches through its exit,} as the compose project sf-edge-site, from $compose, with its enrolment token in $d/token, which only root reads. It calls out to its exits and opens no port here" || return 0
+  opens="It calls out to its exits and opens no port here"
+  [[ -n $dns_bind ]] && opens="It calls out to its exits and publishes the LAN DNS on $dns_bind: 53 (udp, tcp), 853 and $doh_port (tcp)"
+  act "run the site connector ($image) for ${url:-its edge controller, which it reaches through its exit,} as the compose project sf-edge-site, from $compose, with its enrolment token in $d/token, which only root reads. $opens" || return 0
   mkdir -p "$d" && chmod 0700 "$d" || { conflict "could not make $d"; return 0; }
   if [[ -r $f ]]; then
     rc=0; tun_secret_take "$f" "$d/token" || rc=$?
     if ((rc)); then conflict "the file at $f does not hold an enrolment token: one line, as the edge controller showed it"; return 0; fi
   fi
+  rm -f "$compose.prev"
   if [[ ! -e $compose || $(cat "$compose") != "$want" ]]; then
-    ( umask 077; printf "%s\n" "$want" >"$compose.new" ) && mv -f "$compose.new" "$compose" || { rm -f "$compose.new"; conflict "could not write $compose"; return 0; }
+    [[ -e $compose ]] && { cp -p "$compose" "$compose.prev" || { conflict "could not keep a copy of $compose"; return 0; }; }
+    ( umask 077; printf "%s\n" "$want" >"$compose.new" ) && mv -f "$compose.new" "$compose" || { rm -f "$compose.new" "$compose.prev"; conflict "could not write $compose"; return 0; }
   fi
   if ! docker compose -p sf-edge-site -f "$compose" up -d >/dev/null 2>&1; then
-    conflict "docker compose up failed: docker compose -p sf-edge-site -f $compose up -d says why (an image this host cannot pull is the usual reason)"; return 0
+    edge_site_back "$compose" "docker compose up failed: docker compose -p sf-edge-site -f $compose up -d says why (an image this host cannot pull, or a port another listener holds, is the usual reason)"; return 0
   fi
   for i in 1 2 3 4 5 6; do sleep "${SF_TUNNEL_WAIT:-1}"; edge_site_running "$compose" || break; done
   if ! edge_site_running "$compose"; then
-    conflict "the site connector did not stay running: docker compose -p sf-edge-site logs site says why (a token used up or out of date, or a controller it cannot reach)"; return 0
+    edge_site_back "$compose" "the site connector did not stay running: docker compose -p sf-edge-site logs site says why (a token used up or out of date, or a controller it cannot reach)"; return 0
   fi
-  rm -f -- "$f"
+  rm -f -- "$f" "$compose.prev"
   ok "the site connector runs here. Its keys are made in its own volume; the token is in $d/token and on no command line, and the copy in $f is removed"
 }
 
@@ -132,8 +149,10 @@ def _check_site(conn, c, h, p, say):
 
 def dns_check(conn, h, p, say) -> None:
     """dns_bind: the site's LAN DNS published on that address, 53 (udp, tcp), 853 and doh_port. Refused on an address that is not a
-    private one, and where the host's last reading has another listener on one of those ports (systemd-resolved's stub on 127.0.0.53
-    is not on the address, so it does not count)."""
+    private IPv4 one, and where the host's last reading has another listener on one of those ports (systemd-resolved's stub on
+    127.0.0.53 is not on the address, so it does not count). Listeners on the address itself that hold 853 and 53 are taken for this
+    connector's own (its DoH port may be another before this change, and a reading may miss one): if they are not, `up -d` fails and
+    the step puts the previous compose file back. Only the last reading is looked at: a listener started since is found by that."""
     bind = str(p.get('dns_bind') or '')
     if not bind:
         return
@@ -151,8 +170,10 @@ def dns_check(conn, h, p, say) -> None:
             proto, port, addr = str(x.get('proto') or '')[:3], x.get('port'), str(x.get('addr') or '').strip('[]')
             if (proto, port) in want and addr in (bind, '0.0.0.0', '::', '*'):
                 held.append((proto, port, addr))
-    if held and {(pr, po) for pr, po, a in held} == want and all(a == bind for _, _, a in held):
-        say('note', f'53, 853 and {doh} on {bind} are all held already: that is this connector\'s own when it runs here with its DNS on')
+    got = {(pr, po) for pr, po, a in held}
+    if held and all(a == bind for _, _, a in held) and ('tcp', 853) in got and got & {('udp', 53), ('tcp', 53)}:
+        say('note', f'{", ".join(f"{pr} {po}" for pr, po in sorted(got))} on {bind} are held already: this connector\'s own when it runs here '
+                    'with its DNS on (if another listener holds them, the step puts the previous compose file back)')
     elif held:
         say('crit', f'{", ".join(f"{pr} {po} on {a}" for pr, po, a in sorted(held))} is held by another listener on {h["name"]}: give the machine a '
                     f'second LAN address for the DNS, or move that listener')
