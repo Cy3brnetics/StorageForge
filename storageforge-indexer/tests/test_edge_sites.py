@@ -158,7 +158,7 @@ class Sites(SiteCase):
         self.refused('resource-exit', 'changes nothing', name='files', exit='exit1')
         self.plan('resource-exit', name='files', exit='')
         with self.e.ctl.connect() as conn:
-            self.assertEqual(plans.current(conn, 'route:files'), {'exit': '(none)', 'standby': '(none)'})
+            self.assertEqual(plans.current(conn, 'route:files')['exits'], '(none: it is not served)')
 
     def test_retiring_is_refused_while_a_resource_has_its_only_targets_there(self):
         _, home = self.add_site()
@@ -169,7 +169,7 @@ class Sites(SiteCase):
         self.plan('target-add', resource='files', site='office', address='10.1.0.10', port=443)
         with self.e.ctl.connect() as conn:
             exit_peers = {p['name'] for p in edgenet.node_config(edgenet.load(conn), edgenet.links(conn), edgenet.psk_state(conn)['pairs'], 'exit1')['peers']}
-        self.assertEqual(exit_peers, {'home', 'office'})
+        self.assertEqual(exit_peers, {'home', 'office', 'exit2'}, 'its sites, and the other exit')
         done = self.plan('site-retire', name='home')
         self.assertEqual(done['plan']['result'], {'targets_removed': 1})
         objects = [c['object'] for c in done['plan']['changes']]
@@ -180,7 +180,7 @@ class Sites(SiteCase):
             self.assertIsNone(conn.execute("SELECT 1 FROM edge_nodes WHERE name = 'home'").fetchone())
             self.assertEqual(edgenet.member(edgenet.load(conn), 'home')['state'], 'revoked')
         exit_net = json.loads(next(f['content'] for f in self.files_of('exit1')['files'] if f['path'] == edgenet.NET_FILE))
-        self.assertEqual([p['name'] for p in exit_net['peers']], ['office'], 'the exit no longer peers with it')
+        self.assertEqual([p['name'] for p in exit_net['peers']], ['exit2', 'office'], 'the exit no longer peers with it (the other exit stays)')
         self.assertEqual(home.pull_once(self.e.transport)['ok'], False, 'its connector is no longer known')
         self.refused('site-retire', 'no site', name='home')
         self.plan('site-add', name='home', allowed=['192.168.1.10:443'])          # a retired name can be added again

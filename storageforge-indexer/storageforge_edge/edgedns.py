@@ -704,18 +704,26 @@ def managed_for(conn, d: dict, network, client_net=None) -> dict:
             ep = _endpoint(network, x)
             if ep:
                 put(f'ns{i}.{zone}.', _addr_type(ep), NS_TTL, [ep], f'glue:{x}')
-    rows = conn.execute('SELECT name, domain, audience, exit_host, zone FROM edge_resources ORDER BY name').fetchall()
-    for name, dom, aud, exit_, rzone in rows:
+    from . import exithealth, resourceexits
+    ttl = exithealth.settings(conn)['ttl']
+    rows = conn.execute('SELECT name, domain, audience, zone FROM edge_resources ORDER BY name').fetchall()
+    for name, dom, aud, rzone in rows:
         aud = aud or 'public'
-        if not exit_:
+        primary = resourceexits.primary(conn, name)
+        if not primary:
             continue
         if aud in ('public', 'both') and dom and d['kind'] == 'external' and zone_of(conn, dom) == zone:
-            ep = _endpoint(network, exit_)
-            if ep:
-                put(dom + '.', _addr_type(ep), MANAGED_TTL, [ep], f'resource:{name}')
+            # the exits health picked (exithealth.follow), else what it would pick now; A and AAAA by each address's family
+            st = exithealth.last_set(conn, name) or exithealth.dns_set(conn, name)
+            eps = [ep for ep in (_endpoint(network, x) for x in st['exits']) if ep]
+            for rtype in ('A', 'AAAA'):
+                vals = sorted({ep for ep in eps if _addr_type(ep) == rtype})
+                if vals:
+                    put(dom + '.', rtype, ttl, vals, f'resource:{name}')
         if aud in ('private', 'both') and rzone == zone and d['kind'] == 'internal' and client_net:
+            # remote devices are answered by their own exit with its own address (exit_files); the LAN and the primary get the first's
             try:
-                addr = edgedevices.exit_address(client_net, exit_)
+                addr = edgedevices.exit_address(client_net, primary)
             except edgedevices.DeviceError:
                 continue
             put(f'{name}.{zone}.', 'A', MANAGED_TTL, [addr], f'resource:{name}')
@@ -735,10 +743,15 @@ def refresh(conn, zone: str, now: int, network=None, client_net=None) -> bool:
     want = managed_for(conn, d, network if network is not None else edgenet.load(conn),
                        client_net if client_net is not None else edgedevices.load(conn))
     have = {(r['name'], r['type']): r for r in records(conn, zone)}
+    # a resource whose records are pinned (resource-exit dns_pinned): its records stay as they are, made, changed or taken away by
+    # nothing here, health or plan
+    pinned = {f'resource:{r[0]}' for r in conn.execute('SELECT name FROM edge_resources WHERE dns_pinned = 1').fetchall()}
+    want = {k: v for k, v in want.items() if v[1] not in pinned}
+    have_pinned = {k for k, h in have.items() if h['managed'] in pinned}
     changed = False
     for k, (rr, label) in want.items():
         h = have.get(k)
-        if h and (h['pinned'] or not h['managed'] or not h['managed'].startswith(AUTO)):
+        if k in have_pinned or h and (h['pinned'] or not h['managed'] or not h['managed'].startswith(AUTO)):
             continue
         if h and (h['ttl'], h['values'], h['managed']) == (rr['ttl'], rr['values'], label):
             continue
@@ -748,7 +761,7 @@ def refresh(conn, zone: str, now: int, network=None, client_net=None) -> bool:
                      (zone, k[0], k[1], rr['ttl'], json.dumps(rr['values']), label, now))
         changed = True
     for k, h in have.items():
-        if k not in want and h['managed'] and h['managed'].startswith(AUTO) and not h['pinned']:
+        if k not in want and h['managed'] and h['managed'].startswith(AUTO) and not h['pinned'] and k not in have_pinned:
             conn.execute('DELETE FROM edge_records WHERE zone = ? AND name = ? AND type = ?', (zone, *k))
             changed = True
     return changed
@@ -793,8 +806,8 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
         if primary:
             _ensure_primary_zone(conn, host, d)
         caps = host.capabilities
-        # a host's least TTL is taken where it is higher (deSEC's 3600 for a 60 an ACME client asks for)
-        want = {_skey(r['name'], r['type']): {**r, 'ttl': max(r['ttl'], caps['min_ttl'])} for r in rrsets(conn, zone)
+        # a host's least TTL is taken where it is higher (deSEC's 3600 for a 60 an ACME client asks for), and never above the most
+        want = {_skey(r['name'], r['type']): {**r, 'ttl': max(min(r['ttl'], dr.MAX_TTL), caps['min_ttl'])} for r in rrsets(conn, zone)
                 if caps['apex_ns'] or not (r['type'] == 'NS' and r['name'] == '@')}
         if not caps['alias']:
             want = {k: v for k, v in want.items() if v['type'] != 'ALIAS'}
@@ -920,14 +933,22 @@ def tsig_keys(ctl, conn, now: int) -> bool:
     return made
 
 
-def settle(ctl, conn, now: int | None = None) -> dict:
+def settle(ctl, conn, now: int | None = None, zones=None) -> dict:
     """After a change, and every SETTLE_EVERY seconds: managed records written again, transfer keys made, every hosted domain pushed.
+    zones: only these domains (a resource's exits moved by health, exithealth.tick): their records written and pushed, nothing else.
     Never raises: what failed is kept on the domain (sync_error) for the dns-sync alert. Returns {zones: [...], republish: bool}."""
     now = int(now if now is not None else time.time())
     out = {'zones': [], 'republish': False}
     if not conn.execute('SELECT 1 FROM edge_domains LIMIT 1').fetchone() and store.get_setting(conn, 'dns_primary_zones') in (None, '0'):
         return out
     network, client_net = edgenet.load(conn), edgedevices.load(conn)
+    if zones is not None:
+        only = [d for d in domains(conn) if d['name'] in set(zones)]
+        with store.tx(conn):
+            for d in only:
+                refresh(conn, d['name'], now, network, client_net)
+        out['zones'] = [push(ctl, conn, d['name'], now) for d in only]
+        return out
     with store.tx(conn):
         for d in domains(conn):
             refresh(conn, d['name'], now, network, client_net)
@@ -1027,7 +1048,9 @@ def dns_certs(conn, exit_: str, network=None) -> list[dict]:
     (or the internal domain's wildcard)."""
     out = []
     ds = {d['name']: d for d in domains(conn)}
-    rows = conn.execute('SELECT name, domain, audience, zone FROM edge_resources WHERE exit_host = ? OR standby_host = ?', (exit_, exit_)).fetchall()
+    from . import edgeexits
+    serves = set(edgeexits.resources_on(conn, exit_)) | set(edgeexits.relayed_on(conn, network if network is not None else edgenet.load(conn), exit_))
+    rows = [r for r in conn.execute('SELECT name, domain, audience, zone FROM edge_resources ORDER BY name').fetchall() if r[0] in serves]
     wild_done = set()
     for name, dom, aud, rzone in rows:
         aud = aud or 'public'
@@ -1108,7 +1131,28 @@ def exit_files(conn, network, exit_: str) -> dict[str, str]:
                                         'zones': [{'name': d['name'],
                                                    'secondary': d['secondary']['address'] if d.get('secondary') else None} for d in zones]},
                                        sort_keys=True)
-    internal = {d['name']: rrsets(conn, d['name']) for d in domains(conn) if d['kind'] == 'internal'}
+    # a private resource's name in an internal domain is this exit's own client address here: a device reaches every private
+    # resource through its own exit (edgeexits.relayed_on), and its tunnel reaches nothing else
+    from . import edgeexits
+    client_net = edgedevices.load(conn)
+    mine = None
+    try:
+        mine = edgedevices.exit_address(client_net, exit_) if client_net and edgedevices.slot_of(client_net, exit_) else None
+    except edgedevices.DeviceError:
+        mine = None
+    reach = set(edgeexits.resources_on(conn, exit_)) | set(edgeexits.relayed_on(conn, network, exit_)) if mine else set()
+    internal = {}
+    for d in domains(conn):
+        if d['kind'] != 'internal':
+            continue
+        rrs = []
+        for r in records(conn, d['name']):
+            rr = {k: r[k] for k in ('name', 'type', 'ttl', 'values')}
+            m = r['managed'] or ''
+            if mine and m.startswith('resource:') and r['type'] == 'A' and m[len('resource:'):] in reach:
+                rr['values'] = [mine]
+            rrs.append(rr)
+        internal[d['name']] = rrs
     if internal:
         files['internal.json'] = json.dumps({'version': 1, 'zones': internal}, sort_keys=True)
     return files
@@ -1148,6 +1192,16 @@ def alerts(conn) -> list[tuple[str, str, str, str, str]]:
 
 
 # ── the page ────────────────────────────────────────────────────────
+def follow_ttl(conn, d: dict) -> dict:
+    """The TTL of a domain's records that follow the exits (exithealth.py): as set, and as its host takes it."""
+    from . import exithealth
+    want = exithealth.settings(conn)['ttl']
+    caps = dnsproviders.CLASSES[d['provider']].caps if d['hosting'] == 'provider' and d['provider'] in dnsproviders.CLASSES else None
+    got = exithealth.effective_ttl(want, caps)
+    return {'set': want, 'effective': got, 'why': (f'{dnsproviders.LABELS.get(d["provider"], d["provider"])} takes {got} s at least'
+                                                   if got != want else None)}
+
+
 def listing(conn) -> dict:
     out = []
     network = edgenet.load(conn)
@@ -1165,7 +1219,8 @@ def listing(conn) -> dict:
                     'lan': {k: v for k, v in (d['lan'] or {}).items() if k != 'secret'} or None,
                     'parent': parent_of(conn, d['name']) if d['kind'] == 'internal' else None,
                     'rrsets': len(recs), 'managed': sum(1 for r in recs if r['managed']), 'drift': d['drift'] or [],
-                    'sync_error': d['sync_error'], 'synced_at': d['synced_at'], 'resources': uses, 'warnings': warnings(d)})
+                    'sync_error': d['sync_error'], 'synced_at': d['synced_at'], 'resources': uses, 'warnings': warnings(d),
+                    'follow_ttl': follow_ttl(conn, d) if d['kind'] == 'external' else None})
     keys = [{'name': r[0], 'scopes': [scope_text(s) for s in json.loads(r[1])], 'created_at': r[2], 'created_by': r[3], 'last_used': r[4],
              'uses': r[5]} for r in conn.execute('SELECT name, scopes_json, created_at, created_by, last_used, uses FROM edge_dns_keys ORDER BY name')]
     return {'domains': out, 'keys': keys, 'providers': [{'kind': k, 'label': dnsproviders.LABELS[k], 'tested': dnsproviders.TESTED[k],

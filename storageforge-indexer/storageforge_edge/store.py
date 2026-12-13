@@ -397,6 +397,71 @@ MIGRATIONS: list[str] = [
     );
     ALTER TABLE edge_resources ADD COLUMN zone TEXT;   -- a private resource's internal domain: <name>.<zone> beside <name>.edge.internal
     """,
+    # 11: several exits per resource, all active (resourceexits.py, exithealth.py). A resource's exits in order, each with its role
+    # (active: in DNS while healthy; standby: in DNS only when no active one is; drain: configured, never in DNS) and weight; the
+    # exit and standby of before are its first two (the standby "standby only"). edge_exit_health is each exit's health per
+    # resource with its hysteresis; edge_probes what the other exits' probes last found; edge_failover the exits a resource's
+    # records hold now and why; edge_node_traffic each exit's requests and bytes per hour. relay_port: the port a resource is
+    # passed on at, on the edge network, to the exits of remote devices that do not serve it. dns_pinned: its records are left
+    # as they are, by plans and health alike.
+    """
+    CREATE TABLE edge_resource_exits (
+        resource TEXT NOT NULL,
+        exit TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        role TEXT NOT NULL DEFAULT 'active' CHECK (role IN ('active', 'standby', 'drain')),
+        weight INTEGER NOT NULL DEFAULT 1,
+        drained_from TEXT,                       -- the role a drained exit had (exit-drain), given back when it is undrained
+        PRIMARY KEY (resource, exit)
+    );
+    INSERT INTO edge_resource_exits (resource, exit, position, role)
+        SELECT name, exit_host, 1, 'active' FROM edge_resources WHERE exit_host IS NOT NULL;
+    INSERT INTO edge_resource_exits (resource, exit, position, role)
+        SELECT name, standby_host, 2, 'standby' FROM edge_resources
+        WHERE standby_host IS NOT NULL AND (exit_host IS NULL OR standby_host != exit_host);
+    CREATE TABLE edge_exit_health (
+        exit TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('up', 'down')),
+        since INTEGER NOT NULL,                  -- when it last changed
+        pending TEXT,                            -- what the observations say while it waits out the hysteresis
+        pending_since INTEGER,
+        why TEXT,
+        observed_at INTEGER,
+        PRIMARY KEY (exit, resource)
+    );
+    CREATE TABLE edge_probes (
+        prober TEXT NOT NULL,                    -- the exit that probed
+        exit TEXT NOT NULL,                      -- the exit probed
+        resource TEXT NOT NULL,
+        path TEXT NOT NULL CHECK (path IN ('public', 'mesh')),
+        ok INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        detail TEXT,
+        ok_at INTEGER,                           -- the last time this path answered: a public path never seen working is not believed
+        PRIMARY KEY (prober, exit, resource, path)
+    );
+    CREATE TABLE edge_failover (
+        resource TEXT PRIMARY KEY,
+        exits_json TEXT NOT NULL,                -- the exits whose addresses its records hold
+        mode TEXT NOT NULL,                      -- active, standby (every active one down), last (everything down: kept), none
+        changed_at INTEGER NOT NULL,
+        why TEXT
+    );
+    CREATE TABLE edge_node_traffic (
+        node TEXT NOT NULL,
+        hour INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        denied INTEGER NOT NULL DEFAULT 0,
+        bytes_in INTEGER NOT NULL DEFAULT 0,
+        bytes_out INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (node, hour)
+    );
+    ALTER TABLE edge_resources ADD COLUMN relay_port INTEGER;
+    ALTER TABLE edge_resources ADD COLUMN dns_pinned INTEGER NOT NULL DEFAULT 0;
+    UPDATE edge_resources SET relay_port = 39000 + (SELECT count(*) FROM edge_resources r2 WHERE r2.name < edge_resources.name);
+    CREATE UNIQUE INDEX edge_resources_relay ON edge_resources (relay_port);
+    """,
 ]
 
 

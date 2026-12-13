@@ -31,7 +31,8 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
+from . import (access, authelia, brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, exithealth,
+               inventory, monitor, plans, resourceexits, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -187,8 +188,18 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/resources', 'view')
     def api_resources():
         rows = conn().execute('SELECT name FROM edge_resources ORDER BY name').fetchall()
-        return jsonify(resources=[{'name': r[0], **plans.current(conn(), f'resource:{r[0]}'), **plans.current(conn(), f'route:{r[0]}'),
-                                   'targets': edgesites.targets(conn(), resource=r[0])} for r in rows])
+        c = conn()
+        return jsonify(resources=[{'name': r[0], **plans.current(c, f'resource:{r[0]}'), **plans.current(c, f'route:{r[0]}'),
+                                   'exit_list': resourceexits.exits_of(c, r[0]), 'dns_pinned': bool(edgeexits.resource_row(c, r[0])['dns_pinned']),
+                                   'dns_exits': (exithealth.last_set(c, r[0]) or {}).get('exits'),
+                                   'targets': edgesites.targets(c, resource=r[0])} for r in rows],
+                       exits=[n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()],
+                       roles=list(resourceexits.ROLES))
+
+    @route('/api/exits', 'view')
+    def api_exits():
+        c = conn()
+        return jsonify(exits=exithealth.exits_view(c), settings=exithealth.settings(c), now=int(time.time()))
 
     @route('/api/rules/<name>', 'view')
     def api_rules(name: str):

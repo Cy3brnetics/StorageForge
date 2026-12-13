@@ -24,6 +24,10 @@ and per node, the alerts, and the notifier that sends them.
                     which the deploy sets only with its "on the internet" option): a standing warning for as long as it is
     device-egress   an exit dropped traffic a remote device tried to send anywhere but the exit's client address (to the internet,
                     or to a network behind the exit): the device's own config says more than its .conf did
+    exit-unhealthy  an exit is down for one or more of its resources (exithealth.py: not heard from, or its probes fail)
+    dns-failover    a resource's records follow its healthy exits: an exit of it is down and out of them, changed without a plan
+    exits-all-down  every exit of a resource is down: its records keep the last set they had (crit)
+    dns-pinned-down a resource's records are pinned and hold an exit that is down
 
 An alert is sent when it opens, again each day it stays open, and once when it clears. The thresholds, the webhook and the email
 are settings an admin changes by a plan (alerts-set); the SMTP password and the webhook's token are files only the controller's
@@ -255,10 +259,13 @@ def resources(conn, now: int | None = None) -> list[dict]:
     now = int(now if now is not None else time.time())
     hour = now - now % 3600
     out = []
-    for name, domain, protocol, exit_ in conn.execute('SELECT name, domain, protocol, exit_host FROM edge_resources ORDER BY name').fetchall():
+    from . import resourceexits
+    for name, domain, protocol in conn.execute('SELECT name, domain, protocol FROM edge_resources ORDER BY name').fetchall():
+        exit_ = resourceexits.primary(conn, name)
         series = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
             'SELECT hour, requests, waf_blocks, denied FROM edge_traffic WHERE resource = ? AND hour > ?', (name, hour - 24 * 3600)).fetchall()}
-        out.append({'name': name, 'domain': domain, 'protocol': protocol, 'exit': exit_, 'day': _sum(conn, name, now - 86400),
+        out.append({'name': name, 'domain': domain, 'protocol': protocol, 'exit': exit_, 'exits': resourceexits.names_of(conn, name),
+                    'day': _sum(conn, name, now - 86400),
                     'week': _sum(conn, name, now - 7 * 86400),
                     'hours': [{'hour': h, 'requests': series.get(h, (0, 0, 0))[0], 'blocks': series.get(h, (0, 0, 0))[1],
                                'denied': series.get(h, (0, 0, 0))[2]} for h in range(hour - 23 * 3600, hour + 1, 3600)]})
@@ -467,8 +474,10 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                 key = accessrules.rule_key(rules[f['rule'] - 1])
                 out.append(_alert('no-login-wide', f'{name}/{key}', 'warn', f'Rule {f["rule"]} of {name} skips the sign-in widely',
                                   f'{f["text"]}: {edgeexits.rule_text(rules[f["rule"] - 1])}'))
-    from . import edgedns
+    from . import edgedns, exithealth
     for kind, subject, level, title, text in edgedns.alerts(conn):
+        out.append(_alert(kind, subject, level, title, text))
+    for kind, subject, level, title, text in exithealth.alerts(conn, now):
         out.append(_alert(kind, subject, level, title, text))
     return out
 
@@ -523,7 +532,9 @@ def _title_of(kind: str, subject: str) -> str:
             'node-public-url': f'{subject} calls the controller over the edge network only',
             'mgmt-public': 'The controller\'s page is no longer published on the internet',
             'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
-            'cert-failed': f'Certificate {subject} was issued'}.get(kind, f'{kind} {subject}')
+            'cert-failed': f'Certificate {subject} was issued',
+            'exit-unhealthy': f'Exit {subject} is healthy again', 'dns-failover': f'The records of {subject} hold its active exits again',
+            'exits-all-down': f'An exit of {subject} is healthy again', 'dns-pinned-down': f'The pinned records of {subject} hold no down exit'}.get(kind, f'{kind} {subject}')
 
 
 def listing(conn, limit: int = 200) -> list[dict]:

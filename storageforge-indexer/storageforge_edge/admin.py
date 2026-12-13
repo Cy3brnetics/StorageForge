@@ -266,7 +266,7 @@ def exposure_of(conn, name: str) -> dict:
     http = res['protocol'] in ('http', 'https')
     sign_in = res['login'] == 'authelia' or any(compile_nginx.verdict_of(r, res['login']) == 'login' for r in rules)
     return {'name': name, 'domain': res['domain'], 'protocol': res['protocol'], 'audience': res['audience'], 'exit': res['exit'],
-            'standby': res['standby'], 'port': res['port'], 'waf': (res['waf_mode'] if http else 'none'), 'detect_until': res['detect_until'],
+            'standby': res['standby'], 'exits': [{'exit': e['exit'], 'role': e['role']} for e in res['exits']], 'port': res['port'], 'waf': (res['waf_mode'] if http else 'none'), 'detect_until': res['detect_until'],
             'login': res['login'], 'sign_in': sign_in, 'public': public, 'serves': bool(allows), 'allow_no_login': no_login,
             'access': compile_nginx.access_summary(rules), 'findings': edgeexits.findings(conn, name)}
 

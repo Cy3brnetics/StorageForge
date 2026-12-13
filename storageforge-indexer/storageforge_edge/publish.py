@@ -7,8 +7,9 @@ bundle had them (a file put there with `storageforge-edge bundle new`, say):
                       preshared key sealed to it (edgenet.py)
     targets.conf      every site: its exits and the targets it forwards to, from which its connector makes its firewall and its
                       nginx (edgesites.py); a site's bundle is checked and reloaded by the connector (edgesites.CHECK, RELOAD)
-    exit/...          every exit: the nginx, ModSecurity and firewall configuration compiled from the resources it serves as their
-                      exit or standby, their access rules and the rule lists (edgeexits.py, compile_nginx.py); checked and reloaded
+    exit/...          every exit: the nginx, ModSecurity and firewall configuration compiled from the resources it serves (each
+                      exit a resource lists, in any role: resourceexits.py) or passes on over the mesh to the exit that serves
+                      them (edgeexits.relayed_on), their access rules and the rule lists (edgeexits.py, compile_nginx.py); checked and reloaded
                       by the exit (edgeexits.CHECK, RELOAD). Once the controller is on the network every exit has them, even serving
                       nothing: its firewall opens the edge network's port to the controller from them
     sfedge/controller.json

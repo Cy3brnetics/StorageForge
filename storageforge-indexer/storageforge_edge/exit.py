@@ -729,8 +729,9 @@ def cert_info(state: Path, domain: str) -> dict:
             'not_after': end, 'issuer': cert.issuer.rfc4514_string()[:120]}
 
 
-def points_here(domain: str, endpoint: str | None) -> tuple[bool, str]:
-    """Whether the domain resolves to this exit's public address (its endpoint), as HTTP-01 needs."""
+def points_here(domain: str, endpoint: str | None, peers=()) -> tuple[bool, str]:
+    """Whether the domain resolves to this exit's public address (its endpoint), or to another exit's (peers: their endpoints), as
+    HTTP-01 needs: an exit asked for a token it does not hold fetches it from the other exits (compile_nginx.acme_conf)."""
     if not endpoint:
         return True, 'no public address is known for this exit: not checked'
     try:
@@ -739,6 +740,9 @@ def points_here(domain: str, endpoint: str | None) -> tuple[bool, str]:
         return False, f'{domain} does not resolve: {exc}'
     if endpoint in found:
         return True, f'{domain} points at {endpoint}'
+    others = found & {x for x in peers if x}
+    if others:
+        return True, f'{domain} points at {", ".join(sorted(others))}, another exit of it: the token is fetched from there'
     return False, f'{domain} points at {", ".join(sorted(found))}, not at this exit ({endpoint})'
 
 
@@ -866,7 +870,7 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
             st[domain] = {'ok': ok, 'at': int(now), 'why': text.splitlines()[0][:300]}
             said.append(text.splitlines()[0])
             continue
-        here, why = points_here(domain, meta.get('endpoint'))
+        here, why = points_here(domain, meta.get('endpoint'), [x.get('endpoint') for x in meta.get('peers') or [] if isinstance(x, dict)])
         if not here:
             st[domain] = {'ok': False, 'at': int(now), 'why': why}
             said.append(why)
@@ -1111,9 +1115,99 @@ def ship_status(state: Path, now: float | None = None) -> dict:
     return {**fw, 'bans': [{'address': k, **v} for k, v in sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:200]],
             'bans_total': len(bans), 'certs': [_with_attempt(cert_info(state, d['domain']), _cert_state(state).get(d['domain']))
                                                for d in _json(files, 'certs.json', {}).get('domains') or []],
-            'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files),
+            'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files), 'probes': probe_results(),
             'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
             'at': int(now)}
+
+
+# ── probes of the other exits (exithealth.py on the controller judges them) ──
+PROBE_TIMEOUT = 5
+_PROBE_RE = re.compile(rb'HTTP/[0-9.]+ ([0-9]{3})')
+
+
+def _probes_file() -> Path:
+    return run_dir() / 'probes.json'
+
+
+def probe(address: str, port: int, protocol: str, domain: str, timeout: float = PROBE_TIMEOUT) -> tuple[bool, str]:
+    """One probe, as a visitor comes: a TCP connection to address:port and, for an HTTP resource, TLS with its name (the certificate is
+    not checked: a placeholder is still an answer) and GET /. Up: connected (TCP), any HTTP answer but 502, 503 and 504, or a connection
+    closed after the handshake (the rules' 444). Down: refused, timed out, a failed handshake, or 502, 503 or 504."""
+    import ssl as ssl_
+    try:
+        sock = socket.create_connection((address, int(port)), timeout=timeout)
+    except OSError as exc:
+        return False, f'no connection: {type(exc).__name__}'
+    try:
+        if protocol not in cn.HTTP_PROTOCOLS:
+            return True, 'connected'
+        ctx = ssl_.SSLContext(ssl_.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl_.CERT_NONE
+        try:
+            sock = ctx.wrap_socket(sock, server_hostname=domain or None)
+        except (OSError, ssl_.SSLError) as exc:
+            return False, f'no TLS handshake: {type(exc).__name__}'
+        try:
+            sock.sendall(f'GET / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: probe\r\nConnection: close\r\n\r\n'.encode('ascii', 'replace'))
+            head = sock.recv(64)
+        except (OSError, ssl_.SSLError) as exc:
+            return True, f'closed after the handshake ({type(exc).__name__}): refused by its rules'
+        if not head:
+            return True, 'closed after the handshake: refused by its rules'
+        m = _PROBE_RE.match(head)
+        if not m:
+            return False, 'not an HTTP answer'
+        code = int(m.group(1))
+        if code in (502, 503, 504):
+            return False, f'HTTP {code}: its targets do not answer from there'
+        return True, f'HTTP {code}'
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def probe_once(files: dict, now: float | None = None, run=probe) -> list[dict]:
+    """Every probe probes.json asks for, at each exit's public address and at its edge network address, in parallel; kept in the run
+    folder for the next status. Returns the results."""
+    from concurrent.futures import ThreadPoolExecutor
+    now = int(now if now is not None else time.time())
+    cfg = _json(files, 'probes.json', {})
+    jobs = []
+    for p in (cfg.get('probes') or [])[:200]:
+        if not isinstance(p, dict) or p.get('protocol') not in ('http', 'https', 'tcp') or type(p.get('port')) is not int:
+            continue
+        for path in ('public', 'mesh'):
+            addr = p.get(path)
+            if not isinstance(addr, str) or not addr:
+                continue
+            try:
+                ipaddress.ip_address(addr)
+            except ValueError:
+                continue
+            jobs.append((p, path, addr))
+    results = []
+    if jobs:
+        with ThreadPoolExecutor(max_workers=min(16, len(jobs))) as pool:
+            answers = pool.map(lambda j: run(j[2], j[0]['port'], j[0]['protocol'], str(j[0].get('domain') or '')), jobs)
+            for (p, path, _addr), (ok, why) in zip(jobs, answers):
+                results.append({'exit': p.get('exit'), 'resource': p.get('resource'), 'path': path, 'ok': bool(ok),
+                                'detail': str(why)[:200], 'at': now})
+    try:
+        _write(_probes_file(), json.dumps(results), 0o644)
+    except OSError:
+        pass
+    return results
+
+
+def probe_results() -> list[dict]:
+    try:
+        v = json.loads(_probes_file().read_text())
+        return v if isinstance(v, list) else []
+    except (OSError, ValueError):
+        return []
 
 
 def _with_attempt(info: dict, last: dict | None) -> dict:
@@ -1252,6 +1346,13 @@ class Upkeep:
                 said += certs_once(self.state, now)
             if self.due('geoip', 86400, now):
                 said += geoip_once(self.state, now)
+            pfiles = current_set(self.state) or {}
+            pevery = _json(pfiles, 'probes.json', {}).get('every')
+            if 'probes.json' in pfiles and self.due('probes', pevery if type(pevery) is int and pevery >= 5 else 30, now):
+                bad = [r for r in probe_once(pfiles, now) if not r['ok']]
+                if bad:
+                    said.append(f"probes: {len(bad)} did not answer, as {bad[0]['exit']}/{bad[0]['resource']} "
+                                f"({bad[0]['path']}): {bad[0]['detail']}")
         except (OSError, ValueError, ExitError, cn.CompileError) as exc:
             said.append(f'upkeep: {exc}')
         for s in said:

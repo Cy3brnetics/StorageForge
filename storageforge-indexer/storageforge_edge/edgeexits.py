@@ -5,8 +5,11 @@ them (compile_nginx.py).
     edge_rules   a resource's rules, in order, each as accessrules.validate makes it. No rule matching is deny
     edge_lists   named rule lists (addresses, networks, ranges, country:XX, asn:N) that rules name as @name
 
-An exit serves every resource that names it as its exit or as its standby (resource-exit): the same route, rules, WAF and
-certificate request on both, so the standby can serve the moment DNS points at it. Each resource's targets are the site connectors'
+An exit serves every resource that lists it, in any role (resource-exit, resourceexits.py): the same route, rules, WAF and
+certificate request on each, so any of them can serve the moment DNS points at it. An exit with remote devices also serves, on its
+client address only, every private resource it does not serve itself, passed on over the edge network to an exit that does
+(relayed_on, relay_conf): the device's own exit applies the rules and the WAF. Each exit probes the others' public resources for the
+controller (probes.json, exithealth.py). Each resource's targets are the site connectors'
 ports on the edge network (the connector forwards each to its one target on its own network), balanced by nginx with passive
 health checks (max_fails, fail_timeout), and a target marked backup only when the others are down.
 
@@ -24,7 +27,7 @@ import time
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx as cn, edgedevices, edgelogin, edgenet, edgesites, store
+from . import brand, compile_nginx as cn, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
 
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
@@ -32,6 +35,7 @@ ACME_KEY = 'acme'
 BANS_KEY = 'bans'
 NEVER_KEY = 'never_ban'
 MAX_BANS = 2000
+MAX_PROBES = 200
 EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}')
 DIRECTORY = re.compile(r'https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?')
 
@@ -176,32 +180,48 @@ def check_bans(entries, what: str = 'ban', against: list[dict] | None = None) ->
 
 
 def resource_row(conn, name: str) -> dict | None:
-    row = conn.execute('SELECT name, domain, protocol, exit_host, standby_host, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
-                       'exclusions_json, public_port, forward_identity, audience FROM edge_resources WHERE name = ?', (name,)).fetchone()
+    row = conn.execute('SELECT name, domain, protocol, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
+                       'exclusions_json, public_port, forward_identity, audience, relay_port, dns_pinned FROM edge_resources WHERE name = ?',
+                       (name,)).fetchone()
     if not row:
         return None
-    return {'name': row[0], 'domain': row[1], 'protocol': row[2], 'exit': row[3], 'standby': row[4], 'balance': row[5] or 'round_robin',
-            'waf_mode': row[6], 'detect_until': row[7], 'paranoia': row[8], 'login': row[9], 'rate_limit': row[10] or cn.DEFAULT_RATE,
-            'exclusions': json.loads(row[11] or '[]'), 'port': row[12], 'forward_identity': bool(row[13]), 'audience': row[14] or 'public'}
+    exits = resourceexits.exits_of(conn, name)
+    return {'name': row[0], 'domain': row[1], 'protocol': row[2], 'exits': exits, 'exit': resourceexits.primary(conn, name),
+            'standby': next((e['exit'] for e in exits if e['role'] == 'standby'), None), 'balance': row[3] or 'round_robin',
+            'waf_mode': row[4], 'detect_until': row[5], 'paranoia': row[6], 'login': row[7], 'rate_limit': row[8] or cn.DEFAULT_RATE,
+            'exclusions': json.loads(row[9] or '[]'), 'port': row[10], 'forward_identity': bool(row[11]), 'audience': row[12] or 'public',
+            'relay_port': row[13], 'dns_pinned': bool(row[14])}
 
 
-def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dict:
-    """The resource on one exit: its rules and its targets as that exit reaches them (each site connector's edge network address
-    and the port it listens on for the target). A target whose site is not a peer of this exit yet is left out."""
+def _site_targets(conn, network, links_: set, name: str, exit_: str) -> list[dict]:
+    """A resource's targets as this exit reaches them: each site connector's edge network address and the port it listens on for
+    the target. A target whose site is not a peer of this exit yet is left out."""
+    out = []
+    for t in edgesites.targets(conn, resource=name):
+        m = edgenet.member(network, t['site']) if network else None
+        if not m or m['state'] != 'active' or (exit_, t['site']) not in links_ or t['listen_port'] is None:
+            continue
+        out.append({'address': m['address'], 'port': t['listen_port'], 'weight': t['weight'] or 1, 'backup': t['backup'],
+                    'site': t['site'], 'target': edgesites.target_text(t['address'], t['port'], t['proto'])})
+    return out
+
+
+def model(conn, network: dict | None, links_: set, name: str, exit_: str, relay: list[dict] | None = None) -> dict:
+    """The resource on one exit: its rules and its targets as that exit reaches them. relay: [{'exit', 'address'}], the exits
+    that serve it, when this exit does not and passes it on to them for its remote devices: then it is private here, whatever its
+    audience, and its targets are those exits' relay ports on the edge network."""
     res = resource_row(conn, name)
     res['rules'] = rules_of(conn, name)
     res['clients'] = edgedevices.client_map(conn, exit_)
     portal = edgelogin.portal_of(conn, exit_)
     res['signin'] = portal if portal and res['protocol'] in cn.HTTP_PROTOCOLS and not edgelogin.outside(portal, res['domain']) else None
-    targets = []
-    for t in edgesites.targets(conn, resource=name):
-        m = edgenet.member(network, t['site']) if network else None
-        if not m or m['state'] != 'active' or (exit_, t['site']) not in links_ or t['listen_port'] is None:
-            continue
-        targets.append({'address': m['address'], 'port': t['listen_port'], 'weight': t['weight'] or 1, 'backup': t['backup'],
-                        'site': t['site'], 'target': edgesites.target_text(t['address'], t['port'], t['proto'])})
-    res['targets'] = targets
     from . import edgedns
+    if relay is not None:
+        res['audience'], res['signin'], res['relayed'] = 'private', None, [r['exit'] for r in relay]
+        res['targets'] = [{'address': r['address'], 'port': res['relay_port'], 'weight': 1, 'backup': False, 'site': f'exit {r["exit"]}',
+                           'target': 'passed on by exit ' + r['exit']} for r in relay] if res['relay_port'] else []
+    else:
+        res['targets'] = _site_targets(conn, network, links_, name, exit_)
     if res['protocol'] in cn.HTTP_PROTOCOLS and res['audience'] != 'private':
         res['cert'] = edgedns.cert_folder(conn, res['domain']) or res['domain']
     res['private_names'] = edgedns.private_certs(conn, name) if res['audience'] != 'public' else []
@@ -209,7 +229,79 @@ def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dic
 
 
 def resources_on(conn, exit_: str) -> list[str]:
-    return [r[0] for r in conn.execute('SELECT name FROM edge_resources WHERE exit_host = ? OR standby_host = ? ORDER BY name', (exit_, exit_)).fetchall()]
+    """The resources an exit serves: every one that lists it, in any role (resourceexits.py)."""
+    return resourceexits.resources_on(conn, exit_)
+
+
+def _members(network) -> dict:
+    return {m['host']: m for m in (network or {}).get('members') or []
+            if m.get('kind') == 'exit' and m['state'] == 'active' and m.get('public_key') and not m.get('boot')}
+
+
+def relay_exits(conn, network, resource: str) -> list[dict]:
+    """The exits a resource is passed on through, for remote devices on an exit that does not serve it: its active and standby
+    exits that are on the edge network, in its order (its drained ones only when it has no other). [{'exit', 'address'}]"""
+    mem = _members(network)
+    ex = [e for e in resourceexits.exits_of(conn, resource) if e['exit'] in mem]
+    use = [e for e in ex if e['role'] != 'drain'] or ex
+    return [{'exit': e['exit'], 'address': mem[e['exit']]['address']} for e in use]
+
+
+def device_exits(conn, network) -> list[str]:
+    """The exits on the edge network with remote devices."""
+    return [x for x in sorted(_members(network)) if edgedevices.on_exit(conn, x)]
+
+
+def relayed_on(conn, network, exit_: str) -> dict[str, list[dict]]:
+    """{resource: [{'exit', 'address'}]}: the private resources (private or both) this exit passes on to the exits that serve them,
+    because it has remote devices and does not serve them itself. A device on any exit reaches every private resource its rules
+    allow, whichever exit serves it, through its own exit's proxy (its rules and WAF), never routed."""
+    if exit_ not in device_exits(conn, network):
+        return {}
+    mine = set(resources_on(conn, exit_))
+    out = {}
+    for (name,) in conn.execute("SELECT name FROM edge_resources WHERE audience IN ('private', 'both') AND relay_port IS NOT NULL "
+                                'ORDER BY name').fetchall():
+        if name in mine:
+            continue
+        via = [r for r in relay_exits(conn, network, name) if r['exit'] != exit_]
+        if via:
+            out[name] = via
+    return out
+
+
+def relays_from(conn, network, exit_: str) -> dict[str, list[str]]:
+    """{resource: [edge network addresses]}: the resources this exit serves that other exits pass on through it, and from which."""
+    mem = _members(network)
+    out: dict[str, list[str]] = {}
+    for other in device_exits(conn, network):
+        if other == exit_:
+            continue
+        for name, via in relayed_on(conn, network, other).items():
+            if any(v['exit'] == exit_ for v in via):
+                out.setdefault(name, []).append(mem[other]['address'])
+    return out
+
+
+def probes_for(conn, network, exit_: str) -> list[dict]:
+    """What this exit probes for the controller (exithealth.py): each public HTTP or TCP resource on each other exit that lists it,
+    at the other exit's public address (the path a visitor takes) and at its edge network address (the mesh)."""
+    mem = _members(network)
+    if exit_ not in mem:
+        return []
+    out = []
+    for name, other, _role in resourceexits.all_pairs(conn):
+        if other == exit_ or other not in mem:
+            continue
+        r = conn.execute('SELECT domain, protocol, public_port, audience FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        if not r or (r[3] or 'public') == 'private' or r[1] == 'udp':
+            continue
+        port = 443 if r[1] in cn.HTTP_PROTOCOLS else r[2]
+        if not port:
+            continue
+        out.append({'exit': other, 'resource': name, 'protocol': r[1], 'port': int(port), 'domain': r[0],
+                    'public': mem[other].get('endpoint'), 'mesh': mem[other]['address']})
+    return out[:MAX_PROBES]
 
 
 def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None, users: bytes | None = None,
@@ -217,20 +309,27 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     """{path under exit/: content} for one exit, or None when it is not an active exit of the edge network. A resource that does not
     compile (a list taken away under it, say) is left out and named in exit.json; the others are served. users: the resource
     users file (edgelogin), sealed to the exit when it has a sign-in portal."""
+    from . import exithealth
     now = int(now if now is not None else time.time())
     me = edgenet.member(network, name) if network else None
     if me is None or me['state'] != 'active' or me.get('kind') != 'exit':
         return None
     lists = lists_of(conn)
-    files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(brand.get(conn)['display_name'] or '')}
+    mem = _members(network)
+    peers = {x: m for x, m in mem.items() if x != name}
+    files = {'nginx.conf': cn.main_conf(), **cn.common_files(bool(peers)), **cn.error_pages(brand.get(conn)['display_name'] or '')}
     served, skipped, models = [], [], []
     stream_ports, target_ports, domains = [], set(), []
     on = resources_on(conn, name)
+    relayed = relayed_on(conn, network, name)
     admin = edgedevices.admin_served(conn, name)
-    clients = edgedevices.exit_clients(conn, network, name, [resource_row(conn, r) for r in on], admin=admin)
+    rows = [resource_row(conn, r) for r in on] + [{**resource_row(conn, r), 'audience': 'private'} for r in relayed]
+    clients = edgedevices.exit_clients(conn, network, name, rows, admin=admin)
     client = {'address': clients['cfg']['address'], 'range': clients['cfg']['range']} if clients else None
-    for rname in on:
-        res = model(conn, network, links_, rname, name)
+    for rname in [*on, *relayed]:
+        via = relayed.get(rname)
+        res = model(conn, network, links_, rname, name, relay=via)
+        role = 'relay' if via is not None else (resourceexits.role_on(conn, rname, name) or 'active')
         public = res['audience'] in ('public', 'both')
         try:
             if res['protocol'] in cn.HTTP_PROTOCOLS:
@@ -239,7 +338,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                 files[f'http/{rname}.conf'] = cn.http_conf(res, lists, now, client)
                 files[f'modsec/{rname}.conf'] = cn.modsec_conf(res, now)
                 if public and res.get('cert', res['domain']) == res['domain']:      # a wildcard's is in dns_certs below
-                    domains.append({'domain': res['domain'], 'role': 'exit' if res['exit'] == name else 'standby'})
+                    domains.append({'domain': res['domain'], 'role': 'exit' if role == 'active' else role})
                 if res['audience'] != 'public' and client:
                     domains.append({'domain': cn.private_name(rname), 'role': 'private', 'private': True})
             else:
@@ -253,10 +352,38 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
             continue
         models.append(res)
         target_ports |= {(t['address'], t['port']) for t in res['targets']}
-        served.append({'name': rname, 'domain': res.get('domain'), 'protocol': res['protocol'], 'role': 'exit' if res['exit'] == name else 'standby',
+        served.append({'name': rname, 'domain': res.get('domain'), 'protocol': res['protocol'], 'role': 'exit' if role == 'active' else role,
                        'audience': res['audience'], **({'private_name': cn.private_name(rname)} if res['audience'] != 'public' else {}),
+                       **({'passed_on_to': res['relayed']} if via is not None else {}),
                        'waf': cn.waf_mode(res, now) if res['protocol'] in cn.HTTP_PROTOCOLS else 'none (not HTTP)', 'targets': len(res['targets']),
                        'access': cn.access_summary(res['rules'])})
+    # what other exits pass on through this one, for their remote devices
+    relays, relay_tcp, relay_udp = [], set(), set()
+    for rname, froms in sorted(relays_from(conn, network, name).items()):
+        r = resource_row(conn, rname)
+        if not r['relay_port']:
+            continue
+        relays.append({'name': rname, 'protocol': r['protocol'], 'port': r['relay_port'], 'balance': r['balance'],
+                       'targets': _site_targets(conn, network, links_, rname, name), 'from': froms})
+        (relay_udp if r['protocol'] == 'udp' else relay_tcp).add(r['relay_port'])
+    if relays:
+        try:
+            files['stream/_relay.conf'] = cn.relay_conf(relays)
+            target_ports |= {(t['address'], t['port']) for x in relays for t in x['targets']}
+        except (cn.CompileError, ValueError) as exc:
+            skipped.append({'name': '(passed on to other exits)', 'why': str(exc)[:300]})
+            relay_tcp, relay_udp = set(), set()
+    if peers:
+        files['http/_peers.conf'] = cn.peers_conf([m['address'] for m in peers.values()])
+    probes = probes_for(conn, network, name)
+    # out on the edge network to the other exits: their probed ports, their certificate tokens, the relay ports used here
+    for x, m in peers.items():
+        target_ports.add((m['address'], cn.PEER_ACME_PORT))
+    for pr in probes:
+        target_ports.add((pr['mesh'], pr['port']))
+    for res in models:
+        if res.get('relayed'):
+            target_ports |= {(t['address'], t['port']) for t in res['targets']}
     portal = edgelogin.portal_of(conn, name)
     signed = [m for m in models if m.get('signin')]
     if portal:
@@ -265,6 +392,12 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         files[edgelogin.FILE] = edgelogin.login_json(conn, name, portal, users)
         domains.append({'domain': portal['portal'], 'role': 'exit'})
     g = cn.gate(models, lists)
+    if g is not None and peers:
+        # the other exits probe the public path: their public addresses reach these ports (and only the rules decide there)
+        eps = [m.get('endpoint') for m in peers.values() if m.get('endpoint')]
+        v4 = [str(x) for x in ipaddress.collapse_addresses([ipaddress.ip_network(a) for a in g[0]] + [ipaddress.ip_network(e) for e in eps if ':' not in e])]
+        v6 = [str(x) for x in ipaddress.collapse_addresses([ipaddress.ip_network(a) for a in g[1]] + [ipaddress.ip_network(e) for e in eps if ':' in e])]
+        g = (v4, v6)
     ctl = edgenet.controller_of(network)
     if clients:
         files[edgedevices.FILE] = edgedevices.config_text(clients['cfg'])
@@ -272,18 +405,25 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         if admin:
             files['stream/_admin.conf'] = cn.admin_conf(client, edgedevices.admin_addresses(conn, name, staff),
                                                         (ctl['address'], edgedevices.ADMIN_PORT) if ctl else None)
+    mine_tcp = {443} | {int(p) for proto, p in stream_ports if proto == 'tcp'}
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
                                          'targets': sorted([a, p] for a, p in target_ports),
                                          'banned': [b['address'] for b in bans(conn)],
                                          'never_ban': [b['address'] for b in bans(conn, NEVER_KEY)],
                                          'clients': clients['firewall'] if clients else None,
+                                         # the other exits, on the edge network: what they probe, ask and pass on here
+                                         'peers': {'addresses': sorted(m['address'] for m in peers.values()),
+                                                   'tcp': sorted(mine_tcp | {cn.PEER_ACME_PORT} | relay_tcp), 'udp': sorted(relay_udp)}
+                                         if peers else None,
                                          # the controller on the edge network: the exit reaches its API there only, and forwards
                                          # to it from the sites it relays (and nothing else)
                                          'controller_net': [ctl['address'], edgenet.api_port(network)] if ctl else None,
                                          # and its page, passed on from the remote devices of its staff (stream/_admin.conf)
                                          'controller_page': [ctl['address'], edgedevices.ADMIN_PORT] if ctl and clients and admin else None,
                                          'relay': edgenet.relayed(network, links_, name)}, sort_keys=True)
+    if probes:
+        files['probes.json'] = json.dumps({'version': 1, 'every': exithealth.settings(conn)['probe_every'], 'probes': probes}, sort_keys=True)
     from . import edgedns
     # certificates proved over DNS-01: a domain's wildcard, and names in internal domains (the controller writes the TXT)
     domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit'} for c in edgedns.dns_certs(conn, name, network)]
@@ -299,6 +439,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,
                                      'devices': len(clients['cfg']['peers']) if clients else 0,
                                      'admin_page': bool(clients and admin),
+                                     'peers': [{'name': x, 'address': m['address'], 'endpoint': m.get('endpoint')} for x, m in sorted(peers.items())],
                                      'devices_skipped': clients['skipped'] if clients else []}, sort_keys=True)
     return files
 
@@ -332,7 +473,7 @@ def findings(conn, name: str) -> list[dict]:
                 f['text'] = f'rule {f["rule"]} allows every remote device of its exit (a private resource is never on the internet)'
         if not res['exit']:
             out.append({'level': 'note', 'rule': None, 'code': 'no-exit',
-                        'text': 'a private resource is reached through its exit: give it one, and add devices on that exit'})
+                        'text': 'a private resource is served by its exits, and passed on to remote devices on every other exit: give it one'})
     if portal and res['signin'] is None and any(cn.verdict_of(r, res['login']) == 'login' for r in res['rules']):
         out.append({'level': 'warn', 'rule': None, 'code': 'outside-portal',
                     'text': f'{res["domain"]} is not under {portal["cookie_domain"]}, the domain of exit {res["exit"]}\'s sign-in portal: '
