@@ -2,7 +2,8 @@
 # The stack's own place on a tailnet (docker-compose.yml, service tailscale). It shares the StorageForge container's network,
 # as the remote-node tunnel does, so:
 #   - the web UI is served on the tailnet at https://<hostname>.<tailnet>.ts.net (tailscale serve, a tailnet certificate),
-#     passed to the proxy like any browser, so the proxy's limits and headers still apply;
+#     passed to the proxy like any browser, with the Host the tailnet browser sent, so the proxy's limits and headers still apply
+#     and the sign-in service sees that name; people sign in there once STORAGEFORGE_TS_DOMAIN is that name (said below);
 #   - the server reaches tailnet addresses (100.64.0.0/10) over the tailnet, and everything else (the LAN) the way it always
 #     did: no subnet routes, no exit node and no tailnet DNS are taken, so a LAN host stays on the LAN and service names resolve;
 #   - from the tailnet, only the web UI comes in: the server's own plain-HTTP port and anything else listening beside it are
@@ -133,7 +134,27 @@ fi
 say "joined as $NAME ($(tailscale --socket="$SOCK" ip -4 2>/dev/null || echo 'no IPv4 yet'))"
 
 if tailscale --socket="$SOCK" serve --bg --https=443 "$UPSTREAM"; then
-  say "web UI on the tailnet: https://$NAME.<your tailnet>.ts.net, passed to $UPSTREAM"
+  # This node's full name as the tailnet gave it (MagicDNS; another node may hold $NAME already, and this one is then $NAME-1): the
+  # first DNSName of the status is this node's own. People sign in at that name only once the stack is told it, in
+  # STORAGEFORGE_TS_DOMAIN: the sign-in service keeps a cookie and a portal address for it, and the proxy answers to it. It is never
+  # guessed from $NAME, and a name in .env that is not this node's is said here, loudly, at every start.
+  self=$(tailscale --socket="$SOCK" status --json --peers=false 2>/dev/null | awk -F'"' '/"DNSName"[ \t]*:/ { print tolower($4); exit }')
+  self=${self%.}
+  want=$(printf '%s' "${STORAGEFORGE_TS_DOMAIN:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+  want=${want%.}
+  if [ -z "$self" ]; then
+    say "web UI on the tailnet: https://$NAME.<your tailnet>.ts.net, passed to $UPSTREAM"
+  elif [ "$self" = "$want" ]; then
+    say "web UI on the tailnet: https://$self, passed to $UPSTREAM; people sign in there too"
+  elif [ -z "$want" ]; then
+    say "web UI on the tailnet: https://$self, passed to $UPSTREAM"
+    say "nobody can sign in at https://$self yet. Put this line in .env, then run: docker compose up -d"
+    say "STORAGEFORGE_TS_DOMAIN=$self"
+  else
+    say "web UI on the tailnet: https://$self, passed to $UPSTREAM"
+    say "nobody can sign in at https://$self: .env says STORAGEFORGE_TS_DOMAIN=$want, which is not this node's name. Put this line in .env, then run: docker compose up -d"
+    say "STORAGEFORGE_TS_DOMAIN=$self"
+  fi
 else
   say "the web UI is not served on the tailnet: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then restart this container"
 fi

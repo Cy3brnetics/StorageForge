@@ -39,6 +39,7 @@ import struct
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import zlib
 from pathlib import Path
 
@@ -56,6 +57,7 @@ CONTAINER_DIR = '/config'
 CONTAINER_TLS = '/tls'
 PORT = 9091
 TAILNET_PORT = 443                     # tailscale serve answers the tailnet on 443 (docker/tailscale/entrypoint.sh)
+TAILNET_SUFFIX = 'ts.net'
 MAX_NAMES = 16
 ELEVATE_TIMEOUT = 10
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?')
@@ -134,7 +136,21 @@ def check_domain(domain: str) -> str:
     if not DOMAIN.fullmatch(domain):
         raise AutheliaError(f'{domain!r} is not a domain name: the sign-in cookie needs a name with a dot in it (such as '
                             'forge.home.arpa), not an address. Browsers then open the web UI by that name')
+    # A tailnet's machines are <machine>.<tailnet>.ts.net. The sign-in service itself takes <tailnet>.ts.net as a cookie domain (only
+    # ts.net is a public suffix to it), and a cookie for that would go to every machine of the tailnet: one machine's full name only
+    if domain == TAILNET_SUFFIX or (domain.endswith('.' + TAILNET_SUFFIX) and domain.count('.') < 3):
+        raise AutheliaError(f'{domain} is a whole tailnet, not one machine on it: the sign-in cookie would go to every machine there. '
+                            f'Give this machine\'s full name, such as storageforge.{domain if domain.count(".") == 2 else "tail1234.ts.net"}')
     return domain
+
+
+def check_tailnet(name: str) -> str:
+    """The stack's own name on its tailnet (STORAGEFORGE_TS_DOMAIN): a machine's full MagicDNS name, <machine>.<tailnet>.ts.net."""
+    name = check_domain(name)
+    if not name.endswith('.' + TAILNET_SUFFIX):
+        raise AutheliaError(f'{name} is not a name on a tailnet (<machine>.<tailnet>.ts.net): STORAGEFORGE_TS_DOMAIN is the name the tailscale '
+                            'container reports for itself. Another name people sign in by goes in STORAGEFORGE_AUTH_DOMAINS')
+    return name
 
 
 def split_names(text) -> list[str]:
@@ -150,16 +166,18 @@ def sites(domain: str, port: int, extra=(), tailnet: str = '') -> list[tuple[str
     given twice counts once; a name inside another (a.sf.home.lan beside sf.home.lan) is refused, as Authelia refuses two cookies that
     share a scope."""
     port = int(port)
+    if not 1 <= port <= 65535:
+        raise AutheliaError(f'{port} is not a port')
     out: list[tuple[str, int]] = [(check_domain(domain), port)]
     for n in split_names(extra):
         out.append((check_domain(n), port))
     if (tailnet or '').strip():
-        out.append((check_domain(tailnet), TAILNET_PORT))
+        out.append((check_tailnet(tailnet), TAILNET_PORT))
     seen: dict[str, int] = {}
     for name, p in out:
         if name in seen:
             if seen[name] != p:
-                raise AutheliaError(f'{name} is both a LAN sign-in name and the tailnet\'s: give it once')
+                raise AutheliaError(f'{name} is both a sign-in name on port {seen[name]} and the tailnet\'s, on {p}: give it once')
             continue
         seen[name] = p
     names = list(seen)
@@ -179,8 +197,73 @@ def sites_from_env(env=None) -> list[tuple[str, int]]:
     domain = (env.get('STORAGEFORGE_AUTH_DOMAIN') or '').strip()
     if not domain:
         return []
-    return sites(domain, int(env.get('STORAGEFORGE_HTTPS_PORT') or 8443), env.get('STORAGEFORGE_AUTH_DOMAINS') or '',
-                 env.get('STORAGEFORGE_TS_DOMAIN') or '')
+    try:
+        port = int(env.get('STORAGEFORGE_HTTPS_PORT') or 8443)
+    except ValueError:
+        raise AutheliaError(f'STORAGEFORGE_HTTPS_PORT={env.get("STORAGEFORGE_HTTPS_PORT")} is not a port') from None
+    return sites(domain, port, env.get('STORAGEFORGE_AUTH_DOMAINS') or '', env.get('STORAGEFORGE_TS_DOMAIN') or '')
+
+
+def host_name(host: str) -> str:
+    """The name in a Host header or an authority: lower case, without its port and final dot (an IPv6 address keeps its brackets)."""
+    host = (host or '').strip().lower()
+    if host.startswith('['):
+        return host.split(']', 1)[0] + ']'
+    return host.rsplit(':', 1)[0].rstrip('.') if ':' in host else host.rstrip('.')
+
+
+def site_of(host: str, names) -> tuple[str, int] | None:
+    """The sign-in name a request's Host is, with its port, or None: the name itself, never a name inside or around it."""
+    name = host_name(host)
+    for n, p in names:
+        if n == name:
+            return n, p
+    return None
+
+
+def origin_of(origin: str, names) -> tuple[str, int] | None:
+    """The sign-in name an Origin header is a page of (https, that name), or None: the sign-in is https on every name. The port is
+    not compared: a proxy of the operator's own in front may publish another, and a page on another port of the same name is told
+    apart by what browsers say of every request (Sec-Fetch-Site, server.same_origin_only)."""
+    try:
+        o = urlsplit(origin or '')
+        o.port                                  # a port that is not a number is not an origin
+    except ValueError:
+        return None
+    if o.scheme != 'https' or o.username is not None or o.path or o.query or o.fragment:
+        return None
+    return site_of(o.hostname or '', names)
+
+
+# ── the proxy's names (docker/nginx-http.conf) ──────────────────────
+PROXY_NAMES, PROXY_ELSE = 'signin_names.conf', 'signin_else.conf'
+NO_NAME = 'no-sign-in-name.invalid'            # a server_name no request can have: nobody is signed in through the proxy
+
+
+def proxy_names(names) -> dict[str, str]:
+    """The two lines nginx includes, by file name (the init-secrets service writes them beside the proxy's certificate,
+    docker/init-volumes.sh): its server_name, exactly the sign-in names and nothing wider (no wildcard, no pattern, no default), and
+    where a browser that opened the web UI by anything else (an address, a name not listed) is sent: the main name. The names are
+    checked ones (DOMAIN), so nothing in them can end the directive."""
+    for n, p in names:
+        if not DOMAIN.fullmatch(n) or not 1 <= int(p) <= 65535:
+            raise AutheliaError(f'{n!r} is not a sign-in name')
+    if not names:
+        return {PROXY_NAMES: f'server_name {NO_NAME};\n', PROXY_ELSE: 'return 421;\n'}
+    return {PROXY_NAMES: 'server_name ' + ' '.join(n for n, _ in names) + ';\n',
+            PROXY_ELSE: f'return 302 {public_url(*names[0])}$request_uri;\n'}
+
+
+def write_proxy_names(where, env=None) -> list[str]:
+    """signin_names.conf and signin_else.conf into the proxy's folder, from the environment. Returns the names the stack's own
+    certificate should carry: the ones on the published port (the tailnet's is served by tailscale, with a certificate of its own)."""
+    env = os.environ if env is None else env
+    names = sites_from_env(env)
+    tail = (env.get('STORAGEFORGE_TS_DOMAIN') or '').strip()
+    tail = check_tailnet(tail) if tail and names else ''
+    for name, body in proxy_names(names).items():
+        _private(Path(where) / name, body.encode())
+    return [n for n, _ in names if n != tail]
 
 
 def public_url(domain: str, port: int) -> str:
@@ -292,7 +375,7 @@ def write(where, domain: str, port: int, groups, display_name: str = '', storage
     body = ('# Written by storageforge-index authelia init: change its settings there, not here.\n'
             + yaml.safe_dump(cfg, sort_keys=False))
     _private(where / 'configuration.yml', body.encode())
-    tail = check_domain(tailnet) if (tailnet or '').strip() else ''
+    tail = check_tailnet(tailnet) if (tailnet or '').strip() else ''
     _private(where / 'site.json', json.dumps({'domain': names[0][0], 'port': int(port), 'storage': storage,
                                               'extra': [n for n, _ in names[1:] if n != tail], 'tailnet': tail,
                                               **({'pg': pg} if storage == 'postgres' and pg else {})}).encode())

@@ -2801,6 +2801,17 @@ def cmd_authelia(args) -> int:
                           + '. Map one (authelia groups --set GROUP=ROLE) and run migrate again')
             if not args.dry_run:
                 _audit_any(db, conn, 'authelia.migrate', moved=got['moved'], needs_password=got['needs_password'], no_group=[x['username'] for x in got['no_group']])
+        elif a == 'names':
+            s = authelia.site(where)
+            if not s:
+                raise authelia.AutheliaError('the sign-in service is not configured yet: storageforge-index authelia init --domain NAME')
+            names = authelia.sites(s['domain'], s['port'], s.get('extra') or (), s.get('tailnet') or '')
+            urls = [authelia.public_url(n, p) for n, p in names]
+            if args.json:
+                print(json.dumps([{'name': n, 'port': p, 'url': u, 'tailnet': n == (s.get('tailnet') or None)} for (n, p), u in zip(names, urls)], indent=2))
+            for (n, _), u in [] if args.json else zip(names, urls):
+                print(u + ('   (on the tailnet)' if n == s.get('tailnet') else ''))
+            return 0
         elif a == 'codes':
             print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
         elif a == 'assets':
@@ -4005,7 +4016,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--also', default=os.environ.get('STORAGEFORGE_AUTH_DOMAINS', ''), metavar='NAMES',
                    help='more names people sign in by on the same port, separated by commas (default: $STORAGEFORGE_AUTH_DOMAINS)')
     x.add_argument('--tailnet', default=os.environ.get('STORAGEFORGE_TS_DOMAIN', ''), metavar='NAME',
-                   help='the tailnet name the tailscale container serves the web UI at, on 443 (default: $STORAGEFORGE_TS_DOMAIN)')
+                   help='the full name the tailscale container has on its tailnet (<machine>.<tailnet>.ts.net), where it serves the web UI '
+                        'on 443 (default: $STORAGEFORGE_TS_DOMAIN)')
     x.add_argument('--no-create-database', action='store_true', help='with PostgreSQL: the database authelia is made by someone else')
     auu = aus.add_parser('user', help='the people who can sign in').add_subparsers(dest='user_cmd', required=True)
     auu.add_parser('list', help='every person, their groups').add_argument('--json', action='store_true')
@@ -4030,6 +4042,7 @@ def build_parser() -> argparse.ArgumentParser:
     x = aus.add_parser('migrate', help='move the accounts the web UI had into the sign-in service')
     x.add_argument('--dry-run', action='store_true')
     x.add_argument('--json', action='store_true')
+    aus.add_parser('names', help='the addresses people sign in at: the main name, the extra ones and the tailnet\'s').add_argument('--json', action='store_true')
     aus.add_parser('codes', help='the one-time codes the sign-in service wrote (to confirm a person registering a second factor)')
     aus.add_parser('assets', help='write the portal\'s logo and icon again from the name and logo settings')
     au.set_defaults(fn=cmd_authelia)

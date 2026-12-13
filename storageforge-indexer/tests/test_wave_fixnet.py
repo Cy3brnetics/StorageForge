@@ -497,7 +497,8 @@ class PskNotRotated(pqnet.PskBase):
 def nginx_group_header(port: int) -> str:
     """What the stack's nginx sends the app as X-SF-TLS-Group on a connection to this port, worked out from nginx-http.conf the way
     nginx's rewrite module runs it: the server's set and if ($server_port = N) lines in order, then the header's variable."""
-    text = re.sub(r'#[^\n]*', '', (pqnet.DOCKER / 'nginx-http.conf').read_text())
+    text = (pqnet.DOCKER / 'nginx-http.conf').read_text().replace('include nginx-shared.conf;', (pqnet.DOCKER / 'nginx-shared.conf').read_text())
+    text = re.sub(r'#[^\n]*', '', text)                   # with what both servers include (the group's set and if) in its place
     server = text[text.index('server {'):]
     listens = [int(p) for p in re.findall(r'^\s*listen\s+(\d+)\s+ssl;', server, re.M)]
     if port not in listens:

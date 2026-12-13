@@ -3,7 +3,8 @@
 # on the host can deploy the repo as it is. Runs at deploy time, not build time: a secret made in the Dockerfile would
 # be in the image's layers, and the same in every container made from it.
 #   /secrets/app    uid 10001: vault_secret, session_secret, proxy_auth, tls_cert
-#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app)
+#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app), signin_names.conf and
+#                              signin_else.conf (the names people sign in by, and where everything else is sent)
 #   /secrets/vault  uid 10001: vault_secret, only with docker-compose.enclave.yml (then it is not in /secrets/app)
 #   /secrets/authelia, /secrets/authelia-tls, /secrets/breakglass  uid 10001: owned here, filled by the app
 # Existing files are never overwritten. A missing one comes from /seed (./secrets, made by docker/init-secrets.sh) when
@@ -74,6 +75,27 @@ if [ ! -s "$APP/proxy_auth" ]; then
 fi
 printf 'proxy_set_header X-SF-Proxy-Auth "%s";\n' "$(tr -d '\r\n' < "$APP/proxy_auth")" > "$PROXY/proxy_auth.conf"
 
+# The names people sign in by (storageforge_index/authelia.py): STORAGEFORGE_AUTH_DOMAIN, the extra ones of STORAGEFORGE_AUTH_DOMAINS
+# and the tailnet's STORAGEFORGE_TS_DOMAIN, checked by the same code that writes the sign-in service's configuration from them. The
+# proxy's server_name is exactly these (signin_names.conf), written again at each deploy; a name that is not one stops the deploy
+# here, before anything starts. The ones on the published port are named in the certificate too (the tailnet's is served by
+# tailscale, with a certificate of its own).
+signin=''
+if [ -n "${STORAGEFORGE_AUTH_DOMAIN:-}" ]; then
+  signin=$(python -c 'import sys
+from storageforge_index import authelia
+try:
+    print(" ".join(authelia.write_proxy_names(sys.argv[1])))
+except authelia.AutheliaError as exc:
+    sys.exit(f"init-secrets: error: the sign-in names: {exc}")' "$PROXY") \
+    || { log "error: set STORAGEFORGE_AUTH_DOMAIN, STORAGEFORGE_AUTH_DOMAINS and STORAGEFORGE_TS_DOMAIN in .env to names with a dot in them (docs/install.md, \"More than one sign-in name\"), then start again"; exit 64; }
+  log "people sign in by: $signin${STORAGEFORGE_TS_DOMAIN:+, and on the tailnet $STORAGEFORGE_TS_DOMAIN}"
+else
+  # no sign-in name (a stack whose compose file asks for none): the proxy signs nobody in, by any name
+  printf 'server_name no-sign-in-name.invalid;\n' > "$PROXY/signin_names.conf"
+  printf 'return 421;\n' > "$PROXY/signin_else.conf"
+fi
+
 if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
   if [ -s "$SEED/tls_cert" ] && [ -s "$SEED/tls_key" ]; then
     cp "$SEED/tls_cert" "$SEED/tls_key" "$PROXY/"; log "tls_cert copied from ./secrets"
@@ -84,7 +106,8 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
     addr=$(python -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])' 2>/dev/null || true)
     # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
     set -f                                             # a name such as *.home.lan is a name, not a pattern of files
-    for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' '); do
+    for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' ') $signin; do
+      case ",$sans," in *",DNS:$n,"*|*",IP:$n,"*) continue ;; esac     # named already
       case $n in
         *:*) sans="$sans,IP:$n" ;;                     # IPv6
         *[!0-9.]*) sans="$sans,DNS:$n" ;;              # a name
@@ -101,6 +124,11 @@ if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
   fi
   log "$(openssl x509 -in "$PROXY/tls_cert" -noout -fingerprint -sha256)"
 fi
+# a certificate from before a sign-in name was added does not name it: said here, at each deploy, as it is never made again unasked
+for n in $signin; do
+  openssl x509 -in "$PROXY/tls_cert" -noout -checkhost "$n" 2>/dev/null | grep -q 'does match' \
+    || log "warning: tls_cert does not name $n, so browsers warn about it there. For a new certificate: delete the volume's tls_cert and tls_key and deploy again (docs/operations.md, Certificates)"
+done
 cp "$PROXY/tls_cert" "$APP/tls_cert"                      # the public half only; the key stays with the proxy
 
 chown -R 10001:10001 "$APP" "$VAULT"

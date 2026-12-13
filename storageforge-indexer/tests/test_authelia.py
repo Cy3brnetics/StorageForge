@@ -5,7 +5,7 @@ sign-in service takes; `authelia init` writes a configuration that denies by def
 reads; `authelia migrate` moves the accounts, their passwords where the hash can move, and says who needs a new one; break-glass is a
 Unix socket and nothing on a network; the portal shows the operator's logo and name and no product's. With docker and the pinned image
 here, Authelia itself checks the configuration; STORAGEFORGE_TEST_LIVE_AUTH=1 also runs the stack's proxy, Authelia and the app together
-on a throwaway network (it builds the proxy image)."""
+on a throwaway network (it builds the proxy image), with three names to sign in by."""
 from __future__ import annotations
 
 import base64
@@ -122,7 +122,9 @@ class Spoofing(Base):
             self.assertEqual(identity.default_trusted(''), '', 'nothing is trusted by default, loopback least of all')
 
     def test_the_proxy_sets_every_identity_header_itself_in_every_location_that_reaches_the_app(self):
-        text = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-http.conf').read_text())
+        # with what both of its servers include (the routes past the sign-in) in its place, once
+        text = (DOCKER / 'nginx-http.conf').read_text().replace('include nginx-shared.conf;', (DOCKER / 'nginx-shared.conf').read_text(), 1)
+        text = re.sub(r'#[^\n]*', '', text)
         locations = re.findall(r'location\s+([^{]+)\{(.*?)\n        \}', text, re.S)
         reaching = [(where.strip(), body) for where, body in locations if 'nginx-app-hop.conf' in body]
         self.assertGreaterEqual(len(reaching), 4)
@@ -997,7 +999,13 @@ class AutheliaChecksTheConfiguration(Base):
 LIVE_CLIENT = r"""
 import base64, hashlib, hmac, http.cookiejar, json, os, ssl, struct, sys, time, urllib.error, urllib.request
 BASE = os.environ['BASE']
+ALSO, TAIL, OTHER = os.environ['ALSO'], os.environ['TAIL'], os.environ['OTHER']
+PORT = BASE.rsplit(':', 1)[1]
 ctx = ssl.create_default_context(cafile='/live/proxy.crt')
+# the tailscale container's own connection to the proxy checks no certificate (https+insecure://proxy:8444): the tailnet's is in front
+loose = ssl.create_default_context()
+loose.check_hostname = False
+loose.verify_mode = ssl.CERT_NONE
 out = {}
 
 
@@ -1006,15 +1014,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def browser():
+def browser(context=ctx):
     jar = http.cookiejar.CookieJar()
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(jar), NoRedirect()), jar
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), urllib.request.HTTPCookieProcessor(jar), NoRedirect()), jar
 
 
-def call(op, method, path, body=None, headers=None):
+def call(op, method, path, body=None, headers=None, base=None, host=None, origin=None):
+    # host: the Host the proxy is sent, when it is not the address connected to (tailscale serve passes the tailnet browser's on)
+    base = base or BASE
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(BASE + path, data=data, method=method, headers={**({'Content-Type': 'application/json'} if data else {}),
-                                                                                 'Origin': BASE, **(headers or {})})
+    req = urllib.request.Request(base + path, data=data, method=method, headers={**({'Content-Type': 'application/json'} if data else {}),
+                                                                                 'Origin': origin or base, **({'Host': host} if host else {}),
+                                                                                 **(headers or {})})
     try:
         r = op.open(req, timeout=20)
     except urllib.error.HTTPError as e:
@@ -1034,10 +1045,10 @@ def totp(secret, step):
     return '%06d' % ((struct.unpack('>I', h[o:o + 4])[0] & 0x7fffffff) % 1000000)
 
 
-def sign_in(user, step):
-    op, jar = browser()
-    a = call(op, 'POST', '/authelia/api/firstfactor', {'username': user, 'password': os.environ['PW'], 'keepMeLoggedIn': False})
-    b = call(op, 'POST', '/authelia/api/secondfactor/totp', {'token': totp(os.environ['SECRET_' + user], step)})
+def sign_in(user, step, context=ctx, **where):
+    op, jar = browser(context)
+    a = call(op, 'POST', '/authelia/api/firstfactor', {'username': user, 'password': os.environ['PW'], 'keepMeLoggedIn': False}, **where)
+    b = call(op, 'POST', '/authelia/api/secondfactor/totp', {'token': totp(os.environ['SECRET_' + user], step)}, **where)
     return op, jar, a['status'], b['status']
 
 
@@ -1076,6 +1087,50 @@ try:
     out['direct_guess'] = r.status
 except urllib.error.HTTPError as e:
     out['direct_guess'] = e.code
+
+# ── more names than one: another LAN name on the published port, and the tailnet's through the sidecar's listener ──
+also = {'base': f'https://{ALSO}:{PORT}'}
+tail = {'base': f'https://{TAIL}:8444', 'host': TAIL, 'origin': f'https://{TAIL}'}       # as tailscale serve passes it on: the Host without a port
+other = {'base': f'https://{OTHER}:{PORT}'}
+anon_tail, _ = browser(loose)
+out['also_page'] = call(anon, 'GET', '/planner', **also)
+out['tail_page'] = call(anon_tail, 'GET', '/planner', **tail)
+out['tail_api'] = call(anon_tail, 'GET', '/api/me', **tail)
+# a name that is not a sign-in name, and an address: nothing that needs a sign-in, whatever identity the client claims
+spoof = {'Remote-User': 'alice', 'Remote-Groups': 'admins'}
+out['other_page'] = call(anon, 'GET', '/planner?x=1', headers=spoof, **other)
+out['other_api'] = call(anon, 'GET', '/api/me', headers=spoof, **other)
+out['other_portal'] = call(anon, 'GET', '/authelia/api/state', **other)
+out['other_health'] = call(anon, 'GET', '/healthz', **other)
+out['other_report'] = call(anon, 'POST', '/api/jobs/report', {'x': 1}, headers=spoof, **other)
+out['other_on_tail_listener'] = call(anon_tail, 'GET', '/api/me', base=tail['base'], host=OTHER)
+out['wild_host'] = call(anon, 'GET', '/api/me', host='x.' + BASE.split('//')[1])
+# alice's session at the main name is none at another name: her browser sends no cookie there
+out['alice_at_also'] = call(op, 'GET', '/api/me', **also)
+out['cookie_domains'] = sorted({c.domain for c in jar if c.name == 'sf_auth'})
+out['redirect_evil'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': 'https://evil.example/'})
+out['redirect_own'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': BASE + '/planner'})
+out['redirect_other_name'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': also['base'] + '/planner'})
+out['redirect_inside'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': 'https://' + BASE.split('//')[1].split(':')[0] + '.evil.example/'})
+out['redirect_tailnet'] = call(op, 'POST', '/authelia/api/checks/safe-redirection', {'uri': 'https://other.' + TAIL.split('.', 1)[1] + '/'})
+# tess signs in at each of the other two, with the same account
+op3, jar3, out['tess_also_first'], out['tess_also_second'] = sign_in('tess', now - 1, **also)
+out['tess_also_me'] = call(op3, 'GET', '/api/me', **also)
+out['tess_also_domains'] = sorted({c.domain for c in jar3 if c.name == 'sf_auth'})
+op4, jar4, out['tess_tail_first'], out['tess_tail_second'] = sign_in('tess', now, context=loose, **tail)
+out['tess_tail_me'] = call(op4, 'GET', '/api/me', **tail)
+out['tess_tail_page'] = call(op4, 'GET', '/planner', **tail)
+out['tess_tail_domains'] = sorted({c.domain for c in jar4 if c.name == 'sf_auth'})
+out['tess_tail_cross'] = call(op4, 'POST', '/api/logout', {}, **{**tail, 'origin': BASE})
+out['tess_tail_still'] = call(op4, 'GET', '/api/me', **tail)
+out['tess_tail_fresh'] = call(op4, 'POST', '/api/reauth', {'method': 'totp', 'code': totp(os.environ['SECRET_tess'], now + 1)}, **tail)
+# last, as the sign-in service ends a session whose cookie turns up at another name: a cookie carried over by hand is not taken there
+carry = lambda j: {'Cookie': 'sf_auth=' + [c.value for c in j if c.name == 'sf_auth'][0]}
+out['alice_cookie_at_main'] = call(anon, 'GET', '/api/me', headers=carry(jar))
+out['alice_cookie_at_also'] = call(anon, 'GET', '/api/me', headers=carry(jar), **also)
+out['alice_cookie_after'] = call(anon, 'GET', '/api/me', headers=carry(jar))
+out['tess_also_cookie_at_tail'] = call(anon_tail, 'GET', '/api/me', headers=carry(jar3), **tail)
+out['tess_tail_cookie_at_main'] = call(anon, 'GET', '/api/me', headers=carry(jar4))
 print(json.dumps(out))
 """
 
@@ -1097,7 +1152,12 @@ class LiveStack(unittest.TestCase):
     """nginx (the stack's proxy image, built here: sf-auth-smoke-proxy:test), Authelia and the app on an internal network of their own.
     Every object is made by name and removed by that name at the end, the proxy image included."""
     DOMAIN, PORT = 'sf.live.test', 8443
-    PROXY_IMAGE = 'sf-auth-smoke-proxy:test'
+    # more names than one (test_signin_names.py): another on the same port, the stack's name on a tailnet (through the listener the
+    # tailscale container uses, with the Host it passes on), and a name the machine has that nobody signs in by
+    ALSO, TAILNET, OTHER = 'nas.live.test', 'sf-live.tail1234.ts.net', 'other.live.test'
+    # the names of what it makes, for a run that must be told apart from another's (STORAGEFORGE_TEST_LIVE_NAME, _PROXY_IMAGE)
+    NAME = os.environ.get('STORAGEFORGE_TEST_LIVE_NAME') or 'sf-auth-live'
+    PROXY_IMAGE = os.environ.get('STORAGEFORGE_TEST_LIVE_PROXY_IMAGE') or 'sf-auth-smoke-proxy:test'
     PY_IMAGE = 'python:3.13-slim'
 
     def docker(self, *args, check=True, timeout=300):
@@ -1107,7 +1167,7 @@ class LiveStack(unittest.TestCase):
         return r
 
     def setUp(self):
-        n = f'sf-auth-live-{os.getpid()}'
+        n = f'{self.NAME}-{os.getpid()}'
         self.net, self.app, self.auth, self.proxy = n, f'{n}-app', f'{n}-authelia', f'{n}-proxy'
         self.made: list[tuple[str, str]] = []
         self.tmp = Path(tempfile.mkdtemp(prefix='sfauthlive-'))
@@ -1146,7 +1206,7 @@ class LiveStack(unittest.TestCase):
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
                 .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1))
-                .add_extension(x509.SubjectAlternativeName([x509.DNSName(self.DOMAIN)]), False)
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in (self.DOMAIN, self.ALSO, self.OTHER)]), False)
                 .add_extension(x509.BasicConstraints(ca=True, path_length=None), True).sign(key, hashes.SHA256()))
         (live / 'proxy.crt').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         (live / 'proxy.key').write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -1158,12 +1218,18 @@ class LiveStack(unittest.TestCase):
         (live / 'proxy_auth').chmod(0o600)
         (live / 'proxy_auth.conf').write_text(f'proxy_set_header X-SF-Proxy-Auth "{proxy_secret}";\n')
         (live / 'proxy_auth.conf').chmod(0o644)          # the proxy's uid 101 reads it; a throwaway secret
+        # the proxy's names, as init-secrets writes them from the same settings the app and the sign-in service get
+        names = authelia.sites(self.DOMAIN, self.PORT, self.ALSO, self.TAILNET)
+        for fname, body in authelia.proxy_names(names).items():
+            (live / fname).write_text(body)
+            (live / fname).chmod(0o644)
         # the sign-in service's files, as `authelia init` and `authelia user add` write them
         with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where)}):
             os.environ.pop('STORAGEFORGE_AUTHELIA_TLS_DIR', None)
-            authelia.write(where, self.DOMAIN, self.PORT, identity.DEFAULT_GROUPS)
+            authelia.write(where, self.DOMAIN, self.PORT, identity.DEFAULT_GROUPS, extra=self.ALSO, tailnet=self.TAILNET)
             authelia.add_user(where, 'alice', PW, ['admins'])
             authelia.add_user(where, 'victor', PW, ['viewers'])
+            authelia.add_user(where, 'tess', PW, ['admins'])
             db = Database(f'sqlite:///{self.tmp}/branding.db')
             conn = db.connect()
             db.migrate(conn)
@@ -1177,7 +1243,7 @@ class LiveStack(unittest.TestCase):
         secrets_ = {}
         self.docker('run', '--rm', '--name', f'{self.auth}-migrate', '--network', 'none', '--user', uid, *cfg, IMAGE,
                     'authelia', 'storage', 'migrate', 'up', '--config', '/config/configuration.yml')
-        for user in ('alice', 'victor'):
+        for user in ('alice', 'victor', 'tess'):
             secrets_[user] = base64.b32encode(os.urandom(20)).decode().rstrip('=')
             r = self.docker('run', '--rm', '--name', f'{self.auth}-totp', '--network', 'none', '--user', uid, *cfg, IMAGE,
                             'authelia', 'storage', 'user', 'totp', 'generate', user, '--secret', secrets_[user], '--config', '/config/configuration.yml')
@@ -1189,15 +1255,19 @@ class LiveStack(unittest.TestCase):
                            '-v', f'{src}:/src:ro', '-v', f'{_site_packages()}:/sp:ro', '-v', f'{data}:/data', '-v', f'{where}:/auth:ro',
                            '-v', f'{live}:/live:ro', '-e', 'PYTHONPATH=/src:/sp', '-e', 'HOME=/data', '-e', 'STORAGEFORGE_DATA_DIR=/data',
                            '-e', 'STORAGEFORGE_PROXY_HOST=proxy', '-e', 'STORAGEFORGE_PROXY_HOPS=1', '-e', f'STORAGEFORGE_AUTH_DOMAIN={self.DOMAIN}',
+                           '-e', f'STORAGEFORGE_AUTH_DOMAINS={self.ALSO}', '-e', f'STORAGEFORGE_TS_DOMAIN={self.TAILNET}',
                            '-e', f'STORAGEFORGE_HTTPS_PORT={self.PORT}', '-e', 'STORAGEFORGE_AUTHELIA_DIR=/auth',
                            '-e', 'STORAGEFORGE_SESSION_SECRET=' + 'l' * 48, '-e', 'STORAGEFORGE_AUTH_PROXY_SECRET_FILE=/live/proxy_auth',
                            self.PY_IMAGE, 'python', '-c',
                            'import sys; from storageforge_index.cli import main; '
                            'main(["--db", "sqlite:////data/idx.db", "migrate"]); '
                            'sys.exit(main(["--db", "sqlite:////data/idx.db", "serve", "--listen", "0.0.0.0", "--port", "8080"]))')
-        self.run_container(self.proxy, '--network-alias', 'proxy', '--network-alias', self.DOMAIN, '--read-only', '--tmpfs', '/tmp:uid=101,gid=101',
+        self.run_container(self.proxy, '--network-alias', 'proxy', *[x for n in (self.DOMAIN, self.ALSO, self.TAILNET, self.OTHER) for x in ('--network-alias', n)],
+                           '--read-only', '--tmpfs', '/tmp:uid=101,gid=101',
                            '-v', f'{live / "proxy.crt"}:/run/secrets/tls_cert:ro', '-v', f'{live / "proxy.key"}:/run/secrets/tls_key:ro',
                            '-v', f'{live / "proxy_auth.conf"}:/run/secrets/proxy_auth.conf:ro',
+                           '-v', f'{live / "signin_names.conf"}:/run/secrets/signin_names.conf:ro',
+                           '-v', f'{live / "signin_else.conf"}:/run/secrets/signin_else.conf:ro',
                            '-v', f'{where / "tls"}:/run/authelia-tls:ro', self.PROXY_IMAGE, '-c', '/etc/nginx/nginx.conf')
         for _ in range(90):
             r = self.docker('exec', self.app, 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2)', check=False)
@@ -1210,7 +1280,8 @@ class LiveStack(unittest.TestCase):
         # far enough from a 30-second edge that the codes the client works out are still the window's
         if time.time() % 30 > 22:
             time.sleep(31 - time.time() % 30)
-        r = self.docker('exec', '-e', f'BASE=https://{self.DOMAIN}:{self.PORT}', '-e', f'PW={PW}', *[x for u, s in secrets_.items() for x in ('-e', f'SECRET_{u}={s}')],
+        r = self.docker('exec', '-e', f'BASE=https://{self.DOMAIN}:{self.PORT}', '-e', f'ALSO={self.ALSO}', '-e', f'TAIL={self.TAILNET}',
+                        '-e', f'OTHER={self.OTHER}', '-e', f'PW={PW}', *[x for u, s in secrets_.items() for x in ('-e', f'SECRET_{u}={s}')],
                         self.app, 'python', '/live/client.py', check=False, timeout=120)
         if r.returncode:
             self.fail(f'client: {r.stdout}{r.stderr}\nauthelia: {self.docker("logs", self.auth, check=False).stderr[-3000:]}'
@@ -1255,6 +1326,55 @@ class LiveStack(unittest.TestCase):
         # secret neither
         self.assertEqual(got['direct'], 403)
         self.assertEqual(got['direct_guess'], 403)
+        self.more_names(got, logs)
+
+    def more_names(self, got, logs):
+        main, also, tail = f'https://{self.DOMAIN}:{self.PORT}', f'https://{self.ALSO}:{self.PORT}', f'https://{self.TAILNET}'
+        # not signed in: each name sends a browser to the portal on that same name, the tailnet's on 443, and back to where it was
+        self.assertEqual(got['also_page']['status'], 302, logs())
+        self.assertTrue(got['also_page']['location'].startswith(f'{also}/authelia/?rd='), got['also_page'])
+        self.assertIn(f'https%3A%2F%2F{self.ALSO}%3A{self.PORT}%2Fplanner', got['also_page']['location'])
+        self.assertEqual(got['tail_page']['status'], 302, logs())
+        self.assertTrue(got['tail_page']['location'].startswith(f'{tail}/authelia/?rd='), got['tail_page'])
+        self.assertIn(f'https%3A%2F%2F{self.TAILNET}%2Fplanner', got['tail_page']['location'])
+        self.assertEqual((got['tail_api']['status'], got['tail_api']['body'].get('signin')), (401, '/authelia/'))
+        # a name nobody signs in by: a page goes to the main name, with nothing of the request choosing where; the API and the portal
+        # are not there; what needs no sign-in answers as before
+        self.assertEqual((got['other_page']['status'], got['other_page']['location']), (302, f'{main}/planner?x=1'))
+        self.assertEqual(got['other_api']['status'], 421)
+        self.assertEqual((got['other_portal']['status'], got['other_portal']['location']), (302, f'{main}/authelia/api/state'))
+        self.assertEqual(got['other_health']['status'], 200)
+        self.assertEqual(got['other_report']['status'], 401, 'the app, which wants the report\'s own token')
+        self.assertEqual(got['other_on_tail_listener']['status'], 421)
+        self.assertEqual(got['wild_host']['status'], 421, 'a name inside a sign-in name is not one')
+        # one session per name: signed in at the main name is not signed in at another, by the browser or by hand
+        self.assertEqual(got['cookie_domains'], ['.' + self.DOMAIN], 'the cookie is for the name itself')
+        self.assertEqual(got['alice_at_also']['status'], 401)
+        self.assertEqual(got['alice_cookie_at_main']['status'], 200, 'the cookie carried by hand is a live one')
+        self.assertEqual(got['alice_cookie_at_also']['status'], 401, logs())
+        self.assertEqual(got['alice_cookie_after']['status'], 401, 'and the sign-in service ended the session it was moved from')
+        self.assertEqual(got['tess_also_cookie_at_tail']['status'], 401, logs())
+        self.assertEqual(got['tess_tail_cookie_at_main']['status'], 401, logs())
+        # after signing in, the portal sends a person on only to one of the sign-in names (Authelia 4.39 takes each of its cookie
+        # domains as safe: another of the operator's own names, where the person is asked to sign in again), never anywhere else
+        self.assertEqual(got['redirect_own']['body'].get('data'), {'ok': True}, got['redirect_own'])
+        self.assertEqual(got['redirect_evil']['body'].get('data'), {'ok': False}, got['redirect_evil'])
+        self.assertEqual(got['redirect_other_name']['body'].get('data'), {'ok': True}, got['redirect_other_name'])
+        self.assertEqual(got['redirect_inside']['body'].get('data'), {'ok': False}, got['redirect_inside'])
+        self.assertEqual(got['redirect_tailnet']['body'].get('data'), {'ok': False}, 'another machine of the same tailnet is not one of the names')
+        # the same account signs in at the other two names, each with a cookie for that name alone
+        self.assertEqual((got['tess_also_first'], got['tess_also_second']), (200, 200), logs())
+        self.assertEqual((got['tess_also_me']['status'], got['tess_also_me']['body'].get('username')), (200, 'tess'), logs())
+        self.assertEqual(got['tess_also_domains'], ['.' + self.ALSO])
+        self.assertEqual((got['tess_tail_first'], got['tess_tail_second']), (200, 200), logs())
+        self.assertEqual((got['tess_tail_me']['status'], got['tess_tail_me']['body'].get('username'), got['tess_tail_me']['body'].get('role')),
+                         (200, 'tess', 'admin'), logs())
+        self.assertEqual(got['tess_tail_page']['status'], 200)
+        self.assertEqual(got['tess_tail_domains'], ['.' + self.TAILNET], 'the machine\'s full name, never the tailnet\'s')
+        # a change from a page of another sign-in name is refused by the app, and a fresh second factor goes to this name's session
+        self.assertEqual((got['tess_tail_cross']['status'], got['tess_tail_cross']['body'].get('error')), (403, 'this request came from another site'))
+        self.assertEqual(got['tess_tail_still']['status'], 200)
+        self.assertEqual(got['tess_tail_fresh']['status'], 200, logs())
 
 
 if __name__ == '__main__':
