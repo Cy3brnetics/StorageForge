@@ -596,7 +596,7 @@ def dns_http_conf(dns: dict, client: dict) -> str:
     and the address and answers as the client DNS does. nginx keeps no access log here, because the path holds the token, and its
     error log only at crit, because nginx's error lines quote the request line; the exit's DNS counts what it answers itself."""
     d, client = _dns_check(dns), _client(client)
-    rx = f'^/dns-query(/{DNS_TOKEN})?$'
+    rx = f'"^/dns-query(/{DNS_TOKEN})?$"'          # quoted, as nginx asks of a regular expression with } or ;
     out = ['# encrypted DNS for remote devices (DNS over HTTPS): written by the edge controller. No access log: the path holds a token.',
            f'limit_req_zone $binary_remote_addr zone=sfe__dns:1m rate={DNS_RATE};',
            'geo $remote_addr $sfe__dns_client {', '    default 0;', f'    {client["range"]} 1;', '}']

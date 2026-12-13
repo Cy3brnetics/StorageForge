@@ -60,7 +60,7 @@ class Compile(unittest.TestCase):
         self.assertIn('if ($sfe__dns_client = 0) { return 444; }', text, 'the client address answers the client network only')
         self.assertIn(f'proxy_pass http://127.0.0.1:{cn.DNS_DOH_LOCAL};', text)
         self.assertIn('proxy_set_header X-Sfe-Via client;', text)
-        self.assertIn('location ~ ^/dns-query(/[a-z2-7]{32})?$', text)
+        self.assertIn('location ~ "^/dns-query(/[a-z2-7]{32})?$" {', text)
         self.assertIn('limit_except GET POST { deny all; }', text)
         pub = cn.dns_http_conf({**self.DNS, 'public': True}, CLIENT)
         self.assertIn('    listen 443 ssl;', pub)
