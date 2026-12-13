@@ -518,7 +518,13 @@ def create_app(data: store.Data, library: Library, trusted=None, staging=None, s
         meta = next((m for m in staging.quarantined() if m.get('id') == qid), None)
         if not meta or ('audit' not in g.user['permissions'] and meta.get('user') != g.user['username']):
             raise Refused(404, 'no such file in quarantine')
-        staging.remove_quarantined(qid)
+        try:
+            removed = staging.remove_quarantined(qid)
+        except OSError:
+            store.audit(conn(), audit_key, actor(), 'quarantine.dismiss', 'failed', qid, {'owner': meta.get('user')})
+            raise Refused(500, 'could not remove the quarantined file') from None
+        if removed is None:
+            raise Refused(404, 'no such file in quarantine')
         store.audit(conn(), audit_key, actor(), 'quarantine.dismiss', 'ok', qid, {'sha256': meta.get('sha256'), 'owner': meta.get('user')})
         return jsonify(dismissed=qid)
 

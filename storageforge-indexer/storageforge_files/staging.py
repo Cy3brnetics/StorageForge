@@ -158,34 +158,50 @@ class Staging:
         if not ID.fullmatch(qid or ''):
             return None
         where = self.quarantine / qid
-        try:
-            meta = json.loads((where / 'verdict.json').read_text())
-        except (OSError, ValueError):
-            return None
-        shutil.rmtree(where, ignore_errors=True)
-        return meta
+        with self._lock:
+            try:
+                meta = json.loads((where / 'verdict.json').read_text())
+            except (FileNotFoundError, ValueError):
+                return None
+            self._remove_directory(where)
+            return meta
+
+    @staticmethod
+    def _remove_directory(where: Path):
+        # Keep the verdict (and its quota charge) if the payload cannot be deleted.
+        (where / 'file').unlink(missing_ok=True)
+        shutil.rmtree(where)
 
     # ── cleanup ─────────────────────────────────────────────────────
     def sweep(self, now: float | None = None, on_remove=None) -> dict:
         now = now or time.time()
         gone = {'parts': 0, 'quarantine': 0}
-        with self._lock:
-            live = set(self._owner)
         for p in self.parts.iterdir():
-            if p.name.removesuffix('.part') not in live and now - p.stat().st_mtime > PART_KEEP:
-                p.unlink(missing_ok=True)
-                gone['parts'] += 1
-                if on_remove:
-                    on_remove({'kind': 'part', 'id': p.name.removesuffix('.part'), 'user': None})
+            pid = p.name.removesuffix('.part')
+            with self._lock:
+                try:
+                    if pid in self._owner or now - p.stat().st_mtime <= PART_KEEP:
+                        continue
+                    p.unlink()
+                except FileNotFoundError:
+                    continue
+            gone['parts'] += 1
+            if on_remove:
+                on_remove({'kind': 'part', 'id': pid, 'user': None})
         for q in self.quarantine.iterdir():
-            try:
-                meta = json.loads((q / 'verdict.json').read_text())
-            except (OSError, ValueError):
-                meta = {'at': q.stat().st_mtime}
-            if now - meta.get('at', 0) > QUARANTINE_KEEP:
-                shutil.rmtree(q, ignore_errors=True)
-                gone['quarantine'] += 1
-                if on_remove:
-                    on_remove({'kind': 'quarantine', 'id': q.name, 'user': meta.get('user'), 'sha256': meta.get('sha256'),
-                               'verdict': (meta.get('verdict') or {}).get('state')})
+            with self._lock:
+                try:
+                    meta = json.loads((q / 'verdict.json').read_text())
+                except (FileNotFoundError, ValueError):
+                    try:
+                        meta = {'at': q.stat().st_mtime}
+                    except FileNotFoundError:  # dismissed since iterdir
+                        continue
+                if now - meta.get('at', 0) <= QUARANTINE_KEEP:
+                    continue
+                self._remove_directory(q)
+            gone['quarantine'] += 1
+            if on_remove:
+                on_remove({'kind': 'quarantine', 'id': q.name, 'user': meta.get('user'), 'sha256': meta.get('sha256'),
+                           'verdict': (meta.get('verdict') or {}).get('state')})
         return gone

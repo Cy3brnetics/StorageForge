@@ -220,6 +220,16 @@ class QuarantineCounts(Base):
         self.assertLessEqual(staging.FILE_MOST, staging.SCAN_MOST)
         self.assertEqual(staging.SCAN_MOST, 2000 << 20)
 
+    def test_sweep_never_audits_a_failed_removal(self):
+        st = staging.Staging(self.tmp / 'stage')
+        part = st.receive('alice', io.BytesIO(b'x'), 1)
+        st.quarantine_part(part, 'alice', {}, {})
+        removed = []
+        with patch.object(Path, 'unlink', side_effect=PermissionError('read-only')), self.assertRaises(PermissionError):
+            st.sweep(time.time() + staging.QUARANTINE_KEEP + 60, on_remove=removed.append)
+        self.assertEqual(removed, [])
+        self.assertEqual(len(st.quarantined()), 1)
+
     def test_what_the_sweep_removes_is_told_so_it_can_be_audited(self):
         st = staging.Staging(self.tmp / 'stage')
         part = st.receive('alice', io.BytesIO(b'x'), 1)
@@ -270,6 +280,16 @@ class UploadRoute(Base):
         self.assertEqual(self.ed.post(f'/api/quarantine/{qid}/dismiss').status_code, 200)
         self.assertEqual(self.stage.quarantined(), [])
         self.assertTrue(any(e['outcome'] == 'quarantined: flagged' for e in self.f.audit()))
+
+    def test_dismiss_does_not_claim_success_on_failure_or_a_concurrent_removal(self):
+        qid = self.upload(EICAR).get_json()['quarantined']
+        url = f'/api/quarantine/{qid}/dismiss'
+        with patch.object(self.stage, 'remove_quarantined', return_value=None):
+            self.assertEqual(self.ed.post(url).status_code, 404)
+        with patch.object(shutil, 'rmtree', side_effect=PermissionError('read-only')):
+            self.assertEqual(self.ed.post(url).status_code, 500)
+        self.assertFalse(any(e['action'] == 'quarantine.dismiss' and e['outcome'] == 'ok' for e in self.f.audit()))
+        self.assertEqual(len(self.stage.quarantined()), 1)
 
     def test_with_the_scanner_down_nothing_is_copied(self):
         self.clamd.stop()
