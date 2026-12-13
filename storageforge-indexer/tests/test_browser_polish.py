@@ -362,7 +362,7 @@ class BrowserPolish(unittest.TestCase):
     def test_the_header_does_not_overflow_on_a_tablet_in_any_view(self):
         for width in (700, 820, 1000):
             page = self.open(self.full, size={'width': width, 'height': 1180})
-            page.wait_for_selector('#sesslen', state='attached')
+            page.wait_for_selector('#lock', state='attached')
             for mode in ('topo', 'graph', 'tasks', 'map', 'scan'):
                 page.click(f'#viewmode button[data-mode="{mode}"]')
                 page.wait_for_timeout(150)
@@ -377,14 +377,14 @@ class BrowserPolish(unittest.TestCase):
 
     def test_the_header_keeps_its_controls_in_view_on_a_wide_screen(self):
         page = self.open(self.full, size={'width': 1280, 'height': 800})
-        page.wait_for_selector('#sesslen', state='attached')
+        page.wait_for_selector('#lock', state='attached')
         self.assertTrue(page.is_hidden('#hmore'))
         self.assertTrue(page.is_visible('#toplanner') and page.is_visible('#prefs') and page.is_visible('#cmdk'))
         self.assertEqual(self.overflow(), {'page': 0, 'bar': 0, 'out': []})
 
     def test_the_header_with_a_security_chip_does_not_overflow_at_820(self):
         page = self.open(self.full, size={'width': 820, 'height': 1180})
-        page.wait_for_selector('#sesslen', state='attached')
+        page.wait_for_selector('#lock', state='attached')
         page.evaluate("""() => { const c = document.querySelector('#threatbanner'); c.hidden = false; c.className = 'threat sec-warning';
           c.replaceChildren(Object.assign(document.createElement('b'), { textContent: 'Security: needs a look' }), Object.assign(document.createElement('span'), { className: 'threat-detail', textContent: 'x'.repeat(300) })); }""")
         self.assertEqual(self.overflow(), {'page': 0, 'bar': 0, 'out': []})

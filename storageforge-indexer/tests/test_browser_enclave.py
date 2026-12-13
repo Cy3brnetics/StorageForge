@@ -115,11 +115,11 @@ class BrowserEnclave(unittest.TestCase):
         self.page.click('#genform button[type=submit]')
         self.page.wait_for_function('() => [...document.querySelectorAll("#keys li")].some((li) => li.textContent.includes("before"))')
         self.page.click('#adnav button[data-sec="enclave"]')
-        self.page.click('#enclavebox button:has-text("Enroll your password with the enclave")')
+        self.page.click('#enclavebox button:has-text("Enroll a step-up passphrase with the enclave")')
         self.page.fill('dialog[open] input[type=password]', PW)
         self.page.click('dialog[open] button[type=submit]')
         self.page.wait_for_function('() => document.querySelector("#enclavebox").textContent.includes("Step-up is on")')
-        self.assertIn('Your password is enrolled', self.page.inner_text('#enclavebox'))
+        self.assertIn('Your step-up passphrase is enrolled', self.page.inner_text('#enclavebox'))
         # now the enclave wants the person: the page asks, the enclave checks, and the key is made
         self.page.click('#adnav button[data-sec="keys"]')
         self.page.fill('#genname', 'after')

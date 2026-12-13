@@ -488,7 +488,7 @@ class BrowserSmoke(unittest.TestCase):
         searches = []
         self.page.on('request', lambda r: searches.append(r.url) if '/api/search' in r.url else None)
         for tab, sel, typed in (('jobs', '#scanhost', '/mnt/x'), ('/admin#/keys', '#genname', 'a/b'), ('/admin#/connections', '#instpw', 'pa/ss'),
-                                ('/admin#/account', '#pwnew', 'pa/ss'), ('/logs', '#hl-q', '/var/log')):
+                                ('/logs', '#hl-q', '/var/log')):      # (the account's own password field went with the sign-in: #instpw is a password)
             if tab.startswith('/'):
                 self.page.goto(self.base + tab)
                 self.page.wait_for_selector('html[data-route-ready]', state='attached')
