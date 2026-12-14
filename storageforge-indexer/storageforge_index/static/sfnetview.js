@@ -13,7 +13,7 @@ const SFN_STEP = {
   'key refused': 'the key the host made is one another member has: take the rotation back',
 };
 const SFN_LINK_NAME = 'The controller';
-const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js), or its paths (ringview.js)
+const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js), its paths (ringview.js), or its lockdown (lockdownview.js)
 
 function sfnErr(err) { return (err.body && err.body.error) || err.message; }
 
@@ -250,7 +250,7 @@ async function sfnView(content) {
   }
   // the network, its rules and its traffic: the last two say how to get in, so they are for security.view, as the firewall view is
   const tabs = can('security.view') ? sfNode('div', { class: 'seg sm', role: 'group', 'aria-label': t('sfr.tabs') },
-    [['network', t('sfr.tab.network')], ['rules', t('sfr.tab.rules')], ['traffic', t('sfr.tab.traffic')], ['paths', t('sfr.tab.paths')]].map(([id, label]) => {
+    [['network', t('sfr.tab.network')], ['rules', t('sfr.tab.rules')], ['traffic', t('sfr.tab.traffic')], ['paths', t('sfr.tab.paths')], ['lockdown', t('sfr.tab.lockdown')]].map(([id, label]) => {
       const b = button(label, () => { SFN.tab = id; loadInfra(); }, SFN.tab === id ? 'on' : '');
       b.setAttribute('aria-pressed', String(SFN.tab === id));
       return b;
@@ -258,7 +258,7 @@ async function sfnView(content) {
   if (tabs && SFN.tab !== 'network') {
     const body = sfNode('div', { class: 'stack' }, sfNode('p', { class: 'muted small' }, t('sfr.loading')));
     content.replaceChildren(tabs, body);
-    try { await ({ rules: sfrRules, traffic: sfrTraffic, paths: ringPaths }[SFN.tab] || sfrTraffic)(body); } catch (err) { body.replaceChildren(sfNode('p', { class: 'st-failed' }, sfnErr(err))); }
+    try { await ({ rules: sfrRules, traffic: sfrTraffic, paths: ringPaths, lockdown: lockdownTab }[SFN.tab] || sfrTraffic)(body); } catch (err) { body.replaceChildren(sfNode('p', { class: 'st-failed' }, sfnErr(err))); }
     return;
   }
   const n = d.network, found = sfnFindings(d), live = d.members.filter((m) => !m.host.includes('(revoked'));

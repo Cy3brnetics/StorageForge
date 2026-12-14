@@ -23,8 +23,14 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import (accessrules as ar, apiconn, changes, firewall, inframeasure, jobs, lockdown, moves, sfnetdevices, sfnetwork,  # noqa: F401
-                                steps_infra, steps_lockdown, steps_sfnetpath, users)
+from storageforge_index import (accessrules as ar, apiconn, changes, firewall, inframeasure, jobs, lockdown, moves, permissions, server, sfnetdevices,  # noqa: F401
+                                sfnetwork, steps_infra, steps_lockdown, steps_sfnetpath, users)
+from signin import confirm, sign_in, sign_in_page
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
 from test_sfnet import key
 
 PW = 'correct horse battery staple 9'
@@ -466,6 +472,93 @@ class Planned(Base):
         self.assertTrue(st['pve']['observe_ready'])
         self.assertEqual(st['nas']['on_host'], 'absent')
         self.assertFalse(lockdown.state(self.conn)['enforce'])
+
+
+class Routes(Base):
+    """security.view reads, security.manage changes, each change asks for a fresh second factor, and each is in the audit log."""
+
+    def test_the_rights_the_step_up_and_the_audit(self):
+        for method, path, need in (('GET', '/api/lockdown', 'security.view'), ('GET', '/api/lockdown/pve/preflight', 'security.view'),
+                                   ('POST', '/api/lockdown/pve', 'security.manage'), ('POST', '/api/lockdown/pve/ack', 'security.manage'),
+                                   ('POST', '/api/lockdown/pve/fix', 'security.manage'), ('POST', '/api/lockdown/plan', 'security.manage'),
+                                   ('POST', '/api/lockdown/settings', 'security.manage')):
+            self.assertEqual(permissions.required(method, path), need, path)
+        users.create(self.conn, 'viewer', PW, 'viewer')
+        p = mock.patch('storageforge_index.lockdown._answers', self.probe)
+        p.start()
+        self.addCleanup(p.stop)
+        app = server.create_app(server.App(self.db), 's' * 48)
+        admin, viewer = app.test_client(), app.test_client()
+        self.assertEqual(sign_in(viewer, 'viewer').status_code, 200)
+        self.assertEqual(sign_in(admin, 'gabe', fresh=False).status_code, 200)
+        hosts = {h['host'] for h in viewer.get('/api/lockdown').get_json()['hosts']}
+        self.assertTrue({'pve', 'nas'} <= hosts, hosts)
+        self.assertTrue(viewer.get('/api/lockdown/pve/preflight').get_json()['ok'])
+        self.assertEqual(viewer.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'observe', 'rollback': 10}).status_code, 403)
+        stale = admin.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'observe', 'rollback': 10})
+        self.assertEqual((stale.status_code, stale.get_json().get('reauth')), (403, True), 'a fresh second factor first')
+        self.assertEqual(confirm(admin).status_code, 200)
+        bad = admin.post('/api/lockdown/pve', json={'exempt': [{'cidr': '100.64.0.0/10', 'ports': [], 'why': 'tailnet'}]})
+        self.assertEqual(bad.status_code, 400, 'never the tailnet range')
+        ok = admin.post('/api/lockdown/pve', json={'exempt': [{'iface': 'tailscale0', 'ports': [], 'why': 'the tailnet'}]})
+        self.assertEqual((ok.status_code, ok.get_json()['exempt'][0]['iface']), (200, 'tailscale0'), ok.get_json())
+        enforce = admin.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'enforce', 'rollback': 10})
+        self.assertEqual(enforce.status_code, 400)
+        self.assertIn('later version', enforce.get_json()['error'])
+        made = admin.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'observe', 'rollback': 10})
+        self.assertEqual(made.status_code, 200, made.get_json())
+        wrong = admin.post('/api/lockdown/pve/ack', json={'what': 'single_path', 'typed': 'yes'})
+        self.assertEqual(wrong.status_code, 400)
+        self.assertEqual(admin.post('/api/lockdown/pve/ack', json={'what': 'single_path', 'typed': 'pve has one path'}).status_code, 200)
+        self.assertEqual(admin.post('/api/lockdown/settings', json={'controller_machine': None}).status_code, 200)
+        actions = [tuple(r) for r in self.conn.all("SELECT action, outcome FROM audit_log WHERE action LIKE 'lockdown.%' ORDER BY audit_id")]
+        self.assertEqual(actions, [('lockdown.host', 'ok'), ('lockdown.plan', 'denied'), ('lockdown.plan', 'ok'), ('lockdown.ack', 'denied'),
+                                   ('lockdown.ack', 'ok'), ('lockdown.settings', 'ok')])
+
+
+@unittest.skipUnless(sync_playwright, 'needs playwright (CI has it)')
+class InTheBrowser(Base):
+    """The tab and a host's details, drawn from the routes in a real browser: every string from the locale, nothing left untranslated."""
+
+    def test_the_tab_and_a_hosts_details(self):
+        from werkzeug.serving import make_server
+        self.readings['pve']['lockdown'].update(loaded=True, log=[f'{int(time.time())}.5 pve kernel: sf-lockdown IN=tailscale0 OUT= SRC=100.100.1.2 DST=10.0.0.3 LEN=60 PROTO=TCP SPT=40000 DPT=22 SYN'])
+        self.readings['pve']['lockdown']['interfaces'].append('tailscale0')
+        p = mock.patch('storageforge_index.lockdown._answers', self.probe)
+        p.start()
+        self.addCleanup(p.stop)
+        http = make_server('127.0.0.1', 0, server.create_app(server.App(self.db), 's' * 48), threaded=True)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.shutdown)
+        base = f'http://127.0.0.1:{http.server_port}'
+        pw = sync_playwright().start()
+        self.addCleanup(pw.stop)
+        browser = pw.chromium.launch()
+        self.addCleanup(browser.close)
+        page = browser.new_page()
+        page.set_default_timeout(30000)
+        errors = []
+        page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
+        sign_in_page(page, base, 'gabe')
+        page.wait_for_url(base + '/**')
+        page.wait_for_selector('html[data-route-ready]', state='attached')
+        text = page.evaluate("""async () => {
+            const box = document.createElement('div'); document.body.append(box);
+            await lockdownTab(box);
+            const list = box.innerText;
+            LKD.host = 'pve'; LKD.pf.pve = await getJSON('/api/lockdown/pve/preflight');
+            await lockdownTab(box);
+            return [list, box.innerText, box.querySelectorAll('#lkd-details section').length];
+        }""")
+        self.assertEqual(errors, [])
+        listed, details, sections = text
+        self.assertIn('pve', listed)
+        self.assertIn('later version', listed)
+        self.assertEqual(sections, 6)
+        self.assertIn('100.100.1.2 (tailscale0)', details)
+        self.assertIn('tailnet (tailscale0)', details, 'the would-cut list names a tailnet source as one')
+        self.assertIn('rack 2', details)
+        self.assertNotRegex(details, r'\block\.[a-z_]+', 'no key left untranslated')
 
 
 class Repointed(unittest.TestCase):
