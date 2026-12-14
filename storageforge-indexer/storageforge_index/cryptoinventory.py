@@ -708,6 +708,11 @@ def _wireguard(conn) -> list[dict]:
     except Exception:
         out.append(row('sfnet-operator-devices', 'WireGuard', 'Operator devices on the storage network', 'not known', 'needs-action', 'Could not be read.'))
     try:
+        from . import mgmtgw
+        out += mgmtgw.inventory_rows(conn)
+    except Exception:
+        out.append(row('sfnet-mgmt-gateways', 'WireGuard', 'Management gateways of the storage network', 'not known', 'needs-action', 'Could not be read.'))
+    try:
         peers = tbadapters.wg_peers(conn)
     except Exception:
         peers = []

@@ -190,6 +190,10 @@ def leave(conn: Conn, host, actor: str) -> dict:
             # a path through a member that is gone is a path nobody is told is gone
             raise sfnet.NetworkError(f'{name} is the access hub of operator device{"s" if len(homed) > 1 else ""} {", ".join(homed)}: revoke '
                                      f'{"them" if len(homed) > 1 else "it"} and enrol again through another hub first')
+        subnets = [r['subnet'] for r in sfnet.gateway_records(network, name)]
+        if subnets:
+            # a gateway that is gone keeps its subnet on record as carried by nobody, and its rules on the host
+            raise sfnet.NetworkError(f'{name} is a management gateway of {", ".join(subnets)}: take it off as the gateway first')
         member = dict(sfnet.revoke(network, name))
         _guard(conn, before, network, f'taking {name} off the storage network')
         _save(conn, network, actor)

@@ -233,6 +233,8 @@ SCHEMA = {
     ('ip', 'dhcp-server', 'lease'): ('add', {'address': _ip_ok, 'mac-address': _mac, 'server': _name, 'comment': _comment}, ('address', 'mac-address')),
     ('ip', 'dhcp-client'): ('add', {'interface': _name, 'add-default-route': _yesno, 'use-peer-dns': _yesno, 'disabled': _yesno}, ('interface',)),
     ('interface', 'wireguard'): ('add', {'name': _name, 'listen-port': _ports, 'private-key': _wgkey, 'mtu': _int}, ('name',)),
+    # a RouterOS service limited to where it may be reached from (ros-service-from, mgmtgw.py): what the device itself enforces
+    ('ip', 'service'): ('set', {'numbers': _oneof('api', 'api-ssl', 'ftp', 'ssh', 'telnet', 'winbox', 'www', 'www-ssl'), 'address': _cidrs, 'disabled': _yesno}, ('numbers',)),
     ('interface', 'wireguard', 'peers'): ('add', {'interface': _name, 'public-key': _wgkey, 'allowed-address': _cidrs, 'endpoint-address': _endpoint, 'endpoint-port': _ports, 'persistent-keepalive': _name, 'comment': _comment, 'preshared-key': _vaultref}, ('interface', 'public-key')),
 }
 SECRET_ATTRS = {'private-key', 'preshared-key'}

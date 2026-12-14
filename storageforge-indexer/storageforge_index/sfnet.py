@@ -38,6 +38,11 @@ peer entry on its two hubs only. Every other member trusts hub A's peer for the 
 exception to the /32 rule, and a hub never carries the other hub's. The network dict carries them as `devices` while it is worked out
 (sfnetwork.load), never stored with it.
 
+Management gateways (mgmtgw.py) are members on a management LAN of switches, routers and BMCs that are no members. The network dict
+keeps them as `mgmt`: per subnet its one or two gateways and the one that carries it now. The member the controller is and every access
+hub trust that gateway's peer for the whole subnet beside its /32 (desired_peers): the other exception to the /32 rule, and no other
+member is given a subnet.
+
 Every pair of peers also shares a WireGuard preshared key, mixed into the X25519 handshake: WireGuard's own answer to traffic
 recorded now and decrypted by a quantum computer later. It is the one secret the controller makes for this network, one per pair
 (pairs), kept in the vault by sfnetwork.py; here a pair's key is only a vault secret's name, which steps() hands to the wg-peer step
@@ -164,6 +169,42 @@ def homed(network: dict, hub: str) -> list[str]:
 
 def access_hubs(network: dict) -> list[str]:
     return sorted({d[f'hub_{side}'] for d in devices(network) for side in ('a', 'b') if d.get(f'hub_{side}')})
+
+
+# Management gateways (mgmtgw.py): a member on a management LAN carries that subnet for the controller and the access hubs, and
+# forwards to its administration ports only. The administration ports of what sits there: SSH, a web panel, RouterOS's winbox and API
+# (8291, 8728, 8729), and a BMC's IPMI over LAN (623, UDP).
+GATEWAY_TCP = (22, 80, 443, 8291, 8728, 8729)
+GATEWAY_UDP = (623,)
+
+
+def mgmt_subnets(network: dict) -> list[dict]:
+    """The management subnets on record (network['mgmt']), each with the gateway that carries it now (`active`), when that gateway is an
+    active member; one whose gateway is not is carried by nobody until it is, or until a failover names the other."""
+    out = []
+    for rec in network.get('mgmt') or []:
+        if not isinstance(rec, dict) or not rec.get('subnet'):
+            continue
+        m = member(network, rec.get('active') or '')
+        out.append({**rec, 'carried': bool(m and m.get('state') == 'active' and rec.get('active') in (rec.get('gateways') or []))})
+    return out
+
+
+def gateway_of(network: dict, host: str) -> list[dict]:
+    """The management subnets this member carries now: it is their active gateway."""
+    return [r for r in mgmt_subnets(network) if r['carried'] and r['active'] == host]
+
+
+def gateway_records(network: dict, host: str) -> list[dict]:
+    """Every management subnet this member is a gateway of, active or standby: a standby has the forward rules loaded too, so a
+    failover moves only the subnet on the controller's and the hubs' peers."""
+    return [r for r in mgmt_subnets(network) if host in (r.get('gateways') or [])]
+
+
+def route_takers(network: dict) -> set:
+    """Who routes the management subnets into the network: the member the controller is, and the access hubs, which forward the
+    operator devices' traffic. No other member is given a subnet: its own LAN keeps its route, and it has no business there."""
+    return {h for h in (network.get('controller'), *access_hubs(network)) if h}
 
 
 def device_addresses(network: dict, taken=()) -> tuple[str, str]:
@@ -367,6 +408,7 @@ def desired_peers(network: dict, host: str) -> list[dict]:
     if me is None or me['state'] != 'active':
         return []
     out = []
+    takers = route_takers(network)
     for m in network['members']:
         if m is me or m['state'] != 'active':
             continue
@@ -382,6 +424,12 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         for extra in homed(network, m['host']):
             if extra not in allowed:
                 allowed.append(extra)
+        # a management gateway carries its subnets for the controller and the access hubs only, and only the active one of a pair:
+        # WireGuard keeps a range on one peer, so a failover moves it (mgmtgw.failover)
+        if host in takers:
+            for rec in gateway_of(network, m['host']):
+                if rec['subnet'] not in allowed:
+                    allowed.append(rec['subnet'])
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')
         endpoint = format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])

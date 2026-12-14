@@ -54,13 +54,14 @@ ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unles
 # 3: the guard-* and opfwd-* verbs of an access hub of operator devices.
 # 4: the relay-* verbs of a relay member of the storage network (its meters, steps_sfnetpath.py).
 # 5: lock-has, lock-same and lock-del, for the mgmt-lockdown step (steps_lockdown.py): a second run that changes nothing, and absent.
+# 6: the gwguard-* verbs of a management gateway (mgmtgw.py): its subnets shut off from the interface while no table that knows them is loaded.
 # A v1 program has no `version` verb: the reading reports it as 1 (inframeasure.py).
-FWRULES_VERSION = 5
+FWRULES_VERSION = 6
 FWRULES = r"""#!/usr/bin/env bash
 # storageforge-fwrules: written by StorageForge. Writes firewall rules a plan asked for, in whichever firewall this host runs.
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-FWRULES_VERSION=5
+FWRULES_VERSION=6
 DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
 SHARES=storageforge_shares
 RULES=storageforge_rules
@@ -344,6 +345,26 @@ guard_set() { # iface slice
 }
 guard_del() { rm -f "$DIR/guard.nft"; nft delete table inet "$GUARD" 2>/dev/null || true; }
 guard_has() { [[ -r $DIR/guard.nft ]] || nft list table inet "$GUARD" >/dev/null 2>&1; }
+# A management gateway (mgmtgw.py) forwards into its subnets only through the sfnet table's forward chain. When that table goes back to
+# one from before the gateway, or goes, gwguard-set shuts the subnets off from the interface, both ways, until a table that knows them
+# is loaded: that load runs gwguard-del. Boot loads it again.
+GWGUARD=storageforge_sfnet_gwguard
+gwguard_set() { # iface cidr[,cidr...]
+  [[ ${1:-} =~ ^[A-Za-z0-9_.@-]{1,15}$ && ${2:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}(,[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}){0,63}$ ]] || { echo "usage: gwguard-set IFACE CIDR[,CIDR...]" >&2; return 2; }
+  mkdir -p "$DIR"
+  { echo "table inet $GWGUARD {"
+    echo "  chain forward {"
+    echo "    type filter hook forward priority -150; policy accept;"
+    echo "    iifname \"$1\" ip daddr { ${2//,/, } } counter drop comment \"sfnet-gwguard\""
+    echo "    oifname \"$1\" ip saddr { ${2//,/, } } counter drop comment \"sfnet-gwguard\""
+    echo "  }"
+    echo "}"; } >"$DIR/gwguard.nft.new"
+  tbl_load "$GWGUARD" "$DIR/gwguard.nft.new" check || { rm -f "$DIR/gwguard.nft.new"; return 1; }
+  mv -f "$DIR/gwguard.nft.new" "$DIR/gwguard.nft"
+  tbl_load "$GWGUARD" "$DIR/gwguard.nft"
+}
+gwguard_del() { rm -f "$DIR/gwguard.nft"; nft delete table inet "$GWGUARD" 2>/dev/null || true; }
+gwguard_has() { [[ -r $DIR/gwguard.nft ]] || nft list table inet "$GWGUARD" >/dev/null 2>&1; }
 opfwd_on() { # the value before goes into the drop-in, for opfwd-off
   local cur; cur=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || :)
   mkdir -p "${OPFWD%/*}"
@@ -506,6 +527,7 @@ case $cmd in
     # and the default deny of the StorageForge network, which the interface comes up into
     if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
     if [[ -r $DIR/guard.nft ]]; then tbl_load "$GUARD" "$DIR/guard.nft"; fi
+    if [[ -r $DIR/gwguard.nft ]]; then tbl_load "$GWGUARD" "$DIR/gwguard.nft"; fi
     if [[ -r $DIR/lockdown.nft ]]; then tbl_load "$LOCK" "$DIR/lockdown.nft"; fi
     if [[ -r $DIR/relay.nft ]]; then tbl_load "$RELAY" "$DIR/relay.nft"; fi ;;
   boot-late) undo_pending late ;;   # once the network managers are up: what a network step's lines need
@@ -521,6 +543,9 @@ case $cmd in
   guard-set) guard_set "$@" ;;
   guard-del) guard_del ;;
   guard-has) guard_has ;;
+  gwguard-set) gwguard_set "$@" ;;
+  gwguard-del) gwguard_del ;;
+  gwguard-has) gwguard_has ;;
   opfwd-has) [[ -s $OPFWD ]] ;;
   opfwd-on) opfwd_on ;;
   opfwd-off) opfwd_off ;;
@@ -544,7 +569,7 @@ case $cmd in
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
   state) state ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|lock-has|lock-same|lock-del|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|gwguard-set|gwguard-del|gwguard-has|opfwd-has|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|lock-has|lock-same|lock-del|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
 esac
 """
 
@@ -960,7 +985,12 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
     try wg set "$iface" peer "$key" "${more[@]}" || rc=1
     if ((rc == 0)) && [[ -n $allowed ]] && command -v ip >/dev/null; then
       local _c _cs=(); IFS=, read -ra _cs <<<"$allowed"
-      for _c in "${_cs[@]}"; do [[ $_c == */32 ]] && ip route replace "$_c" dev "$iface" 2>/dev/null || true; done
+      # a /32 beside the peer's own (an operator device's, a brick's) is routed here; a wider range (a management subnet a gateway
+      # carries, mgmtgw.py) only where this host has no route to it at all, so a LAN it is on keeps its own route
+      for _c in "${_cs[@]}"; do
+        if [[ $_c == */32 ]]; then ip route replace "$_c" dev "$iface" 2>/dev/null || true
+        elif [[ $_c =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ && -z $(ip -4 route show exact "$_c" 2>/dev/null) ]]; then ip route add "$_c" dev "$iface" 2>/dev/null || true; fi
+      done
     fi
     [[ -n $tmpd ]] && rm -rf -- "$tmpd"
     # the proof the controller takes that this end holds the pair's key: a release alone is not, as this step can fail after it
