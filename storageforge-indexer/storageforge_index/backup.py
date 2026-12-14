@@ -48,6 +48,7 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'access_lists', 'access_rules',         # rule lists and each scope's rules in order (accessrules.py): typed by people
              'files_index_tokens',                   # SF Files' read tokens, as their hash (filesindex.py): made by an admin
              'sfnet_operators',                      # operator devices (sfnetdevices.py): who has one, its addresses, hubs and public key
+             'lockdown',                             # each host's lockdown: its mode, ports, reviewed exemptions, break-glass record and typed acknowledgements
              'ssh_certificates', 'ssh_ca_hosts',     # which SSH certificates were issued and revoked, and the hosts opted in: the revocation list is made from the first
              'agents',                               # each agent's pinned key and the last manifest counter signed for its host, which must not start again from 1
              'agent_peers',                          # the last batch counter taken from each agent: restored at 0, a recorded old batch would be taken again
@@ -71,6 +72,7 @@ REBUILDABLE = ('host_kex', 'network_scans', 'network_scan_hosts', 'traffic_sampl
                'graph_nodes', 'graph_edges', 'git_repos', 'docker_hosts', 'host_network', 'deploy_runs', 'deploy_groups', 'host_checks', 'job_runs', 'alerts', 'notification_mutes', 'notification_events', 'log_rules', 'log_rule_hits',
                'web_sessions', 'schema_version', 'task_runs', 'host_logs', 'host_log_lines', 'host_log_status', 'host_log_counts', 'host_log_kinds', 'mount_usage', 'schedule_runs', 'job_state', 'clamav_runs',
                'security_measurements', 'graph_snapshots', 'security_playbook_runs', 'security_readings', 'security_ban_history', 'scan_signatures',
+               'sfnet_path_drills',                 # what the last path drill on each member said: the next drill says it again
                'agent_records', 'agent_events',     # what agents said, and the receiver's notes on it: claims and history
                'agent_disks', 'agent_file_events', 'agent_file_reads', 'agent_inventory',   # what was made of what agents said: the next readings make it again
                'platform_objects',                  # what the last read of each API connection found: the next read finds it again

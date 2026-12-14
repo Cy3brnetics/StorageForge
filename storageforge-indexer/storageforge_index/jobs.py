@@ -135,7 +135,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
         indexed = c.get('src') or {}
         source_bytes = indexed.get('bytes') if indexed.get('entries') else None
         if s['method'] == 'backup':
-            bk = _backup_spec(plan, s, c, sh, paused, hs)
+            bk = _backup_spec(plan, s, c, sh, paused, hs, conn)
             if s['options'].get('takeover'):      # the backup it takes over, as the person took it over into this plan (BK-13)
                 try:
                     bk['took_over'] = backtakeover.record(conn, plan['id'], s['id'], sh['name'], s['options']['takeover'])
@@ -161,7 +161,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
             'id': jid, 'plan_id': plan['id'], 'step': s['id'], 'method': s['method'],
             'name': f'{s["method"]} {sh["name"]}:{s["src"]["path"]} -> {dh["name"]}:{dst_resolved}' + (f' (via {remote_worker["name"]})' if remote_worker else ''),
             'runner': dh['name'], 'source': sh['name'], 'local': sh['name'] == dh['name'],
-            'src_host': sh['ssh_host'], 'src_port': sh['ssh_port'] or 22,
+            'src_host': _peer(conn, sh, o, s['id']), 'src_port': sh['ssh_port'] or 22,
             'src': s['src']['path'], 'dst': dst_resolved, 'source_bytes': source_bytes,
             'dst_mount': (c.get('dst') or {}).get('planned_mount') or (c.get('dst') or {}).get('mount') or '/',
             'flags': ' '.join(f for f, on in (('checksum', o['checksum']), ('delete', o['delete']), ('onefs', o['one_fs']),
@@ -177,7 +177,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
             'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': o['verify'],
             'keep': ' '.join(keep), 'lowest': next((lv for lv in LEVELS if o['keep'].get(lv)), 'daily'),
             'paused': jid in paused,
-            'routes': o.get('routes') or [], 'dedup': bool(o.get('dedup')), 'hash': o.get('hash') or 'sha256',
+            'routes': _peer_routes(conn, sh, o) if sh['name'] != dh['name'] else (o.get('routes') or []), 'dedup': bool(o.get('dedup')), 'hash': o.get('hash') or 'sha256',
             'dedup_hardlink': bool(o.get('dedup_hardlink')), 'dedup_min_kb': o.get('dedup_min_kb') or 1024,
             'transport': o.get('transport') or 'rsync', 'preflight': bool(o.get('preflight')),
             'reserve_gb': o.get('reserve_gb', 1), 'extent_dedup': o.get('extent_dedup'),
@@ -262,13 +262,32 @@ def _other_jobs_section(others: list[dict]) -> str:
     return ''.join(parts)
 
 
-def _repo_addr(host: dict) -> str:
-    """How a job names the repository host: its SSH address, an IPv6 one in brackets."""
-    a = host['ssh_host'] or ''
+def _peer(conn: Conn, h: dict, o: dict, step) -> str:
+    """The address a job reaches the other host at first: its storage network address for a step with peer_via sfnet (lockdown.py)
+    while it is an active member, else its SSH address (the step's check says so). The host key it checks is the one pinned for the
+    host either way."""
+    return moves.peer_address(conn, h, o) or h['ssh_host']
+
+
+def _peer_routes(conn: Conn | None, h: dict | None, o: dict) -> list[dict]:
+    """The routes a job tries in turn (storageforge-job's resolve_route). peer_via sfnet with h an active member: its storage network
+    address first, then its own, so a job still runs while the storage network is down; the lockdown's observe cuts nothing, and a
+    later enforce (require_sfnet) is what takes the second away. Then the step's own routes."""
+    routes = list(o.get('routes') or [])
+    a = moves.peer_address(conn, h, o) if conn is not None and h else None
+    if not a:
+        return routes
+    first = [{'via': 'sfnet', 'address': a, 'iface': None}, {'via': 'lan', 'address': h['ssh_host'], 'iface': None}]
+    return first + [r for r in routes if r.get('address') not in (a, h['ssh_host'])]
+
+
+def _repo_addr(host: dict, conn: Conn | None = None, o: dict | None = None, step=None) -> str:
+    """How a job names the repository host: its SSH address (or its storage network address with peer_via sfnet), an IPv6 one in brackets."""
+    a = (_peer(conn, host, o, step) if conn is not None and o else host['ssh_host']) or ''
     return f'[{a}]' if ':' in a and not a.startswith('[') else a
 
 
-def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | None = None) -> dict:
+def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | None = None, conn: Conn | None = None) -> dict:
     """A backup step as a job: it runs on the host that holds the folder, which is its source too, so its pre and post commands and its
     btrfs snapshot go through the serve conf there as a local job's do. 'backup' is the adapter's job (backuptools.validate), with the
     name of the vault secret that is its repository key and, for a backend, the names of the vault secrets its credentials are, never a
@@ -288,7 +307,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
     try:
         bk = backuptools.validate({
             'id': jid, 'host': h['name'], 'tool': o['tool'], 'kind': o['repo_kind'], 'src': s['src']['path'], 'repo': s['dst'].get('path'),
-            'repo_host': _repo_addr(rh) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
+            'repo_host': _repo_addr(rh, conn, o, s['id']) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
             'backend': o.get('backend'), 'where': o.get('backend_where'), 'credentials': o.get('credentials') or [], 'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
             'compression': o['compression'], 'excludes': s['excludes'], 'one_fs': o['one_fs'], 'append_only': o['append_only'],
             'key_mode': o['key_mode'], 'key_file': o.get('key_file')})
@@ -304,7 +323,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
         'flags': 'onefs' if o['one_fs'] else '', 'excludes': s['excludes'], 'schedule': o['schedule'],
         'window': o['window'], 'bw_day': o['bwlimit'], 'bw_night': o['bwlimit_night'], 'night': o['night'],
         'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': None if o['check'] == 'none' else o['check'],
-        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': (o.get('routes') or []) if rh else [], 'dedup': False, 'hash': 'sha256',
+        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': _peer_routes(conn, rh, o) if rh else [], 'dedup': False, 'hash': 'sha256',
         'dedup_hardlink': False, 'dedup_min_kb': 1024, 'transport': 'rsync', 'preflight': False, 'reserve_gb': 1, 'extent_dedup': None,
         'hostkey': hostkey, 'backup': bk, **({'repo_server': rh['name']} if rh else {}),
         **({'offsite': o.get('offsite', True) is not False} if o['repo_kind'] == 'backend' else {}),
