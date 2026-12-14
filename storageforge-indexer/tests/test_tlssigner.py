@@ -167,6 +167,26 @@ class Signer(Base):
         with self.assertRaises(ValueError):
             tlssigner.request(self.req, 'unknown', 'ann')
 
+    def test_a_folder_a_link_or_a_fifo_is_refused_removed_and_renewal_goes_on(self):
+        self.run_once()
+        leaf = self.leaf()
+        reqs = self.req / 'requests'
+        (reqs / 'empty.json').mkdir()
+        (reqs / 'full.json').mkdir()
+        (reqs / 'full.json' / 'x').write_text('x')
+        (reqs / 'link.json').symlink_to(self.webca / 'ca.key')
+        os.mkfifo(reqs / 'fifo.json')
+        state = self.run_once(now=NOW + 377 * DAY)
+        self.assertEqual([p.name for p in reqs.iterdir() if not p.name.startswith('.refused-')], [], 'each is gone')
+        self.assertTrue((self.webca / 'ca.key').exists(), 'the link, not what it points at')
+        self.assertNotEqual(self.leaf(), leaf, 'the pass went on to the reissue that was due')
+        self.assertEqual(state['leaf_fingerprint'], webca.fingerprint(self.leaf()))
+        self.assertEqual(json.loads((self.req / 'public' / 'state.json').read_text()), state)
+        self.assertIn('refused', state['error'])
+        self.assertNotIn('PRIVATE', json.dumps(state))
+        again = self.run_once()
+        self.assertEqual(again['last_request'], state['last_request'], 'nothing is read again')
+
     def test_a_certificate_it_cannot_read_is_kept_and_said(self):
         (self.tls / 'tls_cert').write_text('cert')
         (self.tls / 'tls_key').write_text('key')

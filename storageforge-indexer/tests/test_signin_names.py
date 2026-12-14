@@ -371,7 +371,7 @@ class InitSecrets(unittest.TestCase):
         self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), f'server_name {TAIL};\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 302 https://sf.home.lan:9443$request_uri;\n')
         for name in ('signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
-            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o440, name)    # root's, nginx's group reads it
         sans = self.sans()
         for name in (MAIN, ALSO, 'forge.office.example'):
             self.assertIn(f'DNS:{name}', sans)
@@ -422,6 +422,29 @@ class InitSecrets(unittest.TestCase):
         (self.app / 'tls_cert').chmod(0o600)
         self.assertEqual((self.app / 'tls_cert').read_bytes(), (self.tmp / 'secrets' / 'webca' / 'ca.crt').read_bytes())
         self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'webca' / 'ca.key').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'tlsreq' / 'requests').stat().st_mode), 0o730)
+
+    def test_sf_tls_is_root_s_and_sticky_and_a_failed_tls_init_does_not_fail_an_upgrade(self):
+        """The tls-signer (nginx's uid) may replace the certificate and its key and nothing else in sf-tls: the folder is root's,
+        group 101, sticky; the lines nginx includes are root's 0440. (Owners are the real script's chown lines, a no-op here: the
+        gated RuntimeStack test tries them as uid 101.) And when tls init cannot run at all, an install with a certificate deploys."""
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(self.proxy.stat().st_mode), 0o1770)
+        for name in ('proxy_auth.conf', 'signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o440, name)
+        for name in ('tls_cert', 'tls_key'):
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
+        script = (DOCKER / 'init-volumes.sh').read_text()
+        self.assertIn('chown root:101 "$PROXY" "$PROXY"/*\nchown 101:101 "$PROXY/tls_cert" "$PROXY/tls_key"', script)
+        # a deploy where tls init fails (here: no Python for it) and nothing it makes exists yet, but a certificate does
+        shutil.rmtree(self.tmp / 'secrets' / 'tlsreq')
+        shutil.rmtree(self.tmp / 'secrets' / 'webca')
+        (self.tmp / 'bin' / 'python').write_text(f'#!/bin/sh\ncase "$*" in *storageforge_index\ tls*) exit 1 ;; esac\nexec {sys.executable} "$@"\n')
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('the web certificate was kept as it is', r.stderr)
+        self.assertTrue((self.tmp / 'secrets' / 'tlsreq' / 'requests').is_dir())
         self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'tlsreq' / 'requests').stat().st_mode), 0o730)
 
     def test_a_name_that_is_not_one_stops_the_deploy(self):

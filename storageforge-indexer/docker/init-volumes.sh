@@ -119,14 +119,22 @@ python -m storageforge_index tls init --webca "$WEBCA" --tls "$PROXY" --req "$TL
 # the certificate is one it signed; else the certificate itself. The public halves only: the keys stay with the signer and the proxy
 if [ -s "$TLSREQ/public/ca.crt" ]; then cp "$TLSREQ/public/ca.crt" "$APP/tls_cert"; else cp "$PROXY/tls_cert" "$APP/tls_cert"; fi
 
+mkdir -p "$WEBCA" "$TLSREQ/requests" "$TLSREQ/public"      # also when tls init could not run: the deploy goes on
 chown -R 10001:10001 "$APP" "$VAULT"
-# the tls-signer service runs as nginx's uid (101) and writes the certificate here, so the folder is its owner's to write; the proxy
-# mounts it read-only
-chown -R 101:101 "$PROXY" "$WEBCA" "$TLSREQ"
+# sf-tls: root's, group 101, sticky (1770). The tls-signer (uid 101) may add files and replace the ones it owns, the certificate and
+# its key, and nothing else: the lines nginx includes are root's (0440, read by nginx through its group), so whoever holds the signer
+# cannot rewrite nginx's configuration. A certificate an install from before left (uid 101) stays the signer's to replace. The proxy
+# mounts the folder read-only.
+chown -R 101:101 "$WEBCA" "$TLSREQ"
 chown 101:10001 "$TLSREQ/requests"
+chown root:101 "$PROXY" "$PROXY"/*
+chown 101:101 "$PROXY/tls_cert" "$PROXY/tls_key"
 chmod 0500 "$APP" "$VAULT"
-chmod 0700 "$PROXY" "$WEBCA"
-chmod 0400 "$APP"/* "$PROXY"/* "$VAULT"/*
+chmod 1770 "$PROXY"
+chmod 0700 "$WEBCA"
+chmod 0400 "$APP"/* "$VAULT"/*
+chmod 0440 "$PROXY"/*
+chmod 0400 "$PROXY/tls_cert" "$PROXY/tls_key"
 chmod 0600 "$WEBCA/ca.key" 2>/dev/null || true
 # tlsreq: the app (uid 10001) reads public/ and leaves requests in requests/, which it may write to but not list; the signer owns both
 chmod 0755 "$TLSREQ" "$TLSREQ/public"

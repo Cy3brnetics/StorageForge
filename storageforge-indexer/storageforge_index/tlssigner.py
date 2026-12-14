@@ -177,6 +177,24 @@ def request(req_dir, kind: str, by: str, label: str | None = None) -> str:
     return rid
 
 
+def _remove(path: Path) -> str | None:
+    """Take a done or refused request away, whatever it is: a file, a link, a FIFO, or a folder (put aside under a dot name, which no
+    pass reads again, when it is not empty). None when it is gone, else why not: the pass goes on either way."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            try:
+                path.rmdir()
+            except OSError:
+                path.rename(path.with_name(f'.refused-{uuid.uuid4().hex}'))
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f'the request {path.name} could not be removed ({exc.strerror})'
+    return None
+
+
 def _requests(req_dir: Path):
     """(id, path, body or None, why it was refused), oldest first. A file is opened without following a link, and must be a plain
     file of at most 4 KB holding exactly the keys a request has."""
@@ -374,10 +392,10 @@ def _run_once(webca_dir: Path, tls_dir: Path, req_dir: Path, env: dict, now, hos
                 done.update(ok=False, error=f'{body["kind"]} failed: {exc}')
         s.log.append(f'request {done["kind"] or "?"} by {done["by"] or "?"}: ' + ('done' if done['ok'] else done['error']))
         last = done
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        gone = _remove(path)
+        if gone:
+            s.log.append(gone)
+            last = {**last, 'ok': False, 'error': (last['error'] + '; ' if last['error'] else '') + gone}
     error = None
     try:
         s.keep()

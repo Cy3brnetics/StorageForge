@@ -241,6 +241,21 @@ class RuntimeStack(unittest.TestCase):
         self.assertNotIn('localhost', state['names'])
         ca = self.tmp / 'ca.crt'
         ca.write_text(self.helper('cat', '/tlsreq/public/ca.crt').stdout)
+        # sf-tls as the signer's uid sees it, read-write: the lines nginx includes are out of its reach, its own two files are not
+        def as_signer(script):
+            return docker('run', '--rm', '--name', RT + 'helper', '--network', 'none', '--user', '101:101', '--workdir', '/', '-v', f'{RT}tls:/t',
+                          '--entrypoint', 'sh', RT_IMAGE, '-c', script, check=False)
+        for conf in ('proxy_auth.conf', 'signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
+            for attempt in (f'echo evil > /t/.x && mv -f /t/.x /t/{conf}', f'rm -f /t/{conf}', f'echo evil > /t/{conf}'):
+                r = as_signer(attempt)
+                self.assertNotEqual(r.returncode, 0, attempt)
+            r = as_signer(f'cat /t/{conf}')       # nginx's uid still reads it, through the group
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn('evil', r.stdout)
+        as_signer('rm -f /t/.x')
+        for own in ('tls_cert', 'tls_key'):
+            r = as_signer(f'cp /t/{own} /t/.n && mv -f /t/.n /t/{own}')
+            self.assertEqual(r.returncode, 0, r.stderr)
         # the sign-in service's internal certificate is the app's to write (authelia init); the proxy only needs one there to start
         self.helper('sh', '-c', 'cp /tlsreq/public/ca.crt /authelia-tls/authelia.crt && chmod 0644 /authelia-tls/authelia.crt')
         docker('run', '-d', *run_args(self.svc['tls-signer'], RT_IMAGE, RT + 'signer', self.tmp / 'seed'))

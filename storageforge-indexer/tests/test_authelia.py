@@ -375,8 +375,10 @@ class StackSecret(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(made)), 48, '48 random bytes')
         line = (proxy / 'proxy_auth.conf').read_text()
         self.assertEqual(line, f'proxy_set_header X-SF-Proxy-Auth "{made.decode()}";\n')
-        for f in (app / 'proxy_auth', proxy / 'proxy_auth.conf'):
-            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o400, f'{f.name}: its owner reads it, nobody else')
+        self.assertEqual(stat.S_IMODE((app / 'proxy_auth').stat().st_mode), 0o400, 'its owner reads it, nobody else')
+        # root's, read by nginx through its group (101): the tls-signer, which shares nginx's uid, cannot rewrite it
+        self.assertEqual(stat.S_IMODE((proxy / 'proxy_auth.conf').stat().st_mode), 0o440)
+        self.assertEqual(stat.S_IMODE(proxy.stat().st_mode), 0o1770)
         self.assertEqual(stat.S_IMODE(app.stat().st_mode), 0o500)
         self.assertEqual(identity.read_secret(str(app / 'proxy_auth')), made, 'the app takes what the entrypoint made')
         # the next deploy keeps it, and writes nginx's line again from it
