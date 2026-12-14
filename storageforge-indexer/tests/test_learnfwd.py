@@ -87,10 +87,21 @@ class Tables(unittest.TestCase):
         self.assertEqual(len(resp(1, 2, A)), 92)
 
     def test_kind_takes_only_wireguard_messages_of_their_length_with_zero_reserved_bytes(self):
-        self.assertEqual([lf.kind(init(1, B)), lf.kind(resp(1, 2, A)), lf.kind(cookie(1)), lf.kind(data(1)), lf.kind(data(1, 1440))], [1, 2, 3, 4, 4])
+        self.assertEqual([lf.kind(init(1, B)), lf.kind(resp(1, 2, A)), lf.kind(cookie(1)), lf.kind(data(1)), lf.kind(data(1, 1440)), lf.kind(data(1) + bytes(1420))],
+                         [1, 2, 3, 4, 4, 4], 'a full-size packet of a 1420 MTU (1452 bytes, not a multiple of 16) is data')
         for bad in (init(1, B)[:147], init(1, B) + b'x', b'\x01\x01\0\0' + init(1, B)[4:], resp(1, 2, A)[:91], cookie(1) + b'\0',
-                    data(1)[:31], data(1) + b'\0', b'\x05\0\0\0' + bytes(60), b'', b'\x04\0\0'):
+                    data(1)[:31], b'\x05\0\0\0' + bytes(60), b'', b'\x04\0\0'):
             self.assertIsNone(lf.kind(bad), bad[:8].hex())
+
+    def test_an_end_that_rotates_its_key_is_known_by_both(self):
+        A2 = pub(9)
+        self.f = lf.Forwarder([[A, A2], [B]])
+        self.pair()
+        m = init(0x90, A2)                            # B calls A at its next key
+        self.assertEqual(self.at(m, XB, dt=1), (m, XA))
+        self.assertEqual(self.at(resp(0x91, 0x90, B), XA)[1], XB)
+        k = base64.b64encode
+        self.assertEqual(lf.main(['run', '--port', '44000', '--key', f'{k(A).decode()},{k(A).decode()}', '--key', k(B).decode()]), 2)
 
     def test_the_first_handshake_commits_both_ends_and_data_goes_by_receiver_index(self):
         to_a, to_b = self.pair()
@@ -263,8 +274,9 @@ class Tables(unittest.TestCase):
         for bad in ('', 'x' * 44, k[:-1], base64.b64encode(bytes(31)).decode() + 'AAA=', k[:-2] + '!='):
             with self.assertRaises(ValueError):
                 lf.public_key(bad)
-        with self.assertRaises(ValueError):
-            lf.Forwarder([A, A])
+        for bad in ([A, A], [A], [[A, C], [B, C]], [[A, B, C], [pub(4)]], [[], [B]]):
+            with self.assertRaises(ValueError):
+                lf.Forwarder(bad)
         self.assertEqual(lf.main(['run', '--port', '80', '--key', k, '--key', base64.b64encode(B).decode()]), 2)
         self.assertEqual(lf.main(['run', '--port', '44000', '--key', k]), 2)
         self.assertEqual(lf.main(['nonsense']), 2)
@@ -414,6 +426,9 @@ class WireGuardThroughIt(unittest.TestCase):
     def test_two_ends_behind_nat_meet_through_it_and_a_stranger_moves_nothing(self):
         took = self.wait('the tunnel between a and b through the forwarder', self.ping, 30)
         self.assertTrue(self.ping('b', '10.9.0.1'))
+        mtu = self.run_in(self.ns['a'], 'ip -o link show wg0').stdout.split(' mtu ')[1].split()[0]
+        full = self.run_in(self.ns['a'], f'ping -n -c 1 -W 1 -M do -s {int(mtu) - 28} 10.9.0.2', check=False)
+        self.assertEqual(full.returncode, 0, f'a packet of the full MTU ({mtu}) passes, though it is no multiple of 16 on the wire')
         # neither NAT can be reached from outside: the only way between them is the relay
         self.assertNotEqual(self.run_in(self.ns['z'], 'ping -n -c 1 -W 1 10.1.0.2', check=False).returncode, 0)
         # the forwarder committed both ends from real initiations: their mac1, keyed with the recipient's key, is what learnfwd computes

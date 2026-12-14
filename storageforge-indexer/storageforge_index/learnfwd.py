@@ -57,8 +57,10 @@ public keys are in the directory. So:
     the other end: again a denial of service only, and one that needs the NAT mapping's address and port.
 The relay is trusted with availability, as every relay is, and with nothing else.
 
-    storageforge-learn run --port PORT --key KEY --key KEY [--bind ADDRESS]
+    storageforge-learn run --port PORT --key KEY[,NEXT] --key KEY[,NEXT] [--bind ADDRESS]
     storageforge-learn version
+
+Each --key is one end: its public key, and while it rotates its next one after a comma (both are its keys until the rotation ends).
 """
 import base64
 import binascii
@@ -126,20 +128,24 @@ def kind(data: bytes):
     t, n = data[0], len(data)
     if (t == INIT and n == INIT_LEN) or (t == RESP and n == RESP_LEN) or (t == COOKIE and n == COOKIE_LEN):
         return t
-    if t == DATA and n >= DATA_MIN and n % 16 == 0:
+    # no multiple of 16 here: WireGuard pads a packet to 16 bytes but never past the interface's MTU, so a full-size packet of a
+    # 1420 MTU is 1452 bytes
+    if t == DATA and n >= DATA_MIN:
         return t
     return None
 
 
 class Forwarder:
     """The relay's tables for one pair, and its decision for each datagram: handle() gives (data, address) to send, or None. End 0
-    is the owner of keys[0], end 1 of keys[1]. Pure: no socket and no clock but the `now` it is given."""
+    is the owner of keys[0], end 1 of keys[1]; an end's keys are one public key, or a list of them (its key and, while it rotates,
+    its next one). Pure: no socket and no clock but the `now` it is given."""
 
     def __init__(self, keys):
-        if len(keys) != 2 or keys[0] == keys[1]:
-            raise ValueError('a learning relay carries one pair: two different public keys')
-        self.keys = [bytes(k) for k in keys]
-        self.mk = [mac1_key(k) for k in self.keys]
+        ends = [[bytes(k)] if isinstance(k, (bytes, bytearray)) else [bytes(x) for x in k] for k in keys]
+        if len(ends) != 2 or not all(1 <= len(set(e)) == len(e) <= 2 for e in ends) or set(ends[0]) & set(ends[1]):
+            raise ValueError('a learning relay carries one pair: two ends, each with one or two keys of its own')
+        self.keys = [e[0] for e in ends]
+        self.mk = [[mac1_key(k) for k in e] for e in ends]
         self.addr = [None, None]           # the committed address of each end
         self.heard = [0.0, 0.0]            # when a datagram that checked came from it last
         self.pending = {}                  # an initiation's sender index: [its end, its source, when, where it was sent]
@@ -188,8 +194,9 @@ class Forwarder:
         """The end whose key the message's mac1 (at `at`) is keyed for, or None."""
         got = data[at:at + 16]
         for end in (0, 1):
-            if hmac.compare_digest(mac1(self.mk[end], data[:at]), got):
-                return end
+            for key in self.mk[end]:
+                if hmac.compare_digest(mac1(key, data[:at]), got):
+                    return end
         return None
 
     def _dest(self, end: int, now: float):
@@ -400,7 +407,7 @@ def main(argv=None) -> int:
             if a == '--port':
                 port = int(next(it))
             elif a == '--key':
-                keys.append(public_key(next(it)))
+                keys.append([public_key(k) for k in next(it).split(',')])
             elif a == '--bind':
                 bind = next(it)
             else:
