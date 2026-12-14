@@ -36,13 +36,15 @@ Standing approval (the owner, 2026-12-12): commit and push each finished and tes
 
 | Repository | Holds | Language | State from 2.0.0 |
 | :--- | :--- | :--- | :--- |
-| **Python** (`StorageForge`, this repository) | The original controller, web UI and CLI; the Rust agent, enclave and `wire` until they move to the Rust repository ([part B](roadmap-2.0.0.md#10-decisions-for-the-owner), B-D1) | Python, JavaScript | The stable prototype. Feature-frozen from 1.5.0 to 2.0.0, then maintained in parallel until it is retired at about 2.5.x (section 10) |
+| **Python** (`StorageForge`, this repository) | The original controller, web UI and CLI; the Rust agent, `storageforge-agentctl` and `wire` (and the enclave, if B-D1 says so) until they move to the Rust repository ([part B, section 2](roadmap-2.0.0.md#2-the-clean-room-method)) | Python, JavaScript | The stable prototype. Feature-frozen from 1.5.0 to 2.0.0, then maintained in parallel until it is retired at about 2.5.x (section 10) |
 | **Rust** (working name `StorageForge-rs`; the owner names it) | The clean-room rewrite: controller, CLI, web UI, agent, enclave | Rust, with TypeScript for the browser | The future edition. From 2.5.x it is the only one |
 | **Contract** (working name `storageforge-contract`; the owner confirms) | What both editions must do: feature specs, the conformance suite, the API and data contracts, the integration profile packs, the parity ledger | Markdown, JSON Schema, OpenAPI, the profile format, and test cases written as data | The single source of truth. Both code repositories pin it by commit |
 
 Each repository has the same two remotes: `github` (public, Cy3brnetics) and `origin` (the private Forgejo, over SSH). Push every maintained branch to both. Fetch before every push: other sessions and agents work on these branches at the same time.
 
 **Editions, not forks.** The Python and Rust programs are two editions of one product. A user picks one at install. A version number means the same features in both (section 5).
+
+**One API, one agent** (the owner, 2026-12-13). The two editions are fully compatible at the API level: same routes, fields, status codes, errors, sign-in, tokens and permissions, so any client, script or the MCP server works against either ([part B, section 2.1](roadmap-2.0.0.md#21-full-api-compatibility)). And the agent is the same program on both: one signed agent image, built in the Rust repository, that either controller manages. Keep both true in every change you merge.
 
 ## 4. The branches
 
@@ -84,11 +86,12 @@ Rules:
 The Rust edition was written from specifications, never from the Python code, so that its design is its own and its bugs are not the Python edition's bugs. That stays true while both exist.
 
 1. **Worker agents have one code repository each.** A worker on the Rust repository gets the Rust repository and the contract repository, and nothing of the Python repository: not its source, its tests, its issues, its commit messages or its docs pages outside the contract. A worker on the Python repository may read the contract repository and its own.
-2. **Only the contract crosses.** Specs in prose, the conformance tests as data, the API (OpenAPI) and data contracts (stored formats, wire formats, signatures, migration import rules), the integration profile packs (they are data, not code) and the parity ledger. Nothing else crosses: no code, no pseudocode that follows one edition's structure, no function or module names of one edition in the other's briefs, no stack traces.
-3. **You read both, and you write only contract.** When a bug in one edition teaches something the other needs, you turn it into a spec sentence and a conformance test, in the contract repository, and you brief the other edition's worker from those. You never paste or paraphrase code across.
-4. **Behaviour may be observed, code may not be read.** A Rust worker may run the Python edition as a black box in the lab (its HTTP API, CLI, generated scripts' effects on a lab host) to settle what a spec means. It writes down what it saw in the contract, not in the Rust code.
-5. A breach (a worker saw code across the barrier) is reported to the owner and recorded in `contract/barrier-log.md`. The work done after the breach is reviewed for copied structure before it merges. Nothing is deleted without the owner's decision.
-6. **After the Python edition is retired,** the barrier stays for the Rust repository's new code by default. The owner may lift it.
+2. **The shared agent is not a breach.** It is one program, built in the Rust repository, that both editions use as a released, signed image. Python workers use it through its wire format and releases, as they use any outside program.
+3. **Only the contract crosses.** Specs in prose, the conformance tests as data, the API (OpenAPI) and data contracts (stored formats, wire formats, signatures, migration import rules), the integration profile packs (they are data, not code) and the parity ledger. Nothing else crosses: no code, no pseudocode that follows one edition's structure, no function or module names of one edition in the other's briefs, no stack traces.
+4. **You read both, and you write only contract.** When a bug in one edition teaches something the other needs, you turn it into a spec sentence and a conformance test, in the contract repository, and you brief the other edition's worker from those. You never paste or paraphrase code across.
+5. **Behaviour may be observed, code may not be read.** A Rust worker may run the Python edition as a black box in the lab (its HTTP API, CLI, generated scripts' effects on a lab host) to settle what a spec means. It writes down what it saw in the contract, not in the Rust code.
+6. A breach (a worker saw code across the barrier) is reported to the owner and recorded in `contract/barrier-log.md`. The work done after the breach is reviewed for copied structure before it merges. Nothing is deleted without the owner's decision.
+7. **After the Python edition is retired,** the barrier stays for the Rust repository's new code by default. The owner may lift it.
 
 ## 7. How work flows
 
@@ -158,10 +161,11 @@ Work stops and the owner is told what was done, what was tested, what failed and
 2. every KVM lab run, with its results
 3. **a security boundary** changing in either edition: the vault and key enclave, the agent's receiver and `storageforge-agentctl`, the signed deploy runner, plugin, catalog and profile-pack signatures, the API connection kind, sign-in and Authelia, step-up, the StorageForge network and SF Edge keys, any profile field marked `boundary`
 4. a spec change a user would notice (7.2), and every new feature (7.3)
-5. a stored-format change that the previous version can't read back, and every removal
-6. a test that fails and is not understood, or a finding of High or Critical
-7. a clean-room breach (section 6)
-8. an edition falling behind: a minor version released in one edition and not the other for more than one minor version
+5. any API change that a client would notice, and any change to the agent's wire format, which both editions must ship together
+6. a stored-format change that the previous version can't read back, and every removal
+7. a test that fails and is not understood, or a finding of High or Critical
+8. a clean-room breach (section 6)
+9. an edition falling behind: a minor version released in one edition and not the other for more than one minor version
 
 A report to the owner is short: what changed, what was tested and where, what failed, what you need from them, and your recommendation. Links to commits. No time estimates.
 
@@ -216,7 +220,7 @@ Patch work and bug fixes can go to any worker. Features go to a worker briefed f
 3. The audit of everything since the last minor version, to the [audit rules](notebook/Audit%20rules/Audit%20rules.md); each finding fixed in its own commit, or decided in writing.
 4. The full KVM lab against each edition.
 5. The ledger, the changelogs and the release notes, with every *not lab-tested* item listed.
-6. Stop and tell the owner (section 9.1).
+6. Stop and tell the owner (section 9, item 1).
 7. On the owner's word and with the release key: the version bump, the changelog heading, the eight signed tags (four branches, two editions), pushed to both remotes.
 8. The profile pack for `X.Y`, signed, published with the release.
 

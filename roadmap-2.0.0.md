@@ -10,6 +10,7 @@ The owner's direction, 2026-12-13:
 - the two are kept in parallel, feature for feature, but the new language and its agents get limited input from the Python version
 - the Python version's features stay frozen, for the most part, for the whole rewrite
 - the new edition will probably replace the Python one at about 2.5.x
+- the Rust edition is fully compatible with the Python one at the API level, and the agent, already written in Rust, is the same on both
 
 [The head maintainer's brief](HEAD_MAINTAINER.md) says how both repositories and all their branches are kept from 2.0.0 to the Python edition's retirement and after.
 
@@ -49,7 +50,19 @@ Three roles:
 
 What crosses from the Python side to the Rust side is the contract, and nothing else: prose specs, tests written as data, OpenAPI, stored and wire formats, profiles (which are data), and the parity ledger. No code crosses. No pseudocode that follows the Python structure crosses either, and no Python module or function names. An implementer who has seen Python code reports it, and the work since is reviewed for copied structure before it merges (`barrier-log.md`).
 
-**The existing Rust components** (the agent, `storageforge-agentctl`, the enclave and `wire`) were written to their own specs as a separate program from the start. Decision B-D1 recommends they move into the Rust repository as they are, with their history, rather than be written a third time. There they become the Rust edition's, and the Python edition keeps using their signed releases. That keeps one agent fleet and one enclave image for both editions, and doesn't put two security boundaries through a rewrite for no gain.
+**The agent is the same on both editions** (the owner, 2026-12-13). The agent, `storageforge-agentctl` and `wire`, the framing they share, are already Rust and were written to their own specs as a separate program. They move into the Rust repository as they are, with their history, and are not written again. Both editions run the same signed agent image, and the agent's side of everything (enrolment, the tunnel, signed manifests and plugins, readings) is a wire format in the contract that both controllers speak. A host's agent doesn't know or care which edition controls it, and nothing on it changes when an install moves from one to the other. Decision B-D1 asks only whether the key enclave goes the same way; the recommendation is yes, for the same reasons.
+
+### 2.1 Full API compatibility
+
+The Rust edition is fully compatible with the Python edition at the API level (the owner, 2026-12-13). The API contract (`api/openapi.yaml`) is the most rigid part of the contract:
+
+1. **Same routes, same shapes.** Every path and method, every request and response field with its type and meaning, every status code, every error body (`{"turned_off": true, "feature": NAME}` included), pagination, sorting and filters, and the headers clients depend on.
+2. **Same sign-in and tokens.** Sessions through Authelia forward-auth and the break-glass admin, API tokens, MCP tokens and step-up behave the same, so a script, an integration or the MCP server works against either edition without a change.
+3. **Same permissions per route.** A role that may call a route on one edition may call it on the other, and is refused with the same status on both.
+4. **Tested on both, every run.** The API half of the conformance suite runs against both editions in CI. A difference is a failure of the edition that differs from the contract.
+5. **One API change, both editions.** From 2.0.0 an API change lands in the contract first, then in both editions in the same minor version. A route is removed only after a deprecation the release notes announced one minor version ahead, in both editions.
+
+The CLI's commands, flags and output formats meant for scripts are held to the same rule. Internal choices behind the API (the database layout, the async runtime, how a step is coded) are the implementers'. The stored data is not compatible byte for byte; it moves by the export and import (RW-91).
 
 ## 3. The spec sheet
 
@@ -143,10 +156,10 @@ Each phase ends with an alpha tag on the Rust repository's `main` and a report t
 | Item | What | Status |
 | :--- | :--- | :--- |
 | **RW-10** | The repository, its branches, remotes, licence, CI, signing (section 6) | open |
-| **RW-11** | The agent, `storageforge-agentctl`, the enclave and `wire` moved in, if B-D1 is yes, with their recorded image checksums and the Python edition switched to their releases from the new repository | open |
+| **RW-11** | The agent, `storageforge-agentctl` and `wire` moved in with their history and recorded image checksums, and the enclave too if B-D1 is yes. The Python edition switches to their signed releases from the new repository; from then on one agent image serves both editions | open |
 | **RW-12** | Configuration: the settings registry and install-time variables, from the data contract (part A, XP-05 and XP-18) | open |
 | **RW-13** | The database layer for SQLite and PostgreSQL, and the Rust edition's own migrations. It reads nothing of the Python edition's except through the import (RW-91) | open |
-| **RW-14** | The HTTP server, the OpenAPI checks in CI, error shapes and status codes from the contract | open |
+| **RW-14** | The HTTP server, with the OpenAPI checks in CI against both editions from the first route (section 2.1): paths, fields, error shapes and status codes as the contract has them | open |
 | **RW-15** | Logs, the feature switches, branding with no product name in the UI | open |
 | **RW-16** | The profile engine: format, template language, parsers, golden tests, all from the contract, passing every shipped profile's tests byte for byte | open |
 
@@ -184,10 +197,11 @@ Each item is one area of the spec sheets, built from them and done when its conf
 2.0.0 is released when:
 
 1. the Rust edition passes every conformance test of every feature in the ledger on all four branches, or each gap is one the owner accepted in writing and is in the release notes
-2. an install of the Python edition imports into the Rust edition with its data whole, and nothing on its hosts needs a redeploy (RW-91, RW-92)
-3. no High or Critical finding is open
-4. the full lab has passed against the Rust edition
-5. the owner says so, and signs the tags
+2. an install of the Python edition imports into the Rust edition with its data whole, and nothing on its hosts needs a redeploy, its agents included (RW-91, RW-92)
+3. every route of the API contract passes its tests on both editions, so a client, a script or the MCP server written against one works against the other (section 2.1)
+4. no High or Critical finding is open
+5. the full lab has passed against the Rust edition
+6. the owner says so, and signs the tags
 
 **Both editions are 2.0.0.** The version names a feature level, and the frozen Python edition has the same features. Python 2.0.0 is the last 1.5.x, plus the export (RW-91), plus the proof that it passes the same suite (decision B-D5). From 2.0.0 the two are kept in parallel as the head maintainer's brief says. New features are specified once and built in both, until the Python edition is retired at about 2.5.x.
 
@@ -198,7 +212,8 @@ Each item is one area of the spec sheets, built from them and done when its conf
 | **The second-system effect**: the rewrite grows features and slips | The rewrite adds nothing. An improvement an implementer wants goes into `decisions.md` as a proposal for 2.1, never into 2.0.0 |
 | **The spec misses behaviour** users depend on | Spec authors work from running behaviour as well as docs; R0 runs the suite against the Python edition; implementers may observe the Python edition as a black box in the lab, and every question they ask becomes a spec rule |
 | **Stored formats drift**, and an install can't move | The data contract (XP-103) and the import tests from real installs (RW-91, RW-92) |
-| **Hosts break** on the switch | Rule 16 already means hosts depend on nothing of the controller's; the agent and enclave stay one program for both editions (B-D1); RW-92 proves it in the lab |
+| **Hosts break** on the switch | Rule 16 already means hosts depend on nothing of the controller's; the agent is one program for both editions (section 2); RW-92 proves it in the lab |
+| **Clients break** on the switch | Full API compatibility (section 2.1), tested on both editions in every CI run |
 | **Faster isn't faster** | The benchmarks, run on both editions on the same hardware, before any claim |
 | **Agents drift from the spec**, or confidently report work as done | Conformance tests are the evidence, not reports. The head maintainer reviews every diff |
 | **The barrier leaks** | One repository per worker, the barrier log, review of work after a breach ([the brief](HEAD_MAINTAINER.md), section 6) |
@@ -208,7 +223,7 @@ Each item is one area of the spec sheets, built from them and done when its conf
 
 | # | Question | Recommendation |
 | :--- | :--- | :--- |
-| **B-D1** | The agent, `storageforge-agentctl`, the enclave and `wire` are already Rust. Move them into the Rust repository, or write them again clean-room | Move them, with their history. They are security boundaries that were built and lab-tested to their own specs; writing them a third time adds risk for nothing, and one agent fleet for both editions keeps hosts working through the switch |
+| **B-D1** | The agent, `storageforge-agentctl` and `wire` are decided: the same on both editions, moved as they are (the owner, 2026-12-13). Does the key enclave go the same way, or get written again clean-room | Move it too, with its history. It is a security boundary built and lab-tested to its own spec, and one signed enclave image for both editions keeps the vault's move between them simple |
 | **B-D2** | The Rust repository's name | Owner's choice. `StorageForge-rs` is the working name; product names are fine in repositories (the UI stays white-label) |
 | **B-D3** | The contract in its own repository, or in a folder of the Rust repository | Its own repository. It keeps the barrier simple (implementers get two repositories, never the Python one), and both editions pin it the same way |
 | **B-D4** | The web UI's language | TypeScript compiled to plain JavaScript, a small framework or none, chosen by the implementers; WebAssembly only where measured |
