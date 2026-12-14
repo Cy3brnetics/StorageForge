@@ -2,6 +2,10 @@
 import datetime
 import ipaddress
 import plistlib
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 import unittest
 
 from cryptography import x509
@@ -27,7 +31,7 @@ class WebCaTests(unittest.TestCase):
         self.assertTrue(nc.critical)
         self.assertEqual(set(nc.value.permitted_subtrees), {x509.DNSName('sf.home.lan'), x509.DNSName('nas'),
                                                             x509.IPAddress(ipaddress.ip_network('10.42.0.185/32'))})
-        self.assertFalse(nc.value.excluded_subtrees)
+        self.assertEqual(set(nc.value.excluded_subtrees), {x509.DNSName('.sf.home.lan'), x509.DNSName('.nas')})
         bc = ca.extensions.get_extension_for_class(x509.BasicConstraints).value
         self.assertTrue(bc.ca)
         self.assertEqual(bc.path_length, 0)
@@ -66,6 +70,42 @@ class WebCaTests(unittest.TestCase):
         self.assertEqual(webca.uncovered(ca_pem, ['x.sf.home.lan'], []), ['x.sf.home.lan'])
         with self.assertRaises(webca.NotCovered):
             webca.sign_leaf(ca_pem, key_pem, ['x.sf.home.lan'], [])
+
+    def test_lifetime_is_capped_from_not_before(self):
+        ca_pem, key_pem = make()
+        leaf = x509.load_pem_x509_certificate(webca.sign_leaf(ca_pem, key_pem, NAMES, ADDRS, days=999)[0])
+        self.assertLessEqual(leaf.not_valid_after_utc - leaf.not_valid_before_utc, 398 * DAY)
+
+    def _verifies(self, ca_pem, leaf_pem, name):
+        """openssl's own chain check with the authority as the only trust anchor (cryptography's verifier refuses the leading-dot
+        constraint form that excludes subdomains, so it cannot judge this authority at all)."""
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'ca.pem').write_bytes(ca_pem)
+            Path(d, 'leaf.pem').write_bytes(leaf_pem)
+            r = subprocess.run(['openssl', 'verify', '-no-CApath', '-no-CAstore', '-CAfile', f'{d}/ca.pem', '-purpose', 'sslserver',
+                                '-verify_hostname', name, f'{d}/leaf.pem'], capture_output=True, text=True)
+        return r.returncode == 0
+
+    @unittest.skipUnless(shutil.which('openssl'), 'openssl is needed for a real chain check')
+    def test_real_verification_accepts_exact_and_rejects_sub_names(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        ca_pem, key_pem = make()
+        good, _ = webca.sign_leaf(ca_pem, key_pem, ['sf.home.lan'], [])
+        self.assertTrue(self._verifies(ca_pem, good, 'sf.home.lan'))
+        # a stolen authority key signing straight past sign_leaf, for a name under a permitted one
+        ca = x509.load_pem_x509_certificate(ca_pem)
+        ca_key = serialization.load_pem_private_key(key_pem, None)
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = datetime.datetime.now(datetime.timezone.utc)
+        bad = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'x.sf.home.lan')]))
+               .issuer_name(ca.subject).public_key(key.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now - DAY).not_valid_after(now + 30 * DAY)
+               .add_extension(x509.SubjectAlternativeName([x509.DNSName('x.sf.home.lan')]), critical=False)
+               .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+               .sign(ca_key, hashes.SHA256()))
+        self.assertFalse(self._verifies(ca_pem, bad.public_bytes(serialization.Encoding.PEM), 'x.sf.home.lan'))
 
     def test_needs_reissue(self):
         ca_pem, key_pem = make()

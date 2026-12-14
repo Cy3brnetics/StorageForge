@@ -67,15 +67,18 @@ def make_authority(names: list[str], addresses: list[str], label: str) -> tuple[
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
     permitted = [x509.DNSName(n) for n in dns] + [x509.IPAddress(ipaddress.ip_network(f'{ip}/{ip.max_prefixlen}')) for ip in ips]
+    # a permitted DNS name also permits every name under it; the leading-dot form excludes exactly those, so a stolen authority key
+    # can vouch for these names and for nothing else
+    excluded = [x509.DNSName('.' + n) for n in dns]
     now = _now()
     cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - _SKEW)
-            .not_valid_after(now + datetime.timedelta(days=AUTHORITY_DAYS))
+            .not_valid_after(now - _SKEW + datetime.timedelta(days=AUTHORITY_DAYS))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
                                          key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False),
                            critical=True)
-            .add_extension(x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=None), critical=True)
+            .add_extension(x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=excluded or None), critical=True)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .sign(key, hashes.SHA256()))
     return cert.public_bytes(serialization.Encoding.PEM), _ec_key_pem(key)
@@ -111,7 +114,7 @@ def sign_leaf(ca_cert_pem: bytes, ca_key_pem: bytes, names: list[str], addresses
     san = [x509.DNSName(n) for n in dns] + [x509.IPAddress(ip) for ip in ips]
     cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])).issuer_name(ca.subject)
             .public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - _SKEW)
-            .not_valid_after(now + datetime.timedelta(days=days))
+            .not_valid_after(now - _SKEW + datetime.timedelta(days=days))
             .add_extension(x509.SubjectAlternativeName(san), critical=False)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False, data_encipherment=False,
