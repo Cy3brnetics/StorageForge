@@ -372,9 +372,9 @@ class Kept(unittest.TestCase):
         plan = json.loads(self.conn.scalar('SELECT body_json FROM change_plans WHERE plan_id = :i', {'i': made['plan_id']}))
         tasks = [(t['type'], t['host'], t['params'].get('pubkey'), t['params'].get('allowed'), bool(t['params'].get('psk'))) for t in plan['tasks']]
         rules = [t for t in plan['tasks'] if t['type'] == 'sfnet-rules']
-        self.assertEqual([(t['host'], t['params']) for t in rules], [('hub-a', {'state': 'present', 'rollback': '10', 'scope': 'operators'}),
-                                                                      ('hub-b', {'state': 'present', 'rollback': '10', 'scope': 'operators'}),
-                                                                      ('pve', {'state': 'present', 'rollback': '10', 'scope': ''})],
+        self.assertEqual([(t['host'], t['params']) for t in rules], [('hub-a', {'state': 'present', 'rollback': '10', 'scope': 'operators', 'lockports': ''}),
+                                                                      ('hub-b', {'state': 'present', 'rollback': '10', 'scope': 'operators', 'lockports': ''}),
+                                                                      ('pve', {'state': 'present', 'rollback': '10', 'scope': '', 'lockports': ''})],
                          'every hub rule change under the rollback timer, the hubs and the loaded member only')
         self.assertIn(('wg-peer', 'hub-a', key(101), '10.203.15.193/32', True), tasks)
         self.assertIn(('wg-peer', 'hub-b', key(101), '10.203.15.194/32', True), tasks)

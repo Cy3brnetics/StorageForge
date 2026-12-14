@@ -171,6 +171,11 @@ FRESH_PASSWORD = {
     ('POST', '/api/sfnet/psk'),
     ('POST', '/api/ring/measure'),              # whether every member runs the path probe
     ('POST', '/api/ring/member'),               # a member's relay role and failure domain
+    ('POST', '/api/lockdown/<host>'),           # a host's locked ports, exemptions and break-glass record
+    ('POST', '/api/lockdown/<host>/ack'),       # a typed acknowledgement that lets a host with one path be planned
+    ('POST', '/api/lockdown/<host>/fix'),       # a dependant's fix: an exemption, a move or an API connection over the private network
+    ('POST', '/api/lockdown/plan'),             # saves a plan and runs nothing, but asks as every plan that fences administration does
+    ('POST', '/api/lockdown/settings'),         # which machine runs the controller
     ('POST', '/api/sfnet/devices'),                        # an operator device: its addresses, hubs and key
     ('POST', '/api/sfnet/devices/<int:device_id>/revoke'),
     ('POST', '/api/sfnet/devices/<int:device_id>/profile'),   # carries the pair's preshared key

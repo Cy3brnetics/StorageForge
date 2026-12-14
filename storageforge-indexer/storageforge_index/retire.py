@@ -48,6 +48,10 @@ HOST_TABLES = (
     ('access_counters', 'host', None),                  # its StorageForge network rule counters (accessrules.py): read again from a new member                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
     ('host_locations', 'hostname', None),               # where it stood and its note (datacenter.py): the audit log keeps what was set
+    ('lockdown', 'host', None),                         # its lockdown (lockdown.py): exemptions and typed acknowledgements are never a later
+                                                        # machine's of the same name; the audit log keeps what was set
+    ('sfnet_path_drills', 'host', None),                # what its path drills proved, from either end: a new member is drilled again
+    ('sfnet_path_drills', 'peer', None),
 )
 # Tables that name a machine by (subject_type, subject) rather than a host column: retire removes the host's rows, as netdevice.remove
 # removes a device's (pqpolicy.forget_machine). An exception left behind would let a later machine of the same name be reached with

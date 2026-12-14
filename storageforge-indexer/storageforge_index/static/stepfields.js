@@ -32,7 +32,7 @@ function stepFields(spec, values, { type = '', host = '', preset = {}, pickPath 
       }
     } else if (f.kind === 'choice') {
       input = el('select', {}, ...f.options.map((o) => new Option(o || '(none)', o))); input.value = v || f.options[0];
-    } else if (f.kind === 'lines') {
+    } else if (f.kind === 'lines' || f.kind === 'exemptlines') {
       input = el('textarea', { class: 'mono', rows: 6, placeholder: f.placeholder || '', autocomplete: 'off', spellcheck: 'false' });
       input.value = v;
     } else {

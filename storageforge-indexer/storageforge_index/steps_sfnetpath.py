@@ -593,3 +593,31 @@ changes.register('sfnet-path-drill', {'group': 'Network', 'label': 'Storage netw
     'help': 'Tries each path of each pair the member steers, the direct one and every relay, and says whether it has two independent paths.'},
     (), lambda p: 'Storage network path drill', _drill_check, _drill_ansible, args_of=_drill_args)
 changes.EXTRA_BASH.append(DRILL_BASH)
+
+DRILL_SAID = re.compile(r'^PATH-DRILL ([A-Za-z0-9+/]{43}=) (two|one)$', re.M)
+
+
+def drill_heard(conn, network: dict | None, host: str, output: str, now: int | None = None) -> list[tuple[str, str]]:
+    """What a drill on host said of each pair it steers, kept by the peer's name (sfnet_path_drills): the lockdown's two proven paths
+    (lockdown.preflight) read it, for a day. A key that is no member's now is left out."""
+    from . import lockdown
+    by_key = {m.get('public_key'): m['host'] for m in (network or {}).get('members') or [] if m.get('public_key')}
+    out = []
+    for key, result in DRILL_SAID.findall(output or ''):
+        peer = by_key.get(key)
+        if peer:
+            lockdown.record_drill(conn, host, peer, result, now)
+            out.append((peer, result))
+    return out
+
+
+def _drill_output(db, host, tasks, output):
+    from . import sfnetwork
+    conn = db.connect()
+    try:
+        drill_heard(conn, sfnetwork.load(conn), host, output)
+    finally:
+        conn.close()
+
+
+changes.EXTRA['sfnet-path-drill']['on_output'] = _drill_output
