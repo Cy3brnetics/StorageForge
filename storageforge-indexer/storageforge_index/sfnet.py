@@ -444,7 +444,9 @@ def relay_endpoint(network: dict, relay: str, port: int) -> str | None:
 def relay_tolerated(network: dict, host: str, peer: str, seen_endpoint) -> bool:
     """Whether the endpoint this host shows for this peer is one a relay allocated to the pair (network['allocations']) puts there:
     on the caller, the relay's address and its port for the pair, which the path probe set; on the callee, the relay's address with
-    any port, where WireGuard followed the caller's packets. Such an endpoint is the network as it should be, not drift."""
+    any port, where WireGuard followed the caller's packets, or any address the internet does not route when the relay shares the callee's
+    failure domain (near): it reaches the callee across their LAN, from its LAN address, which the network does not record. Such an
+    endpoint is the network as it should be, not drift."""
     seen = split_endpoint(seen_endpoint)
     if seen is None:
         return False
@@ -452,6 +454,8 @@ def relay_tolerated(network: dict, host: str, peer: str, seen_endpoint) -> bool:
     for x in network.get('allocations') or []:
         if not isinstance(x, dict) or x.get('pair') != key or type(x.get('port')) is not int:
             continue
+        if x.get('callee') == host and relay_near(network, str(x.get('relay') or ''), host) and not ipaddress.ip_address(seen[0]).is_global:
+            return True
         at = split_endpoint(relay_endpoint(network, str(x.get('relay') or ''), x['port']))
         if at is None or at[0] != seen[0]:
             continue
@@ -462,14 +466,31 @@ def relay_tolerated(network: dict, host: str, peer: str, seen_endpoint) -> bool:
     return False
 
 
-def _drifted(network: dict, host: str, want: dict, seen: dict) -> bool:
+def relay_near(network: dict, relay: str, callee: str) -> bool:
+    """Whether the relay shares the callee's failure domain (both tagged, the same tag): the same site or LAN, so it may forward to
+    the callee's LAN address, and the callee then sees the caller's packets come from the relay's LAN address."""
+    r, c = member(network, relay) or {}, member(network, callee) or {}
+    return bool(r.get('domain')) and r.get('domain') == c.get('domain')
+
+
+# how recent a handshake shows a tunnel working where it is: WireGuard renews one every two minutes while packets flow
+WORKING_HANDSHAKE = 180
+
+
+def _drifted(network: dict, host: str, want: dict, seen: dict, taken_at=None) -> bool:
     """Whether a peer's endpoint as seen is not the one it should have: only for a peer called at a fixed IP address (none behind a
-    NAT, which roams, nor one called by name, which a reading shows resolved), and never for an endpoint a relay of the pair put there."""
+    NAT, which roams, nor one called by name, which a reading shows resolved), never for an endpoint a relay of the pair put there,
+    and never for a peer the reading (taken at taken_at) shows a handshake with in the last WORKING_HANDSHAKE seconds: a peer with
+    two uplinks, routed by policy or behind a port forward answers from another address than the one it is called at, and its
+    tunnel works there; setting the endpoint back would only move it again."""
     m = member(network, want['host'])
     if not m or m.get('nat') or not want.get('endpoint') or not seen.get('endpoint'):
         return False
     wanted, have = split_endpoint(want['endpoint']), split_endpoint(seen['endpoint'])
     if wanted is None or have is None or wanted == have:
+        return False
+    shook = seen.get('handshake')
+    if taken_at and type(shook) is int and shook and float(taken_at) - shook <= WORKING_HANDSHAKE:
         return False
     return not relay_tolerated(network, host, want['host'], seen['endpoint'])
 
@@ -479,7 +500,7 @@ def _seen(interfaces, iface: str = INTERFACE) -> dict | None:
     return next((i for i in interfaces or [] if isinstance(i, dict) and i.get('name') == iface), None)
 
 
-def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=()) -> list[dict]:
+def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=(), taken_at=None) -> list[dict]:
     """Plan steps that take this host's sfnet interface from what the scan saw to what it should be: peers to add or change, then peers to
     revoke. Anything on it that is not wanted is revoked, whoever put it there: the interface is StorageForge's.
 
@@ -488,7 +509,8 @@ def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage
     after a new pair key is made. The reading cannot tell an old key from a new one, so restage is how a rotation reaches it.
 
     A peer called at a fixed address whose endpoint is seen somewhere else is set again, unless a relay allocated to the pair put it
-    there, on either end (relay_tolerated): that is the path probe's or WireGuard's doing, and the network as it should be."""
+    there, on either end (relay_tolerated): that is the path probe's or WireGuard's doing, and the network as it should be; nor one
+    the reading, taken at taken_at, shows a recent handshake with (_drifted)."""
     ifname = iface_of(network)
     want = {p['public_key']: p for p in desired_peers(network, host)}
     iface = _seen(interfaces, ifname)
@@ -497,7 +519,7 @@ def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage
     for key, p in want.items():
         seen, secret = have.get(key), psk.get(p['host']) or ''
         if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)) \
-                or _drifted(network, host, p, seen):
+                or _drifted(network, host, p, seen, taken_at):
             out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
                                                       'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
                         'why': f'{p["host"]} is on the storage network'})
@@ -586,7 +608,7 @@ MAX_PATH_RELAYS = 5
 
 def check_paths(paths) -> dict:
     """The paths section of a directory, checked: {'policy': {...}, 'pairs': [{'pair': [a, b], 'caller', 'callee', 'mode',
-    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen'}]}]}. NetworkError when it is not one: names, endpoints
+    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}]}]}; near: the relay shares the callee's failure domain. NetworkError when it is not one: names, endpoints
     and ports of the storage network's relay range only, at most five relays a pair, a relay never an end of its own pair."""
     from . import ringpath
     lo, hi = ringpath.RELAY_PORTS['sfnet']
@@ -603,7 +625,7 @@ def check_paths(paths) -> dict:
         for r in e['relays']:
             if not (isinstance(r, dict) and isinstance(r.get('relay'), str) and ringpath.NAME.fullmatch(r['relay']) and r['relay'] not in pair
                     and type(r.get('port')) is int and lo <= r['port'] <= hi and ringpath.endpoint_ok(r.get('endpoint'))
-                    and str(r['endpoint']).endswith(f':{r["port"]}') and type(r.get('gen', 1)) is int):
+                    and str(r['endpoint']).endswith(f':{r["port"]}') and type(r.get('gen', 1)) is int and type(r.get('near', False)) is bool):
                 raise NetworkError('a relay of the paths section is not right: its endpoint is its address and a port of the relay range')
     return paths
 
@@ -744,7 +766,7 @@ for e in (doc.get("paths") or {}).get("pairs") or []:
         mine[e["callee"] if e.get("caller") == me else e.get("caller")] = e
 def relayed(p):
     e = mine.get(p.get("host"))
-    if e is None:
+    if e is None or not pq_checked:
         return False
     if e.get("mode") == "relay":
         return True
@@ -752,6 +774,8 @@ def relayed(p):
     if at is None:
         return False
     for r in e.get("relays") or []:
+        if r.get("near") is True and e.get("caller") != me and not ipaddress.ip_address(at[0]).is_global:
+            return True
         ep = split_ep(r.get("endpoint"))
         if ep and ep[0] == at[0] and (e.get("caller") != me or ep[1] == at[1]):
             return True

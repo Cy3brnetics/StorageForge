@@ -378,8 +378,11 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
       undo+=("mv -f -- $udir/.storageforge-relay@$p.service.before-$stamp $u && systemctl daemon-reload && systemctl enable -q --now storageforge-relay@$p.service")
     else undo+=("systemctl disable -q --now storageforge-relay@$p.service; rm -f -- $u; systemctl daemon-reload"); fi
   done
-  fw_arm "$roll" "${undo[0]}"
-  for u in "${undo[@]:1}"; do fw_note "$roll" "$u"; done
+  # nothing to undo when only a unit in place that had stopped is started again
+  if ((${#undo[@]})); then
+    fw_arm "$roll" "${undo[0]}"
+    for u in "${undo[@]:1}"; do fw_note "$roll" "$u"; done
+  fi
   if ((!nftsame)); then
     if [[ -s $w/relay.nft ]]; then "$FW" relay-set "$w/relay.nft" "$stamp" || { rm -rf -- "$w"; conflict "nft refused the relay table"; return 0; }
     else "$FW" relay-del "$stamp"; fi
@@ -467,8 +470,9 @@ RELAY_PUT = re.compile(r'^RELAY-UNITS ([0-9a-f]{64}|-)((?: 44\d{3})*) ?$', re.M)
 
 
 def _relay_heard(db, host, tasks, output):
-    """After an apply on host: the ports the step said run there, kept on the member (sfnetwork.record_relay): the signed paths name
-    only relays whose port is in place."""
+    """After an apply on host whose run ended clean and whose rollback timer was confirmed (changes' on_confirmed): the ports the
+    step said run there, kept on the member (sfnetwork.record_relay); the signed paths name only relays whose ports are in place. A
+    run that failed, or whose confirm never came, is not heard: its timer puts back what was there, and the record still says so."""
     from . import sfnetwork
     said = RELAY_PUT.findall(output or '')
     if not said:
@@ -481,7 +485,7 @@ def _relay_heard(db, host, tasks, output):
         conn.close()
 
 
-changes.EXTRA['sfnet-relay']['on_output'] = _relay_heard
+changes.EXTRA['sfnet-relay']['on_confirmed'] = _relay_heard
 
 
 # ── sfnet-path-drill: does this member have two independent paths? ──

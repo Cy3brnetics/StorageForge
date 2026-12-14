@@ -1196,6 +1196,11 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                     return                                 # the timer undoes the change: this plan did not finish
             if 'destructive, skipped' in res['output'] or ' not accepted: rerun with --accept ' in res['output'] or res.get('status') == 'incomplete':
                 return                                     # steps were left undone: the plan has not run
+            if script:                                     # what stays only once confirmed: no timer will take it back now
+                mine = [t for t in plan['tasks'] if t['type'] not in CONTROLLER and (EXTRA.get(t['type']) or {}).get('on_confirmed')
+                        and ((find_host(hs, t['host']) or {}).get('name') or t['host']) == host]
+                for kind in dict.fromkeys(t['type'] for t in mine):
+                    EXTRA[kind]['on_confirmed'](db, host, [t for t in mine if t['type'] == kind], res.get('output') or '')
             c = db.connect()
             try:
                 deploy.mark_deployed(c, host, 'changes', str(plan_id), digest, {'name': plan['name'], 'hosts': order}, actor)

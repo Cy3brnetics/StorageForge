@@ -24,9 +24,11 @@ from test_sfnet import key
 from test_ringpath import NET, STANDINS, member, net
 
 try:
-    from test_wave_pqsign import ed_line, pq_raw
+    from test_wave_keys import STEP_HARNESS
+    from test_wave_pqsign import MLDSA_OPENSSL, ed_line, no_mldsa_openssl, pq_raw
 except ImportError:          # run as tests.test_x from the project folder
-    from tests.test_wave_pqsign import ed_line, pq_raw
+    from tests.test_wave_keys import STEP_HARNESS
+    from tests.test_wave_pqsign import MLDSA_OPENSSL, ed_line, no_mldsa_openssl, pq_raw
 
 PW = 'correct horse battery staple 9'
 VAULT_SECRET = 'v' * 48
@@ -93,6 +95,10 @@ class Directory(unittest.TestCase):
                     {**good, 'pairs': [{**good['pairs'][0], 'relays': []}]}):
             with self.assertRaises(sfnet.NetworkError):
                 sfnet.directory_payload(relayed_net(), paths=bad)
+        bad = {**good, 'pairs': [{**good['pairs'][0], 'relays': [{**good['pairs'][0]['relays'][0], 'near': 'yes'}]}]}
+        with self.assertRaises(sfnet.NetworkError):
+            sfnet.directory_payload(relayed_net(), paths=bad)
+        sfnet.directory_payload(relayed_net(), paths={**bad, 'pairs': [{**good['pairs'][0], 'relays': [{**good['pairs'][0]['relays'][0], 'near': True}]}]})
         doc = paths_doc()
         doc['paths']['pairs'][0]['relays'][0]['endpoint'] = f'{RELAY_EP}:44001'          # an endpoint that is not its port
         text, both = self.signed(doc)
@@ -103,15 +109,30 @@ class Directory(unittest.TestCase):
 class Tolerance(unittest.TestCase):
     """steps() treats an endpoint a relay of the pair put there as conforming on both ends, and anything else as drift."""
 
-    def steps_for(self, host, peer, endpoint):
-        n = relayed_net()
-        hk, pk = {'a': 2, 'b': 3}[host], {'a': 2, 'b': 3}[peer]
+    def steps_for(self, host, peer, endpoint, n=None, handshake=None, taken_at=None):
+        n = n or relayed_net()
+        hk = {'a': 2, 'b': 3}[host]
         others = [m for m in n['members'] if m['host'] not in (host, sfcontroller.NAME)]
         seen = [{'name': 'sf0', 'public_key': key(hk), 'listen_port': 51903, 'peers': [
-            {'public_key': m['public_key'], 'allowed_ips': [f'{m["address"]}/32'],
+            {'public_key': m['public_key'], 'allowed_ips': [f'{m["address"]}/32'], 'handshake': handshake if m['host'] == peer else None,
              'endpoint': endpoint if m['host'] == peer else sfnet.format_endpoint(m['endpoint'], 51903)} for m in others]}]
-        del pk
-        return [s for s in sfnet.steps(n, host, seen) if s['kind'] == 'wg-peer']
+        return [s for s in sfnet.steps(n, host, seen, **({'taken_at': taken_at} if taken_at else {})) if s['kind'] == 'wg-peer']
+
+    def test_a_relay_in_the_callees_failure_domain_is_followed_at_its_lan_address(self):
+        near = relayed_net()
+        sfnet.member(near, 'b')['domain'] = 'dc1'          # r1 is in dc1: it reaches b across their LAN, from its LAN address
+        self.assertEqual(self.steps_for('b', 'a', '192.168.7.4:38211', near), [], 'the callee followed the caller to the near relay')
+        self.assertEqual(len(self.steps_for('b', 'a', '192.168.7.4:38211')), 1, 'a relay in another domain never sends from a LAN address')
+        self.assertEqual(len(self.steps_for('b', 'a', '1.2.3.4:38211', near)), 1, 'an unknown public address is drift still')
+        self.assertEqual(len(self.steps_for('a', 'b', '192.168.7.4:51903', near)), 1, 'the caller is steered to the relay, not followed')
+
+    def test_a_peer_with_a_recent_handshake_is_left_where_it_answers(self):
+        # a peer with two uplinks, or behind a port forward, answers from another address than the one it is called at
+        other = '192.0.2.66:51903'
+        self.assertEqual(self.steps_for('a', 'b', other, handshake=NOW - 30, taken_at=NOW), [], 'its tunnel works there')
+        self.assertEqual(len(self.steps_for('a', 'b', other, handshake=NOW - 600, taken_at=NOW)), 1, 'no handshake for ten minutes: set back')
+        self.assertEqual(len(self.steps_for('a', 'b', other, handshake=NOW - 30)), 1, 'a reading with no time says nothing of how recent')
+        self.assertEqual(len(self.steps_for('a', 'b', other, taken_at=NOW)), 1, 'no handshake at all')
 
     def test_no_wg_peer_for_an_allocated_relay_address_on_either_end_but_one_for_an_unknown_address(self):
         self.assertEqual(self.steps_for('a', 'b', '198.51.100.8:51903'), [], 'direct, as wanted')
@@ -237,6 +258,17 @@ class Planned(unittest.TestCase):
         vault.Vault(self.db, self.conn, VAULT_SECRET.encode()).init()
         self.open_vault = lambda: vault.Vault(self.db, self.conn).unlock()
 
+    def applied(self, plan_id, host, output, confirmed=True):
+        """The plan's run on host ended clean with this output, as deploy.start_group would report it, and the confirm run after it
+        says what the host's timer did."""
+        from storageforge_index import deploy
+        plan = {**changes.get_plan(self.conn, plan_id), 'id': plan_id}
+        items = changes.deploy_items(self.db, self.conn, plan, 'apply', 'gabe')
+        item = next(i for i in items if i.get('host') == host and 'script' in i)
+        said = {'output': 'FW-ROLLBACK confirmed\n' if confirmed else 'FW-ROLLBACK reverted\n', 'status': 'ok'}
+        with mock.patch.object(deploy, 'run', return_value=said), mock.patch.object(deploy, 'mark_deployed'):
+            item['on_ok']({'output': output, 'status': 'ok'})
+
     def relays(self):
         return sorted((t['host'], t['params']['state'], t['params']['rollback']) for t in sfnetwork.tasks(self.conn) if t['type'] == 'sfnet-relay')
 
@@ -255,9 +287,13 @@ class Planned(unittest.TestCase):
         self.assertEqual(sfnetwork.load(self.conn)['allocations'], want)
         work = sfnetwork.relay_work(sfnetwork.load(self.conn), 'relay1')
         self.assertEqual([(x['port'], x['to'], x['pin']) for x in work], [(44000, '192.0.2.10:51903', None)])
-        # once the step said what runs there, nothing is planned again; another member never gets the step
+        # once the step said what runs there, and its timer was confirmed, nothing is planned again; another member never gets the step
         blob = steps_sfnetpath.relay_blob(work).encode()
-        steps_sfnetpath._relay_heard(self.db, 'relay1', [], f'  ok        this host relays 1 port(s): 44000\nRELAY-UNITS {hashlib.sha256(blob).hexdigest()} 44000\n')
+        out = f'  ok        this host relays 1 port(s): 44000\nRELAY-UNITS {hashlib.sha256(blob).hexdigest()} 44000\nFW-ROLLBACK armed\n'
+        self.assertNotIn('on_output', changes.EXTRA['sfnet-relay'], 'what a run printed is not enough: its timer may take it back')
+        self.applied(made['plan_id'], 'relay1', out, confirmed=False)
+        self.assertEqual(self.relays(), [('relay1', 'present', '10')], 'never confirmed: the timer took it back, and it is planned again')
+        self.applied(made['plan_id'], 'relay1', out, confirmed=True)
         self.assertEqual(self.relays(), [])
         # the role taken away: absent, still with its timer
         sfnetwork.set_relay(self.conn, 'relay1', 'gabe', relay=False)
@@ -280,10 +316,14 @@ class Planned(unittest.TestCase):
         sfnetwork.plan(self.conn, 'gabe', self.open_vault)
         network = sfnetwork.load(self.conn)
         self.assertIsNone(sfnetwork.current_paths(self.conn, network), 'no port in place yet')
+        # a port of that number in place, forwarding as other allocations had it (a plan never applied since): not named
+        sfnetwork.record_relay(self.conn, 'relay1', [44000], 'e' * 64)
+        self.assertIsNone(sfnetwork.current_paths(self.conn), 'the port runs, but not to where these allocations send it')
+        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [False])
         got = sfnetwork.paths(self.conn)
         self.assertEqual((got['relaying'], got['observe']), (True, False))
         self.assertEqual([(x['relay'], x['port'], x['placed']) for x in got['relays']], [('relay1', 44000, False)])
-        sfnetwork.record_relay(self.conn, 'relay1', [44000], 'f' * 64)
+        sfnetwork.record_relay(self.conn, 'relay1', [44000], sfnetwork.relay_sha(sfnetwork.load(self.conn), 'relay1'))
         self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [True])
         from storageforge_index import cryptoinventory
         rows = {r['id']: r for r in cryptoinventory._wireguard(self.conn)}
@@ -293,6 +333,10 @@ class Planned(unittest.TestCase):
         self.assertEqual(section['pairs'], [{'pair': sorted([sfcontroller.NAME, 'nas']), 'caller': sfcontroller.NAME, 'callee': 'nas', 'mode': 'direct',
                                              'direct': '192.0.2.10:51903', 'underlay': None,
                                              'relays': [{'relay': 'relay1', 'endpoint': '192.0.2.10:44000', 'port': 44000, 'gen': 1}]}])
+        # nas in relay1's failure domain: the relay is near, and the callee's pull follows it at its LAN address
+        sfnetwork.set_relay(self.conn, 'nas', 'gabe', domain='office')
+        self.assertEqual(sfnetwork.current_paths(self.conn)['pairs'][0]['relays'][0].get('near'), True)
+        sfnetwork.set_relay(self.conn, 'nas', 'gabe', domain='')
         # every member's probe names the steer file the pull timer writes
         conf = sfnetwork.path_conf(sfnetwork.load(self.conn), 'pi')
         self.assertIn('mode steer', conf.splitlines())
@@ -309,7 +353,7 @@ class Planned(unittest.TestCase):
     def test_sign_directory_carries_the_paths_and_both_signatures(self):
         sfnetwork.set_measure(self.conn, True, 'gabe')
         sfnetwork.plan(self.conn, 'gabe', self.open_vault)
-        sfnetwork.record_relay(self.conn, 'relay1', [44000], 'f' * 64)
+        sfnetwork.record_relay(self.conn, 'relay1', [44000], sfnetwork.relay_sha(sfnetwork.load(self.conn), 'relay1'))
         ed, pq = ed25519.Ed25519PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()
         pq_line = pqsign.public_line(pq_raw(pq))
         rec = sfnetwork.sign_directory(self.conn, ed, ed_line(ed), pq=pq, pq_public=pq_line, now=NOW)
@@ -317,6 +361,69 @@ class Planned(unittest.TestCase):
         self.assertEqual(got['paths']['pairs'][0]['relays'][0]['relay'], 'relay1')
         with self.assertRaises(sfnet.NetworkError):
             sfnet.verify_directory(rec['directory_json'], rec['signature'].split(pqsign.BEGIN)[0], [ed_line(ed)], now=NOW + 1)
+
+    def signed(self):
+        sfnetwork.set_measure(self.conn, True, 'gabe')
+        sfnetwork.plan(self.conn, 'gabe', self.open_vault)
+        sfnetwork.record_relay(self.conn, 'relay1', [44000], sfnetwork.relay_sha(sfnetwork.load(self.conn), 'relay1'))
+        ed, pq = ed25519.Ed25519PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()
+        sfnetwork.sign_directory(self.conn, ed, ed_line(ed), pq=pq, pq_public=pqsign.public_line(pq_raw(pq)), now=int(time.time()))
+        return sfnetwork.signed_paths(self.conn)
+
+    def test_a_caller_at_a_fixed_endpoint_is_planned_its_steer_file_where_its_probe_steers_by_an_older_one(self):
+        doc = self.signed()
+        # pi calls nas in these paths (a member at a fixed endpoint has no pull timer of its own)
+        doc = {**doc, 'paths': {**doc['paths'], 'pairs': [{**doc['paths']['pairs'][0], 'pair': ['nas', 'pi'], 'caller': 'pi', 'callee': 'nas'}]}}
+        reading = lambda seq: {'pi': ({'path': {'conf': 'x', 'paths': {'seq': seq, 'expires': 0}}}, NOW)}  # noqa: E731
+        steps = lambda infra, capable=True: [t for t in self.tasks_with(doc, infra, capable) if t['type'] == 'sfnet-directory']  # noqa: E731
+        self.assertEqual(steps(reading(0)), [{'type': 'sfnet-directory', 'host': 'pi', 'params': {'state': 'present'}}])
+        self.assertEqual(steps(reading(doc['seq'])), [], 'its probe steers by these paths already')
+        self.assertEqual(steps({}), [], 'no probe state read: nothing to say it is behind')
+        self.assertEqual(steps(reading(0), capable=False), [], 'a runner that cannot check ML-DSA-87 would write no steer file')
+        network = sfnetwork.load(self.conn)
+        with mock.patch.object(sfnetwork, 'signed_paths', return_value=doc), mock.patch.object(sfnetwork, '_verifies_mldsa', return_value=False):
+            self.assertIn('pi: its path probe steers by signed paths seq 0', ' '.join(sfnetwork.steer_behind(self.conn, network, reading(0))))
+        # what the step writes for pi: its pair by nas's key, by the payload's seq and expiry
+        text = sfnetwork.steer_file_of(doc, 'pi')
+        self.assertIn(f'seq {doc["seq"]}\n', text)
+        self.assertIn(f'path {key(2)} 192.0.2.10:51903 none\nvia {key(2)} 192.0.2.10:44000 relay1\n', text)
+        self.assertEqual([x for x in sfnetwork.steer_file_of(doc, 'nas').splitlines() if x.startswith(('path ', 'via '))], [], 'the callee steers nothing')
+
+    def tasks_with(self, doc, infra, capable):
+        with mock.patch.object(sfnetwork, 'signed_paths', return_value=doc), mock.patch.object(sfnetwork, '_infra', return_value=infra), \
+                mock.patch.object(sfnetwork, '_verifies_mldsa', return_value=capable):
+            return sfnetwork.tasks(self.conn)
+
+    @unittest.skipUnless(MLDSA_OPENSSL and shutil.which('ssh-keygen'), 'needs openssl 3.5 or later and ssh-keygen')
+    def test_the_directory_step_writes_the_steer_file_only_from_a_payload_whose_ml_dsa_signature_it_checked(self):
+        import shlex
+        from storageforge_index import steps_infra
+        doc = self.signed()
+        caller = sfcontroller.NAME                       # the only caller in these paths: the step is run as if on it
+        words = ['present', *steps_infra._sfnet_directory_args(self.conn, {'host': caller, 'params': {'state': 'present'}})]
+        self.assertTrue(words[8], 'the plan carries the steer file')
+        d = Path(self.tmp)
+        (d / 'bin').mkdir()
+        env = {**os.environ, 'SFNET_STATE': str(d / 'state'), 'SFNET_STEER': str(d / 'steer' / 'sfnet-steer.conf')}
+        run = lambda env=env: subprocess.run(['bash', '-c', STEP_HARNESS + 'APPLY=1\n' + steps_infra.SFNET_DIR_BASH + '\nt_sfnet_directory '  # noqa: E731
+                                              + ' '.join(shlex.quote(w) for w in words) + '\n'], capture_output=True, text=True, env=env, timeout=60).stdout
+        out = run()
+        self.assertNotIn('conflict', out)
+        self.assertEqual((d / 'steer' / 'sfnet-steer.conf').read_text(), sfnetwork.steer_file_of(doc, caller))
+        self.assertEqual(oct((d / 'steer' / 'sfnet-steer.conf').stat().st_mode & 0o777), '0o644')
+        self.assertIn('steers 1 pair(s) by the signed paths', out)
+        self.assertNotIn('doing', run(), 'the same seq and the same steer file: nothing to do')
+        (d / 'steer' / 'sfnet-steer.conf').write_text('seq 0\n')
+        self.assertIn('doing: write the steer file of the path probe', run(), 'a steer file that is not the one wanted is written again at the same seq')
+        self.assertEqual((d / 'steer' / 'sfnet-steer.conf').read_text(), sfnetwork.steer_file_of(doc, caller))
+        # where the ML-DSA-87 signature cannot be checked: the directory is written, the steer file is not
+        shutil.rmtree(d / 'state')
+        (d / 'steer' / 'sfnet-steer.conf').unlink()
+        no_mldsa_openssl(d / 'bin')
+        out = run({**env, 'PATH': f'{d / "bin"}:{os.environ["PATH"]}'})
+        self.assertIn('conflict: the relay paths are not taken', out)
+        self.assertFalse((d / 'steer' / 'sfnet-steer.conf').exists())
+        self.assertNotIn("'", steps_infra.SFNET_DIR_BASH)
 
 
 class LinkV3(unittest.TestCase):
@@ -327,7 +434,7 @@ class LinkV3(unittest.TestCase):
         self.assertNotIn("'", sfcontroller.LINK)
         self.assertNotIn('dump', rp.AGENT, 'the probe never reads the private key a dump begins with')
         self.assertIn('grep -qxF "iface $IFACE" "$PWANT"', sfcontroller.LINK)
-        self.assertIn('grep -q "^paths " "$PWANT"', sfcontroller.LINK)
+        self.assertIn('grep -q "^paths[[:space:]]" "$PWANT"', sfcontroller.LINK)
         p = subprocess.run(['bash', '-n'], input=sfcontroller.LINK, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
 
@@ -369,6 +476,22 @@ class LinkV3(unittest.TestCase):
         p = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60, env=env)
         self.assertIn('STATE-WRITTEN', p.stdout, p.stderr)
         self.assertIn('STOPPED', p.stdout, p.stderr)
+
+    def test_the_link_refuses_a_line_the_probe_would_read_otherwise_than_the_checks(self):
+        """The probe splits its lines on blanks and tabs: a paths or second iface line hidden behind a leading blank or a tab is
+        refused like a plain one, and the probe never starts."""
+        lib = sfcontroller.LINK.rsplit('case ${1:-run} in', 1)[0]
+        conf = rp.agent_conf(rp.sfnet_ring(NET, sfcontroller.NAME, link_agent=True), sfcontroller.NAME, 'sf0', sfcontroller.PATH_STATE)
+        for extra in (' paths /etc/shadow', '\tpaths /etc/shadow', 'paths\t/etc/shadow', ' iface eth0', 'iface\teth0'):
+            d = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, d, True)
+            (d / 'want').mkdir()
+            (d / 'want' / 'sf0.path').write_text(conf + extra + '\n')
+            script = (lib + f'\nSTATE_DIR={d}/state; WANT_DIR={d}/want; PWANT=$WANT_DIR/$IFACE.path; PSTATE=$STATE_DIR/$IFACE.path.json\n'
+                      'bash() { echo STARTED; }\nprobe_sync\n[[ -z ${PPID_:-} && -z ${PDIR:-} ]] && echo REFUSED\n')
+            p = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=30)
+            self.assertIn('REFUSED', p.stdout, (extra, p.stdout, p.stderr))
+            self.assertNotIn('STARTED', p.stdout, extra)
 
 
 class Steer(unittest.TestCase):
@@ -590,6 +713,21 @@ class RelayOnAHost(unittest.TestCase):
         self.assertEqual(self.units(), ['storageforge-relay@44000.service'], 'the timer brings back what absent took')
         self.assertTrue(self.has_port(44000))
 
+    def test_a_stopped_unit_is_started_again_with_nothing_to_undo(self):
+        self.step()
+        self.sh('"$FW" confirm')
+        # the units are in place and the same, but systemd says they stopped: only a restart is left to do, and nothing to take back
+        from test_fwrules_v2 import STUBS
+        (self.bin / 'systemctl').write_text('#!/bin/bash\n' + STUBS['systemctl'].replace('case $1 in\n', 'case $1 in\n  is-active) exit 3 ;;\n', 1) + '\n')
+        (self.d / 'log').write_text('')
+        out = self.step()
+        self.assertNotIn('unbound variable', out + (self.d / 'log').read_text())
+        self.assertNotIn('conflict', out)
+        log = (self.d / 'log').read_text()
+        self.assertIn('systemctl restart storageforge-relay@44000.service', log)
+        self.assertNotIn('systemd-run', log, 'no timer armed when there is nothing to undo')
+        self.assertIn('RELAY-UNITS ', out)
+
     def test_refused_without_a_timer_or_with_an_old_socat(self):
         self.assertIn('conflict: a relay needs a rollback timer', self.step(roll=''))
         (self.bin / 'socat').write_text('#!/bin/bash\necho "socat version 1.7.3.3"\n')
@@ -645,6 +783,47 @@ class Pull(unittest.TestCase):
         self.assertEqual([x for x in (h / 'steer.conf').read_text().splitlines() if x.startswith(('path ', 'via '))], [], 'the callee steers nothing')
         p, h = out[('b', '192.0.2.66:51903')]
         self.assertIn(f'set sf0 peer {key(2)} endpoint 198.51.100.7:51903', (h / 'set').read_text(), 'an unknown address is set back')
+
+    def pull(self, d, doc, pq_pinned, host, peer_ep):
+        """The pull script on host (a calls b) with wg showing its peer at peer_ep: (the run, what it set)."""
+        ed, pq = ed25519.Ed25519PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()
+        text = json.dumps(doc, separators=(',', ':'), sort_keys=True)
+        sig = pqsign.hybrid(ed, pq, text.encode(), sfnet.DIRECTORY_NS)
+        h = d / f'{host}-{len(list(d.iterdir()))}'
+        (h / 'bin').mkdir(parents=True)
+        (h / 'dir.json').write_text(json.dumps({'directory_json': text, 'signature': sig, 'namespace': sfnet.DIRECTORY_NS}))
+        script = sfnet.mirror_pull_script([f'file://{h}/dir.json'], [ed_line(ed)], mldsa_signers=[pqsign.public_line(pq_raw(pq))] if pq_pinned else [])
+        own, other = (2, 3) if host == 'a' else (3, 2)
+        (h / 'bin' / 'wg').write_text(
+            f'#!/bin/bash\ncase "$2 $3" in\n  "sf0 public-key") echo "{key(own)}" ;;\n  "sf0 endpoints") printf "%s\\t%s\\n" "{key(other)}" "{peer_ep}" ;;\n'
+            f'  *) [[ $1 == set ]] && echo "$*" >>"{h}/set" ;;\nesac\nexit 0\n')
+        (h / 'bin' / 'wg').chmod(0o755)
+        env = {**os.environ, 'PATH': f'{h / "bin"}:{os.environ["PATH"]}', 'SFNET_STATE': str(h / 'state'), 'SFNET_STEER': str(h / 'steer.conf')}
+        p = subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env, timeout=60)
+        if 'an expired directory' in p.stderr:
+            self.skipTest('the directory signed for the test has expired by the clock here')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p, (h / 'set').read_text() if (h / 'set').exists() else ''
+
+    @unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('curl') and shutil.which('openssl'), 'needs ssh-keygen, curl and openssl')
+    def test_paths_unchecked_by_ml_dsa_steer_nothing_and_a_near_relay_is_followed_at_its_lan_address(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        n = relayed_net()
+        doc = paths_doc(n)
+        # no ML-DSA-87 key pinned: the paths are not taken, so the relayed endpoint is set back like any other
+        p, sets = self.pull(d, doc, False, 'b', f'{RELAY_EP}:40123')
+        self.assertIn(f'set sf0 peer {key(2)} endpoint 198.51.100.7:51903', sets, p.stdout + p.stderr)
+        self.assertNotIn('left the endpoint', p.stdout)
+        # the relay shares b's failure domain: b sees a's packets come from the relay's LAN address
+        sfnet.member(n, 'b')['domain'] = 'dc1'
+        near = sfnet.directory_payload(n, seq=4, issued=NOW, ttl=3600, paths={**doc['paths'], 'pairs': [
+            {**doc['paths']['pairs'][0], 'relays': [{**doc['paths']['pairs'][0]['relays'][0], 'near': True}]}]})
+        p, sets = self.pull(d, near, True, 'b', '192.168.7.4:38211')
+        self.assertNotIn(key(2), sets, 'the callee left the endpoint at the near relay alone')
+        self.assertIn('left the endpoint of a as it is', p.stdout)
+        p, sets = self.pull(d, doc, True, 'b', '192.168.7.4:38211')
+        self.assertIn(f'set sf0 peer {key(2)} endpoint 198.51.100.7:51903', sets, 'a LAN address with no near relay is set back')
 
 
 if __name__ == '__main__':

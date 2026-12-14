@@ -440,8 +440,9 @@ probe_stop() { [[ -n $PPID_ ]] && kill "$PPID_" 2>/dev/null; PPID_=""; rm -f "$P
 probe_sync() { local n
   if [[ ! -f $PWANT || -L $PWANT ]] || (( $(stat -c %s "$PWANT") > @MAXPATH@ )); then probe_stop; return 0; fi
   # only this interface, the state where the link says, and no file of the host to read
-  n=$(grep -c "^iface " "$PWANT" || true)
-  if [[ $n != 1 ]] || ! grep -qxF "iface $IFACE" "$PWANT" || grep -q "^paths " "$PWANT"; then probe_stop; return 0; fi
+  n=$(grep -c "^iface[[:space:]]" "$PWANT" || true)
+  # a blank before a word, or a tab after it, is refused: the probe splits its lines on both, so either would slip past these checks
+  if [[ $n != 1 ]] || ! grep -qxF "iface $IFACE" "$PWANT" || grep -q "^paths[[:space:]]" "$PWANT" || grep -q "^[[:space:]]" "$PWANT"; then probe_stop; return 0; fi
   if [[ -z $PDIR ]]; then
     PDIR=$(mktemp -d) || return 0
     # the probe as base64: its own text holds apostrophes, and none of it is read here

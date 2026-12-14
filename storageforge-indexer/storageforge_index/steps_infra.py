@@ -17,6 +17,7 @@ import shlex
 
 from . import changes, pvenode
 from . import pqsign          # SFNET_DIR_BASH checks the directory's ML-DSA-87 signature with its bash
+from . import ringpath        # SFNET_DIR_BASH writes the path probe's steer file where it reads it
 from .changes import F
 from .scriptkit import PKG_ADD
 
@@ -1901,9 +1902,12 @@ changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snaps
 # (3.5 or later; else the step says it was not checked, as storageforge-run does with pq_signatures=preferred). That is sticky: after
 # its first ML-DSA check a member keeps a marker ($d/pq_required) and from then on refuses a directory it cannot check, and a member
 # the controller knows can check (its deploy runner reported an openssl that verifies ML-DSA-87) is sent "required" from the start.
-# An older directory never replaces a newer one. It holds no apostrophe, as no change-plan text may.
-SFNET_DIR_BASH = pqsign.BASH_VERIFY + r"""
-t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} pq=${7:-} req=${8:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have why checked=
+# An older directory never replaces a newer one. With relay paths in the directory, the step also writes the path probe's steer file
+# (ringpath.STEER_FILE) the controller derived from them for this member (sfnetwork.steer_file_of), and only once the ML-DSA-87
+# signature of the payload it was derived from verified here: a member at a fixed endpoint has no pull timer to write it.
+# It holds no apostrophe, as no change-plan text may.
+SFNET_DIR_BASH = pqsign.BASH_VERIFY + (r"""
+t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} pq=${7:-} req=${8:-} steer=${9:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} sf=${SFNET_STEER:-@STEER@} w have why checked= same=
   if [[ $state == absent ]]; then
     [[ -e $d/directory.json ]] || { ok "there is no copy of the signed directory here"; return 0; }
     act "remove $d/directory.json" && try rm -f -- "$d/directory.json" && ok "removed the copy of the signed directory"
@@ -1912,12 +1916,15 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
   if [[ -z $rec || -z $payload || -z $sig || ! $seq =~ ^[0-9]+$ ]]; then conflict "there is no signed SFNet directory yet: sign it on the storage network page"; return 0; fi
   have=$(cat -- "$d/seq" 2>/dev/null || true); [[ $have =~ ^[0-9]+$ ]] || have=0
   if ((have > seq)); then ok "holds a newer signed directory (seq $have) than this plan brings (seq $seq): left as it is"; return 0; fi
-  if ((have == seq)) && [[ -f $d/directory.json ]]; then ok "holds the signed directory, seq $seq"; return 0; fi
+  # the steer file is as it should be when there is none to write, or it is there with these bytes
+  same=1; [[ -n $steer ]] && { printf "%s" "$steer" | base64 -d 2>/dev/null | cmp -s - "$sf" || same=0; }
+  if ((have == seq && same)) && [[ -f $d/directory.json ]]; then ok "holds the signed directory, seq $seq"; return 0; fi
   [[ -e $d/pq_required ]] && req=required
   if [[ $req == required && -z $pq ]]; then
     conflict "this member requires the post-quantum (ML-DSA-87) signature, and the directory this plan brings has none: sign the directory again"; return 0
   fi
-  act "write the signed directory, seq $seq, to $d/directory.json" || return 0
+  if ((have == seq)) && [[ -f $d/directory.json ]]; then act "write the steer file of the path probe from the signed directory, seq $seq, to $sf" || return 0
+  else act "write the signed directory, seq $seq, to $d/directory.json${steer:+, and the steer file of the path probe to $sf}" || return 0; fi
   w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
   if ! { printf "%s" "$rec" | base64 -d >"$w/rec" && printf "%s" "$payload" | base64 -d >"$w/payload" && printf "%s" "$sig" | base64 -d >"$w/sig"; }; then
     rm -rf -- "$w"; conflict "the signed directory did not decode: nothing is written"; return 0
@@ -1948,10 +1955,19 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
     if [[ -n $checked && ! -e $d/pq_required ]]; then
       printf "%s\n" "this member checked an ML-DSA-87 signature: from now on it takes no directory it cannot check" >"$d/pq_required" || info "could not write $d/pq_required"
     fi
+    if [[ -n $steer && -z $checked ]]; then
+      conflict "the relay paths are not taken: their post-quantum (ML-DSA-87) signature was not checked here, so no steer file is written"
+    elif [[ -n $steer ]]; then
+      printf "%s" "$steer" | base64 -d >"$w/steer" 2>/dev/null
+      if ! grep -qx "seq $seq" "$w/steer"; then conflict "the steer file is not of this directory: it is not written"
+      elif mkdir -p -- "$(dirname -- "$sf")" && cp -- "$w/steer" "$sf.part" && chmod 0644 -- "$sf.part" && mv -f -- "$sf.part" "$sf"; then
+        ok "$sf steers $(grep -c "^path " "$w/steer") pair(s) by the signed paths, seq $seq"
+      else rm -f -- "$sf.part"; conflict "could not write $sf"; fi
+    fi
   else rm -f -- "$d/.directory.json.part"; conflict "could not write $d/directory.json"; fi
   rm -rf -- "$w"
 }
-"""
+""").replace("@STEER@", ringpath.STEER_FILE)
 
 
 def _sfnet_directory_args(conn, t) -> list[str]:
@@ -1963,14 +1979,16 @@ def _sfnet_directory_args(conn, t) -> list[str]:
     from . import sfnetwork
     rec = sfnetwork.cached_directory(conn) if conn is not None else None
     if not rec or not rec.get('directory_json') or not rec.get('signature'):
-        return ['', '', '', '', '', '', '']
+        return ['', '', '', '', '', '', '', '']
     b64 = lambda text: base64.b64encode(text.encode()).decode()
     public = {'directory_json': rec['directory_json'], 'signature': rec['signature'], 'namespace': rec.get('namespace')}
     from .deploy import canonical
     row = pqsign.pinned(conn, 'deploy', canonical(conn, str(t.get('host') or ''))) if rec.get('signer_mldsa87') and t.get('host') else None
     required = 'required' if row and row.get('mldsa_capable') else ''      # its runner's openssl verifies ML-DSA-87 (deploy.record_run_pq)
+    doc = sfnetwork.signed_paths(conn)
+    steer = b64(sfnetwork.steer_file_of(doc, str(t['host']))) if doc is not None and t.get('host') and rec.get('signer_mldsa87') else ''
     return [b64(json.dumps(public)), b64(rec['directory_json']), b64(rec['signature']), ' '.join(str(rec.get('signer_public') or '').split()[:2]),
-            str(int(rec['directory']['seq'])), pqsign.public_b64(rec['signer_mldsa87']) if rec.get('signer_mldsa87') else '', required]
+            str(int(rec['directory']['seq'])), pqsign.public_b64(rec['signer_mldsa87']) if rec.get('signer_mldsa87') else '', required, steer]
 
 
 def _check_sfnet_directory(conn, c, h, p, say):
@@ -1985,7 +2003,8 @@ def _check_sfnet_directory(conn, c, h, p, say):
     say('note', f'writes the signed directory as it is when the plan runs (now seq {rec["directory"]["seq"]}) to /var/lib/storageforge-sfnet/directory.json, '
                 'checked against the signing key where ssh-keygen is there, and against its ML-DSA-87 twin where openssl can (3.5 or later). '
                 'A member that checked the ML-DSA-87 signature once, or whose openssl the controller knows can, refuses a copy it cannot check. '
-                'A newer copy on the host is left as it is')
+                'A newer copy on the host is left as it is. With relay paths in it, the path probe\'s steer file for the pairs this host calls '
+                f'is written to {ringpath.STEER_FILE}, only where the ML-DSA-87 signature was checked')
 
 
 def _ansible_sfnet_directory(t, conn=None):

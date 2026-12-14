@@ -450,6 +450,7 @@ def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> 
     if staged_out is not None:
         staged_out.extend(want)
     first, out = [], []
+    doc = signed_paths(conn) if relaying(network) else None
     for m in network['members']:
         host = m['host']
         if '(revoked' in host or host == sfcontroller.NAME:
@@ -477,9 +478,10 @@ def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> 
                 out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': ifname, 'phase': 'cancel'}})
         # a member with no key yet has no peers and is nobody's peer: its peers are written by the plan after the reading that takes its key
         out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
-                for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
+                for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()), (infra.get(host) or (None, None))[1])]
         out += _path_tasks(network, m, infra.get(host), ring)
         out += _relay_tasks(network, m, want)
+        out += _steer_tasks(conn, network, m, infra.get(host), doc)
         # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan.
         # An access hub of operator devices in a mesh forwards too, but its sfnet-rules step turns that on and back with its forward rules
         if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
@@ -608,6 +610,69 @@ def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list
     if (have is not None and not (put.get('conf') == '' and not since_put)) or put.get('conf'):
         return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'absent'}}]
     return []
+
+
+def signed_paths(conn: Conn) -> dict | None:
+    """The payload of the directory signed last when it carries relay paths (and so both signatures), else None."""
+    import json
+    rec = cached_directory(conn)
+    try:
+        doc = json.loads(rec['directory_json']) if rec and rec.get('directory_json') else None
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get('paths'), dict) and type(doc.get('seq')) is int else None
+
+
+def steer_file_of(doc: dict, host: str) -> str:
+    """The steer file a member holds by the signed paths of this directory payload: the pairs it is the caller of, by the keys the
+    directory lists; with none, only the seq and expiry, which clears what an older one steered."""
+    keys = {p['host']: p.get('public_key') for p in doc.get('peers') or [] if isinstance(p, dict) and isinstance(p.get('host'), str)}
+    ring = {'nodes': {h: {'public_key': k} for h, k in keys.items()}}
+    return ringpath.steer_text(ringpath.steer_lines(ring, steer_of(doc['paths'], {}, host)), doc['seq'], int(doc.get('expires') or 0),
+                               made_by='the sfnet-directory step')
+
+
+def _steer_tasks(conn: Conn, network: dict, m: dict, infra: tuple | None, doc: dict | None) -> list[dict]:
+    """sfnet-directory on a member whose probe steers by an older steer file than the signed paths, where it is the caller of a
+    pair in them or its steer file still names an older seq: the step writes the directory and, from its ML-DSA-87-checked payload,
+    the steer file. Only where the member's runner is known to verify ML-DSA-87: elsewhere the step would write no steer file, and
+    paths() says so (steer_behind)."""
+    if doc is None or m['state'] != 'active' or m['host'] == sfcontroller.NAME or not relay_of(network)['measure']:
+        return []
+    st = ((infra or (None,))[0] or {}).get('path')
+    if not st or st.get('unreadable'):
+        return []
+    have = (st.get('paths') or {}).get('seq') or 0
+    caller = any(e.get('caller') == m['host'] for e in doc['paths'].get('pairs') or [] if isinstance(e, dict))
+    if have == doc['seq'] or not (caller or have):
+        return []
+    return [{'type': 'sfnet-directory', 'host': m['host'], 'params': {'state': 'present'}}] if _verifies_mldsa(conn, m['host']) else []
+
+
+def _verifies_mldsa(conn: Conn, host: str) -> bool:
+    """Whether the host's deploy runner last said its openssl verifies ML-DSA-87 (deploy.record_run_pq)."""
+    from . import pqsign
+    from .deploy import canonical
+    row = pqsign.pinned(conn, 'deploy', canonical(conn, host))
+    return bool(row and row.get('mldsa_capable'))
+
+
+def steer_behind(conn: Conn, network: dict, infra: dict) -> list[str]:
+    """The problems of the steer files: a caller in the signed paths whose probe steers by an older seq."""
+    doc = signed_paths(conn)
+    if doc is None or not relay_of(network)['measure']:
+        return []
+    out = []
+    for host in sorted({e.get('caller') for e in doc['paths'].get('pairs') or [] if isinstance(e, dict) and isinstance(e.get('caller'), str)}):
+        if host == sfcontroller.NAME or host not in infra:
+            continue
+        st = (infra[host][0] or {}).get('path') or {}
+        have = (st.get('paths') or {}).get('seq') or 0
+        if have != doc['seq']:
+            why = ('the next plan gives it the signed directory and its steer file' if _verifies_mldsa(conn, host) else
+                   'its openssl cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so no steer file is written there: its relays are not used')
+            out.append(f'{host}: its path probe steers by signed paths seq {have}, not seq {doc["seq"]}: {why}')
+    return out
 
 
 def record_path(conn: Conn, host: str, conf: str | None, actor: str = 'system', now: int | None = None) -> bool:
@@ -777,6 +842,15 @@ def record_relay(conn: Conn, host: str, ports: list[int], sha: str | None = None
     return True
 
 
+def relay_sha(network: dict, relay: str) -> str | None:
+    """The SHA-256 of what the sfnet-relay step gives this relay for the allocations the network holds (the units and the table it
+    reports back as RELAY-UNITS), or None when it carries nothing."""
+    from . import steps_sfnetpath
+    import hashlib as _h
+    work = relay_work(network, relay)
+    return _h.sha256(steps_sfnetpath.relay_blob(work).encode()).hexdigest() if work else None
+
+
 def _relay_tasks(network: dict, m: dict, want: list[dict]) -> list[dict]:
     """sfnet-relay for a relay member whose ports or their targets are not the ones staged, always with a rollback timer; absent
     where ports were put and none are staged now."""
@@ -805,12 +879,16 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
     if not relaying(network):
         return None
     relayed = {k for k, c in choice.items() if c['mode'] == 'relay'}
-    allocs = []
+    allocs, current = [], {}
     for x in network.get('allocations') or []:
         c = choice.get(x.get('pair')) if isinstance(x, dict) else None
         r = sfnet.member(network, x.get('relay') or '') if c else None
         put = (r or {}).get('relay_units') if isinstance((r or {}).get('relay_units'), dict) else {}
-        if c is None or not c['possible'] or c['caller'] != x.get('caller') or x['port'] not in (put.get('ports') or []) \
+        # in place as these allocations have it: the ports and where each forwards, not only that a port of that number runs there
+        if r is not None and r['host'] not in current:
+            current[r['host']] = bool(put.get('sha')) and put.get('sha') == relay_sha(network, r['host'])
+        if c is None or not c['possible'] or c['caller'] != x.get('caller') or not current.get((r or {}).get('host')) \
+                or x['port'] not in (put.get('ports') or []) \
                 or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee']):
             continue
         allocs.append(x)
@@ -825,7 +903,8 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
         if not ringpath.endpoint_ok(direct):
             continue
         xs = [x for _, x in sorted(by_pair[key], key=lambda ix: (0 if c['mode'] == 'relay' and ix[1]['relay'] == c['primary'] else 1, ix[0]))]
-        relays = [{'relay': x['relay'], 'endpoint': ep, 'port': x['port'], 'gen': int(x.get('gen') or 1)}
+        relays = [{'relay': x['relay'], 'endpoint': ep, 'port': x['port'], 'gen': int(x.get('gen') or 1),
+                   **({'near': True} if sfnet.relay_near(network, x['relay'], c['callee']) else {})}
                   for x in xs[:sfnet.MAX_PATH_RELAYS] if (ep := sfnet.relay_endpoint(network, x['relay'], x['port']))]
         if relays:
             pairs.append({'pair': [c['a'], c['b']], 'caller': c['caller'], 'callee': c['callee'], 'mode': c['mode'], 'direct': direct,
@@ -921,10 +1000,12 @@ def paths(conn: Conn, now: int | None = None) -> dict:
     if on:
         _, why = _staged(network, ring, choice)
         problems += [w for w in why if w not in problems]
-    placed_ports = {m['host']: set((m.get('relay_units') or {}).get('ports') or []) for m in network['members'] if isinstance(m.get('relay_units'), dict)}
+    placed_ports = {m['host']: set(m['relay_units'].get('ports') or []) for m in network['members']
+                    if isinstance(m.get('relay_units'), dict) and m['relay_units'].get('sha') and m['relay_units']['sha'] == relay_sha(network, m['host'])} if on else {}
     relays = [{'relay': x['relay'], 'port': x['port'], 'pair': sorted(str(x['pair']).split('\n')), 'caller': x['caller'], 'callee': x['callee'],
                'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set())}
               for x in network.get('allocations') or [] if isinstance(x, dict) and type(x.get('port')) is int] if on else []
+    problems += steer_behind(conn, network, infra) if on else []
     for name in ringpath.unprobed(ring):
         problems.append(f'{name}: the path probe takes names of letters, digits, space, dot, dash and underscore, up to 63, '
                         'so it runs none and its peers do not probe it')
