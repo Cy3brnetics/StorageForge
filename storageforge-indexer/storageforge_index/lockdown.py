@@ -1911,8 +1911,9 @@ def ui_section(conn: Conn, network: dict | None = None, now: float | None = None
 
 def ui_refusals(conn: Conn, network: dict | None = None, report: dict | None = None, now: float | None = None) -> list[dict]:
     """Why the UI lock is not offered now, each {'code', 'text'}; [] when it is. The controller must be a member through its own
-    link (version 4 or later, running), something must listen on the UI's port where the link runs (in the Docker stack the front is
-    the proxy container, in a network of its own, and the UI is not reached over sf0 at all), the link must have nothing else pending,
+    link (version 5 or later, running), the UI's port must listen where the link runs or be forwarded there by a DNAT rule, and not be
+    carried by Docker's userland proxy alone (whose connections reach the UI from Docker's own address); in the stock Docker stack the
+    front is the proxy container, in a network of its own, and the UI is not reached over sf0 at all. The link must have nothing else pending,
     and an operator device in use must have had a handshake with its hub in the last 10 minutes."""
     from . import sfcontroller, sfnet, sfnetdevices, sfnetwork
     network = sfnetwork.load(conn) if network is None else network
@@ -1933,12 +1934,22 @@ def ui_refusals(conn: Conn, network: dict | None = None, report: dict | None = N
         no('no-link', 'the controller\'s link is not an active member of the private network')
     if not report.get('running'):
         no('link-down', 'the controller\'s link is not running')
-    elif (report.get('version') or 0) < sfcontroller.LINK_UILOCK:
-        no('link-old', f'the controller\'s link is from an earlier release, which cannot lock the UI: {sfcontroller.OLD_LINK}')
-    elif ui_port() not in (report.get('listening') or set()):
-        no('no-front', f'nothing listens on port {ui_port()} where the link runs, so the UI cannot be reached over the private network there. In the '
-                       'Docker stack the UI\'s front is the proxy container, in a network of its own: run the link where the front listens '
-                       '(docs/security.md, "The controller\'s own UI")')
+    elif (report.get('version') or 0) < sfcontroller.LINK_UI_SAFE:
+        no('link-old', 'the controller\'s link is from an earlier release, whose lock would stay in place if the link were killed before the '
+                       f'confirm: {sfcontroller.OLD_LINK}')
+    else:
+        port = ui_port()
+        listening, forwarded, userland = (set(report.get(k) or ()) for k in ('listening', 'forwarded', 'userland'))
+        if port in userland and port not in forwarded:
+            no('userland-proxy', f'Docker\'s userland proxy (docker-proxy) carries port {port} where the link runs, and no rule there forwards '
+                                 'it: each connection it carries reaches the UI from Docker\'s own address, so the lock could not tell an operator '
+                                 'device from anyone else, and no confirm could come from one. Let Docker forward the port itself ("userland-proxy": '
+                                 'false in /etc/docker/daemon.json, with Docker\'s own firewall rules on, as they are by default), then restart Docker')
+        elif port not in listening and port not in forwarded:
+            no('no-front', f'nothing listens on port {port} where the link runs, and no rule there forwards it, so the UI cannot be reached over '
+                           'the private network there. In the stock Docker stack the link shares the server container\'s network and the UI\'s '
+                           'front is the proxy container, in a network of its own, which the link cannot filter: to lock the UI, run the link as a '
+                           'service on the Docker host, where the proxy\'s port is published (docs/security.md, "The controller\'s own UI")')
     if not ui_operators(network):
         no('no-device', 'no operator device is in use: the UI would answer nobody over the private network')
     elif not sfnetdevices.fresh_handshake(conn, now):

@@ -184,7 +184,10 @@ function lkdUi(u, may) {
     u.phase === 'window' && u.deadline ? sfNode('span', {}, ' · ', t('lock.ui.deadline'), ' ', timeEl(u.deadline)) : '');
   const link = u.link ? sfNode('p', { class: 'muted small' }, t('lock.ui.link', { state: u.link.state }),
     u.link.dropped ? sfNode('span', {}, ' · ', t('lock.ui.link.dropped', { n: u.link.dropped })) : '') : '';
-  const why = !u.offered && u.phase === 'off' ? sfNode('div', { class: 'stack' }, sfNode('p', { class: 'muted' }, t('lock.ui.not_offered')),
+  // a refusal that no step on this page can lift (the way this controller is set up) is said first, with the setup that allows the lock
+  const setup = (u.refusals || []).find((r) => r.code === 'no-front' || r.code === 'userland-proxy');
+  const why = !u.offered && u.phase === 'off' ? sfNode('div', { class: 'stack' },
+    setup ? sfNode('p', { class: 'st-warn' }, t(`lock.ui.setup.${setup.code}`)) : '', sfNode('p', { class: 'muted' }, t('lock.ui.not_offered')),
     sfNode('ul', { class: 'list' }, u.refusals.map((r) => sfNode('li', {}, r.text)))) : '';
   const done = u.phase === 'locked' && u.confirmed_by ? sfNode('p', { class: 'muted small' }, t('lock.ui.confirmed', { by: u.confirmed_by, source: u.source || '' })) : '';
   const bg = u.phase !== 'off' ? sfNode('p', { class: 'muted small' }, u.breakglass.length ? t('lock.ui.bg', { list: u.breakglass.join(', ') }) : t('lock.ui.bg.none')) : '';

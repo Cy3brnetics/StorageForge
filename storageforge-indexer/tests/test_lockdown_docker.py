@@ -21,18 +21,24 @@ UiLockInDocker: the controller's link (sfcontroller.LINK, as root with NET_ADMIN
 the UI's port, an operator device (op) that reaches it over WireGuard, and x on the LAN. lockdown.ui_start writes the want file the
 link reads; the link loads table inet storageforge_ui; op reaches the port over sf0 and x does not; without the confirm the link
 takes the table away at the deadline by itself and x reaches the port again; confirmed from op's address once the link saw it there,
-the table outlives its deadline, and ui_off takes it away.
+the table outlives its deadline, and ui_off takes it away. The link killed outright (SIGKILL) inside the window takes nothing away, and
+the kernel ends the lock at its deadline all the same: x reaches the port again with no link running, and the link started again takes
+the inert table away. Where Docker's userland proxy (a docker-proxy process, as Docker starts one) holds the UI's port and no DNAT rule
+forwards it, the lock is refused with that reason; with a DNAT rule for the port it is offered again.
 
 What it does not cover, and why: there is no systemd in a container, so the rollback timers are the stand-ins above (they do run the
 revert), and the lifeline is run by hand where its timer would run it; the plans are not saved or deployed through changes.py (their
 steps and the confirm sequence are run as changes.py runs them); the UI lock's routes and their step-up are covered by
 test_lockdown_ui, and the stock Docker stack (whose proxy publishes the UI from a namespace of its own, so the lock is not offered
-there) is not built.
+there) is not built. The docker-proxy here is a stand-in with Docker's arguments, not Docker's own: the real one, and a link run on a
+Docker host with the port published both ways, were run by hand on a VM (CHANGELOG, 7B).
 
     STORAGEFORGE_TEST_LOCKDOWN_DOCKER=1 python -m unittest test_lockdown_docker
 
 Needs Docker, the kernel's WireGuard module, and alpine:3 here (no image is pulled). It builds lock-p7-node:1 with apk, runs
-containers named lock-p7-* on the network lock-p7-lan and removes all of them by name afterwards, the image too. About three and a half minutes.
+containers named lock-p7-* on the network lock-p7-lan (10.231.77.0/24) and removes all of them by name afterwards, the image too. About
+four and a half minutes. STORAGEFORGE_TEST_LOCKDOWN_PREFIX (lock-p7) and STORAGEFORGE_TEST_LOCKDOWN_OCTET (77) name and place them
+otherwise, so that two runs on one Docker host do not take each other's containers.
 """
 from __future__ import annotations
 
@@ -54,11 +60,13 @@ import dbfactory
 import test_lockdown as tl
 
 ON = os.environ.get('STORAGEFORGE_TEST_LOCKDOWN_DOCKER') == '1'
-IMAGE = 'lock-p7-node:1'
+PREFIX = os.environ.get('STORAGEFORGE_TEST_LOCKDOWN_PREFIX') or 'lock-p7'
+OCTET = int(os.environ.get('STORAGEFORGE_TEST_LOCKDOWN_OCTET') or 77)
+IMAGE = f'{PREFIX}-node:1'
 BASE = 'alpine:3'
 PACKAGES = 'bash coreutils iproute2 iputils nftables wireguard-tools-wg openssh python3 openssl procps'
-NET, SUBNET = 'lock-p7-lan', '10.231.77.0/24'
-IP = {'ctl': '10.231.77.10', 'nas': '10.231.77.20', 'x': '10.231.77.30', 'bg': '10.231.77.40', 'ui': '10.231.77.50', 'op': '10.231.77.60'}
+NET, SUBNET = f'{PREFIX}-lan', f'10.231.{OCTET}.0/24'
+IP = {n: f'10.231.{OCTET}.{i}' for n, i in (('ctl', 10), ('nas', 20), ('x', 30), ('bg', 40), ('ui', 50), ('op', 60))}
 WG = {'ctl': '10.203.0.1', 'nas': '10.203.0.2', 'ui': '10.203.0.1', 'op': '10.203.15.193'}
 OPS = ['10.203.15.193', '10.203.15.194']
 PORT = 51903
@@ -131,7 +139,7 @@ ENTRY = ['/bin/bash', '-c', '[ -x /boot.sh ] && /boot.sh >>/var/log/boot.log 2>&
 
 
 def name(node: str) -> str:
-    return f'lock-p7-{node}'
+    return f'{PREFIX}-{node}'
 
 
 def docker(*args, check=True, timeout=180, input=None) -> subprocess.CompletedProcess:
@@ -491,12 +499,17 @@ class UiLockInDocker(unittest.TestCase):
         cls.op_pub = keys('op')
         cls.want = ('v\t1\n' f'i\tsf0\t{WG["ui"]}/20\t{PORT}\n' f'p\t{cls.op_pub}\t{OPS[0]}/32\t-\t-\n')
         sh('ui', 'mkdir -p /run/storageforge-sfnet/want /run/storageforge-sfnet/state && cat >/run/storageforge-sfnet/want/sf0.want', input=cls.want)
-        docker('exec', '-d', name('ui'), '/bin/bash', '-c', 'SF_WG_EVERY=1 storageforge-sfnet-link run >/var/log/link.log 2>&1')
+        cls.link_up()
         assert wait_for(lambda: sh('ui', 'wg show sf0 public-key', check=False).stdout.strip(), 20), sh('ui', 'cat /var/log/link.log', check=False).stdout
         cls.ui_pub = sh('ui', 'wg show sf0 public-key').stdout.strip()
         sh('op', f'ip link add sf0 type wireguard && wg set sf0 private-key /root/.wg/key peer {cls.ui_pub} endpoint {IP["ui"]}:{PORT} '
                  f'allowed-ips {WG["ui"]}/32 persistent-keepalive 5 && ip addr add {OPS[0]}/32 dev sf0 && ip link set sf0 up && ip route add {WG["ui"]}/32 dev sf0')
         assert wait_for(lambda: connect('op', WG['ui'], 8443) == 'connected', 20), 'op reaches the UI over sf0'
+
+    @staticmethod
+    def link_up() -> None:
+        if sh('ui', 'pgrep -f "[s]torageforge-sfnet-link run" >/dev/null', check=False).returncode:
+            docker('exec', '-d', name('ui'), '/bin/bash', '-c', 'SF_WG_EVERY=1 storageforge-sfnet-link run >>/var/log/link.log 2>&1')
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -526,6 +539,7 @@ class UiLockInDocker(unittest.TestCase):
 
     def tearDown(self):
         sh('ui', 'cat >/run/storageforge-sfnet/want/sf0.want', input=self.want)
+        self.link_up()
 
     def push(self, text: str | None = None) -> None:
         """The want file the controller wrote, where the link reads it (the shared volume of the Docker stack)."""
@@ -548,7 +562,7 @@ class UiLockInDocker(unittest.TestCase):
 
     def test_the_link_drops_the_table_at_the_deadline_without_the_confirm(self):
         r = self.report()
-        self.assertEqual((r['running'], r['version'], 8443 in r['listening']), (True, 4, True), 'the link runs where the UI listens')
+        self.assertEqual((r['running'], r['version'], 8443 in r['listening']), (True, sfcontroller.LINK_VERSION, True), 'the link runs where the UI listens')
         self.assertEqual(lockdown.ui_refusals(self.conn, self.net, r), [])
         self.assertEqual(connect('x', IP['ui'], 8443), 'connected', 'before: the LAN reaches the UI')
         # a window that ends 20 s from now
@@ -585,6 +599,43 @@ class UiLockInDocker(unittest.TestCase):
         self.push()
         self.assertTrue(wait_for(lambda: self.table() == '', 10))
         self.assertEqual(connect('x', IP['ui'], 8443), 'connected')
+
+    def test_killed_outright_inside_the_window_the_kernel_ends_the_lock_at_its_deadline(self):
+        got = lockdown.ui_start(self.conn, 'gabe', 1, report=self.report(), now=time.time() - 40)
+        self.push()
+        deadline = got['deadline']
+        self.assertTrue(wait_for(lambda: self.state_is('window', 1), 10), self.report())
+        self.assertRegex(self.table(), r'elements = \{ 8443 timeout ')
+        # SIGKILL: no trap runs, so the link takes nothing away
+        sh('ui', 'pkill -KILL -f "[s]torageforge-sfnet-link run"; sleep 0.5; ! pgrep -f "[s]torageforge-sfnet-link run"')
+        self.assertEqual(connect('x', IP['ui'], 8443), 'timeout', 'before its deadline the lock holds')
+        self.assertEqual(connect('op', WG['ui'], 8443), 'connected')
+        time.sleep(max(0.0, deadline - time.time()) + 2)
+        self.assertEqual(sh('ui', 'pgrep -f "[s]torageforge-sfnet-link run" || echo none').stdout.strip(), 'none')
+        self.assertIn('table inet storageforge_ui', self.table(), 'the table is still there ...')
+        self.assertNotIn('8443', sh('ui', 'nft list set inet storageforge_ui armed').stdout, '... with the port timed out of armed')
+        self.assertEqual(connect('x', IP['ui'], 8443), 'connected', 'the LAN reaches the UI again, with no link running')
+        self.link_up()
+        self.assertTrue(wait_for(lambda: self.table() == '', 10), 'started again, the link takes the inert table away')
+        self.assertTrue(wait_for(lambda: self.state_is('expired', 1), 10), self.report())
+
+    def test_where_only_the_userland_proxy_carries_the_port_the_lock_is_refused(self):
+        # a stand-in for docker-proxy, with Docker's own arguments, holding 8445 (the UI's port for this test)
+        put('ui', '/srv/fakeproxy.py', 'import socket, time\ns = socket.socket(); s.bind(("0.0.0.0", 8445)); s.listen(5)\ntime.sleep(900)\n')
+        sh('ui', 'nohup bash -c \'exec -a /usr/bin/docker-proxy python3 /srv/fakeproxy.py -proto tcp -host-ip 0.0.0.0 -host-port 8445 '
+                 '-container-ip 172.18.0.3 -container-port 8443 -use-listen-fd\' >/dev/null 2>&1 &')
+        self.addCleanup(sh, 'ui', 'pkill -f "^/usr/bin/[d]ocker-proxy" ; nft delete table ip sftest_dnat 2>/dev/null; true', check=False)
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_HTTPS_PORT': '8445'}):
+            self.assertTrue(wait_for(lambda: {8445} <= self.report()['userland'] & self.report()['listening'], 10), self.report())
+            r = self.report()
+            self.assertEqual([x['code'] for x in lockdown.ui_refusals(self.conn, self.net, r)], ['userland-proxy'])
+            with self.assertRaisesRegex(lockdown.LockdownError, 'userland proxy'):
+                lockdown.ui_start(self.conn, 'gabe', 1, report=r)
+            # Docker's own DNAT rule for the port beside it: connections from outside keep their source, and the lock is offered
+            sh('ui', 'nft -f -', input='table ip sftest_dnat {\n chain pre {\n  type nat hook prerouting priority -100;\n'
+                                       f'  tcp dport 8445 dnat to {IP["ui"]}:8443\n }}\n}}\n')
+            self.assertTrue(wait_for(lambda: 8445 in self.report()['forwarded'], 10), self.report())
+            self.assertEqual(lockdown.ui_refusals(self.conn, self.net, self.report()), [])
 
 
 if __name__ == '__main__':

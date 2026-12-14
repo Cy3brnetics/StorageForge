@@ -978,6 +978,8 @@
   "lock.ui.phase.locked": "Locked: only operator devices over the private network, and the break-glass addresses",
   "lock.ui.phase.expired": "The window ended without a confirm: the lock was taken away",
   "lock.ui.not_offered": "Not offered now:",
+  "lock.ui.setup.no-front": "Not available in this setup. The web UI's port is served from a network the link cannot filter: in the standard container stack the link shares the server container's network, and the port is published by the proxy container from a network of its own. To lock the web UI, run the link as a service on the container host itself, where that port is published; the security guide's section on this controller's own UI has the steps.",
+  "lock.ui.setup.userland-proxy": "Not available while Docker's userland proxy carries the web UI's port: each connection would reach the UI from Docker's own address, so the lock could not tell an operator device from anyone else. Set \"userland-proxy\": false in /etc/docker/daemon.json and restart Docker, so that Docker forwards the port itself and keeps each connection's source address.",
   "lock.ui.deadline": "Deadline:",
   "lock.ui.confirmed": "Confirmed by {by} from {source}",
   "lock.ui.link": "The link says: {state}",

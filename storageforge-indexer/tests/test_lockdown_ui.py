@@ -73,10 +73,11 @@ class Want(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         with mock.patch.dict(os.environ, {sfcontroller.WANT_ENV: str(tmp), sfcontroller.STATE_ENV: str(tmp)}):
-            (tmp / 'sf0.state').write_text(f't\t{int(time.time())}\nv\t4\nu\t3\twindow\nus\t{OPS[0]}\nus\tnot-an-address\nud\t12\nul\t22\nul\t8443\nul\tx\n')
+            (tmp / 'sf0.state').write_text(f't\t{int(time.time())}\nv\t5\nu\t3\twindow\nus\t{OPS[0]}\nus\tnot-an-address\nud\t12\nul\t22\nul\t8443\nul\tx\n'
+                                           'uf\t8443\nuf\t70000\nuu\t2376\nuu\t-1\n')
             r = sfcontroller.report()
             self.assertEqual(r['ui'], {'seq': 3, 'state': 'window', 'seen': [OPS[0]], 'dropped': 12})
-            self.assertEqual(r['listening'], {22, 8443})
+            self.assertEqual((r['listening'], r['forwarded'], r['userland']), ({22, 8443}, {8443}, {2376}))
             (tmp / 'sf0.state').write_text(f't\t{int(time.time())}\nv\t4\nu\t-\tmaybe\n')
             self.assertIsNone(sfcontroller.report()['ui'], 'a state it does not know is no state')
 
@@ -102,19 +103,29 @@ class Ui(unittest.TestCase):
             self.addCleanup(p.stop)
         self.fresh = True
         sfcontroller.write('v\t1\ni\tsf0\t10.203.0.1/20\t51903\n')
-        self.link = {'running': True, 'version': 4, 'listening': {22, 8443}, 'ui': {'seq': None, 'state': 'off', 'seen': [], 'dropped': 0}}
+        self.link = {'running': True, 'version': 5, 'listening': {22, 8443}, 'forwarded': set(), 'userland': set(),
+                     'ui': {'seq': None, 'state': 'off', 'seen': [], 'dropped': 0}}
 
     def want(self):
         return (self.tmp / 'sf0.want').read_text()
 
     def test_offered_only_where_the_link_can_lock_it_and_a_device_was_confirmed_over_the_network(self):
         self.assertEqual(lockdown.ui_refusals(self.conn, self.net, self.link), [])
-        cases = {'link-old': ({**self.link, 'version': 3}, None), 'link-down': ({**self.link, 'running': False}, None),
+        cases = {'link-old': ({**self.link, 'version': 4}, None), 'link-down': ({**self.link, 'running': False}, None),
                  'no-front': ({**self.link, 'listening': {22}}, None),
+                 'userland-proxy': ({**self.link, 'userland': {8443}}, None),
                  'no-link': (self.link, {**self.net, 'controller': 'nas'})}
         for code, (link, net) in cases.items():
             with self.subTest(code=code):
                 self.assertIn(code, [r['code'] for r in lockdown.ui_refusals(self.conn, net or self.net, link)])
+        # the port forwarded here by a DNAT rule (Docker's, with its userland proxy off) is a front; held by the userland proxy alone it
+        # is not, and with a DNAT rule beside it the rule carries every connection from outside, with its source address
+        self.assertEqual(lockdown.ui_refusals(self.conn, self.net, {**self.link, 'listening': {22}, 'forwarded': {8443}}), [])
+        self.assertEqual(lockdown.ui_refusals(self.conn, self.net, {**self.link, 'userland': {8443}, 'forwarded': {8443}}), [])
+        bad = lockdown.ui_refusals(self.conn, self.net, {**self.link, 'userland': {8443}})
+        self.assertEqual([r['code'] for r in bad], ['userland-proxy'])
+        self.assertIn('"userland-proxy": false', bad[0]['text'])
+        self.assertIn('run the link as a service on the Docker host', lockdown.ui_refusals(self.conn, self.net, {**self.link, 'listening': {22}})[0]['text'])
         self.fresh = False
         self.assertIn('confirm one over the private network first', lockdown.ui_refusals(self.conn, self.net, self.link)[0]['text'])
         self.fresh = True
@@ -257,9 +268,11 @@ class TheLink(unittest.TestCase):
         self.write(f'u\t1\t{now + 600}\t8443\t-', f'o\t{OPS[0]}', f'o\t{OPS[1]}', 'g\t10.42.0.9', 'g\tfd00::9')
         self.assertEqual(self.once().returncode, 0)
         t = self.table()
-        for want in ('tcp dport 8443 jump gate', f'iifname "sf0" ip saddr @ops update @seen {{ ip saddr }} accept', 'counter packets 0 bytes 0 drop comment "storageforge-ui"',
-                     'ct original proto-dst 8443 jump gate', OPS[0], '10.42.0.9', 'fd00::9'):
+        for want in ('tcp dport @armed jump gate', f'iifname "sf0" ip saddr @ops update @seen {{ ip saddr }} accept', 'counter packets 0 bytes 0 drop comment "storageforge-ui"',
+                     'ct original proto-dst @armed jump gate', OPS[0], '10.42.0.9', 'fd00::9'):
             self.assertIn(want, t)
+        # unconfirmed, the port's element in armed times out at the deadline, in the kernel
+        self.assertRegex(t, r'elements = \{ 8443 timeout (9m[0-9]+s|10m)')
         self.assertIn('u\t1\twindow', self.said())
         # a listener on the UI's port: the report says so, which is where the controller offers the lock
         self.m.run('controller', 'python3 -c "import socket,time; s=socket.socket(); s.bind((\'0.0.0.0\', 8443)); s.listen(); time.sleep(30)" >/dev/null 2>&1 & sleep 0.5')
@@ -278,6 +291,7 @@ class TheLink(unittest.TestCase):
         self.write(f'u\t2\t{now - 1}\t8443\t2', f'o\t{OPS[0]}')
         self.once()
         self.assertIn('storageforge-ui', self.table())
+        self.assertIn('elements = { 8443 }', self.table(), 'confirmed: no timeout')
         self.assertIn('u\t2\tlocked', self.said())
         # a want file this link does not take: a confirmed lock is kept (it was the last one taken), and the pass says why it stopped
         self.write(f'u\t2\t{now - 1}\t8443\t2', 'o\t10.203.15.300')
@@ -331,6 +345,49 @@ class TheLink(unittest.TestCase):
             time.sleep(0.25)
         self.m.run('controller', f'kill -TERM {pid}; sleep 1.5')
         self.assertIn('storageforge-ui', self.table())
+
+    def started(self):
+        pid = self.m.run('controller', f'SF_WG_EVERY=1 bash {self.program} run >/dev/null 2>&1 & echo $!', **self.env).stdout.strip()
+        for _ in range(40):
+            if 'storageforge-ui' in self.table():
+                break
+            time.sleep(0.25)
+        return pid
+
+    def test_killed_outright_before_the_confirm_the_kernel_ends_the_lock_at_its_deadline(self):
+        self.m.run('controller', 'python3 -c "import socket,time; s=socket.socket(); s.bind((\'0.0.0.0\', 8443)); s.listen(50); time.sleep(40)" >/dev/null 2>&1 & sleep 0.5')
+        lan = lambda: self.m.run('lan', 'timeout 2 bash -c "</dev/tcp/10.42.0.2/8443" && echo open || echo shut').stdout.strip()
+        self.assertEqual(lan(), 'open')
+        deadline = int(time.time()) + 7
+        self.write(f'u\t1\t{deadline}\t8443\t-', f'o\t{OPS[0]}')
+        pid = self.started()
+        self.assertIn('storageforge-ui', self.table())
+        # SIGKILL: no trap runs, nothing is taken away by the link
+        self.m.run('controller', f'kill -KILL {pid}')
+        self.assertEqual(lan(), 'shut', 'before its deadline the lock holds')
+        time.sleep(max(0.0, deadline - time.time()) + 1.5)
+        self.assertIn('table inet storageforge_ui', self.table(), 'the killed link took nothing away')
+        self.assertNotIn('8443', self.m.run('controller', 'nft list set inet storageforge_ui armed').stdout, 'the kernel timed the port out')
+        self.assertEqual(lan(), 'open', 'past its deadline the LAN reaches the port again, with no link running')
+        # started again, the link takes the inert table away
+        self.once()
+        self.assertEqual(self.table(), '')
+        self.assertIn('u\t1\texpired', self.said())
+
+    def test_the_report_says_which_ports_a_dnat_rule_forwards_and_which_dockers_userland_proxy_holds(self):
+        self.m.run('controller', "printf 'table ip sftest_dnat {\\n chain pre {\\n  type nat hook prerouting priority -100;\\n"
+                                 "  tcp dport 8446 dnat to 10.42.0.10:80\\n }\\n}\\n' | nft -f -")
+        # docker-proxy as Docker starts it, one for a TCP port and one for a UDP port (only the TCP one is the UI's kind)
+        for proto, port in (('tcp', 8445), ('udp', 8447)):
+            self.m.run('controller', f'bash -c \'exec -a /usr/bin/docker-proxy python3 -c "import time; time.sleep(30)" -proto {proto} -host-ip 0.0.0.0 '
+                                     f'-host-port {port} -container-ip 172.18.0.3 -container-port 8443 -use-listen-fd\' >/dev/null 2>&1 & sleep 0.3')
+        self.write()
+        self.once()
+        said = (self.state / 'sf0.state').read_text().splitlines()
+        self.assertIn('uf\t8446', said)
+        self.assertIn('uu\t8445', said)
+        self.assertNotIn('uu\t8447', said)
+        self.assertNotIn('uf\t8445', said)
 
 
 class Guard(unittest.TestCase):

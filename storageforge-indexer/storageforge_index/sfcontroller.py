@@ -37,7 +37,10 @@ want or state file, in a log or on a command line.
                         The link loads `table inet storageforge_ui` from it, in the network it runs in: the UI's port answers on sf0 to
                         the operator devices' /32s, to the break-glass addresses, on loopback, and to nobody else. The section carries a
                         sequence number and a deadline: the link takes the table away at the deadline unless the controller wrote the
-                        same sequence number as confirmed. One mechanism, the want file, and no timer of its own
+                        same sequence number as confirmed. From link version 5 the kernel holds that deadline too (the table's set
+                        armed times out then), so a link killed outright leaves a table that no longer acts; and the link reports
+                        which ports a DNAT rule forwards where it runs and which Docker's userland proxy holds (report()'s
+                        forwarded and userland), so the lock is offered only where a connection to the UI keeps its source
     with_ui(text, ui)   the want file it was, with that section put in place (or taken away): nothing else in it changes
 """
 from __future__ import annotations
@@ -59,9 +62,11 @@ ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-F
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 STAMP, VERSION = inframeasure.STAMP, inframeasure.PORT   # ASCII digits, bounded, as a host's reading is read
-LINK_VERSION = 4                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_VERSION = 5                          # the LINK below, which reports it; one that reports none is from before preshared keys
 LINK_PROBE = 3                            # the first link version that runs the path probe
 LINK_UILOCK = 4                           # the first that takes the uilock section and loads the UI's table
+LINK_UI_SAFE = 5                          # the first whose table's deadline is in the kernel, and that says which ports a DNAT rule
+                                          # forwards and which Docker's userland proxy holds: the lock is offered from it on
 UI_TABLE = 'storageforge_ui'
 UI_STATES = ('off', 'window', 'locked', 'expired', 'failed', 'down')
 MAX_UI_OPERATORS, MAX_UI_BREAKGLASS = 512, 64
@@ -91,10 +96,12 @@ def report() -> dict:
     what a host's own reading is: it is parsed by the same reader, which keeps public keys and drops every other line. version: the
     link's own (None from a link before LINK_VERSION); old: the link is older than this controller, which then says to install it
     again (OLD_LINK). refs: {peer public key: (the name of the preshared key the link gave it, when)}, the proof sfnetwork counts;
-    listed: every peer the link has, named or not (a member in the middle of a rotation has two)."""
+    listed: every peer the link has, named or not (a member in the middle of a rotation has two). ui: what it said of the UI's table;
+    listening, forwarded, userland: the TCP ports that listen where it runs, those a DNAT rule there forwards, and those Docker's userland
+    proxy holds there (link version 5)."""
     path = _file(STATE_ENV, 'state')
     out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set(),
-           'ui': None, 'listening': set()}
+           'ui': None, 'listening': set(), 'forwarded': set(), 'userland': set()}
     if path is None:
         return out
     try:
@@ -120,8 +127,9 @@ def report() -> dict:
                     and STAMP.fullmatch(f[5]):
                 out['refs'][f[2]] = (f[4], int(f[5]))
         out['ui'] = _ui_report(lines)
-        out['listening'] = {int(f[1]) for f in (line.split('\t') for line in lines if line.startswith('ul\t'))
-                            if len(f) == 2 and f[1].isdigit() and 0 < int(f[1]) < 65536}
+        for key, tag in (('listening', 'ul'), ('forwarded', 'uf'), ('userland', 'uu')):
+            out[key] = {int(f[1]) for f in (line.split('\t') for line in lines if line.startswith(tag + '\t'))
+                        if len(f) == 2 and f[1].isdigit() and len(f[1]) <= 5 and 0 < int(f[1]) < 65536}
     return out
 
 
@@ -342,9 +350,12 @@ LINK = r'''#!/usr/bin/env bash
 # table inet storageforge_ui with nft in the network it runs in: the port of the UI answers on $IFACE to the addresses of the operator devices, to
 # the break-glass addresses and on loopback, and to nobody else. It takes the table away at the deadline the u line carries unless the
 # controller wrote that sequence number as confirmed, when $IFACE is not up, and when it is stopped before that confirm.
+# Version 5 gives an unconfirmed table its deadline in the kernel as well (the element of its set armed times out then), so it stops
+# acting at the deadline even when this link is killed outright, and reports the ports a DNAT rule here forwards and those the userland
+# proxy of Docker holds, so that the controller offers the lock only where connections to the UI keep their source address.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
-VERSION=4
+VERSION=5
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
@@ -555,6 +566,10 @@ probe_sync() { local n
 # unconfirmed, it is taken away, and so it is while $IFACE is not up here (no operator could reach the UI over it). The last section
 # taken is kept beside the key ($UIREC): a want file that cannot be read keeps a confirmed lock, and takes an unconfirmed one away at
 # its deadline. Stopped before the confirm (TERM), it takes the table away; a confirmed one stays.
+# The deadline is in the kernel too (version 5): the gate is reached only through the set armed, whose one element, the port, is given
+# the time left to the deadline while the lock is unconfirmed. Killed outright (KILL, out of memory) before the confirm, the link takes
+# nothing away, and the element times out at the deadline all the same: the table is left with nothing that sends to the gate, and
+# the link takes it away when it is started again. The element of a confirmed lock has no timeout.
 UI_TABLE=storageforge_ui; UIREC=$KEYS/$IFACE.uilock; UI_SUM=""; UI_SEQ=-; UI_STATE=off; UI_PORT=""
 declare -a U_OPS=() U_BG4=() U_BG6=()
 ip4ok() { local IFS=. o; local -a q
@@ -582,8 +597,11 @@ ui_read() { local kind a b c d e
   ((${#U_OPS[@]})) || return 2
   return 0
 }
+# $1: the seconds left to the deadline, for an unconfirmed lock; the element of armed is given them as its timeout
 ui_text() { local IFS=,
   printf "table inet %s {\n" "$UI_TABLE"
+  if [[ -n $U_OK ]]; then printf "  set armed { type inet_service; elements = { %s } }\n" "$U_PORT"
+  else printf "  set armed { type inet_service; flags timeout; elements = { %s timeout %ss } }\n" "$U_PORT" "${1:-1}"; fi
   printf "  set ops { type ipv4_addr; elements = { %s } }\n" "${U_OPS[*]}"
   if ((${#U_BG4[@]})); then printf "  set bg4 { type ipv4_addr; elements = { %s } }\n" "${U_BG4[*]}"; else printf "  set bg4 { type ipv4_addr; }\n"; fi
   if ((${#U_BG6[@]})); then printf "  set bg6 { type ipv6_addr; elements = { %s } }\n" "${U_BG6[*]}"; else printf "  set bg6 { type ipv6_addr; }\n"; fi
@@ -596,14 +614,17 @@ ui_text() { local IFS=,
   printf "    ip6 saddr @bg6 accept\n"
   printf "    counter drop comment \"storageforge-ui\"\n"
   printf "  }\n"
-  printf "  chain input {\n    type filter hook input priority -5; policy accept;\n    tcp dport %s jump gate\n  }\n" "$U_PORT"
-  printf "  chain forward {\n    type filter hook forward priority -5; policy accept;\n    meta l4proto tcp ct status dnat ct original proto-dst %s jump gate\n  }\n" "$U_PORT"
+  printf "  chain input {\n    type filter hook input priority -5; policy accept;\n    tcp dport @armed jump gate\n  }\n"
+  printf "  chain forward {\n    type filter hook forward priority -5; policy accept;\n    meta l4proto tcp ct status dnat ct original proto-dst @armed jump gate\n  }\n"
   printf "}\n"
 }
-ui_load() { local text sum f
+ui_load() { local text sum f left
   command -v nft >/dev/null 2>&1 || return 1
-  text=$(ui_text); sum=$(printf "%s" "$text" | cksum)
+  # the same lock is not loaded again: the sum is of the table without the time left, which the kernel counts down by itself
+  sum=$(ui_text 0 | cksum)
   [[ $sum == "$UI_SUM" ]] && ui_has && return 0
+  left=$((10#$U_DL - $(date +%s))); ((left >= 1)) || left=1
+  text=$(ui_text "$left")
   f=$(mktemp) || return 1
   # one transaction: the table made if it is not there, taken away and made again, so no moment is left without it
   { printf "table inet %s\ndelete table inet %s\n" "$UI_TABLE" "$UI_TABLE"; printf "%s\n" "$text"; } >"$f"
@@ -636,8 +657,9 @@ ui_sync() { local now rc seq dl ok
   if ui_load; then UI_STATE=$([[ -n $U_OK ]] && echo locked || echo window); else ui_drop; UI_STATE=failed; fi
 }
 # what the controller may read of it: the state, the operator addresses its table saw on the port of the UI, what it dropped, and which TCP
-# ports anything listens on here (the controller offers the lock only where the port of its UI is one of them: in the Docker stack the
-# front is the proxy container, in a network of its own, and nothing here listens on it)
+# ports anything listens on here, and (ui_paths) which a DNAT rule forwards and which the userland proxy of Docker holds. The controller offers
+# the lock only where the port of its UI listens here or is forwarded here, and not where only the userland proxy carries it: in the
+# stock Docker stack the front is the proxy container, in a network of its own, and the port is neither
 ui_report() { local f sl local_ rem st rest
   printf "u\t%s\t%s\n" "$UI_SEQ" "$UI_STATE"
   if [[ $UI_STATE == window || $UI_STATE == locked ]]; then
@@ -651,6 +673,28 @@ ui_report() { local f sl local_ rem st rest
       [[ $st == 0A && ${local_##*:} =~ ^[0-9A-Fa-f]{4}$ ]] && printf "%d\n" "0x${local_##*:}"
     done <"$f"
   done | sort -un | head -n 64 | while read -r f; do printf "ul\t%s\n" "$f"; done
+  ui_paths
+}
+# How connections reach the ports here other than to a socket of this network (version 5). uf PORT: a DNAT rule here forwards that TCP
+# port (Docker publishes a port so; a connection keeps its source address, and the forward chain of the table sees it). uu PORT:
+# the userland proxy of Docker (docker-proxy) holds that TCP port here; a connection it carries reaches the container from an address of Docker
+# itself, so neither the table behind it nor the UI can tell an operator device from anyone else. Read from the ruleset and from the
+# argument lists of the processes this sees, never from what they send.
+ui_paths() { local p a0 port proto i; local -a av
+  if command -v nft >/dev/null 2>&1; then
+    nft list ruleset 2>/dev/null | grep -E "(^|[[:space:]])dnat([[:space:]]|$)" | grep -oE "tcp dport [0-9]{1,5}([^0-9]|$)" | grep -oE "[0-9]+" \
+      | sort -un | head -n 64 | while read -r p; do printf "uf\t%s\n" "$p"; done
+  fi
+  for p in /proc/[0-9]*; do
+    IFS= read -r -d "" a0 <"$p/cmdline" 2>/dev/null || continue
+    [[ ${a0##*/} == docker-proxy ]] || continue
+    mapfile -d "" -t av <"$p/cmdline" 2>/dev/null || continue
+    port="" proto=""
+    for ((i = 1; i + 1 < ${#av[@]}; i++)); do
+      case ${av[i]} in -host-port) port=${av[i+1]} ;; -proto) proto=${av[i+1]} ;; esac
+    done
+    [[ $proto == tcp && $port =~ ^[0-9]{1,5}$ ]] && printf "%d\n" "$((10#$port))"
+  done | sort -un | head -n 64 | while read -r p; do printf "uu\t%s\n" "$p"; done
 }
 ui_term() { [[ $UI_STATE == locked ]] || ui_drop; }
 
