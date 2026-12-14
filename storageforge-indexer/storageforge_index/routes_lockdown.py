@@ -1,15 +1,16 @@
 """Web routes for the lockdown (lockdown.py): administration only over the storage network, observe first. Reading it, and a host's
 preflight (which tries the admin ports over the storage network and changes nothing), take security.view. Every change takes
 security.manage, the password and a fresh second factor again (ctx.step_up), and is in the audit log: a host's ports, exemptions,
-break-glass record and lifeline, a typed acknowledgement, a reviewed fix, and the plans. A plan is saved for Changes, where it is
-reviewed and deployed; nothing here reaches a host. Enforce is refused, as coming with a later version.
+break-glass record and lifeline, a typed acknowledgement, a reviewed fix, and the plans: observe, enforce (canary first) and off,
+one host, a few, or every locked host in reverse canary order ("unlock all"). A plan is saved for Changes, where it is reviewed and
+deployed; nothing here reaches a host.
 
 What another page guards keeps its own permission here too: a plan (and a move step pointed at the storage network) takes plans.edit,
 an API connection pointed at another address keys.manage. The preflight's probes of the ports are each made at most once a minute
 (steps_lockdown._cached_probe), whoever asks. A body out of shape is a 400, a host that was never scanned a 404."""
 from __future__ import annotations
 
-from flask import jsonify
+from flask import jsonify, request
 from flask_login import current_user, login_required
 
 from . import lockdown
@@ -42,10 +43,12 @@ def register(web, ctx):
     @web.get('/api/lockdown/<host>/preflight')
     @login_required
     def api_lockdown_preflight(host):
-        """{ok, checks, refusals, warnings, ports, address, dependents}: every precondition of observe, and what depends on the ports."""
+        """{ok, checks, refusals, warnings, ports, address, dependents}: every precondition of observe (?mode=enforce: of enforce),
+        and what depends on the ports."""
         from .steps_lockdown import _cached_probe
+        mode = 'enforce' if request.args.get('mode') == 'enforce' else 'observe'
         try:
-            return jsonify(lockdown.preflight(conn(), host, probe=_cached_probe))
+            return jsonify(lockdown.preflight(conn(), host, probe=_cached_probe, mode=mode))
         except LookupError as exc:
             return refused(exc)
 
@@ -112,7 +115,8 @@ def register(web, ctx):
     @password_confirmed
     @step_up
     def api_lockdown_plan():
-        """{hosts, mode: observe | absent, rollback, include_controller?}: a plan for Changes, refused with each failing precondition."""
+        """{hosts, mode: observe | enforce | absent | off, rollback, include_controller?}: a plan for Changes, refused with each failing
+        precondition. off takes the lockdown off over the private network, in reverse canary order; hosts ['*'] is every host with one."""
         if (no := lacks('plans.edit')):
             return no
         body = json_body()
@@ -121,7 +125,10 @@ def register(web, ctx):
         mode = str(body.get('mode') or 'observe')
         hosts = [str(h) for h in body.get('hosts') or []][:64]
         try:
-            made = lockdown.plan(conn(), hosts, mode, body.get('rollback'), actor=actor(), include_controller=body.get('include_controller') is True)
+            if mode in ('off', 'absent'):
+                made = lockdown.off_plan(conn(), '*' if hosts == ['*'] else hosts, body.get('rollback'), actor=actor())
+            else:
+                made = lockdown.plan(conn(), hosts, mode, body.get('rollback'), actor=actor(), include_controller=body.get('include_controller') is True)
         except LookupError as exc:
             return refused(exc)
         except lockdown.LockdownError as exc:

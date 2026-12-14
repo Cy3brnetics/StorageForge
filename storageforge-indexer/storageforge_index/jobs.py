@@ -272,12 +272,15 @@ def _peer(conn: Conn, h: dict, o: dict, step) -> str:
 def _peer_routes(conn: Conn | None, h: dict | None, o: dict) -> list[dict]:
     """The routes a job tries in turn (storageforge-job's resolve_route). peer_via sfnet with h an active member: its storage network
     address first, then its own, so a job still runs while the storage network is down; the lockdown's observe cuts nothing, and a
-    later enforce (require_sfnet) is what takes the second away. Then the step's own routes."""
+    later enforce (require_sfnet) takes the second away. Then the step's own routes."""
     routes = list(o.get('routes') or [])
     a = moves.peer_address(conn, h, o) if conn is not None and h else None
     if not a:
         return routes
-    first = [{'via': 'sfnet', 'address': a, 'iface': None}, {'via': 'lan', 'address': h['ssh_host'], 'iface': None}]
+    first = [{'via': 'sfnet', 'address': a, 'iface': None}]
+    if conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': h.get('hostname') or h.get('name') or ''}):
+        return first + [r for r in routes if r.get('address') not in (a, h['ssh_host'])]      # under lockdown: its LAN address drops SSH
+    first.append({'via': 'lan', 'address': h['ssh_host'], 'iface': None})
     return first + [r for r in routes if r.get('address') not in (a, h['ssh_host'])]
 
 

@@ -33,6 +33,7 @@ changes is a rotation a person asked for: then, and only then, the next key the 
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import ipaddress
 import re
@@ -158,9 +159,20 @@ def join(conn: Conn, host, actor: str, endpoint: str | None = None, hub: bool = 
     return member
 
 
+def _guard(conn: Conn, before: dict, after: dict, what: str) -> None:
+    """The lockdown's dependency guard (lockdown.guard): a change that takes a locked host below two ways in, or leaves locked hosts
+    with no operator device, hub or membership, is refused, as a NetworkError."""
+    from . import lockdown
+    try:
+        lockdown.guard(conn, before, after, what)
+    except lockdown.LockdownError as exc:
+        raise sfnet.NetworkError(str(exc)) from None
+
+
 def leave(conn: Conn, host, actor: str) -> dict:
     with conn.tx():
         network = _network(conn)
+        before = copy.deepcopy(network)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
         homed = sorted({d['name'] for d in sfnet.devices(network) for s in ('a', 'b') if d.get(f'hub_{s}') == name})
         if homed:
@@ -168,6 +180,7 @@ def leave(conn: Conn, host, actor: str) -> dict:
             raise sfnet.NetworkError(f'{name} is the access hub of operator device{"s" if len(homed) > 1 else ""} {", ".join(homed)}: revoke '
                                      f'{"them" if len(homed) > 1 else "it"} and enrol again through another hub first')
         member = dict(sfnet.revoke(network, name))
+        _guard(conn, before, network, f'taking {name} off the storage network')
         _save(conn, network, actor)
     return member
 
@@ -693,8 +706,11 @@ def set_measure(conn: Conn, on: bool, actor: str) -> dict:
     The next plan installs or removes it."""
     with conn.tx():
         network = _network(conn)
+        before = copy.deepcopy(network)
         r = network.get('relay') if isinstance(network.get('relay'), dict) else {}
         network['relay'] = {**r, 'measure': bool(on)}
+        if not on:
+            _guard(conn, before, network, 'turning relaying off')
         _save(conn, network, actor)
     return relay_of(network)
 
@@ -708,6 +724,7 @@ def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: s
         m = sfnet.member(network, name)
         if m is None or m['state'] == 'revoked':
             raise sfnet.NetworkError(f'{name} is not a member of the storage network')
+        before = copy.deepcopy(network)
         if relay is not None:
             m['relay'] = bool(relay)
         if domain is not None:
@@ -718,6 +735,7 @@ def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: s
                 m['domain'] = d
             else:
                 m.pop('domain', None)
+        _guard(conn, before, network, f'taking the relay role from {name}' if relay is False else f'moving {name} to another failure domain')
         _save(conn, network, actor)
     return {'host': m['host'], 'relay': bool(m.get('relay')), 'domain': m.get('domain')}
 
@@ -1097,22 +1115,34 @@ def route(conn: Conn, host: str, port: int | None = None) -> str | None:
 
 _UNREACHED: dict = {}              # (address, port) -> when a connection over the network last failed
 RETRY = 60
+LOCKED_RETRY = 5                   # a host under lockdown (require_sfnet) has no other path: it is tried again after seconds, not a minute
+
+
+def _locked(conn: Conn, host: str, port: int | None) -> bool:
+    """Whether the host takes administration over the storage network only (hosts.require_sfnet, set by a confirmed lockdown)."""
+    if port is None:
+        got = conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': str(host)})
+    else:
+        got = conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE (ssh_host = :h OR lower(hostname) = lower(:h)) AND coalesce(ssh_port, 22) = :p',
+                          {'h': str(host), 'p': int(port)})
+    return bool(got)
 
 
 def via(conn: Conn, host: str, port: int | None = None, probe=None) -> str | None:
     """route(), and the address answers on the host's SSH port. A connection that fails is not tried again for a minute, so a
-    network that is down costs one short wait and not one per connection. The SSH host key is checked as it always is: the
-    address is only the path."""
+    network that is down costs one short wait and not one per connection; for a host under lockdown, which has no other path,
+    after LOCKED_RETRY seconds. The SSH host key is checked as it always is: the address is only the path."""
     try:
         address = route(conn, host, port)
         if address is None:
             return None
+        retry = LOCKED_RETRY if _locked(conn, host, port) else RETRY
         if port is None:
             port = (conn.all('SELECT ssh_port FROM hosts WHERE lower(hostname) = lower(:h)', {'h': str(host)}) or [[22]])[0][0]
     except Exception:
         return None                # the network is an extra path: nothing about it may stop a scan
     at = (address, int(port or 22))
-    if time.time() - _UNREACHED.get(at, 0) < RETRY:
+    if time.time() - _UNREACHED.get(at, 0) < retry:
         return None
     try:
         (probe or _answers)(*at)

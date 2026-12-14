@@ -1216,12 +1216,27 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                     if res.get('status', 'ok') == 'ok' and 'destructive, skipped' not in res['output'] \
                             and ' not accepted: rerun with --accept ' not in res['output']:
                         pqallow.legacy_cover(c0, host, tests.get(host))
+            fw_done = False
             if 'LOCK-ROLLBACK armed' in res['output']:   # a lockdown under its own unit (steps_lockdown.py): confirmed apart
-                from .steps_lockdown import LOCK_CONFIRM_SCRIPT
-                done = deploy.run(db, host, LOCK_CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm the lockdown', mode='apply', actor=actor, timeout=60)
-                if 'FW-ROLLBACK confirmed' not in (done.get('output') or ''):
-                    return                                 # its timer takes the table back: this plan did not finish
-            if 'FW-ROLLBACK armed' in res['output']:     # the second signed run: getting through at all is the proof
+                from . import lockdown
+                mine = [t for t in plan['tasks'] if ((find_host(hs, t['host']) or {}).get('name') or t['host']) == host]
+                with deploy.hook_conn(db) as c0:
+                    kind = lockdown.confirm_kind(c0, host, mine)
+                if kind:
+                    # an enforce, or the absent of a locked host: not the generic confirm, but the sequence over the storage network
+                    # alone (lockdown.confirm_sequence), which confirms the storage network rules' unit too when this run armed it
+                    locked = next((t['params'] for t in reversed(mine) if t['type'] == 'mgmt-lockdown'), {})
+                    got = lockdown.confirm_sequence(db, host, kind, locked.get('ports') or '', name=plan['name'], actor=actor,
+                                                    fw_too='FW-ROLLBACK armed' in res['output'])
+                    if not got['confirmed']:
+                        return                             # its timer takes it back (or lock-back already did): this plan did not finish
+                    fw_done = True
+                else:
+                    from .steps_lockdown import LOCK_CONFIRM_SCRIPT
+                    done = deploy.run(db, host, LOCK_CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm the lockdown', mode='apply', actor=actor, timeout=60)
+                    if 'FW-ROLLBACK confirmed' not in (done.get('output') or ''):
+                        return                             # its timer takes the table back: this plan did not finish
+            if 'FW-ROLLBACK armed' in res['output'] and not fw_done:     # the second signed run: getting through at all is the proof
                 from .steps_infra import CONFIRM_SCRIPT
                 done = deploy.run(db, host, CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm', mode='apply', actor=actor, timeout=60)
                 if 'FW-ROLLBACK confirmed' not in (done.get('output') or ''):

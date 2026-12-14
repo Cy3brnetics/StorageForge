@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from . import errlog, hostpaths, names, pqsign
 from .db import Database
 from .moves import host_slug
-from .remote import REFUSE_APPLIANCE, RemoteError, Transport, child_env
+from .remote import REFUSE_APPLIANCE, NoManagementPath, RemoteError, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
 from .sshwire import put
 from .vault import AuditLog, NoBinding, Vault, VaultError, actor_name
@@ -616,12 +616,13 @@ def _host_turn(name: str, out: list, save, live=None):
 def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | None = None, mode: str = 'report',
         actor: str | None = None, group_id: str | None = None, data=None, timeout: int = 1800,
         require_ready: bool = True, run_id_box: list | None = None, run_id: int | None = None, live=None,
-        sign_as: str | None = None, pq: bool | None = None) -> dict:
+        sign_as: str | None = None, pq: bool | None = None, require_sfnet: bool = False) -> dict:
     """Run one signed script as root on host and record it in deploy_runs. data: bytes or an iterable of byte chunks
     for the script's stdin (after the signed request). Blocks until the script ends. run_id: the queued row this run
     fills in (engine.py). live: the group it belongs to, which may ask to stop it. sign_as: the host's own name, when
     it has not been scanned yet and host is only an address. pq: None signs as the host pinned (version 2 with the ML-DSA twin
-    where it pinned it, else version 1); True or False forces one, for the probe of a host set up by hand."""
+    where it pinned it, else version 1); True or False forces one, for the probe of a host set up by hand. require_sfnet: over the storage
+    network alone, whatever the host's flag (the lockdown's confirm sequence): with no answer there the run fails, never over the LAN."""
     actor = actor or actor_name()
     group_id = group_id or uuid.uuid4().hex
     conn = db.connect()
@@ -680,7 +681,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy'), ttl=timeout + 60) as sock:
                     t = hostpaths.open_transport(conn, Transport, host=addr, port=b.port, what='deploy', log=lambda m: out.append(m.strip() + '\n'),
                                                  audit=audit, actor=actor, user=b.user, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                                                 isolated=True, subject_type='host', subject=name)
+                                                 isolated=True, subject_type='host', subject=name, require_sfnet=require_sfnet)
                     p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, env=child_env())
                     began = len(out)        # what ssh and the run said starts here; a wait for the host's turn came before
@@ -742,7 +743,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 out.append(ssh_failure(said, addr if _refusal_alone(said) else None, b.port, name))
             audit.append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                          {'mode': mode, 'ref': ref, 'run': run_id, 'exit': rc, 'args': list(args)})
-    except (DeployError, VaultError, ValueError) as exc:
+    except (DeployError, VaultError, ValueError, NoManagementPath) as exc:
         out.append(f'{exc}\n')
     except Exception as exc:                       # never leave a run "running"
         errlog.trace()

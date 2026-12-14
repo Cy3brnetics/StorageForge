@@ -182,6 +182,7 @@ class Preflight(Base):
         self.assertEqual(pf['refusals'], [])
         later = next(w for w in pf['warnings'] if w['code'] == 'ports-later')
         self.assertIn('8006', later['text'])
+        lockdown.confirmed(self.conn, 'pve', 'observe', now=int(time.time()) - 25 * 3600)
         self.assertEqual([r['code'] for r in lockdown.preflight(self.conn, 'pve', probe=self.probe, mode='enforce')['refusals']], ['ports'])
         self.readings['pve']['listeners'][1]['addr'] = '192.168.1.13'
         self.assertIn('8006 listens on 192.168.1.13 only', next(w['text'] for w in lockdown.preflight(self.conn, 'pve', probe=self.probe)['warnings']
@@ -435,16 +436,41 @@ class Text(unittest.TestCase):
         r = subprocess.run(['unshare', '-rn', 'nft', '-c', '-f', '-'], input=text, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_enforce_is_refused_in_this_version_everywhere(self):
-        with self.assertRaises(lockdown.LockdownError):
-            lockdown.nft_text('sf0', [22], [], 'enforce')
-        with self.assertRaises(ValueError) as e:
-            changes.normalize({'name': 'x', 'tasks': [{'host': 'pve', 'type': 'mgmt-lockdown', 'params': {'mode': 'enforce', 'iface': 'sf0', 'ports': '22', 'rollback': '10'}}]})
-        self.assertIn('comes with a later version', str(e.exception))
-        self.assertIn('enforce) conflict "enforce comes with a later version', steps_lockdown.BASH)
-        said = []
-        steps_lockdown._check(None, None, {'name': 'pve'}, {'mode': 'enforce'}, lambda lv, t: said.append((lv, t)))
-        self.assertEqual(said, [('crit', lockdown.ENFORCE_LATER)])
+    def test_the_enforce_table_drops_off_the_private_network_and_opens_the_lifeline_to_ssh_only(self):
+        ex = [{'iface': 'tailscale0', 'ports': [], 'why': 'tailnet'}, {'cidr': '192.168.50.7/32', 'ports': [22], 'why': 'the laptop'}]
+        text = lockdown.nft_text('sf0', [22, 8006], ex, 'enforce', ssh_port=22, lifeline_from='192.168.50.9, fd00::9')
+        inp, fwd = text.split('chain forward')
+        order = ['iifname "lo" accept', 'ct state established,related accept', 'iifname "sf0" return comment "lock-sfnet"',
+                 'iifname "tailscale0" return', 'ip saddr 192.168.50.7/32 tcp dport { 22 } accept',
+                 'ip saddr { 192.168.50.9 } tcp dport 22 meta l4proto @lifeline accept comment "lock-lifeline"',
+                 'ip6 saddr { fd00::9 } tcp dport 22 meta l4proto @lifeline accept comment "lock-lifeline"',
+                 'log prefix', 'tcp dport { 22, 8006 } counter drop comment "mgmt-lockdown"']
+        self.assertEqual([inp.index(x) for x in order], sorted(inp.index(x) for x in order), 'drop last, the private network and lifeline before it')
+        self.assertIn('set lifeline { type inet_proto; size 1; }', text)
+        self.assertEqual(len(re.findall(r'@lifeline', text)), 2, 'the lifeline opens one port from the listed sources, and nothing else')
+        # Docker-published panels: a forward chain, DNAT-ed connections by the port they were sent to
+        self.assertIn('priority -5', fwd)
+        self.assertIn('iifname "sf0" return comment "lock-sfnet"', fwd)
+        self.assertIn('meta l4proto tcp ct status dnat ct original proto-dst { 22, 8006 } counter drop comment "mgmt-lockdown-fwd"', fwd)
+        self.assertNotIn('@lifeline', fwd)
+        # no lifeline: no set, no rule; a lifeline source is one address, never a range
+        self.assertNotIn('lifeline', lockdown.nft_text('sf0', [22], [], 'enforce', ssh_port=22))
+        for bad in ('192.168.50.0/24', '0.0.0.0', 'x'):
+            with self.subTest(bad), self.assertRaises(lockdown.LockdownError):
+                lockdown.nft_text('sf0', [22], [], 'enforce', ssh_port=22, lifeline_from=bad)
+        # the step checks the same: an enforce names its SSH port, one it fences
+        base = {'mode': 'enforce', 'iface': 'sf0', 'ports': '22,8006', 'rollback': '10', 'exempt': ''}
+        for bad in ({}, {'sshport': '2222'}, {'sshport': '22', 'lifeline_from': '10.0.0.0/8'}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                changes.normalize({'name': 'x', 'tasks': [{'host': 'pve', 'type': 'mgmt-lockdown', 'params': {**base, **bad}}]})
+        changes.normalize({'name': 'x', 'tasks': [{'host': 'pve', 'type': 'mgmt-lockdown', 'params': {**base, 'sshport': '22', 'lifeline_from': '192.168.1.5'}}]})
+
+    @unittest.skipUnless(shutil.which('nft') and subprocess.run(['unshare', '-rn', 'true'], capture_output=True).returncode == 0, 'needs nft and a user namespace')
+    def test_nft_reads_the_enforce_table(self):
+        text = lockdown.nft_text('sf-1a2b3c', [22, 8006], [{'iface': 'tailscale0', 'ports': [], 'why': 'x y z'}, {'cidr': '10.0.0.0/8', 'ports': [22], 'why': 'x y z'}],
+                                 'enforce', ssh_port=22, lifeline_from='192.168.1.5, fd00::5')
+        r = subprocess.run(['unshare', '-rn', 'nft', '-c', '-f', '-'], input=text, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_step_needs_its_timer_and_is_refused_for_ansible(self):
         with self.assertRaises(ValueError):
@@ -459,12 +485,12 @@ class Text(unittest.TestCase):
 
     def test_the_args_carry_the_table_and_its_hash(self):
         t = {'host': 'pve', 'params': {'mode': 'observe', 'iface': 'sf0', 'ports': '22,8006', 'exempt': 'iface:tailscale0 * tailnet admin', 'rollback': '10'}}
-        b64, sha, ports = steps_lockdown._args(None, t)
+        b64, sha, ports, ssh, prog, conf, unit, timer = steps_lockdown._args(None, t)
         raw = base64.b64decode(b64)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
         self.assertIn(b'iifname "tailscale0" return', raw)
-        self.assertEqual(ports, '22,8006')
-        self.assertEqual(steps_lockdown._args(None, {'params': {'mode': 'absent'}}), ['', '', ''])
+        self.assertEqual((ports, ssh, prog, conf, unit, timer), ('22,8006', '', '', '', '', ''), 'no lifeline in an observe')
+        self.assertEqual(steps_lockdown._args(None, {'params': {'mode': 'absent'}}), [''] * 8)
 
     def test_parse_log(self):
         self.assertEqual(lockdown.parse_log('1734000000.123456 pve1 kernel: sf-lockdown IN=vmbr0 OUT= MAC=aa SRC=192.168.1.20 DST=192.168.1.10 LEN=60 PROTO=TCP SPT=51515 DPT=8006 WINDOW=1'),
@@ -541,8 +567,8 @@ class Planned(Base):
                          [('nas', 'fwrules'), ('nas', 'operator'), ('pve', 'operator')])
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM change_plans'), 0)
         with self.assertRaises(lockdown.LockdownError) as e:
-            lockdown.plan(self.conn, ['pve'], 'enforce', 10, actor='gabe')
-        self.assertIn('later version', str(e.exception))
+            lockdown.plan(self.conn, ['pve'], 'enforce', 10, actor='gabe', probe=self.probe)
+        self.assertIn(('pve', 'observe'), [(r['host'], r['code']) for r in e.exception.refusals], 'an enforce waits for a day of observe')
         with self.assertRaises(lockdown.LockdownError):
             lockdown.plan(self.conn, ['pve'], 'observe', 'x', actor='gabe')
 
@@ -568,7 +594,7 @@ class Planned(Base):
         self.assertEqual(st['pve']['would_cut']['counters'], {22: 7, 8006: 2})
         self.assertTrue(st['pve']['observe_ready'])
         self.assertEqual(st['nas']['on_host'], 'absent')
-        self.assertFalse(lockdown.state(self.conn)['enforce'])
+        self.assertTrue(lockdown.state(self.conn)['enforce'])
 
 
 class Routes(Base):
@@ -602,7 +628,7 @@ class Routes(Base):
         self.assertEqual((ok.status_code, ok.get_json()['exempt'][0]['iface']), (200, 'tailscale0'), ok.get_json())
         enforce = admin.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'enforce', 'rollback': 10})
         self.assertEqual(enforce.status_code, 400)
-        self.assertIn('later version', enforce.get_json()['error'])
+        self.assertIn('observed', enforce.get_json()['error'])
         made = admin.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'observe', 'rollback': 10})
         self.assertEqual(made.status_code, 200, made.get_json())
         wrong = admin.post('/api/lockdown/pve/ack', json={'what': 'single_path', 'typed': 'yes'})
@@ -835,12 +861,14 @@ class StepOnAHost(unittest.TestCase):
         self.sh('ip tuntap add dev tailscale0 mode tun 2>/dev/null || true')         # the exempted tailnet interface: a tunnel
         self.sh('"$FW" sfnet-set "$1" s0 2>&1'.replace('"$1"', str(self.d / 'sfnet.nft')))
 
-    def step(self, mode='observe', roll='10', exempt=EXEMPT, ports='22,8006'):
-        p = {'mode': mode, 'iface': 'sf0', 'ports': ports, 'exempt': exempt, 'rollback': roll}
-        b64, sha, ps = steps_lockdown._args(None, {'params': p})
+    def step(self, mode='observe', roll='10', exempt=EXEMPT, ports='22,8006', life='', lifeline=None):
+        p = {'mode': mode, 'iface': 'sf0', 'ports': ports, 'exempt': exempt, 'rollback': roll, 'sshport': '22', 'lifeline_from': life}
+        words = steps_lockdown._args(None, {'host': 'pve', 'params': p})
+        if lifeline:                                   # the lifeline program, its configuration and its units
+            words[4:8] = lifeline
         harness = ('set -u\nok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; PROBLEMS=$((PROBLEMS + 1)); }; info() { echo "info: $*"; }\n'
                    'act() { echo "doing: $*"; }\nmissing() { echo "missing: $*"; }\npkg_add() { return 1; }\nPROBLEMS=0 APPLY=1\nfw_tool() { FW=$PROG; }\n')
-        words = [mode, roll, 'sf0', b64, sha, ps]
+        words = [mode, roll, 'sf0'] + words
         return self.sh(harness + self.body + '\nt_mgmt_lockdown ' + ' '.join(f"'{w}'" for w in words) + '\nexit $((PROBLEMS > 0))\n', ok=False)
 
     def table(self):
@@ -904,9 +932,8 @@ class StepOnAHost(unittest.TestCase):
     def test_refused_on_the_host(self):
         self.sfnet()
         self.assertIn('conflict: a lockdown needs a rollback timer', self.step(roll=''))
-        self.assertIn('conflict: enforce comes with a later version', self.step(mode='enforce'))
         p = {'mode': 'observe', 'iface': 'sf0', 'ports': '22', 'exempt': '', 'rollback': '10'}
-        b64, sha, ps = steps_lockdown._args(None, {'params': p})
+        b64, sha = steps_lockdown._args(None, {'params': p})[:2]
         bad = base64.b64encode(base64.b64decode(b64).replace(b'return comment "lock-sfnet"', b'drop')).decode()
         harness = ('set -u\nok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; act() { echo "doing: $*"; }\nAPPLY=1\nfw_tool() { FW=$PROG; }\n')
         out = self.sh(harness + changes.bash_fn(steps_infra.BASH, 'fw_need_nft') + steps_lockdown.BASH + f"\nt_mgmt_lockdown observe 10 sf0 '{bad}' {sha} 22\n")

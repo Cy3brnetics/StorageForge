@@ -176,6 +176,14 @@ def revoke(conn: Conn, device_id, actor: str) -> dict:
     d = get(conn, device_id)
     if d['revoked']:
         return d
+    network = sfnetwork.load(conn)
+    if network is not None:
+        from . import lockdown
+        after = {**network, 'devices': [x for x in network.get('devices') or [] if x.get('id') != d['id']]}
+        try:
+            lockdown.guard(conn, network, after, f'revoking {d["name"]}')
+        except lockdown.LockdownError as exc:
+            raise sfnet.NetworkError(str(exc)) from None
     with conn.tx():
         conn.execute('UPDATE sfnet_operators SET revoked = :t WHERE id = :i', {'t': int(time.time()), 'i': d['id']})
         if d['key_made_here']:
