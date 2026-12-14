@@ -44,7 +44,7 @@ Each host needs:
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-[`install.sh`](../install.sh) does what the rest of this section describes by hand: it clones the repository (into `/opt/storageforge` as root, `~/storageforge` otherwise), checks out the latest release of `main`, writes the settings you ask for into `.env` (with `STORAGEFORGE_UPDATE_CHANNEL`, the branch whose releases it follows), builds and starts the stack, waits until `storageforge-index healthcheck` passes and prints how to back up the vault secret, make the first admin and check the certificate. It checks for Git, Docker and Compose v2 but never installs them. Run it again to upgrade to the newest release, or the newest commit of a branch.
+[`install.sh`](../install.sh) does what the rest of this section describes by hand: it clones the repository (into `/opt/storageforge` as root, `~/storageforge` otherwise), checks out the latest release of `main`, writes the settings you ask for into `.env` (with `STORAGEFORGE_UPDATE_CHANNEL`, the branch whose releases it follows), builds and starts the stack, waits until `storageforge-index healthcheck` passes and prints how to back up the vault secret, make the first admin and check the certificate. It checks for Git, Docker and Compose v2 but never installs them. On a Proxmox VE host it installs into an LXC container of its own instead, where it does install Docker: [On a Proxmox VE host](#on-a-proxmox-ve-host). Run it again to upgrade to the newest release, or the newest commit of a branch.
 
 #### It asks, or it is told
 
@@ -149,6 +149,43 @@ printf '%s\n' "$PW" | docker compose exec -T storageforge storageforge-index aut
 It does not run `authelia init`: the container's entrypoint does at each start, before the app is healthy. The last steps say to open `https://<sign-in name>:<port>`, sign in, register a second factor (an authenticator app or a security key) and read the one-time code that confirms it is you with `docker compose exec storageforge storageforge-index authelia codes`. A release from before the sign-in service (0.6.11 and older) still gets a local account with `user add`.
 
 **An upgrade into the sign-in service** (run the installer again over an installation from before it) does the rest of [Moving to the sign-in service](operations.md#moving-to-the-sign-in-service) for you: it asks for the sign-in name (or takes `--auth-domain`, `.env`'s or the machine's), writes it, starts the new release, runs `authelia migrate` and then `docker compose restart authelia`. The last steps list the accounts that moved, those whose passwords could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read) with the command that gives each a new one, `authelia user passwd NAME`, and any not moved for want of a group. Security keys registered with the old sign-in cannot move: everyone registers a second factor again at their first sign-in. The certificate was made before and does not name the sign-in name, so they also show how to make a new one. It moves them whenever the sign-in service has no accounts yet, so a run that stopped half way is caught up by the next; an upgrade where it has some moves nothing.
+
+### On a Proxmox VE host
+
+Run as root on a Proxmox VE host, the installer puts StorageForge in a new LXC container instead of on the host. With questions, the first one is *This is a Proxmox VE host: into a new LXC container, or on the host itself?*, with the container chosen already; without questions the container is the default, and `--no-lxc` (answers key `lxc=no`) installs on the host as before. A host counts as Proxmox VE when `/etc/pve` is mounted and `pveversion` and `pct` are there, and the installer is not itself in a container. An installation already on the host (in the `--dir`, `/opt/storageforge` by default) is always updated where it is and never moved; giving it `--lxc` options then stops with a message.
+
+What it does on the host, in order, saying each change as it makes it:
+
+1. Loads the kernel modules Docker, WireGuard and nftables need in the container, which cannot load one itself (`wireguard`, `nf_tables`, `nft_chain_nat`, `nft_compat`, `xt_conntrack`, `xt_MASQUERADE`, `xt_addrtype`, `overlay`, and `tun` with Tailscale), now and at boot from `/etc/modules-load.d/storageforge.conf`.
+2. With `--lxc-private` only: a private bridge, below.
+3. Makes the container once: unprivileged, `features nesting=1,keyctl=1` so Docker runs in it, `onboot 1`, 2 cores, 4096 MB of memory, a 16 GB disk, host name `storageforge`, on `vmbr0` with DHCP, with the next free ID (`pvesh get /cluster/nextid`), from the newest `debian-13-standard` template (else 12) of `pveam available`, downloaded to a storage that holds templates. Its disk goes on `local-lvm`, else `local-zfs`, else the first active storage for containers. It is tagged `storageforge` and recorded in `/etc/storageforge-lxc/storageforge.conf`. With Tailscale it also gets `/dev/net/tun` (the `lxc.cgroup2.devices.allow: c 10:200 rwm` and `lxc.mount.entry` lines in `/etc/pve/lxc/<id>.conf`).
+4. Installs `curl`, `git` and Docker with its compose plugin in the container, from Docker's Debian repository. The container needs the internet for that.
+5. Pushes itself into the container (`pct push`, mode 0600, in `/root/.storageforge-install`) with every secret as a file of mode 0600, never on a command line: the admin's password and the Tailscale key, named in an answers file it pushes too. A logo and a local repository (a git bundle in `STORAGEFORGE_REPO`) go in the same way. Then it runs itself there with `pct exec`, with the same answers, `--non-interactive` and `--no-lxc`, so the run inside never makes a container of its own; its output is shown as it comes. The secrets are removed from that folder after the run, whether it worked or not.
+6. Ends with the container's ID and address, and `pct enter <id>`: the commands the last steps print are run inside the container. It lists what it changed on the host, which `/etc/storageforge-lxc/host-changes` keeps too.
+
+Run it again and it installs into the container it made, which is an upgrade there; it never makes a second one, and changes nothing on the host that is already as it should be. A container recorded but since removed is made again; a guest with the ID asked for that the installer did not make is never taken.
+
+| Option | Answers key | Default |
+| :--- | :--- | :--- |
+| `--lxc` | `lxc=yes` | asked, or yes without questions |
+| `--no-lxc` | `lxc=no` | |
+| `--lxc-id N` | `lxc_id` | the next free ID |
+| `--lxc-storage NAME` | `lxc_storage` | `local-lvm`, `local-zfs`, the first one |
+| `--lxc-bridge NAME` | `lxc_bridge` | `vmbr0` |
+| `--lxc-ip CIDR` | `lxc_ip` | DHCP |
+| `--lxc-gw ADDR` | `lxc_gw` | none (with `--lxc-ip`) |
+| `--lxc-cores N` | `lxc_cores` | 2 |
+| `--lxc-memory MB` | `lxc_memory` | 4096 |
+| `--lxc-disk GB` | `lxc_disk` | 16 |
+| `--lxc-hostname NAME` | `lxc_hostname` | `storageforge` |
+| `--lxc-private` | `lxc_private=yes` | no |
+| `--lxc-private-net CIDR` | `lxc_private_net` | `10.89.0.1/24` |
+
+The settings take effect when the container is made; a re-run says so and leaves an existing container as it is (`pct set` changes it).
+
+**A private bridge** (`--lxc-private`) is for a host with one public address, which the container cannot share. The installer makes `vmbrN`, the first free `N` from 1, with `10.89.0.1/24` (`--lxc-private-net`) and no port, in `/etc/network/interfaces.d/storageforge`, adds `source /etc/network/interfaces.d/*` to `/etc/network/interfaces` when it has no such line, and applies it with `ifreload -a`. The container gets `10.89.0.2/24` (or `--lxc-ip` on that network) with this host as its gateway. The table `ip storageforge_lxc` masquerades the network out of the interface of the default route and, in its forward chain, lets replies and forwarded traffic in from there and drops anything else that would reach the bridge from outside; it is checked with `nft -c` before it is loaded, saved in `/etc/storageforge-lxc/lxc.nft` and loaded at each boot by `storageforge-lxc-firewall.service`, which touches no other table and so leaves `pve-firewall` alone. IPv4 forwarding is turned on, now and in `/etc/sysctl.d/90-storageforge-lxc.conf`. `vmbr0` and the host's own addresses are never changed. The web UI is then reached through the host, for example `ssh -L 8443:10.89.0.2:8443 root@<host>`.
+
+**To remove it:** `pct destroy <id>`, then what `/etc/storageforge-lxc/host-changes` lists: `systemctl disable storageforge-lxc-firewall.service` and remove it, `/usr/local/sbin/storageforge-lxc-firewall`, `nft delete table ip storageforge_lxc`, `/etc/network/interfaces.d/storageforge` (then `ifreload -a`), `/etc/sysctl.d/90-storageforge-lxc.conf`, `/etc/modules-load.d/storageforge.conf` and `/etc/storageforge-lxc`. The installer has no uninstall of its own.
 
 ### Get the code
 
