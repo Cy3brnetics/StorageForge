@@ -190,8 +190,11 @@ MEDIUM = {
     'test_lockdown.StepOnAHost',     # the mgmt-lockdown step with storageforge-fwrules and the real nft of a network namespace, SYNs injected
     'test_lockdown.AdminRuleOnAHost',   # the plan's sfnet-rules table with the admin rule, loaded in a network namespace, then the step
     'test_lockdown_enforce.EnforceOnAHost',   # enforce in a network namespace: real connections from LAN, sf0 and a DNATed container; the lifeline
+    'test_lockdown_ui.TheLink',      # the controller's link with the real wg, ip and nft of a network namespace: the UI table, its deadline, its confirm
     'test_sfnet_relays.Pull',        # the directory pull script on both ends of a relayed pair: real ssh-keygen and openssl, a stand-in wg
     'test_sfnet_ring_docker.RingInDocker',   # relays for real in Docker: WireGuard, socat, nft, tcpdump (STORAGEFORGE_TEST_RING_DOCKER=1)
+    'test_lockdown_docker.LockdownInDocker',   # enforce for real in Docker: sf0 over WireGuard, sshd, the confirm, a restart, the lifeline (STORAGEFORGE_TEST_LOCKDOWN_DOCKER=1)
+    'test_lockdown_docker.UiLockInDocker',     # the controller's link locks its UI port to an operator device, and drops it at the deadline
     'test_sfnetdevices.NftCheck',    # nft reading every member's table with an access hub's forward rules, in a network namespace of its own
     'test_sfnetdevices.GuardOnAHost',    # an access hub's sfnet-rules step and its way back, in the real nft and sysctl of a network namespace
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
