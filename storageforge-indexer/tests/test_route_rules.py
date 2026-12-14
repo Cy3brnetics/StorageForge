@@ -179,6 +179,12 @@ FRESH_PASSWORD = {
     ('POST', '/api/lockdown/ui-start'),         # the controller's own UI: the window the link locks it for
     ('POST', '/api/lockdown/ui-confirm'),       # keeps that lock, from an operator device over the private network only
     ('POST', '/api/lockdown/ui-off'),
+    ('POST', '/api/sfnet/gateways'),            # management gateways: a subnet carried to the operators and the controller
+    ('POST', '/api/sfnet/gateways/remove'),
+    ('POST', '/api/sfnet/gateways/failover'),
+    ('POST', '/api/sfnet/gateways/bmc'),
+    ('POST', '/api/sfnet/gateways/plan'),
+    ('POST', '/api/devices/<name>/service-from'),  # ros-service-from: who may reach a router's services
     ('POST', '/api/sfnet/devices'),                        # an operator device: its addresses, hubs and key
     ('POST', '/api/sfnet/devices/<int:device_id>/revoke'),
     ('POST', '/api/sfnet/devices/<int:device_id>/profile'),   # carries the pair's preshared key
