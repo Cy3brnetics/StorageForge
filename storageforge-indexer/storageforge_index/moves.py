@@ -44,6 +44,7 @@ EXCLUDE_RE = re.compile(r'[^\0\n]{1,400}')
 CALENDAR_RE = re.compile(r'[A-Za-z0-9*][A-Za-z0-9*,./:~ -]{0,79}')      # systemd OnCalendar; checked again on the host
 WINDOW_RE = re.compile(r'([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d')
 ROUTE_VIAS = ('lan', 'mesh')
+PEER_VIAS = ('', 'sfnet')            # peer_via: how the job reaches the other host; sfnet: at its storage network address (lockdown.py)
 ADDRESS_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?')
 IFACE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}')     # what the kernel allows: tailscale0, ztabcdef12, wt0
 TRANSPORTS = ('rsync', 'btrfs', 'zfs')
@@ -135,6 +136,11 @@ def _engine(o: dict, i: int, method: str, excludes: list, snapshot: bool) -> dic
         raise ValueError(f'step {i}: up to 4 routes')
     if routes:
         out['routes'] = routes
+    via = str(o.get('peer_via') or '')
+    if via not in PEER_VIAS:
+        raise ValueError(f'step {i}: the peer is reached at its own address, or over the storage network (sfnet)')
+    if via:                     # only when set, so a plan saved before keeps its hash
+        out['peer_via'] = via
     transport = o.get('transport') or 'rsync'
     if transport not in TRANSPORTS:
         raise ValueError(f'step {i}: transport must be one of {", ".join(TRANSPORTS)}')
@@ -361,6 +367,49 @@ def hosts(conn: Conn) -> dict:
     return out
 
 
+def peer_address(conn: Conn, h: dict, options: dict) -> str | None:
+    """Where a job reaches the other host h: its storage network address when the step says peer_via sfnet and h is an active member,
+    None otherwise (its own address). Its host key is still the one pinned for it."""
+    if (options or {}).get('peer_via') != 'sfnet' or not h:
+        return None
+    from . import sfnet, sfnetwork
+    network = sfnetwork.load(conn)
+    m = sfnet.member(network, h['name']) if network else None
+    return m['address'] if m and m.get('state') == 'active' else None
+
+
+def _peer_via_item(conn: Conn, sh: dict, dh: dict) -> tuple[str, str]:
+    """What a step with peer_via sfnet does: sh is the host reached, dh the one reaching it. The job tries the storage network address
+    first and the host's own address after it (jobs._peer_routes), so a member gone from the network is a warning, not a failure."""
+    a = peer_address(conn, sh, {'peer_via': 'sfnet'})
+    if not a:
+        return 'warn', f'{sh["name"]} is no active member of the storage network: the job reaches it at its own address, {sh["ssh_host"]}, until it is'
+    from . import sfnet, sfnetwork
+    if not sfnet.member(sfnetwork.load(conn), dh['name']):
+        return 'warn', f'{dh["name"]} is no member of the storage network: it tries {sh["name"]} at {a} and then at its own address, {sh["ssh_host"]}'
+    return 'note', (f'{dh["name"]} reaches {sh["name"]} over the storage network, at {a}, and at its own address ({sh["ssh_host"]}) when that does '
+                    'not answer; its host key is the one pinned for it either way')
+
+
+def set_peer_via(conn: Conn, plan_id: int, step_id: str, via: str, actor: str) -> int:
+    """Point one step's job at the other host's storage network address (via 'sfnet') or back at its own (''). The plan is deployed
+    again to take it."""
+    plan = get_plan(conn, plan_id)
+    if via not in PEER_VIAS:
+        raise ValueError('peer_via is sfnet or empty')
+    steps = plan.get('steps') or []
+    hit = next((s for s in steps if str(s.get('id')) == str(step_id)), None)
+    if hit is None:
+        raise LookupError(f'move plan #{plan_id} has no step {step_id}')
+    o = hit.setdefault('options', {})
+    if via:
+        o['peer_via'] = via
+    else:
+        o.pop('peer_via', None)
+    body = {k: v for k, v in plan.items() if k not in ('id', 'updated_at', 'progress', 'deployed_at')}
+    return save_plan(conn, body, actor, plan_id)
+
+
 def find_host(hs: dict, name: str):
     n = (name or '').lower()
     return next((h for k, h in hs.items() if k.lower() == n or host_slug(k) == host_slug(n)
@@ -528,6 +577,8 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = T
                         'cannot pull from it: add a route, such as a mesh address')
         if o.get('routes') and same_host:
             say('note', 'source and destination are the same host: the routes are not used')
+        if o.get('peer_via') == 'sfnet' and not same_host:
+            say(*_peer_via_item(conn, sh, dh))
         if o.get('transport') == 'btrfs':
             say(*package_check(conn, dh, 'btrfs-progs'))
         if o.get('transport'):
@@ -668,7 +719,7 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = T
             else:
                 say('note', f'sender-side compression: {sh["name"]} runs {codec_lbl} before crossing the wire (faster network transfer, zero compression CPU on {dh["name"]})')
         if not same_host:
-            login = s['options']['src_login'] or f'{sh["ssh_user"] or "root"}@{sh["ssh_host"]}'
+            login = s['options']['src_login'] or f'{sh["ssh_user"] or "root"}@{peer_address(conn, sh, o) or sh["ssh_host"]}'
             info['src_login'] = login
             say('note', f'runs on {dh["name"]} and pulls from {login} over SSH'
                         + (' (git reads the repository as that user)' if s['method'] == 'git'
@@ -834,6 +885,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 if not o.get('routes') and (rh['ssh_host'] or '').startswith('127.77.'):
                     say('crit', f'{rh["name"]} is a remote node, reachable only from the controller through its tunnel, so {sh["name"]} '
                                 'cannot reach it: add a route, such as a mesh address')
+                if o.get('peer_via') == 'sfnet':
+                    say(*_peer_via_item(conn, rh, sh))
             dm = mount_of(rh, repo)
             planned = max((t for t in _planned_mounts(conn, rh['name']) if _under(repo, t)), key=len, default=None)
             info['dst'] = {'mount': dm and dm['target'], 'planned_mount': None}

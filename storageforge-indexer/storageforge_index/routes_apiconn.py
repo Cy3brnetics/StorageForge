@@ -62,7 +62,7 @@ def register(web, ctx):
             secret = None
         core.audit(conn(), actor(), 'platform.add', 'ok', row['host'], {'name': row['name'], 'kind': row['kind'], 'url': row['base_url'], 'token_id': row['token_id']})
         try:
-            cert, why = apiconn.offered(row['base_url']), ''
+            cert, why = apiconn.offered(row['base_url'], connect=row.get('connect_via') or None), ''
         except apiconn.ApiError as exc:
             cert, why = None, str(exc)
         tls = apiconn.check_tls(conn(), row)        # whether it takes a hybrid key exchange, for the crypto inventory
@@ -75,7 +75,8 @@ def register(web, ctx):
     def api_platform_certificate(conn_id):
         row = found(conn_id)
         try:
-            return jsonify(certificate=apiconn.offered(row['base_url']), pinned=row['cert_sha256'], file=apiconn.KINDS[row['kind']]['cert_file'])
+            return jsonify(certificate=apiconn.offered(row['base_url'], connect=row.get('connect_via') or None), pinned=row['cert_sha256'],
+                           file=apiconn.KINDS[row['kind']]['cert_file'])
         except apiconn.ApiError as exc:
             return jsonify(error=str(exc)), 502
 

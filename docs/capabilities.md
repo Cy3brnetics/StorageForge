@@ -427,6 +427,9 @@
       - relays and signed paths
       - path drill
       - operator devices
+      - lockdown
+        - observe and who would be cut
+        - preconditions and dependants
     - wireguard
       - peer
       - interface

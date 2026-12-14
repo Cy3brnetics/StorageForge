@@ -132,7 +132,7 @@ class Text(unittest.TestCase):
     """The program as text: what a host runs and what a reading reads back."""
 
     def test_the_version_is_one_number_in_both_places(self):
-        self.assertEqual(steps_infra.FWRULES_VERSION, 4)
+        self.assertEqual(steps_infra.FWRULES_VERSION, 5)
         self.assertIn(f'\nFWRULES_VERSION={steps_infra.FWRULES_VERSION}\n', steps_infra.FWRULES)
         self.assertIn('  version) echo "$FWRULES_VERSION" ;;', steps_infra.FWRULES)
 

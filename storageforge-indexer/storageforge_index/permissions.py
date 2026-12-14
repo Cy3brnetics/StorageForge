@@ -215,6 +215,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/sfnet/(traffic|rules/preview)', 'security.view'),
     (READ, r'/api/ring', 'security.view'),                     # relay paths, measured: which member reaches which
     (('POST',), r'/api/ring/(measure|member)', 'security.manage'),   # the path probe on or off, a member's relay role and domain
+    (READ, r'/api/lockdown(/[^/]+/preflight)?', 'security.view'),    # each host's lockdown and who it would cut; a preflight tries the ports, changes nothing
+    (('POST',), r'/api/lockdown/(plan|settings|[^/]+(/ack|/fix)?)', 'security.manage'),   # each also takes a fresh second factor, and is audited
     (('POST',), r'/api/sfnet/rules/plan', 'plans.edit'),           # saves a plan that loads the default deny on each member; runs nothing
     (READ, r'/api/sfnet/devices', 'security.view'),                  # operator devices: who has one, their addresses and hubs, never a key
     (('POST',), r'/api/sfnet/devices(/plan|/\d+/(revoke|profile))?', 'sfnet.devices'),   # owner and admin only: each also takes a fresh second factor

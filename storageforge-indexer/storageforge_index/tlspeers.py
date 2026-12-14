@@ -332,7 +332,7 @@ class _Gone(Exception):
     """Inside check()'s transaction: the endpoint no longer exists, so nothing is kept (the transaction rolls back)."""
 
 
-def check(conn, what: str, peer: str, label: str, address: str, *, stored: bool = False, exists=None) -> dict:
+def check(conn, what: str, peer: str, label: str, address: str, *, stored: bool = False, exists=None, connect: str | None = None) -> dict:
     """Probe the endpoint and keep the answer. Returns {'hybrid', 'group', 'note'}: the check's. Its group goes in checked_group,
     never in tls_group, which is a connection's own; and where a connection said what it took (its group, or TLS 1.2), the check
     does not change hybrid. A webhook's and the release check's endpoint is checked under the alerts' target rule; an API
@@ -342,9 +342,15 @@ def check(conn, what: str, peer: str, label: str, address: str, *, stored: bool 
     A check never brings back an endpoint that has gone while it was probed. stored: the caller read the peer's row from the
     table (tick), so a row no longer there was dropped meanwhile, and the claim that would make it again is rolled back. exists:
     called with conn first thing in the transaction, before the peer's row is read, it says whether the endpoint is still there
-    (an API connection's row, which remove() deletes before it forgets the peer, in that order); False keeps nothing."""
-    connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
+    (an API connection's row, which remove() deletes before it forgets the peer, in that order); False keeps nothing.
+
+    connect: for an API connection reached at another address than its URL's (its host's storage network address, apiconn.repoint),
+    that address: the handshake goes there with the URL's name, and it is the address kept, as the one in use."""
+    via = connect if what == 'api-connection' and connect else None
+    connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (via, None)
     hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
+    if via:
+        address = address_of(via, int(address.rsplit(':', 1)[1]))
     keeps = hybrid is None and not (refused and refused.startswith('not an allowed destination'))
     label = str(label)[:200]
     # the probe above holds no transaction and no lock; what it found is kept in one short transaction, worked out from the row as
