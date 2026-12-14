@@ -133,5 +133,151 @@ class SignerAndProxy(unittest.TestCase):
         self.assertEqual((state['mode'], state['leaf_fingerprint'], state['last_request']['ok']), ('authority', second, True))
 
 
+
+RT_IMAGE = 'setupwiz-runtime:test'
+RT = 'setupwiz-rt-'
+
+
+def compose_services() -> dict:
+    """docker-compose.yml as Docker Compose resolves it, with one sign-in name."""
+    import json
+    r = subprocess.run(['docker', 'compose', '-f', str(ROOT / 'docker-compose.yml'), 'config', '--format', 'json'], capture_output=True, text=True,
+                       timeout=60, env={**os.environ, 'STORAGEFORGE_AUTH_DOMAIN': NAME}, check=True)
+    return json.loads(r.stdout)['services']
+
+
+def run_args(svc: dict, image: str, name: str, seed: Path) -> list[str]:
+    """`docker run` for a compose service exactly as the file sets it up: user, read-only root, capabilities, security options,
+    network, working folder, entrypoint, command, environment, tmpfs and volumes (each named volume as setupwiz-rt-<name>, the
+    seed folder as an empty one of the test's)."""
+    a = ['--name', name]
+    if svc.get('user'):
+        a += ['--user', svc['user']]
+    if svc.get('read_only'):
+        a.append('--read-only')
+    for c in svc.get('cap_drop') or []:
+        a += ['--cap-drop', c]
+    for c in svc.get('cap_add') or []:
+        a += ['--cap-add', c]
+    for o in svc.get('security_opt') or []:
+        a += ['--security-opt', o]
+    a += ['--network', svc.get('network_mode') or RT + 'net']
+    if svc.get('working_dir'):
+        a += ['--workdir', svc['working_dir']]
+    for k, v in (svc.get('environment') or {}).items():
+        a += ['-e', f'{k}={v or ""}']
+    for t in svc.get('tmpfs') or []:
+        a += ['--tmpfs', t]
+    for v in svc.get('volumes') or []:
+        src = RT + v['source'].removeprefix('sf-') if v['type'] == 'volume' else str(seed)
+        a += ['-v', f'{src}:{v["target"]}' + (':ro' if v.get('read_only') else '')]
+    ep = svc.get('entrypoint')
+    if ep:
+        a += ['--entrypoint', ep[0]]
+    a.append(image)
+    a += (ep or [])[1:] + list(svc.get('command') or [])
+    return a
+
+
+@unittest.skipUnless(os.environ.get('STORAGEFORGE_TEST_TLS_RUNTIME') == '1' and shutil.which('docker') and shutil.which('curl')
+                     and shutil.which('openssl'), 'set STORAGEFORGE_TEST_TLS_RUNTIME=1 (builds the full runtime image; needs Docker, curl, openssl)')
+class RuntimeStack(unittest.TestCase):
+    """The real runtime image and the real proxy image, each service started as docker-compose.yml starts it: init-secrets
+    (docker/init-volumes.sh, on the host network) makes the authority and the certificate, the tls-signer (tini, uid 101, no network,
+    read-only, working folder /) reissues on a request the app's uid leaves, and the proxy (its C entrypoint) reloads."""
+
+    VOLUMES = tuple(RT + v for v in ('secrets', 'tls', 'webca', 'tlsreq', 'data', 'authelia', 'authelia-tls', 'breakglass'))
+    CONTAINERS = (RT + 'init', RT + 'signer', RT + 'proxy', RT + 'helper')
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cleanup()
+        for target, tag in (('runtime', RT_IMAGE), ('proxy', PROXY_IMAGE)):
+            docker('build', '--target', target, '-t', tag, str(ROOT), timeout=7200)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.cleanup()
+        docker('image', 'rm', RT_IMAGE, PROXY_IMAGE, check=False)
+
+    @classmethod
+    def cleanup(cls):
+        docker('rm', '-f', *cls.CONTAINERS, check=False)
+        docker('volume', 'rm', *cls.VOLUMES, check=False)
+        docker('network', 'rm', RT + 'net', check=False)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='setupwiz-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(self.cleanup)
+        (self.tmp / 'seed').mkdir()
+        for v in self.VOLUMES:
+            docker('volume', 'create', v)
+        docker('network', 'create', RT + 'net')
+        self.svc = compose_services()
+
+    def helper(self, *args, user='0:0'):
+        """A throwaway runtime container on the volumes, for what the app or an operator would do."""
+        return docker('run', '--rm', '--name', RT + 'helper', '--network', 'none', '--user', user, '--workdir', '/', '-v', f'{RT}tlsreq:/tlsreq',
+                      '-v', f'{RT}authelia-tls:/authelia-tls', '--entrypoint', args[0], RT_IMAGE, *args[1:])
+
+    def curl(self, name: str, ca: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(['curl', '-sS', '-o', '/dev/null', '--max-time', '10', '--cacert', str(ca), '--resolve', f'{name}:{self.port}:127.0.0.1',
+                               f'https://{name}:{self.port}/'], capture_output=True, text=True, timeout=30)
+
+    def served(self, ca: Path) -> str:
+        r = subprocess.run(f'openssl s_client -connect 127.0.0.1:{self.port} -servername {NAME} -CAfile {ca} -verify_hostname {NAME} '
+                           f'-verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256',
+                           shell=True, capture_output=True, text=True, timeout=30)
+        return r.stdout.strip().split('=', 1)[-1]
+
+    def test_compose_s_own_services_make_sign_reissue_and_serve(self):
+        import json
+        init = docker('run', '--rm', *run_args(self.svc['init-secrets'], RT_IMAGE, RT + 'init', self.tmp / 'seed'), timeout=300)
+        self.assertIn('web authority SHA-256 Fingerprint=', init.stderr)
+        self.assertIn(f'install the authority from Setup or https://{NAME}:8443/ca', init.stderr)
+        state = json.loads(self.helper('cat', '/tlsreq/public/state.json').stdout)
+        self.assertEqual(state['mode'], 'authority')
+        self.assertNotIn('localhost', state['names'])
+        ca = self.tmp / 'ca.crt'
+        ca.write_text(self.helper('cat', '/tlsreq/public/ca.crt').stdout)
+        # the sign-in service's internal certificate is the app's to write (authelia init); the proxy only needs one there to start
+        self.helper('sh', '-c', 'cp /tlsreq/public/ca.crt /authelia-tls/authelia.crt && chmod 0644 /authelia-tls/authelia.crt')
+        docker('run', '-d', *run_args(self.svc['tls-signer'], RT_IMAGE, RT + 'signer', self.tmp / 'seed'))
+        proxy = run_args(self.svc['proxy'], PROXY_IMAGE, RT + 'proxy', self.tmp / 'seed')
+        docker('run', '-d', '-p', '127.0.0.1:0:8443', *proxy)
+        self.port = docker('port', RT + 'proxy', '8443/tcp').stdout.split()[0].rsplit(':', 1)[1]
+        end = time.monotonic() + 30
+        while self.curl(NAME, ca).returncode and time.monotonic() < end:
+            time.sleep(1)
+        r = self.curl(NAME, ca)
+        self.assertEqual(r.returncode, 0, r.stderr + docker('logs', RT + 'proxy').stderr[-2000:])
+        self.assertNotEqual(self.curl('localhost', ca).returncode, 0)
+        first = self.served(ca)
+        self.assertEqual(first, state['leaf_fingerprint'])
+        started = docker('inspect', '-f', '{{.State.StartedAt}}', RT + 'proxy').stdout
+        # the app's uid, as `docker compose exec storageforge storageforge-index tls request reissue` runs it
+        self.helper('storageforge-index', 'tls', 'request', 'reissue', '--req', '/tlsreq', '--by', 'setupwiz', user='10001:10001')
+        second = None
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            fp = self.served(ca)
+            if fp and fp != first:
+                second = fp
+                break
+            time.sleep(2)
+        logs = docker('logs', RT + 'signer').stderr[-3000:] + docker('logs', RT + 'proxy').stderr[-2000:]
+        self.assertTrue(second, logs)
+        self.assertEqual(docker('inspect', '-f', '{{.State.StartedAt}}', RT + 'proxy').stdout, started, 'no restart')
+        self.assertEqual(docker('inspect', '-f', '{{.State.Running}} {{.RestartCount}}', RT + 'signer').stdout.strip(), 'true 0', logs)
+        self.assertIn('nginx reloads', docker('logs', RT + 'proxy').stderr)
+        self.assertEqual(self.curl(NAME, ca).returncode, 0)
+        state = json.loads(self.helper('cat', '/tlsreq/public/state.json').stdout)
+        self.assertEqual((state['leaf_fingerprint'], state['last_request']['ok']), (second, True))
+        # a second deploy's init keeps what the signer made, byte for byte, and the stack still serves it
+        docker('run', '--rm', *run_args(self.svc['init-secrets'], RT_IMAGE, RT + 'init', self.tmp / 'seed'), timeout=300)
+        self.assertEqual(json.loads(self.helper('cat', '/tlsreq/public/state.json').stdout)['leaf_fingerprint'], second)
+
+
 if __name__ == '__main__':
     unittest.main()

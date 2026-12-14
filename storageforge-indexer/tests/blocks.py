@@ -45,6 +45,7 @@ HEAVY = {
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker
+    'test_tlssigner_docker.RuntimeStack',    # the same with the full runtime image and docker-compose.yml's own service settings
     'test_tlssigner_docker.SignerAndProxy',  # the proxy and the tls-signer images, built and run: a reissue served without a restart
     'test_image_update.RealDockerUpdate',    # an update and its rollback on a failed healthcheck, by the real Docker
     'test_workload_capture.RealDockerCapture',   # a container started by the real Docker, scanned and captured as compose
