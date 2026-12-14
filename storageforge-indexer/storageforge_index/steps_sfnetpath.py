@@ -1,8 +1,15 @@
-"""The sfnet-path step: the path probe of the storage network (ringpath.AGENT, storageforge-path) on a member, as a systemd service.
+"""The storage network's relay paths on a member (the ring design, section 3): three steps.
+
+    sfnet-path        the path probe (ringpath.AGENT, storageforge-path) as a systemd service
+    sfnet-relay       a relay member's forwarders: one socat unit per pair it carries, the meters in front, a rollback timer
+    sfnet-path-drill  each path of each pair the member steers tried in turn: does it have two independent paths?
 
 The probe pings each peer the member is the caller for over the network's interface every 2 seconds, reads `wg show`, and writes
 what it saw to /var/lib/storageforge/sfnet-path.json, which the infrastructure reading carries to the controller (inframeasure
-section `path`). This version observes only: it sets no endpoint, no route and no rule, so the step needs no rollback timer.
+section `path`). While the network relays (sfnetwork.relaying) its configuration names the steer file the pull timer writes from
+the signed paths it verified, and then it also points the endpoint of a pair it is the caller of at one of the pair's relays when the
+direct path is down, and back again on a backoff. It sets no route, no rule and no allowed address; the relays' ports and services
+are the reviewed sfnet-relay step's, under a rollback timer, so the probe's own step needs none.
 
 The program and its configuration come from the controller when the script is written (args_of), each as base64 with its SHA-256,
 and the host checks both and has bash read the program (`bash -n`) before anything is put in place. sfnetwork.tasks() plans the
@@ -19,7 +26,8 @@ import re
 
 from . import changes
 from .changes import F
-from .steps_infra import _when
+from .steps_infra import ROLLBACK, _when
+from .steps_sfnetrules import RIGHT_ROLLBACK
 
 # Uses act, ok and conflict of the change script. No apostrophes: the script text is checked for them.
 BASH = r"""
@@ -53,7 +61,7 @@ t_sfnet_path() { local state=${1:-present} prog=${2:-} psum=${3:-} conf=${4:-} c
   if ! bash -n "$w/prog" 2>/dev/null; then rm -rf -- "$w"; conflict "bash cannot read the path probe: nothing changed"; return 0; fi
   cat >"$w/unit" <<SF_PATH_UNIT
 [Unit]
-Description=Path probe of the private network (observe only)
+Description=Path probe of the private network
 After=network-online.target
 Wants=network-online.target
 
@@ -78,7 +86,7 @@ SF_PATH_UNIT
   if cmp -s "$w/prog" "$bin" && cmp -s "$w/conf" "$cfg" && cmp -s "$w/unit" "$udir/$unit" && systemctl is-active -q "$unit" 2>/dev/null; then
     rm -rf -- "$w"; ok "the path probe is running, observing $n peers"; echo "PATH-PROBE $id"; return 0
   fi
-  if ! act "install the path probe and start it: it pings $n peers over the storage network and writes what it saw, and switches nothing"; then
+  if ! act "install the path probe and start it: it pings $n peers over the storage network and writes what it saw$(grep -qx "mode steer" "$w/conf" && echo ", and steers the pairs it calls through their relays as the signed paths say" || echo ", and switches nothing")"; then
     rm -rf -- "$w"; return 0
   fi
   mkdir -p -- "$(dirname -- "$bin")" "$(dirname -- "$cfg")" "$udir" /var/lib/storageforge \
@@ -128,9 +136,12 @@ def _check(conn, c, h, p, say):
         say('crit', f'{h["name"]} is not an active member of the storage network with a key')
         return
     peers = [line.split(' ', 4)[4] for line in conf.splitlines() if line.startswith('peer ')]
+    what = ('It also steers: for a pair it is the caller of, when the direct path is down it points the peer\'s endpoint at a relay the '
+            'signed paths name (the pull timer brings them), and tries the direct path again on a backoff. No route, rule or allowed '
+            'address changes' if 'mode steer' in conf.splitlines() else 'It observes only: no endpoint, route or rule changes')
     say('note', f'installs storageforge-path as storageforge-path.service on {h["name"]}: every 2 s it pings {len(peers)} peer'
                 f'{"" if len(peers) == 1 else "s"} over {sfnet.iface_of(network)} ({", ".join(peers) or "none yet"}) and writes what it saw '
-                'for the next reading. It observes only: no endpoint, route or rule changes')
+                f'for the next reading. {what}')
 
 
 def _ansible(t, conn=None):
@@ -142,7 +153,8 @@ def _ansible(t, conn=None):
 changes.register('sfnet-path', {'group': 'Network', 'label': 'Storage network path probe', 'fields': [
     F('state', 'choice', 'Install or remove', options=['present', 'absent'], default='present')],
     'help': 'The path probe of the storage network on a member: pings its peers over the network every 2 s and writes what it '
-            'saw for the next reading. Observe only: it switches nothing.'},
+            'saw for the next reading. Where the network relays, it also steers the pairs it is the caller of through their relays, '
+            'as the signed paths say.'},
     ('state',), lambda p: _when(p['state'], 'Storage network path probe'), _check, _ansible, args_of=_args)
 changes.EXTRA_BASH.append(BASH)
 
@@ -164,3 +176,420 @@ def _heard(db, host, tasks, output):
 
 
 changes.EXTRA['sfnet-path']['on_output'] = _heard
+
+
+# ── sfnet-relay: a relay member's forwarders, one socat unit per port, behind meters and a rollback timer ──
+# The ring design, section 3: a relay copies sealed WireGuard datagrams of one pair from one UDP port of 44000-44999 to the callee's
+# own WireGuard endpoint from the directory, and back. One hop, no key held, no routing: there is no ip_forward, so the host never
+# becomes a router. Each port is a unit of its own, storageforge-relay@PORT.service, whose ExecStart is socat with its target
+# written out; it runs as a user systemd makes for it with no capability, a read-only system, at most TasksMax processes (socat
+# forks one per source, so a spoofed flood stops there) and MemoryMax. In front of the ports a table of the firewall tool's
+# (storageforge_relay) drops what comes too fast from one source, then too fast from all of them together (a meter whose set is
+# full lets a new source through, and the total still holds), and anything but the caller where the caller has a fixed address;
+# the ports themselves are opened by the firewall tool, in whichever firewall the host runs. All of it under a rollback timer.
+RELAY_RATE = '25000/second'            # datagrams a relay passes on from one source: a full WireGuard tunnel, and no flood
+RELAY_BURST = 5000
+RELAY_TOTAL = '50000/second'           # and from every source together, per port: what holds when the per-source set is full
+RELAY_TOTAL_BURST = 10000
+# seconds without a datagram before socat lets a source go: the caller's probe pings through its relay every few seconds, so its own
+# source never idles while the pair is relayed, and sources that are spoofed are gone within the minute
+RELAY_IDLE = 60
+RELAY_TASKS = 16
+# socat forks a child per source; at the unit's TasksMax a fork fails and socat exits, which a flood of spoofed sources would do on
+# purpose. max-children (socat 1.7.4 and later) makes it wait for a free child instead, below the limit
+RELAY_CHILDREN = RELAY_TASKS - 4
+RELAY_MEMORY = '32M'
+RELAY_TABLE = 'storageforge_relay'
+_LABEL = re.compile(r'[^A-Za-z0-9 ._:-]')
+
+
+def _label(text) -> str:
+    return _LABEL.sub('', str(text or ''))[:63]
+
+
+def _ep(text) -> tuple[str, int]:
+    from . import sfnet
+    got = sfnet.split_endpoint(text)
+    if not got or got[1] is None:
+        raise ValueError(f'{text!r} is not an address and a port')
+    return got[0], got[1]
+
+
+def relay_unit(port: int, target: str, what: str = '') -> str:
+    """storageforge-relay@PORT.service: socat from the port to the callee's endpoint (target, address:port or [v6]:port)."""
+    addr, tport = _ep(target)
+    v6 = ':' in addr
+    listen = f'UDP{6 if v6 else 4}-LISTEN:{int(port)},fork,reuseaddr,max-children={RELAY_CHILDREN}'
+    to = f'UDP6:[{addr}]:{tport}' if v6 else f'UDP4:{addr}:{tport}'
+    return f"""[Unit]
+Description=Relay of the private network: UDP {int(port)} to one peer{f" ({_label(what)})" if what else ""}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=socat -T {RELAY_IDLE} {listen} {to}
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+TasksMax={RELAY_TASKS}
+MemoryMax={RELAY_MEMORY}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def relay_nft(work: list[dict]) -> str:
+    """The relay member's table: per port, a source other than the caller dropped where the caller has a fixed address (pin), then
+    over RELAY_RATE from one source, then over RELAY_TOTAL from all of them, then a counter. It accepts nothing: the firewall tool
+    opens the ports."""
+    lines = [f'table inet {RELAY_TABLE} {{',
+             '\tcounter relay_dropped { comment "relay: over the rate, or not from the caller" }',
+             '\tset relay_rate4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }',
+             '\tset relay_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }',
+             '\tchain input {', '\t\ttype filter hook input priority -160; policy accept;']
+    for x in sorted(work, key=lambda x: x['port']):
+        addr, _ = _ep(x['to'])
+        fam, st = ('ip6', 'relay_rate6') if ':' in addr else ('ip', 'relay_rate4')
+        nf = 'ipv6' if fam == 'ip6' else 'ipv4'
+        what = f'relay {x["port"]}: {_label(" and ".join(x["pair"].split(chr(10))))}, generation {int(x.get("gen") or 1)}'
+        m = f'meta nfproto {nf} udp dport {x["port"]}'
+        if x.get('pin'):
+            lines.append(f'\t\t{m} {fam} saddr != {x["pin"]} counter name "relay_dropped" drop comment "{what}: not from the caller"')
+        lines += [f'\t\t{m} update @{st} {{ {fam} saddr limit rate over {RELAY_RATE} burst {RELAY_BURST} packets }} '
+                  f'counter name "relay_dropped" drop comment "{what}: over the rate"',
+                  f'\t\t{m} limit rate over {RELAY_TOTAL} burst {RELAY_TOTAL_BURST} packets counter name "relay_dropped" drop '
+                  f'comment "{what}: over the rate of all sources"',
+                  f'\t\t{m} counter comment "{what}"']
+    return '\n'.join(lines + ['\t}', '}']) + '\n'
+
+
+def relay_blob(work: list[dict]) -> str:
+    """What the step carries for a relay member: a line per port (relay PORT base64-of-its-unit) and the table (nft base64)."""
+    out = [f'relay {int(x["port"])} {base64.b64encode(relay_unit(x["port"], x["to"], x["pair"].replace(chr(10), " and ")).encode()).decode()}'
+           for x in sorted(work, key=lambda x: x['port'])]
+    if work:
+        out.append(f'nft {base64.b64encode(relay_nft(work).encode()).decode()}')
+    return '\n'.join(out) + ('\n' if out else '')
+
+
+# Uses act, ok, conflict, info, fw_tool, fw_need_nft, fw_arm, fw_note, fw_id and pkg_add of the change script. No apostrophes.
+RELAY_BASH = r"""
+t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n=${5:-0} udir=${SF_UNIT_DIR:-/etc/systemd/system} w stamp k p b u id m
+  local -a want=() have=() undo=() add=() drop=() newunit=() open=() shut=()
+  local nftsame=1 nftnew=0
+  if [[ ! $roll =~ ^[1-9][0-9]{0,3}$ ]]; then
+    conflict "a relay needs a rollback timer: it opens ports and starts services on this host"; return 0
+  fi
+  if ! command -v systemctl >/dev/null || [[ ! -d ${SF_SYSTEMD_RUN:-/run/systemd/system} ]]; then
+    conflict "a relay runs as systemd services, and systemd does not run this host: it cannot relay"; return 0
+  fi
+  if [[ $state != absent && ( -z $blob || ! $sum =~ ^[0-9a-f]{64}$ ) ]]; then
+    conflict "this plan brings no relay ports for this host: it is not a relay of the storage network, or carries no pair"; return 0
+  fi
+  fw_tool
+  fw_need_nft || return 0
+  w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
+  mkdir -p "$w/units"
+  if [[ $state != absent ]]; then
+    if ! printf "%s" "$blob" | base64 -d >"$w/blob" 2>/dev/null || [[ $(sha256sum "$w/blob" | cut -c1-64) != "$sum" ]]; then
+      rm -rf -- "$w"; conflict "the relay ports did not decode to what the controller wrote: nothing changed"; return 0
+    fi
+    while read -r k p b; do
+      case $k in
+        relay) [[ $p =~ ^44[0-9]{3}$ ]] || { rm -rf -- "$w"; conflict "a relay port is not one of 44000-44999: nothing changed"; return 0; }
+               printf "%s" "$b" | base64 -d >"$w/units/$p" 2>/dev/null || { rm -rf -- "$w"; conflict "a relay unit did not decode: nothing changed"; return 0; }
+               want+=("$p") ;;
+        nft) printf "%s" "$p" | base64 -d >"$w/relay.nft" 2>/dev/null || { rm -rf -- "$w"; conflict "the relay table did not decode: nothing changed"; return 0; } ;;
+      esac
+    done <"$w/blob"
+    if ! command -v socat >/dev/null; then
+      if ((!APPLY)); then info "socat is not installed: the run installs it"
+      else
+        for m in apt-get dnf yum zypper pacman apk; do command -v "$m" >/dev/null && break; done
+        pkg_add "$m" socat >/dev/null 2>&1
+        command -v socat >/dev/null || { rm -rf -- "$w"; conflict "socat did not install: a relay needs it"; return 0; }
+      fi
+    fi
+    if command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
+      rm -rf -- "$w"; conflict "socat here is older than 1.7.4 and has no max-children, without which a flood stops the relay: nothing changed"; return 0
+    fi
+  fi
+  for u in "$udir"/storageforge-relay@*.service; do
+    [[ -e $u ]] || continue
+    p=${u##*@}; p=${p%.service}
+    [[ $p =~ ^44[0-9]{3}$ ]] && have+=("$p")
+  done
+  for p in "${want[@]}"; do
+    id=$(fw_id allow udp "$p" - - input)
+    if ! cmp -s "$w/units/$p" "$udir/storageforge-relay@$p.service"; then newunit+=("$p"); add+=("$p")
+    elif ! systemctl is-active -q "storageforge-relay@$p.service" 2>/dev/null; then add+=("$p"); fi
+    "$FW" has "$id" allow udp "$p" - - input || open+=("$p")
+  done
+  for p in "${have[@]}"; do
+    [[ " ${want[*]} " == *" $p "* ]] || drop+=("$p")
+  done
+  if [[ -s $w/relay.nft ]]; then "$FW" relay-same "$w/relay.nft" || nftsame=0
+  elif "$FW" relay-has; then nftsame=0; fi
+  if [[ $state == absent ]]; then
+    for p in "${have[@]}"; do id=$(fw_id allow udp "$p" - - input); "$FW" has "$id" allow udp "$p" - - input && shut+=("$p"); done
+  else
+    for p in "${drop[@]}"; do id=$(fw_id allow udp "$p" - - input); "$FW" has "$id" allow udp "$p" - - input && shut+=("$p"); done
+  fi
+  if ((${#add[@]} == 0 && ${#drop[@]} == 0 && ${#open[@]} == 0 && ${#shut[@]} == 0 && nftsame)); then
+    rm -rf -- "$w"
+    if [[ $state == absent ]]; then ok "this host relays nothing"; else ok "this host relays ${#want[@]} port(s): ${want[*]}"; fi
+    echo "RELAY-UNITS ${sum:--} ${want[*]}"; return 0
+  fi
+  if [[ -s $w/relay.nft && $nftsame == 0 ]] && ! "$FW" relay-check "$w/relay.nft" >/dev/null 2>"$w/err"; then
+    conflict "nft refuses the relay table: $(head -c 300 "$w/err" | tr "\n" " ")"; rm -rf -- "$w"; return 0
+  fi
+  if [[ $state == absent ]]; then m="stop the relay of the storage network on this host: ${#have[@]} port(s) closed and their services removed"
+  else m="relay ${#want[@]} pair(s) of the storage network: UDP ${want[*]}, each a socat service with no capability, under meters"; fi
+  if ! act "$m, undone in $roll minutes unless confirmed"; then rm -rf -- "$w"; return 0; fi
+  stamp=${STAMP:-$(date +%Y%m%d-%H%M%S)}-$$
+  # the way back, in the order the changes are made (the timer undoes the last first)
+  ((nftsame)) || undo+=("$FW relay-back $stamp")
+  for p in "${open[@]}"; do undo+=("$FW remove $(fw_id allow udp "$p" - - input) allow udp $p - - input"); done
+  for p in "${shut[@]}"; do undo+=("$FW ensure $(fw_id allow udp "$p" - - input) allow udp $p - - input"); done
+  for p in "${newunit[@]}" "${drop[@]}"; do
+    u=$udir/storageforge-relay@$p.service
+    if [[ -e $u ]]; then cp -f -- "$u" "$udir/.storageforge-relay@$p.service.before-$stamp"
+      undo+=("mv -f -- $udir/.storageforge-relay@$p.service.before-$stamp $u && systemctl daemon-reload && systemctl enable -q --now storageforge-relay@$p.service")
+    else undo+=("systemctl disable -q --now storageforge-relay@$p.service; rm -f -- $u; systemctl daemon-reload"); fi
+  done
+  # nothing to undo when only a unit in place that had stopped is started again
+  if ((${#undo[@]})); then
+    fw_arm "$roll" "${undo[0]}"
+    for u in "${undo[@]:1}"; do fw_note "$roll" "$u"; done
+  fi
+  if ((!nftsame)); then
+    if [[ -s $w/relay.nft ]]; then "$FW" relay-set "$w/relay.nft" "$stamp" || { rm -rf -- "$w"; conflict "nft refused the relay table"; return 0; }
+    else "$FW" relay-del "$stamp"; fi
+  fi
+  for p in "${drop[@]}"; do
+    systemctl disable -q --now "storageforge-relay@$p.service" >/dev/null 2>&1
+    rm -f -- "$udir/storageforge-relay@$p.service"
+  done
+  for p in "${shut[@]}"; do "$FW" remove "$(fw_id allow udp "$p" - - input)" allow udp "$p" - - input; done
+  mkdir -p -- "$udir"
+  for p in "${newunit[@]}"; do
+    install -m 0644 "$w/units/$p" "$udir/.storageforge-relay@$p.service.part" && mv -f -- "$udir/.storageforge-relay@$p.service.part" "$udir/storageforge-relay@$p.service" \
+      || { rm -rf -- "$w"; conflict "could not put the relay service for UDP $p in place"; return 0; }
+  done
+  rm -rf -- "$w"
+  systemctl daemon-reload >/dev/null 2>&1
+  for p in "${open[@]}"; do
+    "$FW" ensure "$(fw_id allow udp "$p" - - input)" allow udp "$p" - - input || { conflict "could not open UDP $p"; return 0; }
+  done
+  for p in "${add[@]}"; do
+    systemctl enable -q "storageforge-relay@$p.service" >/dev/null 2>&1 && systemctl restart "storageforge-relay@$p.service" >/dev/null 2>&1 \
+      || { conflict "systemd would not start the relay service for UDP $p"; return 0; }
+  done
+  if [[ $state == absent ]]; then ok "this host relays nothing now"; else ok "this host relays ${#want[@]} port(s): ${want[*]}"; fi
+  echo "RELAY-UNITS ${sum:--} ${want[*]}"
+}
+"""
+
+
+def _relay_args(conn, t) -> list[str]:
+    """The ports this relay carries (relay_blob, base64) with its SHA-256 and how many: from the controller when the script is
+    written. Empty when it carries none; the check says why, and the script refuses."""
+    from . import sfnetwork
+    if conn is None or (t.get('params') or {}).get('state') == 'absent':
+        return ['', '', '0']
+    network = sfnetwork.load(conn)
+    work = sfnetwork.relay_work(network, str(t.get('host') or '')) if network else []
+    if not work:
+        return ['', '', '0']
+    blob = relay_blob(work).encode()
+    return [base64.b64encode(blob).decode(), hashlib.sha256(blob).hexdigest(), str(len(work))]
+
+
+def _relay_validate(p: dict, where: str):
+    if not RIGHT_ROLLBACK.fullmatch(str(p.get('rollback') or '')):
+        raise ValueError(f'{where}: a relay needs a rollback timer of 1 to 9999 minutes: it opens ports and starts services')
+
+
+def _relay_check(conn, c, h, p, say):
+    from . import sfnetwork
+    if not p.get('rollback'):
+        say('crit', 'a relay needs a rollback timer: it opens ports and starts services on this host')
+    if p.get('state') == 'absent':
+        say('note', f'stops every relay service on {h["name"]}, closes their ports and takes the relay table away')
+        return
+    network = sfnetwork.load(conn)
+    work = sfnetwork.relay_work(network, h['name']) if network else []
+    if not work:
+        say('crit', f'{h["name"]} carries no pair as a relay of the storage network: give it the relay role, and run the network plan')
+        return
+    for x in work:
+        a, b = x['pair'].split('\n')
+        say('note', f'UDP {x["port"]}: relays {a} and {b} ({x["caller"]} calls), sealed datagrams to {x["to"]} and back, as '
+                    f'storageforge-relay@{x["port"]}.service: socat as a user of its own with no capability, a read-only system, at most '
+                    f'{RELAY_TASKS} processes and {RELAY_MEMORY} of memory' + (f'; only from {x["pin"]}' if x.get('pin') else ''))
+    say('note', f'in front of the ports, at most {RELAY_RATE} datagrams from one source and {RELAY_TOTAL} from all of them; no forwarding '
+                'is turned on, so the host does not route')
+    if p.get('rollback'):
+        say('note', f'undone by itself in {p["rollback"]} minutes unless the next signed run from the controller, which needs the path to work, stops the timer')
+
+
+def _relay_ansible(t, conn=None):
+    return changes.shell_task(t, 'echo "conflict: a relay needs a rollback timer, which an Ansible export does not have: deploy the plan from the controller" >&2; exit 1')
+
+
+changes.register('sfnet-relay', {'group': 'Network', 'label': 'Storage network relay', 'fields': [
+    F('state', 'choice', 'Relay or stop', options=['present', 'absent'], default='present'), ROLLBACK],
+    'help': 'A relay member of the storage network: one socat service per pair it carries, copying sealed WireGuard datagrams from a '
+            'port of 44000-44999 to the callee, behind rate meters. No forwarding, no key. Needs a rollback timer.'},
+    ('state', 'rollback'), lambda p: _when(p['state'], 'Storage network relay'), _relay_check, _relay_ansible, args_of=_relay_args)
+changes.VALIDATE['sfnet-relay'] = _relay_validate
+changes.EXTRA_BASH.append(RELAY_BASH)
+
+RELAY_PUT = re.compile(r'^RELAY-UNITS ([0-9a-f]{64}|-)((?: 44\d{3})*) ?$', re.M)
+
+
+def _relay_heard(db, host, tasks, output):
+    """After an apply on host whose run ended clean and whose rollback timer was confirmed (changes' on_confirmed): the ports the
+    step said run there, kept on the member (sfnetwork.record_relay); the signed paths name only relays whose ports are in place. A
+    run that failed, or whose confirm never came, is not heard: its timer puts back what was there, and the record still says so."""
+    from . import sfnetwork
+    said = RELAY_PUT.findall(output or '')
+    if not said:
+        return
+    sha, ports = said[-1]
+    conn = db.connect()
+    try:
+        sfnetwork.record_relay(conn, host, [int(p) for p in ports.split()], None if sha == '-' else sha)
+    finally:
+        conn.close()
+
+
+changes.EXTRA['sfnet-relay']['on_confirmed'] = _relay_heard
+
+
+# ── sfnet-path-drill: does this member have two independent paths? ──
+# For each pair this member steers (its steer file, from the signed paths), the drill holds the pair on its direct path, then on each
+# of its relays, for up to DRILL_HOLD seconds each, through the path probe's force file (it expires by itself, so a drill that dies
+# ends on its own), pings the peer over the tunnel on each, and lets the probe have the pair back. Two paths that work, of which
+# relays in one failure domain count once, are two independent paths. It changes no rule, route or allowed address.
+DRILL_HOLD = 30
+
+DRILL_BASH = r"""
+t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/var/lib/storageforge/sfnet-steer.conf} force=${SF_PATH_FORCE:-/run/storageforge/path.force}
+  local k a b c d key addr name idx t ok good total=0 two=0 line dom want iface
+  local -A ADDR=() NAMEOF=() DOM=() DIRECT=()
+  [[ $hold =~ ^[1-9][0-9]?$ ]] || hold=30
+  if [[ -z $peers ]]; then conflict "this plan brings no pair for this host to drill: it steers none, or is no member"; return 0; fi
+  while read -r k a b c d; do
+    case $k in
+      peer) [[ $a =~ ^[A-Za-z0-9+/]{43}=$ && $b =~ ^[0-9a-fA-F.:]{2,45}$ ]] && ADDR[$a]=$b NAMEOF[$a]="$c${d:+ $d}" ;;
+      domain) [[ -n $a ]] && DOM[$a]=$b ;;
+    esac
+  done < <(printf "%s" "$peers" | base64 -d 2>/dev/null)
+  if ! command -v systemctl >/dev/null || ! systemctl is-active -q storageforge-path.service 2>/dev/null; then
+    conflict "the path probe does not run here: the drill holds a pair on a path through it"; return 0
+  fi
+  [[ -r $steer ]] || { conflict "there is no steer file here: the probe has taken no signed paths yet (the pull timer brings them)"; return 0; }
+  act "hold each pair this host steers on each of its paths for up to $hold s, ping the peer over it, and give the pair back to the probe" || return 0
+  mkdir -p -- "$(dirname -- "$force")"
+  iface=$(awk "\$1 == \"iface\" { print \$2; exit }" "${SF_PATH_CONF:-/etc/storageforge/path.conf}" 2>/dev/null)
+  [[ $iface =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || iface=sf0
+  local -a keys=() vias=() veps=()
+  while read -r k a b c d; do [[ $k == path && -n ${ADDR[$a]:-} ]] && keys+=("$a") DIRECT[$a]=$b; done <"$steer"
+  ((${#keys[@]})) || { conflict "the signed paths name no pair this host steers to drill"; return 0; }
+  for key in "${keys[@]}"; do
+    vias=() veps=()
+    while read -r k a b c d; do [[ $k == via && $a == "$key" ]] && vias+=("$c${d:+ $d}") veps+=("$b"); done <"$steer"
+    name=${NAMEOF[$key]} addr=${ADDR[$key]} good=0
+    local -A seen_dom=()
+    for ((idx = -1; idx < ${#vias[@]}; idx++)); do
+      printf "force %s %s %s\n" "$key" "$idx" "$(( $(date +%s) + hold ))" >"$force.part" && mv -f -- "$force.part" "$force"
+      ok=0
+      # only once the probe has pointed the peer at this path (it reads the force file each round): a ping before would go the old way
+      if ((idx < 0)); then want=${DIRECT[$key]}; else want=${veps[idx]}; fi
+      for ((t = 0; t < hold; t++)); do
+        [[ $(wg show "$iface" endpoints 2>/dev/null | awk -v k="$key" "\$1 == k { print \$2 }") == "$want" ]] && break
+        sleep 1
+      done
+      if ((t < hold)); then
+        for ((; t < hold; t++)); do
+          if ping -n -c 1 -W 1 "$addr" >/dev/null 2>&1; then ok=1; break; fi
+        done
+      fi
+      if ((idx < 0)); then line="direct"; dom="direct"; else line="relay ${vias[idx]}"; dom=${DOM[${vias[idx]}]:-relay:${vias[idx]}}; fi
+      if ((ok)); then
+        info "$name: $line works"
+        [[ -z ${seen_dom[$dom]:-} ]] && good=$((good + 1))
+        seen_dom[$dom]=1
+      else info "$name: $line does not answer"; fi
+      echo "PATH-DRILL-LEG $key $idx $ok"
+    done
+    unset seen_dom
+    rm -f -- "$force"
+    total=$((total + 1))
+    if ((good >= 2)); then two=$((two + 1)); echo "PATH-DRILL $key two"; ok "$name: two independent paths ($good)"
+    else echo "PATH-DRILL $key one"; conflict "$name: fewer than two independent paths work ($good)"; fi
+  done
+  rm -f -- "$force"
+  info "$two of $total pair(s) have two independent paths"
+}
+"""
+
+
+def _drill_args(conn, t) -> list[str]:
+    """The pairs this member steers with relays (peer KEY ADDRESS NAME lines) and each relay's failure domain (domain RELAY DOMAIN),
+    base64, and how long it holds a path."""
+    from . import sfnetwork
+    host = str(t.get('host') or '')
+    hold = str((t.get('params') or {}).get('hold') or DRILL_HOLD)
+    if conn is None:
+        return ['', hold]
+    network = sfnetwork.load(conn)
+    lines = sfnetwork.drill_lines(network, host) if network else []
+    return [base64.b64encode(''.join(f'{x}\n' for x in lines).encode()).decode() if lines else '', hold if hold.isdigit() else str(DRILL_HOLD)]
+
+
+def _drill_check(conn, c, h, p, say):
+    from . import sfnetwork
+    network = sfnetwork.load(conn)
+    lines = sfnetwork.drill_lines(network, h['name']) if network else []
+    pairs = [x.split(' ', 3)[3] for x in lines if x.startswith('peer ')]
+    if not pairs:
+        say('crit', f'{h["name"]} steers no relayed pair of the storage network: nothing to drill')
+        return
+    say('note', f'holds {", ".join(pairs)} on the direct path and then on each relay for up to {p.get("hold") or DRILL_HOLD} s, pings over '
+                'each, and gives the pair back to the path probe. Traffic of the pair may stall for a few seconds; nothing else changes')
+
+
+def _drill_ansible(t, conn=None):
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { echo "info: $*"; }; act() { echo "changed: $*"; }\n')
+    words = _drill_args(conn, t)
+    return changes.shell_task(t, head + DRILL_BASH + '\nt_sfnet_path_drill ' + ' '.join(f"'{w}'" for w in words) + '\n')
+
+
+changes.register('sfnet-path-drill', {'group': 'Network', 'label': 'Storage network path drill', 'fields': [
+    F('hold', 'number', 'Seconds to hold each path', placeholder=str(DRILL_HOLD))],
+    'help': 'Tries each path of each pair the member steers, the direct one and every relay, and says whether it has two independent paths.'},
+    (), lambda p: 'Storage network path drill', _drill_check, _drill_ansible, args_of=_drill_args)
+changes.EXTRA_BASH.append(DRILL_BASH)

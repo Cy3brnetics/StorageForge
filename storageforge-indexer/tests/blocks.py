@@ -201,6 +201,11 @@ MEDIUM = {
     'test_fwrules_v2.Units',         # storageforge-fwrules' rollback units and the reboot that undoes them, in the real nft of a network namespace
     'test_fwrules_v2.ForwardDrop',   # frames injected across sf0 and sfe-* in a network namespace, counted by the sfnet forward chain
     'test_ringpath.AgentInBash',     # the path probe in bash: its vectors, rounds against stand-in ping and wg, and the step against a stand-in systemctl
+    'test_sfnet_relays.Steer',       # the path probe in bash reading a steer file and a drill's force file, against stand-in ping and wg
+    'test_sfnet_relays.LinkV3',      # the controller's link starting and stopping the path probe, in bash against stand-ins
+    'test_sfnet_relays.RelayOnAHost',    # the sfnet-relay step with storageforge-fwrules and the real nft of a network namespace
+    'test_sfnet_relays.Pull',        # the directory pull script on both ends of a relayed pair: real ssh-keygen and openssl, a stand-in wg
+    'test_sfnet_ring_docker.RingInDocker',   # relays for real in Docker: WireGuard, socat, nft, tcpdump (STORAGEFORGE_TEST_RING_DOCKER=1)
     'test_sfnetdevices.NftCheck',    # nft reading every member's table with an access hub's forward rules, in a network namespace of its own
     'test_sfnetdevices.GuardOnAHost',    # an access hub's sfnet-rules step and its way back, in the real nft and sysctl of a network namespace
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
