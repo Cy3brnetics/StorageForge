@@ -44,10 +44,10 @@ SETTINGS_KEY = 'lockdown'
 DEFAULTS = {'default_rollback': 10, 'batch_size': 3, 'lifeline': True, 'lifeline_minutes': 30, 'controller_machine': None}
 CGNAT = ipaddress.ip_network('100.64.0.0/10')      # Tailscale's addresses, and also an ISP's: never exempted as a range
 
-# process (as ss names it, cut to 15 characters) -> port, 'ssh' (the host's SSH port and the ports sshd listens on) or 'own' (every
+# process (as ss names it, cut to 15 characters) -> port, 'sshport' (the host's SSH port and the ports sshd listens on) or 'own' (every
 # TCP port the process listens on). TrueNAS's nginx counts only beside middlewared. Unknown listeners are never added.
 PANELS = (
-    ('sshd', 'ssh', 'SSH'),
+    ('sshd', 'sshport', 'SSH'),
     ('pveproxy', 8006, 'Proxmox VE'),
     ('spiceproxy', 3128, 'Proxmox VE SPICE proxy'),
     ('proxmox-backup-proxy', 8007, 'Proxmox Backup Server'),
@@ -111,7 +111,7 @@ def panels_of(reading: dict | None, ssh_port: int = 22) -> list[dict]:
         if proc not in names:
             continue
         mine = sorted({int(x['port']) for x in listeners if proc in (x.get('process') or []) and isinstance(x.get('port'), int)})
-        if port == 'ssh' or port == 'own':
+        if port == 'sshport' or port == 'own':
             ports = mine
         elif port == 'truenas':
             ports = sorted({int(x['port']) for x in listeners if 'nginx' in (x.get('process') or []) and x.get('port') in (80, 443)})

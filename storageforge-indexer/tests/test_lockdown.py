@@ -510,10 +510,14 @@ class Routes(Base):
         wrong = admin.post('/api/lockdown/pve/ack', json={'what': 'single_path', 'typed': 'yes'})
         self.assertEqual(wrong.status_code, 400)
         self.assertEqual(admin.post('/api/lockdown/pve/ack', json={'what': 'single_path', 'typed': 'pve has one path'}).status_code, 200)
+        self.assertEqual(admin.post('/api/lockdown/pve/fix', json={'fix': {'type': 'reboot'}}).status_code, 400)
+        fixed = admin.post('/api/lockdown/pve/fix', json={'fix': {'type': 'exempt', 'entry': {'cidr': '192.168.1.14', 'ports': [22, 8006], 'why': 'cluster peer pve2'}}})
+        self.assertEqual(fixed.status_code, 200, fixed.get_json())
+        self.assertEqual([e.get('cidr') or e.get('iface') for e in lockdown.get(self.conn, 'pve')['exempt']], ['tailscale0', '192.168.1.14/32'])
         self.assertEqual(admin.post('/api/lockdown/settings', json={'controller_machine': None}).status_code, 200)
         actions = [tuple(r) for r in self.conn.all("SELECT action, outcome FROM audit_log WHERE action LIKE 'lockdown.%' ORDER BY audit_id")]
         self.assertEqual(actions, [('lockdown.host', 'ok'), ('lockdown.plan', 'denied'), ('lockdown.plan', 'ok'), ('lockdown.ack', 'denied'),
-                                   ('lockdown.ack', 'ok'), ('lockdown.settings', 'ok')])
+                                   ('lockdown.ack', 'ok'), ('lockdown.fix', 'denied'), ('lockdown.fix', 'ok'), ('lockdown.settings', 'ok')])
 
 
 @unittest.skipUnless(sync_playwright, 'needs playwright (CI has it)')

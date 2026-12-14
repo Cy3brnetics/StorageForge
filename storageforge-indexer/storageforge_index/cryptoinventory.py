@@ -900,6 +900,7 @@ ACCOUNTED = {
     'storageforge_index/inframeasure.py': {'rsa': 'third-party-tools', 'nebula': 'nebula'},          # easy-rsa: OpenVPN's PKI, read by the scan
     'storageforge_index/jobs.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/keyinstall.py': {'ecdsa': 'ssh-user-keys'},
+    'storageforge_index/lockdown.py': {'x25519': 'wireguard-sfnet'},        # names a pair of the storage network with no preshared key proven: it makes no key
     'storageforge_index/migrations/*/002_vault_audit_graph.sql': _SSH_KEYS,
     'storageforge_index/migrations/*/036_security_more.sql': {'webauthn': 'webauthn'},
     'storageforge_index/migrations/*/046_enclave_layers.sql': {'webauthn': 'webauthn'},

@@ -22,12 +22,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import time
 
 from . import changes, lockdown
 from .changes import F
 from .steps_infra import ROLLBACK
 from .steps_sfnetrules import RIGHT_ROLLBACK
+
+# the exemptions field: lines of 'CIDR|iface:NAME PORTS|* WHY'. This only bounds it (linear, no line structure: a regex of the whole
+# grammar backtracks without end on a hostile value); _validate parses each line whole with lockdown.parse_exempt_lines
+changes.CHECKS['exemptlines'] = re.compile(r'[^\0]{0,8000}')
 
 # what confirms the lockdown's unit on the second signed run. Enforce replaces this with its sequence over the storage network.
 LOCK_CONFIRM_SCRIPT = ('#!/usr/bin/env bash\n# Written by StorageForge. Reaching the host to run this is the proof the lockdown did not cut it off.\n'
@@ -217,9 +222,9 @@ changes.register('mgmt-lockdown', {'group': 'Firewall', 'label': 'Administration
     F('mode', 'choice', 'Mode', options=['observe', 'enforce', 'absent'], default='observe', required=True),
     F('iface', 'iface', 'The private network\'s interface', required=True, placeholder='sf0'),
     F('ports', 'ports', 'Ports it fences', placeholder='22,8006'),
-    F('exempt', 'lines', 'Exemptions, one a line: CIDR or iface:NAME, ports or *, why', placeholder='192.168.1.11/32 22,8006 cluster peer pve2'),
+    F('exempt', 'exemptlines', 'Exemptions, one a line: CIDR or iface:NAME, ports or *, why', placeholder='192.168.1.11/32 22,8006 cluster peer pve2'),
     ROLLBACK,
-    F('lifeline', 'bool', 'Lifeline: SSH opens from the controller\'s LAN address after 30 minutes without the private network', default=True)],
+    F('lifeline', 'bool', 'Lifeline, for enforce (a later version): SSH opens from the controller\'s LAN address after 30 minutes without the private network', default=True)],
     'help': 'Observe logs and counts who reaches SSH and the administration panels other than over the private network, and drops '
             'nothing. Enforce comes with a later version. Needs a rollback timer.'},
     ('mode', 'rollback', 'iface'), lambda p: f'Administration only over the private network: {p.get("mode") or "observe"}', _check, _ansible, args_of=_args)

@@ -71,6 +71,7 @@ def register(web, ctx):
         try:
             got = lockdown.apply_fix(conn(), host, fix, actor())
         except lockdown.LockdownError as exc:
+            core.audit(conn(), actor(), 'lockdown.fix', 'denied', str(host), {'fix': fix, 'why': str(exc)})
             return refused(exc)
         core.audit(conn(), actor(), 'lockdown.fix', 'ok', str(host), {'fix': fix})
         return jsonify(got)
