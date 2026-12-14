@@ -122,7 +122,7 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         'configs:', '  crowdsec-acquis:', '    content: |', '      filenames: [/var/log/edge-exit/access.log, /var/log/edge-exit/error.log]',
         '      labels: {type: nginx}',
         'networks:', '  workers:', '    internal: true', f'    ipam: {{config: [{{subnet: {WORKERS_NET}}}]}}',
-        'secrets:', '  edge-exit-token:', f'    file: {folder}/token', '  crowdsec-bouncer-key:', '    environment: STORAGEFORGE_EDGE_CROWDSEC_KEY',
+        'secrets:', '  edge-exit-token:', f'    file: {folder}/token', '  crowdsec-bouncer-key:', f'    file: {folder}/crowdsec-key',
         'volumes:', '  state:', '  root:', '  logs:', '  crowdsec-data:', '  crowdsec-config:', '  worker-conf:', '  worker-data:']
     return '\n'.join(lines) + '\n'
 

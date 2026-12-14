@@ -65,18 +65,18 @@ t_edge_exit() { local secret=$1 url=$2 image=$3 wgport=$4 state=${5:-present} co
     if [[ ! -e $compose ]]; then ok "no exit started by StorageForge is here"; return 0; fi
     act "stop the exit and CrowdSec and remove their compose file, token and key. The volumes stay, with the exit keys and certificates: edge-exit-purge removes them" || return 0
     if ! docker compose -p sf-edge-exit -f "$compose" --env-file "$d/env" down >/dev/null 2>&1; then conflict "docker compose down failed: docker compose -p sf-edge-exit -f $compose down says why"; return 0; fi
-    rm -f "$d/token" "$d/env" "$compose"
+    rm -f "$d/token" "$d/env" "$d/crowdsec-key" "$compose"
     ok "the exit no longer runs here: what it published is no longer reached through it. Its keys stay in the volume sf-edge-exit_state"
     return 0
   fi
   docker compose version >/dev/null 2>&1 || { conflict "the docker compose plugin is not installed"; return 0; }
   want=$(printf "%s" "$compose64" | base64 -d 2>/dev/null) || want=
   if [[ -z $want ]]; then conflict "this plan brings no compose file for the exit: its settings are not valid"; return 0; fi
-  if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token && -s $d/env ]] && edge_exit_running "$compose" "$d/env"; then
+  if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token && -s $d/env && -s $d/crowdsec-key ]] && edge_exit_running "$compose" "$d/env"; then
     ok "the exit runs here ($image), for ${url:-its edge controller over the edge network}, on 80, 443 and $wgport/udp"; return 0
   fi
   if [[ ! -r $f && ! -s $d/token ]]; then tun_secret_missing "$f" "$secret" "exit enrolment token"; return 0; fi
-  act "run the exit ($image) for ${url:-its edge controller, which it reaches over the edge network,} as the compose project sf-edge-exit, from $compose: it publishes 80 and 443 and $wgport/udp and nothing else. Its token goes in $d/token and the CrowdSec key it makes here in $d/env, which only root reads" || return 0
+  act "run the exit ($image) for ${url:-its edge controller, which it reaches over the edge network,} as the compose project sf-edge-exit, from $compose: it publishes 80 and 443 and $wgport/udp and nothing else. Its token goes in $d/token and the CrowdSec key it makes here in $d/env and $d/crowdsec-key, which only root reads" || return 0
   mkdir -p "$d" && chmod 0700 "$d" || { conflict "could not make $d"; return 0; }
   if [[ -r $f ]]; then
     rc=0; tun_secret_take "$f" "$d/token" || rc=$?
@@ -86,6 +86,12 @@ t_edge_exit() { local secret=$1 url=$2 image=$3 wgport=$4 state=${5:-present} co
     key=$(od -An -tx1 -N32 /dev/urandom | tr -d " \n")
     [[ ${#key} -eq 64 ]] || { conflict "could not make the CrowdSec key"; return 0; }
     ( umask 077; printf "STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n" "$key" >"$d/env" ) || { conflict "could not write $d/env"; return 0; }
+  fi
+  # Compose takes the secret of a read-only service from a file only: the key is in a file of its own, and in env for CrowdSec
+  if [[ ! -s $d/crowdsec-key ]]; then
+    key=; while IFS= read -r i; do [[ $i == STORAGEFORGE_EDGE_CROWDSEC_KEY=* ]] && key=${i#*=}; done <"$d/env"
+    [[ ${#key} -eq 64 ]] || { conflict "$d/env holds no CrowdSec key"; return 0; }
+    ( umask 077; printf "%s" "$key" >"$d/crowdsec-key" ) || { conflict "could not write $d/crowdsec-key"; return 0; }
   fi
   if [[ ! -e $compose || $(cat "$compose") != "$want" ]]; then
     ( umask 077; printf "%s\n" "$want" >"$compose.new" ) && mv -f "$compose.new" "$compose" || { rm -f "$compose.new"; conflict "could not write $compose"; return 0; }

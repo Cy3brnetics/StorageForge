@@ -32,7 +32,9 @@ system is read-only.
 2. On the exit's machine (Docker with the compose plugin, WireGuard and nf_tables in the kernel):
 
         install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
-        printf 'STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n' "$(openssl rand -hex 32)" >> .env && chmod 0600 .env
+        key=$(openssl rand -hex 32)
+        printf 'STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n' "$key" >> .env && chmod 0600 .env
+        ( umask 077; printf '%s' "$key" > crowdsec-bouncer.key )
         STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
 
    The WireGuard port is the edge network's (the Network tab, or `net show`). The controller calls the exit on that port, with the
