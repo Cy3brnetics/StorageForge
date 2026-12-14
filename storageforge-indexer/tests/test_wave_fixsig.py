@@ -566,13 +566,13 @@ class SfnetSticky(wpq.SfnetDirectoryCase):
     def test_a_member_the_controller_knows_can_check_starts_required(self):
         from storageforge_index import deploy as d
         self.sign(self.client())
-        self.assertEqual(self.words()[-1], '', 'nothing known about nas: not required')
+        self.assertEqual(self.words()[7], '', 'nothing known about nas: not required')
         d.set_access(self.conn, 'nas', 'ready', '', 'test')
         pqsign.record(self.conn, 'deploy', 'nas', mode='preferred', public='ab' * 32, capable=False)
-        self.assertEqual(self.words()[-1], '')
+        self.assertEqual(self.words()[7], '')
         pqsign.checked(self.conn, 'deploy', 'nas', True)
-        self.assertEqual(self.words()[-1], 'required')
-        self.assertEqual(self.words('web')[-1], '')
+        self.assertEqual(self.words()[7], 'required')
+        self.assertEqual(self.words('web')[7], '')
         wpq.no_mldsa_openssl(self.bin)
         out = self.step(*self.words())
         self.assertIn('this member requires the post-quantum signature', out)

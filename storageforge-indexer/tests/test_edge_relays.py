@@ -115,9 +115,16 @@ exit 1
 ''',
     'wg': r'''#!/bin/bash
 if [[ $1 == show ]]; then
-  printf 'priv\tpub\t51820\toff\n'
+  # the probe reads latest-handshakes, transfer and endpoints one by one; the full listing (dump) is kept for anything else
+  [[ ${3:-dump} == dump ]] && printf 'priv\tpub\t51820\toff\n'
   while read -r k a n; do
-    printf '%s\t(hidden)\t%s\t%s/32\t%s\t%s\t0\toff\n' "$k" "$(cat "$FAKE/ep.$n" 2>/dev/null || echo '(none)')" "$a" "$(cat "$FAKE/hs.$n" 2>/dev/null || echo 0)" "$(cat "$FAKE/rx.$n" 2>/dev/null || echo 100)"
+    ep=$(cat "$FAKE/ep.$n" 2>/dev/null || echo '(none)'); hs=$(cat "$FAKE/hs.$n" 2>/dev/null || echo 0); rx=$(cat "$FAKE/rx.$n" 2>/dev/null || echo 100)
+    case ${3:-dump} in
+      latest-handshakes) printf '%s\t%s\n' "$k" "$hs" ;;
+      transfer) printf '%s\t%s\t0\n' "$k" "$rx" ;;
+      endpoints) printf '%s\t%s\n' "$k" "$ep" ;;
+      *) printf '%s\t(hidden)\t%s\t%s/32\t%s\t%s\t0\toff\n' "$k" "$ep" "$a" "$hs" "$rx" ;;
+    esac
   done <"$FAKE/peers"
   exit 0
 fi
