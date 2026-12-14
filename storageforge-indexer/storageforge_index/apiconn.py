@@ -187,7 +187,7 @@ def secret_name(kind: str, name: str) -> str:
 # ── the rows ─────────────────────────────────────────────────────────
 COLS = ('conn_id', 'kind', 'name', 'base_url', 'host', 'token_id', 'secret_name', 'cert_sha256', 'cert_offered', 'cert_pinned_by', 'cert_pinned_at',
         'actions_json', 'created_by', 'created_at', 'read_at', 'read_ok', 'read_error', 'readback_json', 'readback_at',
-        'token_expires_at', 'token_expiry_source', 'token_set_at', 'token_previous')
+        'token_expires_at', 'token_expiry_source', 'token_set_at', 'token_previous', 'connect_via')
 
 
 def _row(d: dict) -> dict:
@@ -480,11 +480,12 @@ def describe(der: bytes) -> dict:
     return out
 
 
-def offered(base_url: str, timeout: float = TIMEOUT) -> dict:
-    """The certificate the server presents, fetched with nothing sent but the TLS handshake."""
+def offered(base_url: str, timeout: float = TIMEOUT, connect: str | None = None) -> dict:
+    """The certificate the server presents, fetched with nothing sent but the TLS handshake. connect: another address to reach it at
+    (its storage network address), with the same name in the handshake."""
     host, port = _split(base_url)
     try:
-        with socket.create_connection((host.strip('[]'), port), timeout=timeout) as raw:
+        with socket.create_connection((connect or host.strip('[]'), port), timeout=timeout) as raw:
             with _context().wrap_socket(raw, server_hostname=None if re.fullmatch(r'[\d.]+|\[.*\]', host) else host) as s:
                 der = s.getpeercert(binary_form=True)
     except (OSError, ssl.SSLError) as exc:
@@ -508,6 +509,30 @@ def pin(conn: Conn, conn_id, sha256: str, actor: str, seen: dict | None = None) 
         raise ConnError(f'{row["base_url"]} now presents a different certificate than the one you accepted: nothing was pinned')
     conn.execute("""UPDATE platform_connections SET cert_sha256 = :f, cert_offered = NULL, cert_pinned_by = :a, cert_pinned_at = :t,
                     read_at = NULL, read_ok = 0, read_error = '' WHERE conn_id = :i""", {'f': want, 'a': actor, 't': int(time.time()), 'i': row['conn_id']})
+    return get(conn, conn_id)
+
+
+def repoint(conn: Conn, conn_id, address: str | None, actor: str, seen: dict | None = None) -> dict:
+    """Reach the platform at its host's storage network address (lockdown.py), or at its URL again (address None). The URL, the name
+    sent in the TLS handshake (SNI) and the Host header stay as they are, and the certificate there must be the one already pinned:
+    a different one pins nothing and changes nothing."""
+    from . import sfnet, sfnetwork
+    row = get(conn, conn_id)
+    if not row:
+        raise LookupError('no such connection')
+    if address is None:
+        conn.execute('UPDATE platform_connections SET connect_via = NULL WHERE conn_id = :i', {'i': row['conn_id']})
+        return get(conn, conn_id)
+    if not row.get('cert_sha256'):
+        raise ConnError('accept its certificate first: a connection is pointed elsewhere only with its certificate pinned')
+    network = sfnetwork.load(conn)
+    m = sfnet.member(network, row.get('host') or '') if network else None
+    if not m or m.get('state') != 'active' or str(address) not in (m.get('address'), m.get('address6')):
+        raise ConnError(f'{address} is not the storage network address of {row.get("host") or "the host this connection is for"}')
+    got = (seen or offered(row['base_url'], connect=str(address)))['sha256']
+    if got != row['cert_sha256']:
+        raise ConnError(f'{address} presents a different certificate ({got}) than the one pinned: nothing was changed')
+    conn.execute('UPDATE platform_connections SET connect_via = :a WHERE conn_id = :i', {'a': str(address), 'i': row['conn_id']})
     return get(conn, conn_id)
 
 
@@ -575,6 +600,9 @@ class Client:
         if not pinned:
             raise NotPinned(f'the certificate of {self.row["base_url"]} has not been accepted yet: nothing was sent')
         c = http.client.HTTPSConnection(self.host.strip('[]'), self.port, timeout=self.timeout, context=_context())
+        via = self.row.get('connect_via')
+        if via:                     # the storage network address: the Host header and the name in the handshake stay the URL's
+            c._create_connection = lambda addr, *a, **k: socket.create_connection((via, addr[1]), *a, **k)
         try:
             c.connect()
             der = c.sock.getpeercert(binary_form=True) or b''

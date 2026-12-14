@@ -21,7 +21,7 @@ from . import pvenode
 MEASURE_EVERY = 6 * 3600
 PATH_CAP = 262144                 # the path probe's state: ringpath.MAX_PEERS peers of the longest name and every number at its widest
 OFF_KEY = 'infra.read.off'
-SECTIONS = ('tools', 'fw_state', 'fwrules', 'path', 'init', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
+SECTIONS = ('tools', 'fw_state', 'fwrules', 'path', 'lockdown', 'init', 'nft', 'iptables', 'ip6tables', 'ufw', 'firewalld', 'listeners', 'storage_clients', 'libvirt', 'libvirt_snap', 'libvirt_net', 'libvirt_pool',
             'incus', 'lxc', 'proxmox', 'proxmox_node', 'podman', 'wireguard', 'ip_forward', 'tailscale', 'netbird', 'headscale', 'tailscale_json', 'netbird_json', 'zt_info', 'zt_networks', 'zt_peers', 'headscale_json',
             'openvpn_status', 'openvpn_pki', 'nebula_conf', 'nebula_cert', 'netmaker_json', 'swan_sas', 'swan_conns', 'ziti_status', 'tp_status', 'tp_nodes', 'tp_conf',
             'tp_login', 'boundary_targets', 'boundary_conf', 'pomerium_conf', 'cloudflared', 'frp', 'ngrok', 'tunnel_procs', 'tunnel_cmdline', 'caddy', 'nginx', 'units', 'vm_mac', 'quadlet', 'wl_units', 'end')
@@ -45,6 +45,21 @@ fi
 # what the path probe (storageforge-path, ringpath.py) saw of each peer: its state file, which holds no secret
 sec path
 [ -r /var/lib/storageforge/sfnet-path.json ] && head -c @PATH_CAP@ /var/lib/storageforge/sfnet-path.json
+# for the lockdown (lockdown.py): the interfaces (a tailnet's tailscale0 is exempted by name, never by its address range), the
+# Proxmox cluster's peers from corosync's nodelist, and while the lockdown table is loaded, its log of the last 24 hours: who
+# would have been cut off from an administration port (observe mode counts and logs, and drops nothing)
+sec lockdown
+if has ip; then try ip -o link show | awk -F': ' '{ n = $2; sub(/@.*/, "", n); if (n != "") print "l\t" n }' | head -n 200; fi
+for f in /etc/pve/corosync.conf /etc/corosync/corosync.conf; do
+  [ -r "$f" ] || continue
+  awk '/^[ \t]*node[ \t]*\{/ { inn = 1; n = ""; a = "" } inn && /^[ \t]*name:/ { n = $2 } inn && /^[ \t]*ring0_addr:/ { a = $2 }
+       inn && /^[ \t]*\}/ { if (a != "") printf "c\t%s\t%s\n", n, a; inn = 0 }' "$f" | head -n 64
+  break
+done
+if has nft && timeout 10 nft list table inet storageforge_lockdown >/dev/null 2>&1; then
+  printf 't\tloaded\n'
+  has journalctl && try journalctl -k -q --no-pager -o short-unix --since=-24h --grep='sf-lockdown ' | tail -n 400 | cut -c1-600 | sed 's/^/j\t/'
+fi
 # whether systemd runs the host, which the path probe's service needs
 sec init; if [ -d /run/systemd/system ]; then echo systemd; else echo other; fi
 sec nft
@@ -455,6 +470,23 @@ def parse_path(lines: list[str]) -> dict | None:
     return ringpath.parse_state(text) or {'unreadable': True}
 
 
+def parse_lockdown(lines: list[str]) -> dict:
+    """The lockdown section: {'interfaces', 'cluster': [{'name', 'address'}], 'loaded': the lockdown table is there, 'log': the lines of
+    its log (lockdown.parse_log reads each)}. Anything out of shape is left out."""
+    ifaces, cluster, log, loaded = [], [], [], False
+    for line in lines:
+        parts = line.rstrip('\n').split('\t', 2)
+        if parts[0] == 'l' and len(parts) == 2 and re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', parts[1]) and parts[1] not in ifaces:
+            ifaces.append(parts[1])
+        elif parts[0] == 'c' and len(parts) == 3 and re.fullmatch(r'[0-9A-Za-z.:-]{1,253}', parts[2]) and len(cluster) < 64:
+            cluster.append({'name': parts[1][:63] if re.fullmatch(r'[A-Za-z0-9._-]{0,63}', parts[1]) else '', 'address': parts[2]})
+        elif parts[0] == 't' and len(parts) == 2 and parts[1] == 'loaded':
+            loaded = True
+        elif parts[0] == 'j' and len(parts) >= 2 and len(log) < 400:
+            log.append('\t'.join(parts[1:])[:600])
+    return {'interfaces': ifaces[:200], 'cluster': cluster, 'loaded': loaded, 'log': log}
+
+
 def parse_init(lines: list[str]) -> str | None:
     """'systemd' or 'other' as the reading found the host; None from a reading before the section."""
     got = ''.join(lines).strip()
@@ -487,7 +519,7 @@ def parse(text: str) -> dict | None:
     joined = {k: '\n'.join(v).strip() for k, v in s.items()}
     fw = firewall.model({'tools': tools, 'nft': joined.get('nft'), 'iptables': joined.get('iptables'), 'ip6tables': joined.get('ip6tables'),
                          'ufw': joined.get('ufw'), 'firewalld': joined.get('firewalld'), 'firewalld_state': joined.get('fw_state')})
-    return {'tools': tools, 'firewall': fw, 'fwrules': parse_fwrules(s.get('fwrules', [])), 'path': parse_path(s.get('path', [])), 'init': parse_init(s.get('init', [])), 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
+    return {'tools': tools, 'firewall': fw, 'fwrules': parse_fwrules(s.get('fwrules', [])), 'path': parse_path(s.get('path', [])), 'lockdown': parse_lockdown(s.get('lockdown', [])), 'init': parse_init(s.get('init', [])), 'listeners': parse_listeners(s.get('listeners', [])), 'storage_clients': parse_storage_clients(s.get('storage_clients', [])),
             'libvirt': guests.with_snapshots(guests.parse_libvirt(s.get('libvirt', [])), guests.parse_libvirt_snapshots(s.get('libvirt_snap', []))), 'libvirt_networks': guests.parse_libvirt_networks(s.get('libvirt_net', [])),
             'libvirt_pools': guests.parse_libvirt_pools(s.get('libvirt_pool', [])), 'incus': guests.parse_incus(s.get('incus', [])), 'lxc': guests.parse_lxc(s.get('lxc', [])),
             'proxmox': guests.parse_proxmox(s.get('proxmox', [])),

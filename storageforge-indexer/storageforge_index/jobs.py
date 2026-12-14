@@ -135,7 +135,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
         indexed = c.get('src') or {}
         source_bytes = indexed.get('bytes') if indexed.get('entries') else None
         if s['method'] == 'backup':
-            bk = _backup_spec(plan, s, c, sh, paused, hs)
+            bk = _backup_spec(plan, s, c, sh, paused, hs, conn)
             if s['options'].get('takeover'):      # the backup it takes over, as the person took it over into this plan (BK-13)
                 try:
                     bk['took_over'] = backtakeover.record(conn, plan['id'], s['id'], sh['name'], s['options']['takeover'])
@@ -161,7 +161,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
             'id': jid, 'plan_id': plan['id'], 'step': s['id'], 'method': s['method'],
             'name': f'{s["method"]} {sh["name"]}:{s["src"]["path"]} -> {dh["name"]}:{dst_resolved}' + (f' (via {remote_worker["name"]})' if remote_worker else ''),
             'runner': dh['name'], 'source': sh['name'], 'local': sh['name'] == dh['name'],
-            'src_host': sh['ssh_host'], 'src_port': sh['ssh_port'] or 22,
+            'src_host': _peer(conn, sh, o, s['id']), 'src_port': sh['ssh_port'] or 22,
             'src': s['src']['path'], 'dst': dst_resolved, 'source_bytes': source_bytes,
             'dst_mount': (c.get('dst') or {}).get('planned_mount') or (c.get('dst') or {}).get('mount') or '/',
             'flags': ' '.join(f for f, on in (('checksum', o['checksum']), ('delete', o['delete']), ('onefs', o['one_fs']),
@@ -262,13 +262,24 @@ def _other_jobs_section(others: list[dict]) -> str:
     return ''.join(parts)
 
 
-def _repo_addr(host: dict) -> str:
-    """How a job names the repository host: its SSH address, an IPv6 one in brackets."""
-    a = host['ssh_host'] or ''
+def _peer(conn: Conn, h: dict, o: dict, step) -> str:
+    """The address a job reaches the other host at: its storage network address for a step with peer_via sfnet (lockdown.py), which
+    must then be an active member, else its SSH address. The host key it checks is the one pinned for the host either way."""
+    if o.get('peer_via') != 'sfnet':
+        return h['ssh_host']
+    a = moves.peer_address(conn, h, o)
+    if not a:
+        raise ValueError(f'step {step}: {h["name"]} is no active member of the storage network, which this step reaches it over')
+    return a
+
+
+def _repo_addr(host: dict, conn: Conn | None = None, o: dict | None = None, step=None) -> str:
+    """How a job names the repository host: its SSH address (or its storage network address with peer_via sfnet), an IPv6 one in brackets."""
+    a = (_peer(conn, host, o, step) if conn is not None and o else host['ssh_host']) or ''
     return f'[{a}]' if ':' in a and not a.startswith('[') else a
 
 
-def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | None = None) -> dict:
+def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | None = None, conn: Conn | None = None) -> dict:
     """A backup step as a job: it runs on the host that holds the folder, which is its source too, so its pre and post commands and its
     btrfs snapshot go through the serve conf there as a local job's do. 'backup' is the adapter's job (backuptools.validate), with the
     name of the vault secret that is its repository key and, for a backend, the names of the vault secrets its credentials are, never a
@@ -288,7 +299,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
     try:
         bk = backuptools.validate({
             'id': jid, 'host': h['name'], 'tool': o['tool'], 'kind': o['repo_kind'], 'src': s['src']['path'], 'repo': s['dst'].get('path'),
-            'repo_host': _repo_addr(rh) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
+            'repo_host': _repo_addr(rh, conn, o, s['id']) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
             'backend': o.get('backend'), 'where': o.get('backend_where'), 'credentials': o.get('credentials') or [], 'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
             'compression': o['compression'], 'excludes': s['excludes'], 'one_fs': o['one_fs'], 'append_only': o['append_only'],
             'key_mode': o['key_mode'], 'key_file': o.get('key_file')})

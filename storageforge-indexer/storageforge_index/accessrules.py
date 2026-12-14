@@ -473,8 +473,10 @@ def evaluate(rules: list[dict], packet: dict, lists: dict | None = None, members
 
 
 # ── the rules the network needs for itself, on sfnet ───────────────
-def self_rules(network: dict, host: str, ssh_port: int = 22, controller_addresses=(), agent_port: int = 7843) -> list[dict]:
-    """Generated for each member, ahead of every stored rule, and named as such: a stored deny cannot come before them."""
+def self_rules(network: dict, host: str, ssh_port: int = 22, controller_addresses=(), agent_port: int = 7843, locked_ports=()) -> list[dict]:
+    """Generated for each member, ahead of every stored rule, and named as such: a stored deny cannot come before them.
+    locked_ports: the ports a lockdown fences on this member (lockdown.py); on the network they are let in from the controller's own
+    addresses and the operator devices' /32s only, never the whole range, so one member does not administer another by default."""
     members = _members(network)
     ctl = network.get('controller')
     ctl_addr = list(members.get(ctl, [])) if ctl else []
@@ -493,6 +495,9 @@ def self_rules(network: dict, host: str, ssh_port: int = 22, controller_addresse
                     'match': {'source': rng, 'protocol': 'icmp', 'echo': True}})
     out.append({'self': 'icmp', 'name': 'ICMP errors, which path MTU discovery needs', 'action': 'allow', 'match': {'protocol': 'icmp', 'icmp_errors': True}})
     ops = operator_sources(network)
+    if locked_ports and (ctl_addr or ops):
+        out.append({'self': 'admin', 'name': 'Administration from operators: the locked ports, from the controller and the operator devices only', 'action': 'allow',
+                    'match': {'source': [*ctl_addr, *ops], 'protocol': 'tcp', 'ports': [str(int(p)) for p in sorted({int(p) for p in locked_ports})]}})
     if ops:
         out.append({'self': 'operators', 'name': 'Administration from the operator devices: their own addresses, to the administration ports only', 'action': 'allow',
                     'match': {'source': ops, 'protocol': 'tcp', 'ports': operator_ports((ssh_port,))}})
@@ -692,7 +697,7 @@ def operators_ruleset(network: dict, host: str, iface: str = 'sf0', ssh_port: in
 
 
 def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, iface: str = 'sf0', ssh_port: int = 22,
-                  controller_addresses=(), agent_port: int = 7843, member_ports=()) -> str:
+                  controller_addresses=(), agent_port: int = 7843, member_ports=(), locked_ports=()) -> str:
     """The table for one member, whole, as storageforge-fwrules loads it: first what the network needs for itself, then a counter per
     member it can hear from, then the stored rules for this member in order, then a rate-limited log and the drop. Each rule is counted
     under its comment: sfnet-self-<what>, sfnet-rule-<key>, sfnet-from-<member>, sfnet-default-deny. A forward chain beside it drops
@@ -732,7 +737,7 @@ def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, ifac
             fam = 'ip6' if ':' in a else 'ip'
             body.append(f'{fam} saddr {a} counter comment "sfnet-from-{other}"')
     body.append('ct state invalid counter drop comment "sfnet-self-invalid"')
-    for r in self_rules(network, host, ssh_port, controller_addresses, agent_port):
+    for r in self_rules(network, host, ssh_port, controller_addresses, agent_port, locked_ports):
         body.append(f'# the network needs this itself: {r["name"]}')
         body += _lines(r, f'sfnet-self-{r["self"]}', lists, members)
     for i, r in enumerate(mine, 1):
@@ -1044,7 +1049,10 @@ def member_ruleset(conn, host: str, scope: str = '') -> tuple[str, int]:
         ports = [(at[h], p) for h, p in conn.all('SELECT hostname, ssh_port FROM hosts WHERE ssh_port IS NOT NULL') if h in names and at.get(h)]
     if scope == 'operators':
         return operators_ruleset(network, host, sfnet.iface_of(network), int(port), ports), 0
-    text = sfnet_ruleset(network, host, rules, lists, sfnet.iface_of(network), int(port), extra, agenttunnel.DEFAULT_PORT, ports)
+    from . import lockdown
+    row = lockdown.get(conn, host)
+    locked = lockdown.ports_of(conn, host, row=row) if row and row['mode'] != 'absent' else []
+    text = sfnet_ruleset(network, host, rules, lists, sfnet.iface_of(network), int(port), extra, agenttunnel.DEFAULT_PORT, ports, locked)
     return text, len(rules_for(rules, host))
 
 

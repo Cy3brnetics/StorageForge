@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
-from storageforge_index import (accessrules, apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode, ringpath,
+from storageforge_index import (accessrules, apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, lockdown, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode, ringpath,
                                 pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, sfnetwork, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -96,6 +96,7 @@ READS = {
     'inframeasure.parse_fwrules': lambda t: inframeasure.parse_fwrules(t.splitlines()),
     'inframeasure.parse_path': lambda t: inframeasure.parse_path(t.splitlines()), 'ringpath.parse_state': ringpath.parse_state,
     'inframeasure.parse_init': lambda t: inframeasure.parse_init(t.splitlines()),
+    'inframeasure.parse_lockdown': lambda t: inframeasure.parse_lockdown(t.splitlines()), 'lockdown.parse_log': lockdown.parse_log,
     'inframeasure.parse_wireguard': lambda t: inframeasure.parse_wireguard(t.splitlines()), 'inframeasure.parse_tailscale': lambda t: inframeasure.parse_tailscale(t.splitlines()),
     'inframeasure.parse_overlays': lambda t: inframeasure.parse_overlays({k: t.splitlines() for k in ('tailscale_json', 'netbird_json', 'headscale_json', 'openvpn_status', 'zt_info', 'zt_networks', 'zt_peers',
                                                                                                     'openvpn_pki', 'nebula_conf', 'nebula_cert', 'netmaker_json', 'swan_sas', 'swan_conns')}),
@@ -245,7 +246,7 @@ class TheTablesAreComplete(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'storageforge_index'
         # what an operator typed, refused with an error by design; the network language has test_props_netlang; parse_access takes a dict, not text
         validators = {'capacity.parse_size', 'identity.parse_mapping', 'remotes.parse_endpoint', 'scheduler.parse_cron', 'cli.parse_age', 'scansign.parse_switch', 'rostranspiler.parse',
-                      'inframeasure.parse_access', 'desktop.parse_ref'}
+                      'inframeasure.parse_access', 'desktop.parse_ref', 'lockdown.parse_exempt_lines'}
         known = set(READS) | set(SECTIONED_READS) | set(REFUSES) | set(SECTIONED_REFUSES) | validators
         found = {f'{p.stem}.{m}' for p in root.glob('*.py') for m in re.findall(r'^def (parse\w*)\(', p.read_text(), re.M)}
         self.assertEqual(sorted(found - known), [], 'give each a contract in test_props_parsers.py (READS, REFUSES, ...) or list it as a validator')

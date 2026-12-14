@@ -53,13 +53,14 @@ ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unles
 # 2: named rollback units (sf-fw-rollback, sf-lock-rollback), pending markers undone at boot, the lock-* verbs and `version`.
 # 3: the guard-* and opfwd-* verbs of an access hub of operator devices.
 # 4: the relay-* verbs of a relay member of the storage network (its meters, steps_sfnetpath.py).
+# 5: lock-has, lock-same and lock-del, for the mgmt-lockdown step (steps_lockdown.py): a second run that changes nothing, and absent.
 # A v1 program has no `version` verb: the reading reports it as 1 (inframeasure.py).
-FWRULES_VERSION = 4
+FWRULES_VERSION = 5
 FWRULES = r"""#!/usr/bin/env bash
 # storageforge-fwrules: written by StorageForge. Writes firewall rules a plan asked for, in whichever firewall this host runs.
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-FWRULES_VERSION=4
+FWRULES_VERSION=5
 DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
 SHARES=storageforge_shares
 RULES=storageforge_rules
@@ -378,6 +379,11 @@ lock_off() {
   logger -t storageforge-fwrules "lockdown taken off at the console: the admin ports answer on every interface again" 2>/dev/null || true
   echo 'LOCKDOWN off'
 }
+lock_del() { # stamp: take the table away under the timer, keeping it (or that there was none) for lock-back
+  mkdir -p "$DIR"
+  if [[ -r $DIR/lockdown.nft ]]; then mv -f "$DIR/lockdown.nft" "$DIR/lockdown.nft.before-$1"; else : >"$DIR/lockdown.nft.before-$1"; fi
+  nft delete table inet "$LOCK" 2>/dev/null || true
+}
 
 # ── the rollback timers ─────────────────────────────────────────────
 # One unit per concern, each with its own journal, so a lockdown and a change of the sfnet rules in one window undo apart:
@@ -522,6 +528,9 @@ case $cmd in
   lock-set) tbl_set "$LOCK" lockdown.nft "$@" ;;
   lock-back) tbl_back "$LOCK" lockdown.nft "$@" ;;
   lock-off) lock_off ;;
+  lock-has) [[ -r $DIR/lockdown.nft ]] || nft list table inet "$LOCK" >/dev/null 2>&1 ;;
+  lock-same) [[ -r $DIR/lockdown.nft ]] && cmp -s "$1" "$DIR/lockdown.nft" && nft list table inet "$LOCK" >/dev/null 2>&1 ;;
+  lock-del) lock_del "$@" ;;
   relay-has) [[ -r $DIR/relay.nft ]] || nft list table inet "$RELAY" >/dev/null 2>&1 ;;
   relay-same) [[ -r $DIR/relay.nft ]] && cmp -s "$1" "$DIR/relay.nft" && nft list table inet "$RELAY" >/dev/null 2>&1 ;;
   relay-check) tbl_load "$RELAY" "$1" check ;;
@@ -535,7 +544,7 @@ case $cmd in
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
   state) state ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|lock-has|lock-same|lock-del|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
 esac
 """
 

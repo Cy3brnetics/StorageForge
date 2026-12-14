@@ -48,6 +48,7 @@ EXTRA_BASH: list[str] = []
 VALIDATE: dict = {}    # step type -> (params, where) raising ValueError: a rule across fields (docker-daemon: at least one setting), kept apart from TYPES, which is served as JSON
 LONG_RUN: dict = {}    # step type -> (params) true when one run of it may take hours (a data move, a disk import): the deploy gives the plan receiving.LONG_RUN, not the default 1800 s
 PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved: steps_vm.py fills a VM step from its spec
+PLAN_CHECKS: list = []  # (conn, plan) -> [(task number, level, text)]: what only the plan's tasks taken together show (steps_lockdown.py: a batch's order rules)
 # step type -> (db, conn, plan, task, mode, actor, out) -> exit code: a step StorageForge carries out itself, in the controller, not in a host's
 # script (steps_xo.py: a VM made through Xen Orchestra's API). Its task's host names the platform connection (api:NAME). The plan's script
 # and playbook carry no line for it, and its deploy runs it as an item of its own (deploy.run_in_controller), in plan order
@@ -570,6 +571,9 @@ def check(conn: Conn, plan: dict) -> dict:
     from .copies import trash_findings      # the trash tasks taken together: the last copy of something, or the only one left
     for i, level, code, text in trash_findings(conn, hs, plan['tasks']):
         out[i - 1]['items'].append({'level': level, 'text': text, 'code': code})
+    for fn in PLAN_CHECKS:
+        for i, level, text in fn(conn, plan):
+            out[i - 1]['items'].append({'level': level, 'text': text})
     levels = [x['level'] for t in out for x in t['items']]
     crit_count = levels.count('crit')
     warn_count = levels.count('warn')
@@ -1189,6 +1193,11 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                     if res.get('status', 'ok') == 'ok' and 'destructive, skipped' not in res['output'] \
                             and ' not accepted: rerun with --accept ' not in res['output']:
                         pqallow.legacy_cover(c0, host, tests.get(host))
+            if 'LOCK-ROLLBACK armed' in res['output']:   # a lockdown under its own unit (steps_lockdown.py): confirmed apart
+                from .steps_lockdown import LOCK_CONFIRM_SCRIPT
+                done = deploy.run(db, host, LOCK_CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm the lockdown', mode='apply', actor=actor, timeout=60)
+                if 'FW-ROLLBACK confirmed' not in (done.get('output') or ''):
+                    return                                 # its timer takes the table back: this plan did not finish
             if 'FW-ROLLBACK armed' in res['output']:     # the second signed run: getting through at all is the proof
                 from .steps_infra import CONFIRM_SCRIPT
                 done = deploy.run(db, host, CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm', mode='apply', actor=actor, timeout=60)
@@ -2325,6 +2334,7 @@ from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, Ze
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)
 from . import steps_netconsole  # noqa: E402,F401  (kernel messages over UDP to the controller)
 from . import steps_sfnetrules  # noqa: E402,F401  (sfnet-rules: default deny on the StorageForge network, after steps_infra, whose firewall tool it uses)
+from . import steps_lockdown  # noqa: E402,F401  (mgmt-lockdown: administration only over the storage network, observe first)
 from . import steps_sfnetpath  # noqa: E402,F401  (sfnet-path, sfnet-relay, sfnet-path-drill: the storage network's path probe, relays and drill)
 from . import steps_runtime  # noqa: E402,F401  (runtime-install: Docker, Podman, Incus, LXC, libvirt)
 from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a file a service reads)
