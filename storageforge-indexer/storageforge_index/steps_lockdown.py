@@ -46,12 +46,13 @@ LOCK_CONFIRM_SCRIPT = ('#!/usr/bin/env bash\n# Written by StorageForge. Reaching
 # the host-local lifeline (lockdown.py): one check a minute, by its timer. No apostrophes: it travels in the change script.
 LIFELINE_PROGRAM = r"""#!/usr/bin/env bash
 # storageforge-lifeline: written by StorageForge. Run every minute by its timer on a host under lockdown (lockdown.py).
-# When the controller has had no handshake on this host for the minutes its configuration says, nor has any of the relays that
-# could carry it, or the private network interface is gone, it opens the lockdown table lifeline rule: SSH from the controller
+# When the controller has had no handshake on this host for the minutes its configuration says (under its key or its next one: a
+# path through a relay still handshakes with the controller key), or the private network interface has been gone that long, it
+# opens the lockdown table lifeline rule: SSH from the controller
 # LAN addresses and the break-glass addresses written into the table, and nothing else. It only ever adds "tcp" to the table set
 # "lifeline", which that one rule matches on, so it cannot open a panel, another port or another source. It writes
-# /var/lib/storageforge/lockdown-lifeline.json and logs; the controller reads it as a finding. It closes 10 minutes after the
-# handshakes return, keeping the last one beside it. A host with no lifeline set in its table (observe, absent, lifeline off)
+# /var/lib/storageforge/lockdown-lifeline.json and logs; the controller reads it as a finding. It closes 10 minutes after a
+# controller key handshakes again, keeping the last one beside it. A host with no lifeline set in its table (observe, absent, lifeline off)
 # is left as it is.
 #   storageforge-lifeline [run]   one check (the timer)
 #   storageforge-lifeline status  the open file, if any
@@ -61,6 +62,7 @@ CONF=${SF_LIFELINE_CONF:-/etc/storageforge/lifeline.conf}
 MARK=${SF_LIFELINE_FILE:-/var/lib/storageforge/lockdown-lifeline.json}
 LAST=${MARK%.json}.last.json
 WATCH=${MARK%.json}.watch
+GONE=${MARK%.json}.gone
 TABLE=storageforge_lockdown
 SET=lifeline
 KEY_RE="^[A-Za-z0-9+/]{43}=$"
@@ -82,7 +84,7 @@ shut() { # reason: the rule closed, the file kept beside it as the last one
 }
 
 run() {
-  local iface= ckey= caddr= nkey= minutes=30 close=10 fresh=180 k a b relays=() hs ctl=0 rel=0 since since_c since_r lost=0 reason= present=1 f
+  local iface= ckey= caddr= nkey= minutes=30 close=10 fresh=180 k a b hs ctl=0 since since_c gone lost=0 reason= present=1 f
   NOW=${SF_LIFELINE_NOW:-$(date +%s)}
   [[ -r $CONF ]] || return 0
   while read -r k a b; do
@@ -90,7 +92,6 @@ run() {
       iface) [[ $a =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$ ]] && iface=$a ;;
       controller) [[ $a =~ $KEY_RE && $b =~ ^[0-9a-fA-F.:]{2,45}$ ]] && { ckey=$a; caddr=$b; } ;;
       next) [[ $a =~ $KEY_RE ]] && nkey=$a ;;
-      relay) [[ $a =~ $KEY_RE ]] && relays+=("$a") ;;
       minutes) [[ $a =~ ^[1-9][0-9]{0,3}$ ]] && minutes=$a ;;
       close) [[ $a =~ ^[1-9][0-9]{0,3}$ ]] && close=$a ;;
       fresh) [[ $a =~ ^[1-9][0-9]{0,4}$ ]] && fresh=$a ;;
@@ -100,7 +101,7 @@ run() {
   if ! nft list set inet "$TABLE" "$SET" >/dev/null 2>&1; then
     # no lifeline in the table loaded now: nothing to open, and an open one is over
     [[ -e $MARK ]] && shut "the lockdown table has no lifeline now"
-    rm -f -- "$WATCH"
+    rm -f -- "$WATCH" "$GONE"
     return 0
   fi
   # watched since: a handshake that never happened counts from the first check, not from 1970
@@ -109,18 +110,21 @@ run() {
   if ip link show dev "$iface" >/dev/null 2>&1; then
     # a ping over the tunnel makes WireGuard shake hands when the pair works, so an idle pair is not taken for a dead one
     ping -n -c 1 -W 2 "$caddr" >/dev/null 2>&1 || true
+    rm -f -- "$GONE"
     while read -r k hs; do
       [[ $hs =~ ^[0-9]+$ ]] || continue
-      if [[ $k == "$ckey" || ( -n $nkey && $k == "$nkey" ) ]]; then (( hs > ctl )) && ctl=$hs; continue; fi
-      for f in "${relays[@]}"; do [[ $k == "$f" ]] && (( hs > rel )) && rel=$hs; done
+      if [[ $k == "$ckey" || ( -n $nkey && $k == "$nkey" ) ]]; then (( hs > ctl )) && ctl=$hs; fi
     done < <("${SF_WG:-wg}" show "$iface" latest-handshakes 2>/dev/null)
     (( ctl > since )) && since_c=$ctl || since_c=$since
-    (( rel > since )) && since_r=$rel || since_r=$since
-    if (( NOW - since_c >= minutes * 60 )) && { (( ${#relays[@]} == 0 )) || (( NOW - since_r >= minutes * 60 )); }; then
+    if (( NOW - since_c >= minutes * 60 )); then
       lost=1 reason=no-handshake
     fi
   else
-    present=0 lost=1 reason=no-interface
+    # gone: the same wait, counted from when it was first seen gone (a restart of the interface is no outage)
+    present=0
+    [[ -r $GONE ]] || printf "%s\n" "$NOW" >"$GONE"
+    gone=$(head -n 1 "$GONE" 2>/dev/null); [[ $gone =~ ^[0-9]+$ ]] || gone=$NOW
+    if (( NOW - gone >= minutes * 60 )); then lost=1 reason=no-interface; fi
   fi
   if [[ ! -e $MARK ]]; then
     if (( lost )); then
@@ -157,12 +161,33 @@ LIFELINE_TIMER = ('[Unit]\nDescription=Lockdown lifeline, every minute (written 
 
 # Uses act, ok, conflict, fw_tool and fw_need_nft of the change script. No apostrophes: the script text is checked for them.
 BASH = r"""
-lock_lifeline() { # on|off program-b64 conf-b64 unit-b64 timer-b64: the host-local lifeline and its timer, or none
+lock_lifeline_same() { # program-b64 conf-b64 unit-b64 timer-b64: whether the lifeline in place is this one (empty: whether there is none)
   local sb=${SF_SBIN:-/usr/local/sbin} etc=${SF_ETC:-/etc/storageforge} ud=${SF_UNIT_DIR:-/etc/systemd/system}
+  if [[ -z $1 ]]; then [[ ! -e $ud/storageforge-lifeline.timer || -e $etc/lifeline.paused ]]; return; fi
+  [[ ! -e $etc/lifeline.paused ]] || return 1
+  [[ $(printf "%s" "$1" | base64 -d 2>/dev/null) == "$(cat -- "$sb/storageforge-lifeline" 2>/dev/null)" ]] \
+    && [[ $(printf "%s" "$2" | base64 -d 2>/dev/null) == "$(cat -- "$etc/lifeline.conf" 2>/dev/null)" ]] \
+    && [[ $(printf "%s" "$3" | base64 -d 2>/dev/null) == "$(cat -- "$ud/storageforge-lifeline.service" 2>/dev/null)" ]] \
+    && [[ $(printf "%s" "$4" | base64 -d 2>/dev/null) == "$(cat -- "$ud/storageforge-lifeline.timer" 2>/dev/null)" ]]
+}
+
+lock_lifeline() { # on|off|pause program-b64 conf-b64 unit-b64 timer-b64: the host-local lifeline and its timer, or none; pause stops
+  # the timer and keeps the files, noting its start again under the lockdown unit, so the off of a lockdown undone by its timer
+  # comes back with its lifeline
+  local sb=${SF_SBIN:-/usr/local/sbin} etc=${SF_ETC:-/etc/storageforge} ud=${SF_UNIT_DIR:-/etc/systemd/system}
+  if [[ $1 == pause ]]; then
+    if [[ -e $ud/storageforge-lifeline.timer && ! -e $etc/lifeline.paused ]]; then
+      "$FW" note sf-lock-rollback "rm -f -- $etc/lifeline.paused; systemctl enable --now storageforge-lifeline.timer"
+      : >"$etc/lifeline.paused"
+      systemctl disable --now storageforge-lifeline.timer >/dev/null 2>&1 || true
+      ok "the lifeline timer is stopped: there is no lockdown table for it here"
+    fi
+    return 0
+  fi
   if [[ $1 != on ]]; then
     if [[ -e $ud/storageforge-lifeline.timer ]]; then
       systemctl disable --now storageforge-lifeline.timer >/dev/null 2>&1 || true
-      rm -f -- "$ud/storageforge-lifeline.timer" "$ud/storageforge-lifeline.service" "$etc/lifeline.conf"
+      rm -f -- "$ud/storageforge-lifeline.timer" "$ud/storageforge-lifeline.service" "$etc/lifeline.conf" "$etc/lifeline.paused"
       systemctl daemon-reload >/dev/null 2>&1 || true
       ok "the lifeline is off on this host"
     fi
@@ -173,6 +198,7 @@ lock_lifeline() { # on|off program-b64 conf-b64 unit-b64 timer-b64: the host-loc
   printf "%s" "$3" | base64 -d >"$etc/lifeline.conf.new" && chmod 0644 -- "$etc/lifeline.conf.new" && mv -f -- "$etc/lifeline.conf.new" "$etc/lifeline.conf" || return 1
   printf "%s" "$4" | base64 -d >"$ud/storageforge-lifeline.service" || return 1
   printf "%s" "$5" | base64 -d >"$ud/storageforge-lifeline.timer" || return 1
+  rm -f -- "$etc/lifeline.paused"
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable --now storageforge-lifeline.timer >/dev/null 2>&1 || return 1
   ok "the lifeline checks every minute: it opens SSH to the controller LAN addresses alone when the private network is gone"
@@ -194,11 +220,17 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   fi
   stamp=${STAMP:-$(date +%Y%m%d-%H%M%S)}-$$
   if [[ $mode == absent ]]; then
-    if ! "$FW" lock-has; then ok "there is no lockdown here"; echo "LOCKDOWN-MODE absent"; return 0; fi
+    if ! "$FW" lock-has; then
+      ok "there is no lockdown here"
+      # stopped or not, a lifeline timer with no table is left over (a confirmed off, or a console lock-off): its files go
+      if [[ -e ${SF_UNIT_DIR:-/etc/systemd/system}/storageforge-lifeline.timer ]] && act "take the lifeline timer away: there is no lockdown table for it"; then lock_lifeline off; fi
+      echo "LOCKDOWN-MODE absent"; return 0
+    fi
     act "take the lockdown table off: the administration ports answer on every interface again, undone in $roll minutes unless confirmed" || return 0
     "$FW" note sf-lock-rollback "$FW lock-back $stamp"
     out=$("$FW" arm "$roll" sf-lock-rollback) || { conflict "could not arm the rollback timer: nothing changed"; return 0; }
     echo "${out/FW-ROLLBACK/LOCK-ROLLBACK}"
+    lock_lifeline pause
     "$FW" lock-del "$stamp"
     ok "the lockdown table is off"; echo "LOCKDOWN-MODE absent"
     return 0
@@ -226,6 +258,9 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   if [[ -n $bad || ( $mode != enforce && -n $(grep -E "@lifeline" "$w/lockdown.nft") ) || ( -n $(grep -E "@lifeline" "$w/lockdown.nft") && ! $sshp =~ ^[1-9][0-9]{0,4}$ ) ]]; then
     rm -rf -- "$w"; conflict "the lifeline rule of this table opens more than SSH from single addresses: nothing changed"; return 0
   fi
+  if [[ -n $(grep -E "@lifeline" "$w/lockdown.nft") && -z $lprog ]]; then
+    rm -rf -- "$w"; conflict "the table has a lifeline rule and the plan brought no lifeline program (its configuration could not be written): nothing changed"; return 0
+  fi
   if [[ $mode == enforce && -n $lprog && ! -d /run/systemd/system && -z ${SF_UNIT_DIR:-} ]]; then
     rm -rf -- "$w"; conflict "the lifeline runs as a systemd timer, and this host does not run systemd: turn the lifeline off for it, or enforce no lockdown here"; return 0
   fi
@@ -239,12 +274,16 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
       rm -rf -- "$w"; conflict "the exempted interface $x carries the default route here: exempting it would let every source past the lockdown"; return 0
     fi
   done
-  if [[ $mode == enforce ]]; then
-    if [[ -n $lprog ]]; then lock_lifeline on "$lprog" "$lconf" "$lunit" "$ltimer" || { rm -rf -- "$w"; conflict "could not put the lifeline in place: nothing changed"; return 0; }
-    else lock_lifeline off; fi
-  fi
+  if [[ $mode != enforce ]]; then lprog= lconf= lunit= ltimer=; fi
   if "$FW" lock-same "$w/lockdown.nft"; then
     rm -rf -- "$w"
+    if ! lock_lifeline_same "$lprog" "$lconf" "$lunit" "$ltimer"; then
+      if [[ -n $lprog ]]; then
+        act "put the lifeline in place: SSH from the listed addresses after the private network is gone for a while" && { lock_lifeline on "$lprog" "$lconf" "$lunit" "$ltimer" || conflict "could not put the lifeline in place"; }
+      else
+        act "stop the lifeline timer: this table has no lifeline rule" && lock_lifeline off
+      fi
+    fi
     if [[ $mode == enforce ]]; then ok "the lockdown holds ports $ports: dropped off $iface"; else ok "the lockdown observes ports $ports: logged and counted off $iface, nothing dropped"; fi
     echo "LOCKDOWN-MODE $mode"; return 0
   fi
@@ -256,9 +295,14 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   elif ! act "observe ports $ports: log and count who reaches them other than over $iface, drop nothing; undone in $roll minutes unless confirmed"; then
     rm -rf -- "$w"; return 0
   fi
+  if ! lock_lifeline_same "$lprog" "$lconf" "$lunit" "$ltimer"; then
+    if [[ -n $lprog ]]; then lock_lifeline on "$lprog" "$lconf" "$lunit" "$ltimer" || { rm -rf -- "$w"; conflict "could not put the lifeline in place: nothing changed"; return 0; }
+    elif [[ $mode == enforce ]]; then lock_lifeline off; fi
+  fi
   "$FW" note sf-lock-rollback "$FW lock-back $stamp"
   out=$("$FW" arm "$roll" sf-lock-rollback) || { rm -rf -- "$w"; conflict "could not arm the rollback timer: nothing changed"; return 0; }
   echo "${out/FW-ROLLBACK/LOCK-ROLLBACK}"
+  [[ $mode == enforce ]] || lock_lifeline pause
   if ! "$FW" lock-set "$w/lockdown.nft" "$stamp"; then rm -rf -- "$w"; conflict "nft refused the lockdown table: nothing changed"; return 0; fi
   rm -rf -- "$w"
   if [[ $mode == enforce ]]; then ok "the lockdown holds ports $ports: dropped off $iface, until the controller confirms it over $iface"
@@ -376,7 +420,12 @@ def _check(conn, c, h, p, say):
     for d in [d for d in pf['dependents'] if not d['resolved']][:10]:
         say('note', d['text'])
     if mode == 'enforce':
-        life = lockdown.lifeline_sources(p.get('lifeline_from') or '') if p.get('lifeline') not in (False, '', None, '0') else []
+        life = lockdown.lifeline_sources(p.get('lifeline_from') or '') if p.get('lifeline') not in (False, '', '0', 'false') else []
+        if life:
+            try:
+                lockdown.lifeline_conf(conn, h['name'], network)
+            except lockdown.LockdownError as exc:
+                say('crit', f'the lifeline\'s configuration cannot be written: {exc}')
         say('warn', f'loads table inet {lockdown.TABLE} on {h["name"]} enforced: a new connection to {", ".join(str(x) for x in ports)} that does not come '
                     f'over {iface}{" or from the " + str(len(exempt)) + " exemption(s)" if exempt else ""} is dropped, and so is one to a Docker-published '
                     'panel on those ports. The controller confirms it over the private network alone, after a new connection to every locked port there '
@@ -440,11 +489,25 @@ changes.register('mgmt-lockdown', {'group': 'Firewall', 'label': 'Administration
     ROLLBACK,
     F('sshport', 'port', 'SSH port (enforce: the only port the lifeline opens)', placeholder='22'),
     F('lifeline', 'bool', 'Lifeline (enforce): SSH opens from the controller\'s LAN addresses after 30 minutes without the private network', default=True),
+    F('over', 'choice', 'Over (off only): lan after a console unlock with the private network down', options=['', 'sfnet', 'lan']),
     F('lifeline_from', 'lifelinefrom', 'Addresses the lifeline opens SSH to: the controller\'s LAN addresses and the break-glass addresses', placeholder='192.168.1.5')],
     'help': 'Observe logs and counts who reaches SSH and the administration panels other than over the private network, and drops '
             'nothing. Enforce drops them, confirmed over the private network alone. Needs a rollback timer.'},
     ('mode', 'rollback', 'iface'), lambda p: f'Administration only over the private network: {p.get("mode") or "observe"}', _check, _ansible, args_of=_args)
 changes.VALIDATE['mgmt-lockdown'] = _validate
+
+
+def _deploy_check(conn, plan, mode):
+    """At deploy time, on the server: an enforce plan is refused while the canary order or a host's enforce preconditions fail now
+    (other plans may have been saved or deployed since it was, and the preflight it was saved with may be stale)."""
+    if mode != 'apply':
+        return
+    bad = lockdown.deploy_refusals(conn, plan, probe=_cached_probe)
+    if bad:
+        raise ValueError('this lockdown plan cannot be deployed now: ' + '; '.join(dict.fromkeys(r['text'] for r in bad)))
+
+
+changes.DEPLOY_CHECKS.append(_deploy_check)
 _FROM_LOCKDOWN = ('a lockdown step is planned from the Lockdown tab of the storage network, where its preconditions, a fresh second factor '
                   'and the audit log apply: it cannot be saved here')
 changes.ORIGIN_ONLY['mgmt-lockdown'] = (lockdown.ORIGIN, _FROM_LOCKDOWN)

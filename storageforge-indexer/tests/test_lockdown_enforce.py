@@ -84,11 +84,14 @@ class EnforcePlan(Enforced):
         self.assertIn('OnUnitActiveSec=60', base64.b64decode(timer).decode())
         self.assertIn('storageforge-lifeline run', base64.b64decode(unit).decode())
         self.assertNotIn("'", steps_lockdown.LIFELINE_PROGRAM, 'it travels in the change script')
-        # relays that may carry the controller's path are watched too, once the network relays
+        # a relay's own key never decides: through a relay the controller still handshakes under its own key
         self.net['relay'] = {'measure': True}
         self.net['members'][3]['relay'] = True
-        self.assertIn(f'relay {key(5)}', lockdown.lifeline_conf(self.conn, 'pve', self.net))
-        self.assertNotIn(f'relay {key(3)}', lockdown.lifeline_conf(self.conn, 'pve', self.net), 'never itself')
+        self.assertNotIn('relay', lockdown.lifeline_conf(self.conn, 'pve', self.net).split('# after')[-1].replace('# it closes', ''))
+        self.assertNotIn(key(5), lockdown.lifeline_conf(self.conn, 'pve', self.net))
+        # through a rotation of the controller's key, both keys
+        self.net['members'][0]['next_public_key'] = key(2)
+        self.assertIn(f'next {key(2)}', lockdown.lifeline_conf(self.conn, 'pve', self.net))
 
     def test_never_the_controller_s_machine_and_still_refused_for_ansible(self):
         with self.assertRaises(lockdown.LockdownError) as e:          # ctl: the member the controller runs on
@@ -149,7 +152,8 @@ class Canary(Enforced):
 
 
 class ConfirmSequence(Enforced):
-    def run_seq(self, mode='enforce', check=CHECK_OK, confirm='FW-ROLLBACK confirmed\n', probe=None, lan=False, fw_too=False, back='FW-ROLLBACK reverted\n'):
+    def run_seq(self, mode='enforce', check=CHECK_OK, confirm='UNIT sf-lock-rollback\nFW-ROLLBACK confirmed\n', probe=None, lan='timeout', fw_too=False,
+                back='FW-ROLLBACK reverted\n'):
         self.ran, self.lan_asked, self.recorded = [], [], []
 
         def run(script, ref):
@@ -169,7 +173,8 @@ class ConfirmSequence(Enforced):
 
     def test_every_check_passes_then_the_confirm_over_the_private_network(self):
         probed = []
-        got = self.run_seq(probe=lambda a, p, tls: probed.append((a, p, tls)), fw_too=True, confirm='FW-ROLLBACK confirmed\nFW-ROLLBACK confirmed\n')
+        got = self.run_seq(probe=lambda a, p, tls: probed.append((a, p, tls)), fw_too=True,
+                           confirm='UNIT sf-lock-rollback\nFW-ROLLBACK confirmed\nUNIT sf-fw-rollback\nFW-ROLLBACK confirmed\n')
         self.assertEqual((got['confirmed'], got['failed']), (True, False), got['lines'])
         self.assertEqual(probed, [('10.203.0.3', 22, False), ('10.203.0.3', 8006, True)], 'a new connection to every locked port, TLS for the panel')
         self.assertEqual(self.lan_asked, [('192.168.1.13', 22, tl.CTL_LAN, lockdown.LAN_TIMEOUT)], 'SSH at its LAN address, from the controller\'s LAN address')
@@ -177,9 +182,44 @@ class ConfirmSequence(Enforced):
         self.assertIn('confirm sf-fw-rollback', self.ran[-1])
         self.assertEqual(self.recorded[0][1], True)
         self.assertEqual(lockdown.get(self.conn, 'pve')['events']['confirm']['ok'], True)
-        # a confirm that confirmed one unit of the two did not get through
-        got = self.run_seq(fw_too=True)
-        self.assertFalse(got['confirmed'])
+
+    def test_each_unit_s_confirm_is_read_apart_and_a_confirmed_lockdown_is_recorded_as_one(self):
+        # the lockdown unit confirmed, the storage network rules' not (their timer had run out): the host IS locked
+        got = self.run_seq(fw_too=True, confirm='UNIT sf-lock-rollback\nFW-ROLLBACK confirmed\nUNIT sf-fw-rollback\nFW-ROLLBACK nothing-pending\n')
+        self.assertFalse(got['confirmed'], 'the plan did not finish')
+        self.assertIn('the lockdown is confirmed', got['text'])
+        self.assertNotIn('reverted', got['text'])
+        self.assertEqual(lockdown.get(self.conn, 'pve')['mode'], 'enforce')
+        self.assertEqual(self.conn.scalar("SELECT require_sfnet FROM hosts WHERE hostname = 'pve'"), 1)
+        found = {f['key']: f for f in lockdown.host_findings(self.conn, 'pve', reading={})}
+        self.assertIn('the lockdown is confirmed', found['lockdown-confirm:pve']['message'])
+        # the lockdown unit had nothing pending (its timer took it back), the other confirmed: reverted, and not locked
+        lockdown.confirmed(self.conn, 'pve', 'absent')
+        lockdown.confirmed(self.conn, 'pve', 'observe')
+        got = self.run_seq(fw_too=True, confirm='UNIT sf-lock-rollback\nFW-ROLLBACK nothing-pending\nUNIT sf-fw-rollback\nFW-ROLLBACK confirmed\n')
+        self.assertEqual((got['confirmed'], got['text']), (False, lockdown.NOT_REACHED.format(host='pve')))
+        self.assertEqual(self.conn.scalar("SELECT require_sfnet FROM hosts WHERE hostname = 'pve'"), 0)
+        self.assertEqual(lockdown.unit_results('UNIT a\nFW-ROLLBACK confirmed\nUNIT b\n'), {'a': 'confirmed', 'b': None})
+
+    def test_only_a_time_out_shows_the_table_drops(self):
+        for result in ('inconclusive: No route to host', 'inconclusive: Network is unreachable', 'inconclusive: Connection refused'):
+            with self.subTest(result):
+                got = self.run_seq(lan=result)
+                self.assertEqual((got['confirmed'], got['failed']), (False, False))
+                self.assertIn('inconclusive', got['text'])
+                self.assertEqual(self.ran, [lockdown.CHECK_SCRIPT], 'neither confirmed nor taken back: the timer reverts')
+        # the real probe: a refused connection and an unreachable network are inconclusive, a listener is connected
+        import socket
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        self.assertEqual(lockdown._lan_connects('127.0.0.1', srv.getsockname()[1], None, 1.0), 'connected')
+        free = socket.socket()
+        free.bind(('127.0.0.1', 0))
+        port = free.getsockname()[1]
+        free.close()
+        self.assertTrue(lockdown._lan_connects('127.0.0.1', port, None, 1.0).startswith('inconclusive'))
 
     def test_not_reached_over_the_private_network_nothing_is_confirmed(self):
         reverted = lockdown.NOT_REACHED.format(host='pve')
@@ -198,16 +238,17 @@ class ConfirmSequence(Enforced):
         self.assertEqual(found['lockdown-confirm:pve']['message'], reverted)
 
     def test_the_lan_still_answers_the_plan_fails_and_it_is_taken_back(self):
-        got = self.run_seq(lan=True)
+        got = self.run_seq(lan='connected')
         self.assertEqual((got['confirmed'], got['failed']), (False, True))
         self.assertIn('still answers SSH at its LAN address 192.168.1.13', got['text'])
         self.assertIn('It was taken back over the private network', got['text'])
         self.assertEqual(self.ran, [lockdown.CHECK_SCRIPT, lockdown.BACK_SCRIPT], 'lock-back, never the confirm')
-        got = self.run_seq(lan=True, back='')
+        got = self.run_seq(lan='connected', back='')
         self.assertIn('its timer takes it back', got['text'])
 
     def test_the_off_of_a_locked_host_is_confirmed_over_the_private_network_too(self):
         got = self.run_seq('absent', check=CHECK_ABSENT)
+        self.assertEqual(self.ran[-1], lockdown.confirm_script(False))
         self.assertTrue(got['confirmed'])
         self.assertEqual(self.lan_asked, [], 'no negative test: the table is gone')
         self.assertFalse(self.run_seq('absent', check=CHECK_OK)['confirmed'], 'the table still there')
@@ -236,7 +277,24 @@ class TheChangesHook(Enforced):
     def items(self):
         made = lockdown.plan(self.conn, ['pve'], 'enforce', 10, actor='gabe', probe=self.probe)
         plan = changes.get_plan(self.conn, made['plan_id'])
-        return next(i for i in changes.deploy_items(self.db, self.conn, plan, 'apply', 'gabe') if i['host'] == 'pve')
+        with mock.patch('storageforge_index.steps_lockdown._cached_probe', self.probe):
+            return next(i for i in changes.deploy_items(self.db, self.conn, plan, 'apply', 'gabe') if i['host'] == 'pve')
+
+    def test_the_order_rules_and_the_preconditions_are_checked_again_at_deploy(self):
+        a = changes.get_plan(self.conn, lockdown.plan(self.conn, ['pve'], 'enforce', 10, actor='gabe', probe=self.probe)['plan_id'])
+        self.conn.execute('UPDATE change_plans SET name = :n WHERE plan_id = :i', {'n': 'first', 'i': a['id']})
+        b = changes.get_plan(self.conn, lockdown.plan(self.conn, ['nas'], 'enforce', 10, actor='gabe', probe=self.probe)['plan_id'])
+        with mock.patch('storageforge_index.steps_lockdown._cached_probe', self.probe):
+            changes.deploy_items(self.db, self.conn, a, 'apply', 'gabe')
+            self.enforce('pve', int(time.time()))               # pve confirmed: nas is no canary now, and pve is a day too young
+            with self.assertRaises(ValueError) as e:
+                changes.deploy_items(self.db, self.conn, b, 'apply', 'gabe')
+            self.assertIn('the canary, pve, has been enforced for', str(e.exception))
+            changes.deploy_items(self.db, self.conn, b, 'report', 'gabe')       # a report changes nothing: not checked
+            self.fresh = False                                  # a precondition that failed since the plan was saved
+            with self.assertRaises(ValueError) as e:
+                changes.deploy_items(self.db, self.conn, a, 'apply', 'gabe')
+            self.assertIn('no operator device had a handshake', str(e.exception))
 
     def hook(self, confirmed):
         item, asked, plain = self.items(), [], []
@@ -312,6 +370,34 @@ class StageC(Enforced):
                 mock.patch.object(hostpaths, '_sfnet', lambda conn, h, port, probe: None):
             with self.assertRaises(remote.NoManagementPath):
                 hostpaths.open_transport(self.conn, remote.Transport, host='192.168.1.11', port=22, user='scan', kex=[], require_sfnet=True)
+
+    def test_with_the_network_down_ssh_answering_at_the_lan_address_is_the_lifeline_audited_and_alerted(self):
+        """The real path: no reading says the lifeline is open (none can come without SSH), and SSH answers at the LAN address."""
+        import socket
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        self.conn.execute("UPDATE hosts SET ssh_host = '127.0.0.1', ssh_port = :p WHERE hostname = 'pve'", {'p': port})
+        lockdown.confirmed(self.conn, 'pve', 'enforce')
+        self.addCleanup(setattr, remote, 'PATH_OF', remote.PATH_OF)
+        remote.PATH_OF = None
+        self.assertIsNone(hostpaths.LAN_PROBE)
+        self.assertFalse(lockdown.lifeline_open(self.conn, 'pve'))
+        with mock.patch.object(hostpaths, 'known_host_keys', return_value=['SHA256:one']), \
+                mock.patch.object(hostpaths, '_sfnet', lambda conn, h, port, probe: None):
+            t = hostpaths.open_transport(self.conn, remote.Transport, host='127.0.0.1', port=port, user='scan', kex=[], actor='gabe', what='scan')
+            self.addCleanup(t.close)
+            self.assertEqual((t.path.source, t.via, t.require_sfnet), ('lifeline', None, False))
+            # no audit handed in: written to the audit log all the same
+            self.assertEqual([tuple(r) for r in self.conn.all("SELECT action, target_host FROM audit_log WHERE action = 'lockdown.lifeline.lan'")],
+                             [('lockdown.lifeline.lan', 'pve')])
+            found = {f['key']: f for f in lockdown.host_findings(self.conn, 'pve', reading={})}
+            self.assertEqual(found['lockdown-lan:pve']['level'], 'crit')
+            # SSH does not answer at the LAN address: no path, as before
+            srv.close()
+            with self.assertRaises(remote.NoManagementPath):
+                hostpaths.plan(self.conn, '127.0.0.1', port)
 
     def test_a_key_is_installed_at_the_private_network_address_only(self):
         from storageforge_index import keyinstall
@@ -459,6 +545,40 @@ class OffPlan(Enforced):
         self.assertEqual(self.conn.scalar("SELECT require_sfnet FROM hosts WHERE hostname = 'pve'"), 0)
         self.assertEqual(lockdown.locked_hosts(self.conn), ['nas'])
 
+    def test_after_a_console_lock_off_with_the_network_down_the_off_goes_over_the_lan_once_ssh_answers_there(self):
+        self.enforce('pve', int(time.time()) - 86400)
+        down = lambda conn, h: None          # noqa: E731
+        with self.assertRaises(lockdown.LockdownError):
+            lockdown.off_plan(self.conn, ['pve'], 10, actor='gabe', reach=down)
+        with self.assertRaises(lockdown.LockdownError) as e:
+            lockdown.off_plan(self.conn, ['pve'], 10, actor='gabe', reach=down, lan=True, lan_probe=lambda a, p: False)
+        self.assertEqual([r['code'] for r in e.exception.refusals], ['no-path'], 'SSH does not answer at the LAN address either')
+        probed = []
+        made = lockdown.off_plan(self.conn, ['pve'], 10, actor='gabe', reach=down, lan=True, lan_probe=lambda a, p: probed.append((a, p)) or True)
+        self.assertEqual((probed, made['over_lan']), ([('192.168.1.13', 22)], ['pve']))
+        tasks = [t for t in changes.get_plan(self.conn, made['plan_id'])['tasks'] if t['host'] == 'pve']
+        self.assertEqual([t['params'].get('over') for t in tasks if t['type'] == 'mgmt-lockdown'], ['lan'])
+        self.assertIsNone(lockdown.confirm_kind(self.conn, 'pve', tasks), 'the plain confirm, where the plan ran')
+        lockdown.confirmed(self.conn, 'pve', 'absent')
+        self.assertEqual(self.conn.scalar("SELECT require_sfnet FROM hosts WHERE hostname = 'pve'"), 0)
+
+    def test_the_route_takes_the_off_over_the_lan_and_audits_it(self):
+        from signin import confirm, sign_in
+        from storageforge_index import server
+        self.enforce('pve', int(time.time()) - 86400)
+        app = server.create_app(server.App(self.db), 's' * 48)
+        c = app.test_client()
+        sign_in(c, 'gabe')
+        confirm(c)
+        with mock.patch('storageforge_index.sfnetwork.via', lambda conn, host, port=None, probe=None: None), \
+                mock.patch.object(lockdown, 'lan_answers', lambda a, p, timeout=2.0: True):
+            r = c.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'off', 'rollback': 10})
+            self.assertEqual(r.status_code, 400, 'not over the LAN unless asked')
+            r = c.post('/api/lockdown/plan', json={'hosts': ['pve'], 'mode': 'off', 'rollback': 10, 'over': 'lan'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        detail = json.loads(self.conn.scalar("SELECT detail_json FROM audit_log WHERE action = 'lockdown.plan' AND outcome = 'ok'"))
+        self.assertEqual((detail['over'], detail['over_lan']), ('lan', ['pve']))
+
     def test_the_route_takes_off_and_all(self):
         from signin import confirm, sign_in
         from storageforge_index import server
@@ -537,6 +657,47 @@ class Guard(unittest.TestCase):
                 mock.patch.object(sfnetdevices, 'get', lambda conn, i: {'id': 1, 'name': 'phone', 'revoked': None, 'key_made_here': 0}), \
                 mock.patch.object(lockdown, 'guard', mock.Mock(side_effect=AssertionError('not guarded'))):
             sfnetdevices.revoke(self.conn, 1, 'account gabe removed', guard=False)
+
+    def test_the_controller_s_own_membership_its_key_and_its_place(self):
+        with self.assertRaises(sfnet.NetworkError) as e:
+            sfnetwork.leave(self.conn, sfcontroller.NAME, 'gabe')
+        self.assertIn('nas would have 0 ways in', str(e.exception))
+        net = sfnetwork.load(self.conn)
+        net['members'][0]['state'] = 'pending'
+        self.assertEqual(lockdown.ways(net, 'nas'), 0, 'the controller not on the network: no way in, whatever the relays')
+        with self.assertRaises(sfnet.NetworkError) as e:
+            sfnetwork.rotate(self.conn, sfcontroller.NAME, 'gabe')
+        self.assertIn('under lockdown', str(e.exception))
+        self.assertIsNone(sfnet.member(sfnetwork.load(self.conn), sfcontroller.NAME)['rotation'], 'nothing saved')
+        sfnetwork.rotate(self.conn, 'pi', 'gabe')                               # another member's key rotates as before
+        # a controller that is a host of its own: moving it is refused too
+        alerts.set_setting(self.conn, 'sfnet', {**self.net, 'controller': 'relay2', 'members': self.net['members'][1:]}, 'test')
+        for move in (lambda: sfnetwork.controller_on(self.conn, None, 'gabe'), lambda: sfnetwork.controller_on(self.conn, 'relay1', 'gabe')):
+            with self.assertRaises(sfnet.NetworkError) as e:
+                move()
+            self.assertIn('moving the controller is refused while nas is under lockdown', str(e.exception))
+        self.assertEqual(sfnetwork.load(self.conn)['controller'], 'relay2')
+        with mock.patch.object(sfcontroller, 'configured', lambda: True), self.assertRaises(sfnet.NetworkError) as e:
+            sfnetwork.join_controller(self.conn, 'gabe')
+        self.assertIn('under lockdown', str(e.exception))
+        hostpaths.set_require_sfnet(self.conn, 'nas', False)
+        sfnetwork.rotate(self.conn, 'relay2', 'gabe')
+
+    def test_a_new_interface_name_is_refused_while_a_host_is_locked(self):
+        failed = {'status': 'failed', 'output': 'sf0 is not a WireGuard interface StorageForge made'}
+        out = []
+        with mock.patch.object(sfnetwork, 'ensure_members', lambda conn, names, actor: {'nas': '10.203.0.2'}), \
+                mock.patch.object(sfnetwork.security, 'known_host', lambda conn, h: h), \
+                mock.patch.object(sfnetwork, 'observe', lambda conn, actor: None), \
+                mock.patch.object(sfnetwork, '_ensure_psk', lambda *a: None), \
+                mock.patch.object(sfnetwork, 'tasks', lambda conn: [{'host': 'nas', 'type': 'sfnet-iface'}]), \
+                mock.patch.object(changes, 'save_plan', lambda conn, plan, actor: 1), \
+                mock.patch.object(changes, 'get_plan', lambda conn, i: {}), \
+                mock.patch.object(changes, 'deploy_items', lambda *a: [{'host': 'nas'}]), \
+                mock.patch.object(deploy, 'run', lambda db, actor, **kw: failed):
+            self.assertEqual(sfnetwork.bootstrap_hosts(self.db, self.conn, ['nas'], 'gabe', out), 1)
+        self.assertIn('switching to another is refused while nas is under lockdown', ''.join(out))
+        self.assertEqual(sfnet.iface_of(sfnetwork.load(self.conn)), sfnet.iface_of(self.net), 'the name kept')
 
     def test_nothing_is_guarded_with_no_host_locked(self):
         hostpaths.set_require_sfnet(self.conn, 'nas', False)
@@ -745,11 +906,11 @@ class EnforceOnAHost(unittest.TestCase):
         self.assertEqual(self.st.table(), '')
 
     def lifeline_args(self):
-        conf = f'iface sf0\ncontroller {key(1)} 10.203.0.1\nrelay {key(4)}\nminutes 30\nclose 10\nfresh 180\n'
+        conf = f'iface sf0\ncontroller {key(1)} 10.203.0.1\nnext {key(2)}\nminutes 30\nclose 10\nfresh 180\n'
         return [base64.b64encode(x.encode()).decode() for x in (steps_lockdown.LIFELINE_PROGRAM, conf, steps_lockdown.LIFELINE_UNIT, steps_lockdown.LIFELINE_TIMER)]
 
-    def life(self, now, ctl=None, relay=None):
-        hs = ''.join(f'{k}\t{v}\n' for k, v in ((key(1), ctl), (key(4), relay), (key(9), now)) if v is not None)
+    def life(self, now, ctl=None, relay=None, nxt=None):
+        hs = ''.join(f'{k}\t{v}\n' for k, v in ((key(1), ctl), (key(2), nxt), (key(4), relay), (key(9), now)) if v is not None)
         (self.st.d / 'handshakes').write_text(hs)
         return self.st.sh(f'SF_LIFELINE_NOW={now} "$SF_SBIN/storageforge-lifeline" run 2>&1')
 
@@ -764,14 +925,13 @@ class EnforceOnAHost(unittest.TestCase):
         t0 = 1765000000
         self.assertEqual(self.life(t0, ctl=t0 - 10).strip(), '', 'the first check: nothing to do')
         self.assertEqual(self.life(t0 + 29 * 60, ctl=t0 - 10).strip(), '')
-        # a relay that still has handshakes keeps it shut: the controller may reach the host through it
-        self.assertEqual(self.life(t0 + 31 * 60, ctl=t0 - 10, relay=t0 + 31 * 60 - 20).strip(), '')
         self.assertFalse(mark.exists())
         self.assertEqual(self.reach('192.168.50.9', 22), 'no')
-        # 30 minutes with no handshake with the controller nor a relay (another peer's does not count): open
-        self.assertIn('LIFELINE open no-handshake', self.life(t0 + 62 * 60, ctl=t0 - 10, relay=t0 + 31 * 60 - 20))
+        # 30 minutes with no handshake under the controller's keys: open, though a relay member and another peer keep theirs fresh
+        # (through a relay the controller still handshakes under its own key, so theirs prove nothing about it)
+        self.assertIn('LIFELINE open no-handshake', self.life(t0 + 31 * 60, ctl=t0 - 10, relay=t0 + 31 * 60 - 20))
         opened = json.loads(mark.read_text())
-        self.assertEqual((opened['opened_at'], opened['reason']), (t0 + 62 * 60, 'no-handshake'))
+        self.assertEqual((opened['opened_at'], opened['reason']), (t0 + 31 * 60, 'no-handshake'))
         self.assertEqual(inframeasure.parse_lockdown(['L\topen\t' + mark.read_text().strip()])['lifeline']['open']['reason'], 'no-handshake')
         got = {'listed ssh': self.reach('192.168.50.9', 22), 'listed panel': self.reach('192.168.50.9', 8006), 'other ssh': self.reach('192.168.50.10', 22)}
         self.assertEqual(got, {'listed ssh': 'ok', 'listed panel': 'no', 'other ssh': 'no'}, 'SSH, from the listed sources, and nothing else')
@@ -780,21 +940,25 @@ class EnforceOnAHost(unittest.TestCase):
         self.assertEqual(self.reach('192.168.50.9', 22), 'no')
         self.assertIn('LIFELINE still open', self.life(t0 + 63 * 60, ctl=t0 - 10))
         self.assertEqual(self.reach('192.168.50.9', 22), 'ok')
-        # the handshakes return: it closes 10 minutes later, and keeps the last one beside it
-        self.assertIn('still open', self.life(t0 + 64 * 60, ctl=t0 + 64 * 60 - 5))
+        # the handshakes return, under the controller's next key (a rotation went through): it closes 10 minutes later, and keeps
+        # the last one beside it
+        self.assertIn('still open', self.life(t0 + 64 * 60, ctl=t0 - 10, nxt=t0 + 64 * 60 - 5))
         self.assertEqual(json.loads(mark.read_text())['fresh_since'], t0 + 64 * 60)
-        self.assertIn('still open', self.life(t0 + 70 * 60, ctl=t0 + 70 * 60 - 5))
-        self.assertIn('LIFELINE closed', self.life(t0 + 75 * 60, ctl=t0 + 75 * 60 - 5))
+        self.assertIn('still open', self.life(t0 + 70 * 60, nxt=t0 + 70 * 60 - 5))
+        self.assertIn('LIFELINE closed', self.life(t0 + 75 * 60, nxt=t0 + 75 * 60 - 5))
         self.assertFalse(mark.exists())
         self.assertEqual(json.loads(last.read_text())['closed_at'], t0 + 75 * 60)
         self.assertEqual(self.reach('192.168.50.9', 22), 'no')
-        # the interface gone: open at once
+        # the interface gone: the same 30 minutes, counted from when it was first seen gone
         self.st.sh('ip link del sf0')
-        self.assertIn('LIFELINE open no-interface', self.life(t0 + 80 * 60, ctl=t0 + 80 * 60 - 5))
+        self.assertEqual(self.life(t0 + 80 * 60, ctl=t0 + 80 * 60 - 5).strip(), '')
+        self.assertEqual(self.life(t0 + 109 * 60).strip(), '')
+        self.assertEqual(self.reach('192.168.50.9', 22), 'no')
+        self.assertIn('LIFELINE open no-interface', self.life(t0 + 110 * 60))
         self.assertEqual(self.reach('192.168.50.9', 22), 'ok')
         # lock-off: no lifeline set any more, and an open one is over
         self.st.sh('"$FW" lock-off')
-        self.assertIn('LIFELINE closed', self.life(t0 + 81 * 60))
+        self.assertIn('LIFELINE closed', self.life(t0 + 111 * 60))
         self.assertFalse(mark.exists())
 
     def test_an_enforce_without_the_lifeline_takes_its_timer_away(self):
@@ -806,6 +970,60 @@ class EnforceOnAHost(unittest.TestCase):
         self.assertIn('the lifeline is off on this host', out)
         self.assertFalse((self.st.d / 'units' / 'storageforge-lifeline.timer').exists())
         self.assertNotIn('lifeline', self.st.table())
+
+    def confirm(self):
+        self.st.sh(lockdown.confirm_script(False).replace('/usr/local/sbin/storageforge-fwrules', '"$FW"'))
+
+    def log(self):
+        return (self.st.d / 'log').read_text()
+
+    def test_an_absent_run_stops_the_lifeline_timer_and_its_revert_starts_it_again(self):
+        self.wire()
+        etc, units = self.st.d / 'etc', self.st.d / 'units'
+        self.st.step('enforce', life='192.168.50.9', lifeline=self.lifeline_args())
+        self.confirm()
+        # a report changes nothing, the lifeline included
+        body = self.st.body
+        self.st.body = body + '\nact() { echo "would: $*"; return 1; }\n'
+        self.st.step('absent')
+        self.st.step('enforce')
+        self.st.body = body
+        self.assertFalse((etc / 'lifeline.paused').exists())
+        self.assertTrue((units / 'storageforge-lifeline.timer').exists())
+        self.assertIn('lifeline', self.st.table())
+        # the off: the table goes and the timer stops, its files kept for the revert
+        out = self.st.step('absent')
+        self.assertIn('the lifeline timer is stopped', out)
+        self.assertTrue((etc / 'lifeline.paused').exists())
+        self.assertIn('systemctl disable --now storageforge-lifeline.timer', self.log())
+        self.assertNotIn('storageforge_lockdown', self.st.table())
+        seen = len(self.log())
+        self.st.sh('"$FW" revert sf-lock-rollback')
+        self.assertIn('lifeline', self.st.table(), 'the table back')
+        self.assertFalse((etc / 'lifeline.paused').exists())
+        self.assertIn('systemctl enable --now storageforge-lifeline.timer', self.log()[seen:], 'and its lifeline with it')
+        # an off confirmed, then the next absent run takes the timer away for good
+        self.st.step('absent')
+        self.confirm()
+        out = self.st.step('absent')
+        self.assertIn('take the lifeline timer away', out)
+        self.assertFalse((units / 'storageforge-lifeline.timer').exists())
+        self.assertFalse((etc / 'lifeline.paused').exists())
+
+    def test_a_table_with_a_lifeline_rule_and_no_lifeline_program_is_refused(self):
+        self.wire()
+        out = self.st.step('enforce', life='192.168.50.9', lifeline=['', '', '', ''])
+        self.assertIn('the table has a lifeline rule and the plan brought no lifeline program', out)
+        self.assertEqual(self.st.table(), '')
+
+    def test_the_lifeline_goes_in_after_the_act_of_the_change(self):
+        self.wire()
+        body = self.st.body
+        self.st.body = body + '\nact() { echo "would: $*"; return 1; }\n'
+        self.st.step('enforce', life='192.168.50.9', lifeline=self.lifeline_args())
+        self.st.body = body
+        self.assertFalse((self.st.d / 'units' / 'storageforge-lifeline.timer').exists(), 'a report puts no lifeline in place')
+        self.assertNotIn('storageforge-lifeline', self.log() if (self.st.d / 'log').exists() else '')
 
 
 if __name__ == '__main__':

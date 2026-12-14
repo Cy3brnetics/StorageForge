@@ -61,13 +61,23 @@ def _refused(conn, name: str, what: str, text: str) -> NoPath:
     return NoPath(text)
 
 
-def _lifeline(conn, name: str) -> bool:
-    """Whether the host opened its lifeline by itself, as its last reading shows: then its LAN address may be used, for it alone."""
+LAN_PROBE = None          # (address, port) -> bool, for the tests; else lockdown.lan_answers, one connection bounded to 2 s
+
+
+def _lifeline(conn, name: str, address: str | None = None, port: int = 22) -> bool:
+    """Whether the host opened its lifeline by itself: its last reading shows it, or, since a new reading needs SSH and the storage
+    network does not answer, its SSH answers at its own (LAN) address now, which the lockdown table lets through only then (or after a
+    lock-off at its console). One bounded connection; then its LAN address may be used, for it alone, audited and alerted on."""
     try:
         from . import lockdown
-        return lockdown.lifeline_open(conn, name)
+        if lockdown.lifeline_open(conn, name):
+            return True
+        if address and (LAN_PROBE or lockdown.lan_answers)(address, port):
+            lockdown.note_event(conn, name, 'lan_used', {'at': int(time.time()), 'address': str(address)})
+            return True
     except Exception:                    # noqa: BLE001
         return False
+    return False
 
 
 def failure_kind(exc) -> str:
@@ -197,7 +207,7 @@ def plan(conn, address: str, port: int, known_hosts: str | None = None, now: flo
     if h['require_sfnet'] or require_sfnet:
         if sf:
             return h, [_sfnet_path(state, sf, port)]
-        if not require_sfnet and _lifeline(conn, h['hostname']):
+        if not require_sfnet and _lifeline(conn, h['hostname'], own, port):
             me.source = 'lifeline'           # the host opened SSH to the controller's LAN address by itself: that host alone
             return h, [me]
         raise _refused(conn, h['hostname'], 'connect', f'{h["hostname"]}: {remote.NO_LAN}, and that does not answer now. At its console, '
@@ -257,8 +267,13 @@ def open_transport(conn, cls=Transport, *, host: str, port: int = 22, what: str 
     if locked and paths[0].source == 'lifeline':
         if log:
             log(f'  {h["hostname"]}: its lifeline is open, so its LAN address {paths[0].address} is used: the storage network does not answer')
-        if audit is not None:
+        if audit is None:
+            from .vault import AuditLog
+            audit = AuditLog(conn, conn, None)           # chained without the vault's key: the use is audited whoever asked
+        try:
             audit.append(actor, 'lockdown.lifeline.lan', 'ok', h['hostname'], None, {'what': what, 'address': paths[0].address})
+        except Exception:                # noqa: BLE001  the connection goes on; the event below still makes the alert
+            pass
     if h is None:                # no single host: PATH_OF decides, as it always did
         t = cls(host=host, port=port, **kw)
         t.path = paths[0]

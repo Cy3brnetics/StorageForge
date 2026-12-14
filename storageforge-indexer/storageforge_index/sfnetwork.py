@@ -169,6 +169,17 @@ def _guard(conn: Conn, before: dict, after: dict, what: str) -> None:
         raise sfnet.NetworkError(str(exc)) from None
 
 
+def _no_move_while_locked(conn: Conn, what: str) -> None:
+    """The controller's key and addresses are written into every locked host's lockdown (its admin rule, its lifeline's
+    configuration, its negative test): moving the controller or changing its key is refused while any host is locked."""
+    from . import lockdown
+    locked = lockdown.locked_hosts(conn)
+    if locked:
+        raise sfnet.NetworkError(f'{what} is refused while {", ".join(locked[:5])}{" and others" if len(locked) > 5 else ""} '
+                                 f'{"is" if len(locked) == 1 else "are"} under lockdown: their lockdown names the controller\'s key and addresses. '
+                                 'Take the lockdown off first (Unlock all), then enforce again')
+
+
 def leave(conn: Conn, host, actor: str) -> dict:
     with conn.tx():
         network = _network(conn)
@@ -314,6 +325,7 @@ def controller_on(conn: Conn, host, actor: str) -> dict:
         mine = sfnet.member(network, sfcontroller.NAME)
         if network.get('controller') == sfcontroller.NAME and mine and mine['state'] != 'revoked':
             raise sfnet.NetworkError('the controller is on the network through its link: remove that member first')
+        _no_move_while_locked(conn, 'moving the controller')
         if host is None:
             network['controller'] = None
             _save(conn, network, actor)
@@ -336,6 +348,8 @@ def join_controller(conn: Conn, actor: str, endpoint: str | None = None, hub: bo
         raise sfnet.NetworkError('where to call it is a host name, IPv4 or IPv6 address, without a port')
     with conn.tx():
         network = _network(conn)
+        if network.get('controller') != sfcontroller.NAME:
+            _no_move_while_locked(conn, 'moving the controller onto its link')
         member = dict(sfnet.join(network, sfcontroller.NAME, where, hub))
         network['controller'] = sfcontroller.NAME
         _save(conn, network, actor)
@@ -384,6 +398,8 @@ def rotate(conn: Conn, host, actor: str, cancel: bool = False) -> dict:
     with conn.tx():
         network = _network(conn)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
+        if not cancel and name == network.get('controller'):
+            _no_move_while_locked(conn, 'rotating the controller\'s key')
         member = dict(sfnet.cancel_rotation(network, name) if cancel else sfnet.ask_rotation(network, name))
         _save(conn, network, actor)
         if not cancel:              # a member's key rotates: its pairs get new preshared keys at the next plan, both ends staged
@@ -1814,6 +1830,14 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
 
     rc, err_text = run_pass(f'{ifname} interface')
     if rc != 0 and ('is not a WireGuard interface' in err_text or 'StorageForge did not make it' in err_text):
+        from . import lockdown
+        locked = lockdown.locked_hosts(conn)
+        if locked:
+            # a new interface name resets every member: a locked host would take SSH only on an interface nothing has a key for yet
+            out.append(f'  conflict  the interface name {ifname} is in use on a host, and switching to another is refused while '
+                       f'{", ".join(locked[:5])} {"is" if len(locked) == 1 else "are"} under lockdown: '
+                       'free the name on that host, or take the lockdown off first\n')
+            return 1
         # Another StorageForge instance or bridge owns this interface name: tear down any host that just brought up the old
         # interface (otherwise its duplicate subnet route shadows the new one), switch to a fresh UUID-based sf-<hex> + port, and retry.
         old_iface, old_net = ifname, _network(conn)

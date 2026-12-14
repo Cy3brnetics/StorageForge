@@ -53,6 +53,7 @@ PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved
 # come only from lockdown.plan, behind security.manage, a fresh second factor, the preconditions and the audit log.
 ORIGIN_ONLY: dict = {}      # type -> (origin, why)
 ORIGIN_FIELDS: dict = {}    # (type, field) -> (origin, why): refused when the field is set
+DEPLOY_CHECKS: list = []  # (conn, plan, mode): raise ValueError to refuse a deploy, checked on the server at deploy time (steps_lockdown.py)
 PLAN_CHECKS: list = []  # (conn, plan) -> [(task number, level, text)]: what only the plan's tasks taken together show (steps_lockdown.py: a batch's order rules)
 # step type -> (db, conn, plan, task, mode, actor, out) -> exit code: a step StorageForge carries out itself, in the controller, not in a host's
 # script (steps_xo.py: a VM made through Xen Orchestra's API). Its task's host names the platform connection (api:NAME). The plan's script
@@ -1175,6 +1176,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     plan_id, digest = plan.get('id'), plan_hash(plan)
     owner = f'c{plan_id or 0}'
     plan = normalize(plan)
+    for fn in DEPLOY_CHECKS:
+        fn(conn, plan, mode)
     hs, order, runs = hosts(conn), [], []        # runs: a host's script, or a step the controller carries out, in the order the plan first uses them
     scripted = set()                             # the hosts with a script in runs: a controller step on a host does not stand for its script
     for t in plan['tasks']:

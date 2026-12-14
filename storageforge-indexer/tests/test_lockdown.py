@@ -357,6 +357,10 @@ class Dependents(Base):
         self.assertEqual(other['fix']['entry']['ports'], [22])
         lockdown.apply_fix(self.conn, 'pve', member_fix, 'gabe')
         self.assertEqual(moves.get_plan(self.conn, pid)['steps'][0]['options']['peer_via'], 'sfnet')
+        s1 = next(d for d in lockdown.dependents(self.conn, 'pve') if d['kind'] == 'moves' and 's1' in d['text'])
+        self.assertFalse(s1['resolved'], 'member to member SSH on the storage network is default deny: pointed there, it is not let in yet')
+        self.assertIn('add an access rule', s1['text'])
+        ar.save_rules(self.conn, 'sfnet', [{'action': 'allow', 'match': {'source': ['member:nas'], 'protocol': 'tcp', 'ports': ['22'], 'to': ['pve']}}], 'gabe')
         self.assertTrue(next(d for d in lockdown.dependents(self.conn, 'pve') if d['kind'] == 'moves' and 's1' in d['text'])['resolved'])
         # the job reaches pve at its storage network address, and its host key is still the one pinned for pve
         with mock.patch('storageforge_index.jobs.pinned_key', lambda h, alias='storageforge-source': f'{alias} ssh-ed25519 AAAA{h["name"]}\n'):

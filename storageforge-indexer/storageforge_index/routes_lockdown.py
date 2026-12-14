@@ -115,8 +115,10 @@ def register(web, ctx):
     @password_confirmed
     @step_up
     def api_lockdown_plan():
-        """{hosts, mode: observe | enforce | absent | off, rollback, include_controller?}: a plan for Changes, refused with each failing
-        precondition. off takes the lockdown off over the private network, in reverse canary order; hosts ['*'] is every host with one."""
+        """{hosts, mode: observe | enforce | absent | off, rollback, include_controller?, over?}: a plan for Changes, refused with each failing
+        precondition. off takes the lockdown off over the private network, in reverse canary order; hosts ['*'] is every host with one.
+        over 'lan': for a locked host the private network does not reach, over its LAN address when SSH answers there now (after
+        lock-off at its console, or with its lifeline open); audited as such."""
         if (no := lacks('plans.edit')):
             return no
         body = json_body()
@@ -126,15 +128,16 @@ def register(web, ctx):
         hosts = [str(h) for h in body.get('hosts') or []][:64]
         try:
             if mode in ('off', 'absent'):
-                made = lockdown.off_plan(conn(), '*' if hosts == ['*'] else hosts, body.get('rollback'), actor=actor())
+                made = lockdown.off_plan(conn(), '*' if hosts == ['*'] else hosts, body.get('rollback'), actor=actor(), lan=body.get('over') == 'lan')
             else:
                 made = lockdown.plan(conn(), hosts, mode, body.get('rollback'), actor=actor(), include_controller=body.get('include_controller') is True)
         except LookupError as exc:
             return refused(exc)
         except lockdown.LockdownError as exc:
-            core.audit(conn(), actor(), 'lockdown.plan', 'denied', mode, {'hosts': hosts, 'refusals': exc.refusals[:50]})
+            core.audit(conn(), actor(), 'lockdown.plan', 'denied', mode, {'hosts': hosts, 'over': body.get('over'), 'refusals': exc.refusals[:50]})
             return refused(exc)
-        core.audit(conn(), actor(), 'lockdown.plan', 'ok', str(made['plan_id']), {'mode': mode, 'hosts': made['hosts']})
+        core.audit(conn(), actor(), 'lockdown.plan', 'ok', str(made['plan_id']), {'mode': mode, 'hosts': made['hosts'], 'over': body.get('over'),
+                                                                             'over_lan': made.get('over_lan', [])})
         return jsonify(made)
 
     @web.post('/api/lockdown/settings')

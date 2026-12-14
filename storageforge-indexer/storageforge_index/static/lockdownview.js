@@ -39,12 +39,14 @@ async function lkdRollback(title, body) {
   return f && f.rollback;
 }
 
-// mode observe, enforce or off (off: lockdown.off_plan, reverse canary order, confirmed over the private network; hosts ['*']: all)
-async function lkdPlan(hosts, mode) {
-  const rollback = await lkdRollback(hosts[0] === '*' ? t('lock.unlock_all.title') : t(`lock.plan.${mode}.title`, { hosts: hosts.join(', ') }), t(`lock.plan.${mode}.body`));
+// mode observe, enforce or off (off: lockdown.off_plan, reverse canary order, confirmed over the private network; hosts ['*']: all).
+// over 'lan': the off of a host the private network does not reach, over its LAN once its SSH answers there (after a console unlock)
+async function lkdPlan(hosts, mode, over) {
+  const key = over === 'lan' ? 'offlan' : mode;
+  const rollback = await lkdRollback(hosts[0] === '*' ? t('lock.unlock_all.title') : t(`lock.plan.${key}.title`, { hosts: hosts.join(', ') }), t(`lock.plan.${key}.body`));
   if (!rollback) return false;
   try {
-    const made = await postJSON('/api/lockdown/plan', { hosts, mode, rollback });
+    const made = await postJSON('/api/lockdown/plan', over ? { hosts, mode, rollback, over } : { hosts, mode, rollback });
     notify(t('lock.plan.saved', { name: made.name }), 'ok');
   } catch (err) {
     const why = (err.body && err.body.refusals) || [];
@@ -154,7 +156,8 @@ async function lkdDetails(h, d, may) {
     may && can('plans.edit') ? sfNode('div', { class: 'row wrap' },
       h.mode !== 'enforce' ? sfnAct(t('lock.observe'), t('lock.plan.observe.title', { hosts: host }), () => lkdPlan([host], 'observe'), 'btn sm') : '',
       h.mode === 'observe' && h.member ? sfnAct(t('lock.enforce'), t('lock.plan.enforce.title', { hosts: host }), () => lkdPlan([host], 'enforce'), 'btn sm') : '',
-      h.mode !== 'absent' || h.on_host || h.require_sfnet ? sfnAct(t('lock.off'), t('lock.plan.off.title', { hosts: host }), () => lkdPlan([host], 'off'), 'btn ghost sm') : '') : '');
+      h.mode !== 'absent' || h.on_host || h.require_sfnet ? sfnAct(t('lock.off'), t('lock.plan.off.title', { hosts: host }), () => lkdPlan([host], 'off'), 'btn ghost sm') : '',
+      h.require_sfnet ? sfnAct(t('lock.off_lan'), t('lock.plan.offlan.title', { hosts: host }), () => lkdPlan([host], 'off', 'lan'), 'btn ghost sm') : '') : '');
 }
 
 async function lockdownTab(content) {

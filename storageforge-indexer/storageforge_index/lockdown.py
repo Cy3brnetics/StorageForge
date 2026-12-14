@@ -697,6 +697,22 @@ def _move_runs(conn: Conn) -> list[dict]:
     return out
 
 
+def _sfnet_allows(conn: Conn, network: dict | None, runner: str, host: str, port: int) -> bool:
+    """Whether the storage network's rules on host (its own rules first, then the stored ones, then the default deny) let a new SSH
+    connection in from the runner's address there."""
+    from . import accessrules, sfnet
+    m = sfnet.member(network, runner) if network else None
+    if not m or m.get('state') != 'active' or not m.get('address'):
+        return False
+    try:
+        got = accessrules.sfnet_evaluate(network, host, accessrules.rules_of(conn, 'sfnet'),
+                                         {'source': str(ipaddress.ip_interface(m['address']).ip), 'protocol': 'tcp', 'port': int(port)},
+                                         accessrules.entries_of(conn), ssh_port=int(port))
+    except Exception:                 # noqa: BLE001  a rule out of shape proves nothing
+        return False
+    return got['action'] == 'allow'
+
+
 def dependents(conn: Conn, host: str, reading: dict | None = None, row: dict | None = None, network: dict | None = None) -> list[dict]:
     """What reaches this host's admin ports from outside the storage network today, each with a fix to review:
     {'kind', 'text', 'fix': {...} | None, 'resolved'}. Fixes: {'type': 'exempt', 'entry'}, {'type': 'moves', 'plan_id', 'step',
@@ -734,8 +750,13 @@ def dependents(conn: Conn, host: str, reading: dict | None = None, row: dict | N
         if j['target'].lower() != host.lower():
             continue
         if j['peer_via'] == 'sfnet':
-            out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} reaches {host} over the storage network',
-                        'fix': None, 'resolved': True})
+            if _sfnet_allows(conn, network, _canonical(conn, j['runner']) or j['runner'], host, ssh):
+                out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} reaches {host} over the storage network',
+                            'fix': None, 'resolved': True})
+            else:
+                out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} is pointed at the storage network, and its '
+                                                     f'rules do not let {j["runner"]} in on SSH ({ssh}) at {host}: add an access rule for it',
+                            'fix': None, 'resolved': False})
             continue
         runner = _member(network, _canonical(conn, j['runner']) or j['runner'])
         if me and runner:
@@ -1168,7 +1189,7 @@ def _names(conn: Conn, hosts) -> list[str]:
 
 
 def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, include_controller: bool = False, probe=None,
-         now: float | None = None) -> dict:
+         now: float | None = None, over_lan=()) -> dict:
     """Save a change plan with one mgmt-lockdown step per host: {'plan_id', 'tasks', 'name', 'hosts'}. mode observe, enforce or
     absent (absent in the order given: off_plan orders it). exempt: {host: [entries]} to store with the plan (else each host's own).
     Refused (LockdownError, with each refusal) while a precondition fails for any host, or the batch breaks an order rule. Enforce
@@ -1210,6 +1231,8 @@ def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, inc
             # first the storage network rules again, with the admin rule for these ports: the controller and the operator devices
             # reach them over the network from then on (the host's lockdown step refuses without it)
             tasks.append({'host': n, 'type': 'sfnet-rules', 'params': {'state': 'present', 'rollback': minutes, 'lockports': ','.join(str(p) for p in locked)}})
+        if mode == 'absent' and n in over_lan:
+            params['over'] = 'lan'             # off_plan(lan=True): its confirm goes over the LAN address that answered
         if mode == 'enforce':
             params['sshport'] = str(_ssh_port(conn, n))
             params['lifeline_from'] = ','.join(_lifeline_from(conn, n, ex)) if params['lifeline'] else ''
@@ -1221,7 +1244,28 @@ def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, inc
     mine = [t for t in tasks if t['type'] == 'mgmt-lockdown']
     for t in mine:              # the mode changes only when the host confirms the step (confirmed): a plan never deployed changes nothing
         _put(conn, t['host'], actor, plan_id=pid, exempt_json=json.dumps(parse_exempt_lines(t['params']['exempt'])))
-    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in mine]}
+    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in mine], 'over_lan': list(over_lan)}
+
+
+def deploy_refusals(conn: Conn, plan: dict, probe=None) -> list[dict]:
+    """What refuses an enforce plan at deploy time, checked again on the server: the canary order (other plans may have been saved
+    or deployed since this one), and each host's enforce preconditions now."""
+    names = []
+    for t in plan.get('tasks') or []:
+        if t.get('type') == 'mgmt-lockdown' and (t.get('params') or {}).get('mode') == 'enforce':
+            n = _host(conn, t['host'])
+            if n not in names:
+                names.append(n)
+    if not names:
+        return []
+    out = [{**r, 'host': ', '.join(names)} for r in canary_refusals(conn, names)]
+    cm = controller_machine(conn)
+    for n in names:
+        if cm and n.lower() == cm.lower():
+            out.append({'code': 'controller-machine', 'host': n, 'text': f'{n} runs the controller'})
+        pf = preflight(conn, n, probe=probe, mode='enforce')
+        out += [{**r, 'host': n, 'text': f'{n}: {r["text"]}'} for r in pf['refusals']]
+    return out
 
 
 def off_order(conn: Conn, names: list[str]) -> list[str]:
@@ -1231,11 +1275,15 @@ def off_order(conn: Conn, names: list[str]) -> list[str]:
     return sorted(names, key=lambda n: (n not in at, -at.get(n, 0), -names.index(n)))
 
 
-def off_plan(conn: Conn, hosts, rollback, *, actor: str, reach=None) -> dict:
+def off_plan(conn: Conn, hosts, rollback, *, actor: str, reach=None, lan: bool = False, lan_probe=None) -> dict:
     """The lockdown taken off the hosts given (absent; '*' or 'all': every host with one), in reverse canary order, each under its
     own rollback timer whose undo locks it again. A host under lockdown is reached over the storage network alone, so the plan is
     refused for one the network does not reach now, with the console command to use instead. Its confirm goes over the storage
-    network too, and only then is require_sfnet cleared (confirmed). reach(conn, host): the address that answers, or None."""
+    network too, and only then is require_sfnet cleared (confirmed). reach(conn, host): the address that answers, or None.
+
+    lan: for a locked host the storage network does not reach, after "lock-off" at its console (or with its lifeline open): the plan
+    goes over its LAN address and takes the plain confirm there, refused unless SSH answers at that address now (lan_probe(address,
+    port), one bounded connection). The route asks for the second factor again and audits it."""
     from . import sfnetwork
     if hosts in ('*', 'all') or hosts == ['*'] or hosts == ['all']:
         names = [r['host'] for r in _rows(conn) if r['mode'] != 'absent'] + [h for h in locked_hosts(conn)]
@@ -1247,11 +1295,16 @@ def off_plan(conn: Conn, hosts, rollback, *, actor: str, reach=None) -> dict:
     locked = set(locked_hosts(conn))
     reach = reach or (lambda c, h: sfnetwork.via(c, h))
     cut = [n for n in names if n in locked and not reach(conn, n)]
+    over_lan = []
+    if lan and cut:
+        probe = lan_probe or lan_answers
+        over_lan = [n for n in cut if probe(_address_of(conn, n), _ssh_port(conn, n))]
+        cut = [n for n in cut if n not in over_lan]
     if cut:
         raise LockdownError('; '.join(f'{n}: the private network does not reach it now, and it takes administration over it only. At its console '
                                       f'(local, BMC or hypervisor), run "{CONSOLE_OFF}"' for n in cut),
                             [{'code': 'no-path', 'host': n, 'text': f'{n}: the private network does not reach it now: at its console, run "{CONSOLE_OFF}"'} for n in cut])
-    return plan(conn, off_order(conn, names), 'absent', rollback, actor=actor)
+    return plan(conn, off_order(conn, names), 'absent', rollback, actor=actor, over_lan=over_lan)
 
 
 # ── the confirm of an enforce, over the storage network alone ────────
@@ -1266,12 +1319,30 @@ def confirm_script(fw_too: bool) -> str:
     """The confirm itself, run only over the storage network once every check passed: the lockdown unit, and the storage network
     rules unit when the same plan armed it (the generic confirm is not run for such a plan)."""
     return ('#!/usr/bin/env bash\n# Written by StorageForge, over the private network, once the controller reached every locked port there '
-            'and not the LAN.\nset -u\n' + FW + ' confirm sf-lock-rollback\n' + (FW + ' confirm sf-fw-rollback\n' if fw_too else ''))
+            'and not the LAN. Each unit says its own result.\nset -u\necho "UNIT sf-lock-rollback"\n' + FW + ' confirm sf-lock-rollback\n'
+            + ('echo "UNIT sf-fw-rollback"\n' + FW + ' confirm sf-fw-rollback\n' if fw_too else ''))
 
 
-def _lan_connects(address: str, port: int, source: str | None, timeout: float = LAN_TIMEOUT) -> bool:
+def unit_results(output: str) -> dict:
+    """{unit: 'confirmed' | 'nothing-pending' | None} from the confirm script's output: what each unit said after its UNIT line."""
+    out: dict = {}
+    unit = None
+    for line in (output or '').splitlines():
+        if line.startswith('UNIT '):
+            unit = line.split()[1]
+            out.setdefault(unit, None)
+        elif unit and 'FW-ROLLBACK confirmed' in line:
+            out[unit] = 'confirmed'
+        elif unit and 'FW-ROLLBACK nothing-pending' in line:
+            out[unit] = 'nothing-pending'
+    return out
+
+
+def _lan_connects(address: str, port: int, source: str | None, timeout: float = LAN_TIMEOUT) -> str:
     """A new TCP connection to address:port from the controller's LAN address (source) when this process has it; in a container
-    whose address is translated on the way out, from the address it has, which the host sees as the controller's LAN address."""
+    whose address is translated on the way out, from the address it has, which the host sees as the controller's LAN address.
+    'connected', 'timeout' (what the table's drop does), or 'inconclusive: <why>' for anything else (refused, no route, unreachable
+    network), which proves nothing about the table."""
     s = socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -1281,11 +1352,25 @@ def _lan_connects(address: str, port: int, source: str | None, timeout: float = 
             except OSError:
                 pass
         s.connect((address, int(port)))
-        return True
-    except OSError:
-        return False
+        return 'connected'
+    except (TimeoutError, socket.timeout):
+        return 'timeout'
+    except OSError as exc:
+        return f'inconclusive: {exc.strerror or exc}'
     finally:
         s.close()
+
+
+def lan_answers(address: str | None, port: int, timeout: float = 2.0) -> bool:
+    """One bounded TCP connection to the host's own (LAN) address: whether its SSH answers there now. For a host under lockdown that
+    is its lifeline open (or its table taken off at a console), since the table drops every other connection to that port."""
+    if not address:
+        return False
+    try:
+        with socket.create_connection((str(address).strip('[]'), int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def confirm_sequence(db, host: str, mode: str, ports, *, name: str, actor: str, fw_too: bool = False, run=None, probe=None,
@@ -1351,19 +1436,37 @@ def confirm_sequence(db, host: str, mode: str, ports, *, name: str, actor: str, 
             if not lan or not src:
                 lines.append('3. the host\'s LAN address or the controller\'s LAN address is not known: the lockdown cannot be shown to work')
                 return done(False, False, reverted)
-            if lan_connect(lan, ssh, src, LAN_TIMEOUT):
+            neg = lan_connect(lan, ssh, src, LAN_TIMEOUT)
+            if neg is True:
+                neg = 'connected'
+            elif neg is False:
+                neg = 'timeout'
+            if neg != 'timeout' and neg != 'connected':
+                lines.append(f'3. a new connection from {src} to {lan}:{ssh} ended {neg}: only a time-out shows the table drops, so nothing is confirmed')
+                return done(False, False, f'reverted: the negative test on {host} was inconclusive ({neg.split(": ", 1)[-1]}): nothing was confirmed, '
+                                          'and its timer takes the lockdown back')
+            if neg == 'connected':
                 back = run(BACK_SCRIPT, 'take the lockdown back: the LAN still answered')
                 said = 'it was taken back over the private network' if 'FW-ROLLBACK reverted' in (back.get('output') or '') else \
                     'taking it back over the private network did not succeed: its timer takes it back'
                 lines.append(f'3. a new connection from {src} to {lan}:{ssh} was answered: the table does not drop')
                 return done(False, True, f'failed: {host} still answers SSH at its LAN address {lan} from the controller\'s LAN address {src}: '
                                          f'the lockdown does not hold. {said[0].upper()}{said[1:]}, and its timer is the backstop')
-            lines.append(f'3. a new connection from {src} to {lan}:{ssh} was refused or timed out within {int(LAN_TIMEOUT)} s, as it should be')
+            lines.append(f'3. a new connection from {src} to {lan}:{ssh} timed out within {int(LAN_TIMEOUT)} s, as it should')
         # 4. the confirm, over the storage network
         fin = run(confirm_script(fw_too), 'confirm the lockdown over the private network')
-        n = (fin.get('output') or '').count('FW-ROLLBACK confirmed')
-        if fin.get('status') != 'ok' or n < (2 if fw_too else 1):
-            lines.append('4. the confirm did not get through over the private network')
+        units = unit_results(fin.get('output') or '')
+        lock_ok = units.get('sf-lock-rollback') == 'confirmed'
+        fw_ok = not fw_too or units.get('sf-fw-rollback') == 'confirmed'
+        if lock_ok and not fw_ok:
+            # the lockdown unit is confirmed: the host IS in this mode now, whatever the plan's other unit did. Say so, and set it.
+            confirmed(conn, host, mode)
+            lines.append('4. the lockdown was confirmed over the private network, and the storage network rules were not '
+                         f'({units.get("sf-fw-rollback") or "no answer"}): their timer takes those back')
+            return done(False, False, f'{host}: the lockdown is confirmed ({"administration only over the private network" if mode == "enforce" else "off"}), '
+                                      'and the storage network rules of the same plan were not: their own timer takes them back. Deploy the plan again')
+        if not lock_ok:
+            lines.append('4. the confirm did not get through over the private network' + (f' ({units.get("sf-lock-rollback")})' if units.get('sf-lock-rollback') else ''))
             return done(False, False, reverted)
         lines.append('4. confirmed over the private network')
         return done(True, False, f'{host}: ' + ('administration only over the private network, confirmed' if mode == 'enforce'
@@ -1393,7 +1496,8 @@ def confirm_kind(conn: Conn, host: str, tasks: list[dict]) -> str | None:
     m = (mine[-1].get('params') or {}).get('mode')
     if m == 'enforce':
         return 'enforce'
-    if m == 'absent' and conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host}):
+    if m == 'absent' and (mine[-1].get('params') or {}).get('over') != 'lan' \
+            and conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host}):
         return 'absent'
     return None
 
@@ -1450,26 +1554,26 @@ def lifeline_open(conn: Conn, host: str) -> bool:
 
 def lifeline_conf(conn: Conn, host: str, network: dict | None = None, minutes: int | None = None) -> str:
     """storageforge-lifeline's configuration on one host: the interface, the controller's key and storage network address (it pings
-    that, so a pair that works keeps a fresh handshake), the next key of a rotation, the relays' keys, and the minutes. No address it
-    opens to is here: those are in the table, which the controller wrote and the plan reviewed."""
+    that, so a pair that works keeps a fresh handshake), the next key of a rotation, and the minutes. Only the controller's keys decide.
+    No address it opens to is here: those are in the table, which the controller wrote and the plan reviewed. A rotation of the
+    controller's key, or a move of the controller, is refused while hosts are locked (sfnetwork), so this never goes stale."""
     from . import sfnet, sfnetwork
     network = sfnetwork.load(conn) if network is None else network
     if not network or not network.get('controller'):
         raise LockdownError('there is no storage network with the controller on it')
+    del host
     ctl = sfnet.member(network, network['controller'])
     if not ctl or not sfnet.WGKEY.fullmatch(ctl.get('public_key') or ''):
         raise LockdownError('the controller has no key on the storage network')
     minutes = int(minutes or settings(conn).get('lifeline_minutes') or 30)
     lines = ['# storageforge-lifeline: written by the controller (lockdown.py). It opens the lockdown table\'s lifeline rule when the',
-             '# controller has had no handshake for the minutes below, nor any relay, or the interface is gone; it closes it 10 minutes',
-             '# after handshakes return.',
+             '# controller has had no handshake under its keys below for the minutes below, or the interface has been gone that long;',
+             '# it closes it 10 minutes after one of those keys handshakes again.',
              f'iface {sfnet.iface_of(network)}', f'controller {ctl["public_key"]} {ipaddress.ip_address(ctl["address"])}']
     if ctl.get('next_public_key') and sfnet.WGKEY.fullmatch(ctl['next_public_key']):
         lines.append(f'next {ctl["next_public_key"]}')
-    if sfnetwork.relaying(network):
-        for m in network.get('members') or []:
-            if m.get('relay') and m.get('state') == 'active' and m['host'] not in (host, ctl['host']) and sfnet.WGKEY.fullmatch(m.get('public_key') or ''):
-                lines.append(f'relay {m["public_key"]}')
+    # no relay's own key: traffic the controller sends through a relay still handshakes with the controller's key, so a relay's own
+    # handshake (its keepalive) proves nothing about the controller and would keep the lifeline shut for good
     lines += [f'minutes {max(1, min(minutes, 1440))}', 'close 10', 'fresh 180']
     return '\n'.join(lines) + '\n'
 
@@ -1549,6 +1653,12 @@ def host_findings(conn: Conn, host: str, now: float | None = None, row: dict | N
         out.append({'key': f'lockdown-no-path:{h}', 'level': 'warn', 'title': f'{h} could not be reached over the private network',
                     'message': f'{np.get("count", 1)} connection(s) were refused since {time.strftime("%Y-%m-%d %H:%M", time.gmtime(np.get("first") or np["at"]))} UTC: '
                                'it takes administration over the private network only, and that did not answer'})
+    lan = ev.get('lan_used') or {}
+    if lan.get('at') and now - lan['at'] < 3600 and locked:
+        out.append({'key': f'lockdown-lan:{h}', 'level': 'crit', 'title': f'{h} was reached at its LAN address',
+                    'message': f'The private network did not answer, and SSH answered at {lan.get("address")}, which the lockdown lets through only while '
+                               'its lifeline is open or after it was taken off at its console: the controller used that address for this host alone. '
+                               'Find out why the private network is down'})
     c = ev.get('confirm') or {}
     if c.get('at') and not c.get('ok') and now - c['at'] < FINDING_FRESH:
         out.append({'key': f'lockdown-confirm:{h}', 'level': 'warn', 'title': f'{h}: a lockdown change was not confirmed', 'message': c.get('text') or ''})
@@ -1580,8 +1690,9 @@ def ways(network: dict | None, host: str, relayed=frozenset()) -> int:
     from . import sfcontroller, sfnet, sfnetwork
     ctl = (network or {}).get('controller')
     m = sfnet.member(network, host) if network and ctl else None
-    if not m or m.get('state') != 'active':
-        return 0
+    me = sfnet.member(network, ctl) if network and ctl else None
+    if not m or m.get('state') != 'active' or not me or me.get('state') != 'active':
+        return 0                     # the controller off the network, or on none: no way in at all
     n = 0 if sfnet.pair_key(host, ctl) in relayed else 1
     if sfnetwork.relaying(network):
         n += len({x.get('domain') or x['host'] for x in network.get('members') or []
