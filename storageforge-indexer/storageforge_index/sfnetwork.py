@@ -634,8 +634,10 @@ def path_conf(network: dict, host: str, conn: Conn | None = None, ring: dict | N
 
 
 def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list[dict]:
-    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, and absent
-    where it runs while the network does not measure. What runs is what the last reading's state says (its conf hash), or what
+    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, or is a
+    program older than this release's (its state's agent version below ringpath.VERSION: the step puts the new one in place and
+    restarts it, so a probe installed before learn lines, or before their clock-free slots, is upgraded in place), and absent where
+    it runs while the network does not measure. What runs is what the last reading's state says (its conf hash and version), or what
     the last apply put in place (m['path_probe'], record_path) while no reading has been taken since. Nothing for a member whose reading
     says it has no systemd: its peers probe it."""
     if m['state'] != 'active' or not m.get('public_key'):
@@ -651,7 +653,8 @@ def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list
         if not want:
             return []
         wid = ringpath.conf_id(want)
-        if (have and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
+        current = bool(have) and (have.get('agent') or 1) >= ringpath.VERSION
+        if (current and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
             return []
         return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'present'}}]
     if (have is not None and not (put.get('conf') == '' and not since_put)) or put.get('conf'):

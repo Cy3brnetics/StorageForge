@@ -59,7 +59,7 @@ ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-F
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 STAMP, VERSION = inframeasure.STAMP, inframeasure.PORT   # ASCII digits, bounded, as a host's reading is read
-LINK_VERSION = 4                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_VERSION = 5                          # the LINK below, which reports it; one that reports none is from before preshared keys
 LINK_PROBE = 3                            # the first link version that runs the path probe
 LINK_UILOCK = 4                           # the first that takes the uilock section and loads the UI's table
 UI_TABLE = 'storageforge_ui'
@@ -342,9 +342,13 @@ LINK = r'''#!/usr/bin/env bash
 # table inet storageforge_ui with nft in the network it runs in: the port of the UI answers on $IFACE to the addresses of the operator devices, to
 # the break-glass addresses and on loopback, and to nobody else. It takes the table away at the deadline the u line carries unless the
 # controller wrote that sequence number as confirmed, when $IFACE is not up, and when it is stopped before that confirm.
+# Version 5 carries the path probe that steers a pair with both ends behind NAT from this end too (learn lines, its slots counted
+# without a clock, its direct path tried again on a backoff), and takes a new program put in place of its own file while it runs:
+# once that file has stayed the same for a pass, belongs to the user it runs as and is writable by nobody else, and bash can read it,
+# it stops its probe and runs the new program in its own place (exec: the same process, the interface and the table of the UI as they are).
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
-VERSION=4
+VERSION=5
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
@@ -658,6 +662,25 @@ ui_term() { [[ $UI_STATE == locked ]] || ui_drop; }
 # this is left in the old one, where only lo and the interface made here remain: stop, so that Docker starts this again in the new one.
 alone() { local n; n=$(ip -o link show 2>/dev/null | grep -cvE "^[0-9]+: (lo|$IFACE)[:@]" || true); ((n == 0)); }
 
+# A new program in place of the file of this one (an upgrade, put there as the docs say): run it here, in this process, once the file has
+# stayed the same for a whole pass (it is not being written), is owned by this user with no write for anyone else, and bash reads
+# it. The probe is stopped first, so the new one starts with the probe it carries; the interface, the keys and the table of the UI stay
+# (exec runs no trap). A file that is none of that is left alone, and this goes on as it is. Off where $0 is no file (bash -c).
+SELF_PROG=$(readlink -f -- "$0" 2>/dev/null); [[ -f $SELF_PROG ]] || SELF_PROG=""
+self_stamp() { [[ -n $SELF_PROG ]] && stat -c "%d %i %s %Y" -- "$SELF_PROG" 2>/dev/null; }
+SELF_AT=$(self_stamp); SELF_SEEN=$SELF_AT
+self_new() { local now own
+  [[ -n $SELF_PROG && -n $SELF_AT ]] || return 0
+  now=$(self_stamp) || return 0
+  if [[ $now == "$SELF_AT" || $now != "$SELF_SEEN" ]]; then SELF_SEEN=$now; return 0; fi
+  own=$(stat -c "%u %a" -- "$SELF_PROG" 2>/dev/null) || return 0
+  [[ ${own%% *} == "$(id -u)" && ! -L $SELF_PROG ]] && (( (8#${own##* } & 8#022) == 0 )) && bash -n -- "$SELF_PROG" 2>/dev/null \
+    || { SELF_AT=$now; echo "storageforge-sfnet-link: a new program is in place of this one, and it is not taken: it is not of this user alone, or bash cannot read it" >&2; return 0; }
+  echo "storageforge-sfnet-link: a new program is in place of this one: running it" >&2
+  probe_stop; [[ -n $PDIR ]] && rm -rf -- "$PDIR"
+  exec bash -- "$SELF_PROG" run
+}
+
 case ${1:-run} in
   once) once; rc=$?; ui_sync; state "$LASTX"; exit $rc ;;
   run) trap "probe_stop; ui_term; [[ -n \$PDIR ]] && rm -rf \"\$PDIR\"; exit 0" TERM INT
@@ -665,6 +688,7 @@ case ${1:-run} in
          if alone; then probe_stop; ui_term; echo "storageforge-sfnet-link: the network this was started in is gone: stopping, to be started again in the one the server has now" >&2; exit 1; fi
          if once && up; then probe_sync; else probe_stop; fi
          ui_sync; state "$LASTX"
+         self_new
          sleep "$EVERY" & wait $!
        done ;;
   *) echo "usage: storageforge-sfnet-link run|once" >&2; exit 2 ;;

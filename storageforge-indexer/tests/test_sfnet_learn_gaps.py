@@ -4,8 +4,11 @@ learning pair, and the path drill of a learning pair. The learning relay itself 
 import json
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import dbfactory
@@ -101,6 +104,74 @@ class GuardOfABothNatPair(unittest.TestCase):
         self.assertEqual(lockdown.ways(sfnetwork.load(self.conn), 'nas'), 2)
         sfnetwork.set_relay(self.conn, 'relay1', 'gabe', relay=False)
         self.assertEqual(lockdown.ways(sfnetwork.load(self.conn), 'nas'), 1, 'nas has a fixed endpoint: its direct way stays')
+
+
+class LinkUpgradesInPlace(unittest.TestCase):
+    """The controller's link takes a new program put in place of its own file while it runs: the same process runs the new one, with
+    the probe it carries. Without WireGuard here, the link only reports, which is all this needs to see which program runs."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for sub in ('want', 'state', 'keys', 'bin'):
+            (self.d / sub).mkdir()
+        # a wg that is not there: the link reports and does nothing, every pass
+        self.prog = self.d / 'storageforge-sfnet-link'
+        self.put(sfcontroller.LINK)
+        env = {**os.environ, 'SF_WG_WANT': str(self.d / 'want'), 'SF_WG_STATE': str(self.d / 'state'), 'SF_WG_DIR': str(self.d / 'keys'),
+               'SF_WG_EVERY': '1', 'PATH': f'{self.d / "bin"}:/usr/bin:/bin'}
+        self.p = subprocess.Popen(['bash', str(self.prog), 'run'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: self.p.stderr.close())
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+
+    def put(self, text: str, mode: int = 0o755):
+        part = self.d / 'link.part'
+        part.write_text(text)
+        part.chmod(mode)
+        os.replace(part, self.prog)
+
+    def version(self) -> str | None:
+        try:
+            lines = (self.d / 'state' / 'sf0.state').read_text().splitlines()
+        except OSError:
+            return None
+        return next((x[2:] for x in lines if x.startswith('v\t')), None)
+
+    def wait(self, want: str, within: float = 15) -> bool:
+        until = time.monotonic() + within
+        while time.monotonic() < until:
+            if self.version() == want:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def test_a_new_program_in_place_runs_in_the_same_process(self):
+        self.assertTrue(self.wait(str(sfcontroller.LINK_VERSION)), 'the link reports its version')
+        self.assertEqual(sfcontroller.LINK_VERSION, 5)
+        self.put(sfcontroller.LINK.replace(f'VERSION={sfcontroller.LINK_VERSION}\n', 'VERSION=97\n', 1))
+        self.assertTrue(self.wait('97'), 'the new program runs: ' + (self.version() or 'no report'))
+        self.assertIsNone(self.p.poll(), 'in the same process, which is still running')
+
+    def test_a_program_bash_cannot_read_or_others_can_write_is_left_alone(self):
+        self.assertTrue(self.wait(str(sfcontroller.LINK_VERSION)))
+        self.put(sfcontroller.LINK.replace(f'VERSION={sfcontroller.LINK_VERSION}\n', 'VERSION=98\n', 1) + '\nif then fi\n')
+        self.assertFalse(self.wait('98', 5), 'a program bash cannot read is not run')
+        self.put(sfcontroller.LINK.replace(f'VERSION={sfcontroller.LINK_VERSION}\n', 'VERSION=96\n', 1), mode=0o777)
+        self.assertFalse(self.wait('96', 5), 'nor one anybody may write')
+        self.assertEqual(self.version(), str(sfcontroller.LINK_VERSION))
+        self.assertIn('it is not taken', self.stop_and_log())
+
+    def stop_and_log(self) -> str:
+        self.stop()
+        return self.p.stderr.read()
 
 
 if __name__ == '__main__':
