@@ -105,18 +105,14 @@ def parse_rows(text: str) -> tuple[list[dict], list[dict]]:
 
 
 # ── making them ─────────────────────────────────────────────────────
-def _audit(conn, audit, actor, action, detail):
-    if audit is not None:
-        audit(action, detail)
-        return
-    from .vault import AuditLog                       # no vault here: a plain chained entry, as the CLI writes without one
-    AuditLog(conn, conn, None).append(actor, action, 'ok', None, None, detail)
+def _audit(audit, action, detail):
+    audit(action, detail)
 
 
-def _insert(conn, username, token, role, email, actor, secs, offer_device, now) -> None:
-    conn.execute('INSERT INTO account_invites (username, token_sha256, role, email, created_by, created_at, expires_at, offer_device) '
-                 'VALUES (:u, :h, :r, :e, :b, :t, :x, :o)',
-                 {'u': username, 'h': _hash(token), 'r': role, 'e': email, 'b': actor, 't': now, 'x': now + secs, 'o': 1 if offer_device else 0})
+def _insert(conn, username, token, role, email, actor, secs, offer_device, now, locked) -> None:
+    conn.execute('INSERT INTO account_invites (username, token_sha256, role, email, created_by, created_at, expires_at, offer_device, locked_sha256) '
+                 'VALUES (:u, :h, :r, :e, :b, :t, :x, :o, :l)',
+                 {'u': username, 'h': _hash(token), 'r': role, 'e': email, 'b': actor, 't': now, 'x': now + secs, 'o': 1 if offer_device else 0, 'l': locked})
 
 
 def _check_row(conn, where, row: dict, groups: dict) -> tuple[str, str, str]:
@@ -130,34 +126,44 @@ def _check_row(conn, where, row: dict, groups: dict) -> tuple[str, str, str]:
     group = groups.get(role)
     if not group:
         raise InviteError('no group maps to this role')
-    existing = authelia._users(where)
+    existing = {u['username']: u for u in authelia.list_users(where)}
     if any(n.lower() == name.lower() for n in existing) or conn.scalar('SELECT 1 FROM users WHERE lower(username) = :n', {'n': name.lower()}):
         raise InviteError(f'there is an account {name} already: invites are for new accounts')
     stored = email or f'{name}@{INVALID_DOMAIN}'
-    if any(str(u.get('email') or '').lower() == stored.lower() for u in existing.values()):
+    if any(str(u['email'] or '').lower() == stored.lower() for u in existing.values()):
         raise InviteError(f'{stored} belongs to another account: an address is one person\'s')
     return name, stored, group
 
 
-def create(conn, where, rows: list[dict], actor: str, days: float = DEFAULT_DAYS, offer_device: bool = False, audit=None) -> list[dict]:
+def _revoke_open(conn, username: str, now: int) -> None:
+    conn.execute('UPDATE account_invites SET revoked_at = :t WHERE lower(username) = :u AND used_at IS NULL AND revoked_at IS NULL',
+                 {'t': now, 'u': username.lower()})
+
+
+def create(conn, where, rows: list[dict], actor: str, days: float = DEFAULT_DAYS, offer_device: bool = False, *, audit) -> list[dict]:
     """One result per row: {username, ok, token, url_path} or {username, ok: False, reason}. The account is made first and the invite row
-    after; when the row cannot be written the account is removed again. A refused `days` raises InviteError before anything is made."""
+    after (links still open for that name are taken back in the same step); when the row cannot be written the account is removed again.
+    A refused `days` raises InviteError before anything is made. audit(action, detail) writes the audit entry."""
     secs = _seconds(days)
     groups = identity.groups_of_role(conn)
     out = []
     for row in rows:
         name = str((row or {}).get('username') or '')
         try:
-            name, email, group = _check_row(conn, where, row, groups)
-            token = secrets.token_urlsafe(32)
-            authelia.add_user(where, name, None, [group], email=email, display_name=name, password_hash=authelia.locked_hash())
+            with authelia.lock(where):                 # the checks and the write are one step: nobody takes the address between them
+                name, email, group = _check_row(conn, where, row, groups)
+                token = secrets.token_urlsafe(32)
+                locked = authelia.locked_hash()
+                authelia.add_user(where, name, None, [group], email=email, display_name=name, password_hash=locked)
             try:
                 with conn.tx():
-                    _insert(conn, name, token, row['role'], email, actor, secs, offer_device, int(time.time()))
-                    _audit(conn, audit, actor, 'invite.create', {'username': name, 'role': row['role'], 'days': round(secs / 86400, 4)})
+                    now = int(time.time())
+                    _revoke_open(conn, name, now)
+                    _insert(conn, name, token, row['role'], email, actor, secs, offer_device, now, hashlib.sha256(locked.encode()).hexdigest())
+                    _audit(audit, 'invite.create', {'username': name, 'role': row['role'], 'days': round(secs / 86400, 4)})
             except BaseException:
                 try:
-                    authelia.remove_user(where, name)
+                    authelia.remove_user(where, name, expect_sha256=hashlib.sha256(locked.encode()).hexdigest())
                 except authelia.AutheliaError:
                     pass
                 raise
@@ -175,46 +181,54 @@ def _latest(conn, username: str) -> dict | None:
     return conn.one('SELECT * FROM account_invites WHERE lower(username) = :u ORDER BY id DESC LIMIT 1', {'u': (username or '').lower()})
 
 
-def renew(conn, username: str, actor: str, days: float = DEFAULT_DAYS, where=None, offer_device: bool | None = None, audit=None) -> dict:
-    """A new link for a person who has not finished joining: the old links are revoked. With `where`, the account is locked again (a
-    password set through an old link no longer stands). Raises InviteError for a person who joined or has no invite."""
-    secs = _seconds(days)
-    old = _latest(conn, username)
-    if not old:
+def _open_one(conn, where, username: str) -> dict:
+    """The person's latest invite when it is still the one that made their account and nobody has gone through it: not taken back, not
+    spent, no password set through it, and the account still holds the locked hash it was made with. Else InviteError."""
+    row = _latest(conn, username)
+    if not row:
         raise InviteError(f'no invite for {username}')
-    if old['used_at']:
-        raise InviteError(f'{old["username"]} has joined already: invites are for new accounts')
+    if row['revoked_at']:
+        raise InviteError(f'the link of {row["username"]} was taken back: invite them again')
+    if row['used_at'] or row['password_set_at']:
+        raise InviteError(f'{row["username"]} already joined')
+    if authelia.password_sha256(where, row['username']) != row['locked_sha256']:
+        raise InviteError(f'{row["username"]} has no account made for this link any more: invite them again')
+    return row
+
+
+def _claim(conn, row: dict, now: int) -> None:
+    """Takes the link back, only while it is still open and has no password: a password set a moment ago wins over us."""
+    got = conn.execute('UPDATE account_invites SET revoked_at = :t WHERE id = :i AND used_at IS NULL AND revoked_at IS NULL AND password_set_at IS NULL',
+                       {'t': now, 'i': row['id']})
+    if got.rowcount != 1:
+        raise InviteError(f'{row["username"]} already joined')
+
+
+def renew(conn, username: str, actor: str, days: float = DEFAULT_DAYS, *, where, audit, offer_device: bool | None = None) -> dict:
+    """A new link for a person who has not started joining: the old link is revoked. Refused for a person who set a password, joined,
+    whose link was taken back, or whose account is no longer the one made for the invite. The users file is not written."""
+    secs = _seconds(days)
+    old = _open_one(conn, where, username)
     token, now = secrets.token_urlsafe(32), int(time.time())
     with conn.tx():
-        conn.execute('UPDATE account_invites SET revoked_at = :t WHERE lower(username) = :u AND used_at IS NULL AND revoked_at IS NULL',
-                     {'t': now, 'u': old['username'].lower()})
-        _insert(conn, old['username'], token, old['role'], old['email'], actor, secs, old['offer_device'] if offer_device is None else offer_device, now)
-        _audit(conn, audit, actor, 'invite.renew', {'username': old['username'], 'days': round(secs / 86400, 4)})
-        if where is not None:
-            users = authelia._users(where)
-            for n in users:
-                if n.lower() == old['username'].lower():
-                    users[n]['password'] = authelia.locked_hash()
-                    authelia._save_users(where, users)
+        _claim(conn, old, now)
+        _insert(conn, old['username'], token, old['role'], old['email'], actor, secs, old['offer_device'] if offer_device is None else offer_device,
+                now, old['locked_sha256'])
+        _audit(audit, 'invite.renew', {'username': old['username'], 'days': round(secs / 86400, 4)})
     return {'username': old['username'], 'token': token, 'url_path': url_path(token)}
 
 
-def revoke(conn, username: str, actor: str, where=None, audit=None) -> None:
-    """Takes the links back. With `where`, the account that was made for the invite is removed as well, while its person has not joined."""
-    old = _latest(conn, username)
-    if not old:
-        raise InviteError(f'no invite for {username}')
-    if old['used_at']:
-        raise InviteError(f'{old["username"]} has joined already: turn the account off instead')
+def revoke(conn, username: str, actor: str, *, where, audit) -> None:
+    """Takes the link back and removes the account that was made for it, while its person has not set a password. Refused for one who
+    has, for a link already taken back and for an account that is not the one made for the link."""
+    old = _open_one(conn, where, username)
     with conn.tx():
-        conn.execute('UPDATE account_invites SET revoked_at = :t WHERE lower(username) = :u AND used_at IS NULL AND revoked_at IS NULL',
-                     {'t': int(time.time()), 'u': old['username'].lower()})
-        _audit(conn, audit, actor, 'invite.revoke', {'username': old['username']})
-    if where is not None:
-        try:
-            authelia.remove_user(where, old['username'])
-        except authelia.AutheliaError:
-            pass
+        _claim(conn, old, int(time.time()))
+        _audit(audit, 'invite.revoke', {'username': old['username']})
+    try:
+        authelia.remove_user(where, old['username'], expect_sha256=old['locked_sha256'])
+    except authelia.AutheliaError:
+        pass                                   # the account was changed after the check: it stays
 
 
 def _status(row: dict, now: int) -> str:
@@ -268,7 +282,7 @@ def set_password(conn, where, token: str, password: str, now: int | None = None)
         if got.rowcount != 1:
             raise InviteError('this link is used up, expired or taken back')
         try:
-            authelia.set_password(where, row['username'], password)
+            authelia.set_password(where, row['username'], password, expect_sha256=row['locked_sha256'])
         except authelia.AutheliaError as exc:
             raise InviteError(f'the account could not be updated: {exc}') from None
     return row['username']

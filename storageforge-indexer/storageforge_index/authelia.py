@@ -29,13 +29,17 @@ Authelia gives the session a new id when it takes a second factor (against sessi
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime
+import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -471,6 +475,35 @@ def write_assets(where, conn) -> dict:
 
 
 # ── the users file ──────────────────────────────────────────────────
+_USERS_LOCK = threading.RLock()
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def lock(where):
+    """Every read-modify-write of the users file happens under this: a lock for this process's threads and flock on a file beside the users
+    file for other processes (the CLI, a second worker). Re-entrant, so a caller may hold it across several steps (check, then add)."""
+    with _USERS_LOCK:
+        depth = getattr(_held, 'depth', 0)
+        if depth:
+            _held.depth = depth + 1
+            try:
+                yield
+            finally:
+                _held.depth -= 1
+            return
+        fd = os.open(Path(where) / '.users_database.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _held.depth = 1
+            try:
+                yield
+            finally:
+                _held.depth = 0
+        finally:
+            os.close(fd)                         # closing releases the flock
+
+
 def _users(where) -> dict:
     path = Path(where) / 'users_database.yml'
     try:
@@ -500,15 +533,17 @@ def _check_groups(groups) -> list[str]:
 
 
 def add_user(where, username: str, password: str | None, groups, email: str = '', display_name: str = '', password_hash: str | None = None) -> None:
-    if not USER.fullmatch(username or ''):
-        raise AutheliaError('a username is letters, digits and . _ - (at most 64), starting with a letter or digit')
-    groups = _check_groups(groups)
-    users = _users(where)
-    if any(n.lower() == username.lower() for n in users):
-        raise AutheliaError(f'there is a user {username} already')
-    users[username] = {'disabled': False, 'displayname': display_name or username, 'email': email or f'{username}@localhost.invalid',
-                       'groups': groups, 'password': password_hash or hash_password(password)}
-    _save_users(where, users)
+    password_hash = password_hash or hash_password(password)
+    with lock(where):
+        if not USER.fullmatch(username or ''):
+            raise AutheliaError('a username is letters, digits and . _ - (at most 64), starting with a letter or digit')
+        groups = _check_groups(groups)
+        users = _users(where)
+        if any(n.lower() == username.lower() for n in users):
+            raise AutheliaError(f'there is a user {username} already')
+        users[username] = {'disabled': False, 'displayname': display_name or username, 'email': email or f'{username}@localhost.invalid',
+                           'groups': groups, 'password': password_hash}
+        _save_users(where, users)
 
 
 def _one(users: dict, username: str) -> str:
@@ -518,28 +553,48 @@ def _one(users: dict, username: str) -> str:
     raise AutheliaError(f'no user {username!r}')
 
 
-def set_password(where, username: str, password: str) -> None:
-    users = _users(where)
-    users[_one(users, username)]['password'] = hash_password(password)
-    _save_users(where, users)
+def password_sha256(where, username: str) -> str | None:
+    """The SHA-256 of a user's stored password hash, or None when there is no such user (to tell a hash this module made from a later one)."""
+    for n, u in _users(where).items():
+        if n.lower() == (username or '').lower():
+            return hashlib.sha256(str(u.get('password') or '').encode()).hexdigest()
+    return None
+
+
+def set_password(where, username: str, password: str, expect_sha256: str | None = None) -> None:
+    """expect_sha256: change the password only while the stored hash still has this SHA-256 (the account is the one that was meant)."""
+    hashed = hash_password(password)                 # slow: not under the lock
+    with lock(where):
+        users = _users(where)
+        name = _one(users, username)
+        if expect_sha256 is not None and hashlib.sha256(str(users[name].get('password') or '').encode()).hexdigest() != expect_sha256:
+            raise AutheliaError(f'{username} is not the account that was made for this link any more')
+        users[name]['password'] = hashed
+        _save_users(where, users)
 
 
 def set_groups(where, username: str, groups) -> None:
-    users = _users(where)
-    users[_one(users, username)]['groups'] = _check_groups(groups)
-    _save_users(where, users)
+    with lock(where):
+        users = _users(where)
+        users[_one(users, username)]['groups'] = _check_groups(groups)
+        _save_users(where, users)
 
 
 def set_disabled(where, username: str, disabled: bool) -> None:
-    users = _users(where)
-    users[_one(users, username)]['disabled'] = bool(disabled)
-    _save_users(where, users)
+    with lock(where):
+        users = _users(where)
+        users[_one(users, username)]['disabled'] = bool(disabled)
+        _save_users(where, users)
 
 
-def remove_user(where, username: str) -> None:
-    users = _users(where)
-    users.pop(_one(users, username))
-    _save_users(where, users)
+def remove_user(where, username: str, expect_sha256: str | None = None) -> None:
+    with lock(where):
+        users = _users(where)
+        name = _one(users, username)
+        if expect_sha256 is not None and hashlib.sha256(str(users[name].get('password') or '').encode()).hexdigest() != expect_sha256:
+            raise AutheliaError(f'{username} is not the account that was made for this link any more')
+        users.pop(name)
+        _save_users(where, users)
 
 
 def codes(where, lines: int = 40) -> str:
@@ -552,6 +607,11 @@ def codes(where, lines: int = 40) -> str:
 
 # ── the accounts the web UI had ─────────────────────────────────────
 def migrate(where, conn, groups_of_role, dry_run: bool = False) -> dict:
+    with lock(where):
+        return _migrate(where, conn, groups_of_role, dry_run)
+
+
+def _migrate(where, conn, groups_of_role, dry_run: bool) -> dict:
     """Every account in the users table into the users file: its name, its role as the group that maps to it, its password hash where
     Authelia reads that form as it is (argon2id, SHA-512 crypt), and otherwise a hash nothing matches until an admin sets a password.
     A disabled account stays disabled. An account already in the file is left as it is. Security keys cannot move: Authelia keeps its

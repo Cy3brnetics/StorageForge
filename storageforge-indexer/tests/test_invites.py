@@ -8,6 +8,7 @@ import contextlib
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +17,7 @@ import yaml
 
 from storageforge_index import authelia, cli, identity, invites
 from storageforge_index.db import Database
+from storageforge_index.vault import AuditLog
 
 PW = 'a long enough password'
 
@@ -35,8 +37,17 @@ class Base(unittest.TestCase):
         self.addCleanup(self.conn.close)
         self.db.migrate(self.conn)
 
+    def audit(self, action, detail):
+        AuditLog(self.db, self.conn, None).append('admin', action, 'ok', None, None, detail)
+
     def make(self, *names, role='viewer', **kw):
-        return invites.create(self.conn, self.where, [{'username': n, 'email': '', 'role': role} for n in names], 'admin', **kw)
+        return invites.create(self.conn, self.where, [{'username': n, 'email': '', 'role': role} for n in names], 'admin', audit=self.audit, **kw)
+
+    def revoke(self, name):
+        return invites.revoke(self.conn, name, 'admin', where=self.where, audit=self.audit)
+
+    def renew(self, name, days=2):
+        return invites.renew(self.conn, name, 'admin', days, where=self.where, audit=self.audit)
 
     def user(self, name):
         return authelia._users(self.where)[name]
@@ -53,7 +64,7 @@ class Parsing(Base):
         self.assertIn('earlier line', by_line[5])
         self.assertIn('not an email', by_line[8])
         self.assertIn('a name is', by_line[9])
-        done = invites.create(self.conn, self.where, rows, 'admin')
+        done = invites.create(self.conn, self.where, rows, 'admin', audit=self.audit)
         ok = {d['username'] for d in done if d['ok']}
         self.assertEqual(ok, {'alice', 'bob', 'frank'})
         why = {d['username']: d['reason'] for d in done if not d['ok']}
@@ -74,7 +85,7 @@ class Parsing(Base):
     def test_an_address_belongs_to_one_account(self):
         got = invites.create(self.conn, self.where, [{'username': 'a', 'email': 'x@example.org', 'role': 'viewer'},
                                                      {'username': 'b', 'email': 'X@example.org', 'role': 'viewer'},
-                                                     {'username': 'c', 'email': '', 'role': 'viewer'}], 'admin')
+                                                     {'username': 'c', 'email': '', 'role': 'viewer'}], 'admin', audit=self.audit)
         self.assertEqual([d['ok'] for d in got], [True, False, True])
         self.assertIn('another account', got[1]['reason'])
         self.assertEqual(self.user('c')['email'], 'c@invite.invalid')
@@ -147,7 +158,7 @@ class Links(Base):
         with self.assertRaises(invites.InviteError):
             invites.set_password(self.conn, self.where, a, PW, now=soon)
         self.assertEqual({r['username']: r['status'] for r in invites.listing(self.conn, now=soon)}, {'alice': 'expired', 'bob': 'expired'})
-        invites.revoke(self.conn, 'bob', 'admin', where=self.where)
+        self.revoke('bob')
         self.assertIsNone(invites.check(self.conn, b))
         self.assertNotIn('bob', authelia._users(self.where))
         self.assertIsNone(invites.check(self.conn, 'nonsense'))
@@ -156,21 +167,116 @@ class Links(Base):
 
     def test_renew_revokes_old(self):
         old = self.make('alice')[0]['token']
-        invites.set_password(self.conn, self.where, old, PW)
-        new = invites.renew(self.conn, 'alice', 'admin', 2, where=self.where)
+        new = self.renew('alice')
         self.assertNotEqual(new['token'], old)
         self.assertIsNone(invites.check(self.conn, old))
         self.assertIsNotNone(invites.check(self.conn, new['token']))
-        self.assertFalse(authelia.check_hash(PW, self.user('alice')['password']), 'locked again')
         self.assertEqual(len(invites.listing(self.conn)), 1)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM account_invites WHERE revoked_at IS NULL"), 1)
         invites.set_password(self.conn, self.where, new['token'], PW)
         invites.finish(self.conn, new['token'])
         with self.assertRaises(invites.InviteError):
-            invites.renew(self.conn, 'alice', 'admin', 2)
+            self.renew('alice')
         with self.assertRaises(invites.InviteError):
-            invites.renew(self.conn, 'nobody', 'admin', 2)
+            self.renew('nobody')
         actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'invite.%' ORDER BY audit_id")]
         self.assertEqual(actions, ['invite.create', 'invite.renew'])
+
+    def test_inviting_a_name_again_takes_the_earlier_links_back(self):
+        old = self.make('alice')[0]['token']
+        authelia.remove_user(self.where, 'alice')          # the account went, the row stayed open
+        new = self.make('alice')[0]['token']
+        self.assertIsNone(invites.check(self.conn, old))
+        with self.assertRaises(invites.InviteError):
+            invites.set_password(self.conn, self.where, old, PW)
+        self.assertFalse(authelia.check_hash(PW, self.user('alice')['password']))
+        self.assertEqual(invites.set_password(self.conn, self.where, new, PW), 'alice')
+
+    def real_alice_after_revoke(self):
+        self.make('alice')
+        self.revoke('alice')
+        self.assertNotIn('alice', authelia._users(self.where))
+        authelia.add_user(self.where, 'alice', PW, ['viewers'])        # a real account of the same name
+        return self.user('alice')['password']
+
+    def test_revoke_then_a_real_account_then_renew_or_revoke_touches_nothing(self):
+        real = self.real_alice_after_revoke()
+        for act in (lambda: self.renew('alice'), lambda: self.revoke('alice')):
+            with self.assertRaises(invites.InviteError):
+                act()
+        self.assertEqual(self.user('alice')['password'], real)
+
+    def test_a_person_who_set_a_password_is_never_locked_or_removed(self):
+        token = self.make('alice')[0]['token']
+        invites.set_password(self.conn, self.where, token, PW)
+        mine = self.user('alice')['password']
+        for act in (lambda: self.renew('alice'), lambda: self.revoke('alice')):
+            with self.assertRaises(invites.InviteError):
+                act()
+        self.assertEqual(self.user('alice')['password'], mine)
+        self.assertIsNotNone(invites.check(self.conn, token))
+
+    def test_an_account_replaced_behind_an_open_invite_is_left_alone(self):
+        token = self.make('alice')[0]['token']
+        authelia.remove_user(self.where, 'alice')
+        authelia.add_user(self.where, 'alice', PW, ['viewers'])
+        real = self.user('alice')['password']
+        with self.assertRaises(invites.InviteError):
+            invites.set_password(self.conn, self.where, token, 'another long password')
+        with self.assertRaises(invites.InviteError):
+            self.revoke('alice')
+        self.assertEqual(self.user('alice')['password'], real)
+
+
+class Races(Base):
+    def test_two_password_posts_race_and_one_wins(self):
+        token = self.make('alice')[0]['token']
+        conns = [self.db.connect() for _ in range(2)]
+        for c in conns:
+            self.addCleanup(c.close)
+        gate, results = threading.Barrier(2), []
+
+        def post(c, pw):
+            gate.wait()
+            try:
+                results.append((pw, invites.set_password(c, self.where, token, pw)))
+            except invites.InviteError as exc:
+                results.append((pw, exc))
+        pws = [PW + ' one', PW + ' two']
+        ts = [threading.Thread(target=post, args=(c, pw)) for c, pw in zip(conns, pws)]
+        [t.start() for t in ts]
+        [t.join(60) for t in ts]
+        won = [pw for pw, r in results if r == 'alice']
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(won), 1, results)
+        self.assertEqual(sum(isinstance(r, invites.InviteError) for _, r in results), 1)
+        self.assertTrue(authelia.check_hash(won[0], self.user('alice')['password']))
+
+    def test_concurrent_writes_to_the_users_file_lose_nothing(self):
+        names = [f'p{i}' for i in range(12)]
+        for n in names:
+            authelia.add_user(self.where, n, None, ['viewers'], password_hash=authelia.locked_hash())
+        errors = []
+
+        def setpw(n):
+            try:
+                authelia.set_password(self.where, n, PW + n)
+            except Exception as exc:
+                errors.append(exc)
+
+        def add(n):
+            try:
+                authelia.add_user(self.where, n, None, ['viewers'], password_hash=authelia.locked_hash())
+            except Exception as exc:
+                errors.append(exc)
+        ts = [threading.Thread(target=setpw, args=(n,)) for n in names] + [threading.Thread(target=add, args=(f'new{i}',)) for i in range(12)]
+        [t.start() for t in ts]
+        [t.join(120) for t in ts]
+        self.assertEqual(errors, [])
+        users = authelia._users(self.where)
+        self.assertEqual(len(users), 24)
+        for n in names:
+            self.assertTrue(authelia.check_hash(PW + n, users[n]['password']), n)
 
 
 class Cli(Base):
