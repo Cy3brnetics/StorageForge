@@ -1,7 +1,9 @@
 """install.sh --edge: its options checked before anything is cloned, and install_edge run against a stand-in for Docker: the
 settings it writes, the URL, the certificate's fingerprint and the first-admin steps it prints."""
+import atexit
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -25,9 +27,14 @@ exit 0
 
 
 def functions() -> str:
-    """install.sh's helpers and install_edge, without its last line (main "$@")."""
+    """install.sh's helpers and install_edge, without its last line (main "$@"). Given as a line that reads them from a file, as the
+    script is longer than one argument of sh -c may be (128 KiB)."""
     text = SCRIPT.read_text()
-    return text[:text.rindex('main "$@"')]
+    fd, path = tempfile.mkstemp(prefix='install-functions-', suffix='.sh')
+    with os.fdopen(fd, 'w') as f:
+        f.write(text[:text.rindex('main "$@"')])
+    atexit.register(os.unlink, path)
+    return f'. {shlex.quote(path)}\n'
 
 
 class Options(unittest.TestCase):

@@ -22,7 +22,8 @@
 # --edge installs SF Edge's controller alone (docker-compose.edge.yml), without the rest of StorageForge: its page and API over
 # TLS behind a reverse proxy, and Authelia for the sign-in. Installing SF Edge from StorageForge is the preferred way; this is the
 # way without it (docs/edge-standalone.md). It runs the proxy branch unless you name another. The questions offer it as an
-# edition, "Edge controller only".
+# edition, "Edge controller only". --exit installs an SF Edge exit (docker/edge-exit/compose.yml) with the token an edge controller
+# made for it (docs/edge-exit.md, "Install"); on a Proxmox VE host it also forwards the exit's ports to its container.
 #
 # Run as root on a Proxmox VE host, it installs into a new LXC container instead of onto the host (asked, or the default without
 # questions; --no-lxc installs on the host as before): an unprivileged Debian container with Docker inside, made with pct, into
@@ -105,6 +106,15 @@ Usage: install.sh [options]
                        (anything but a private, loopback, CGNAT, link-local or ULA one, and 0.0.0.0 or ::) is refused
   --edge-public        with --edge --bind: allow a public address after all. The page is then on the internet, guarded only
                        by its sign-in: it is never there by default (docs/edge-standalone.md)
+  --exit               install an SF Edge exit (docker/edge-exit/compose.yml), not the StorageForge stack; it runs the proxy
+                       branch unless --branch or --ref says otherwise (docs/edge-exit.md). It publishes 80/tcp, 443/tcp, the
+                       edge network's WireGuard port, the relay ports 41000-41015/udp and the remote devices' port, if given
+  --exit-token-file FILE
+                       with --exit: the enrolment token the edge controller made for it (Tokens), in a file of yours or
+                       root's with mode 0600. Needed the first time; it is copied to DIR/secrets/edge-exit.token (0600)
+  --exit-wg-port N     with --exit: the edge network's WireGuard port (the controller's Network tab). Needed the first time
+  --exit-devices-port N
+                       with --exit: the remote devices' WireGuard port, when the exit has some (the Devices tab)
   --tailscale-authkey-file FILE
                        join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
                        key in $STORAGEFORGE_TS_AUTHKEY (which wins over an answers file's tailscale_authkey_file). It is
@@ -163,6 +173,7 @@ main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     edge=0; bind=''; domain=''; edge_public=0
+    exit_node=0; exit_token=''; exit_tokenfile=''; exit_wg=''; exit_dev=''      # --exit: the token is read into exit_token, never argv
     ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
     ts_from=''; ts_keyfile_from=''; ts_unowned=0              # answers or option: where ts=no and ts_keyfile came from
     interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
@@ -204,6 +215,10 @@ main() {
             --bind) [ $# -ge 2 ] || die "--bind needs a value"; bind=$2; shift 2 ;;
             --domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
             --edge-public) edge_public=1; shift ;;
+            --exit) exit_node=1; shift ;;
+            --exit-token-file) [ $# -ge 2 ] || die "--exit-token-file needs a value"; exit_tokenfile=$2; shift 2 ;;
+            --exit-wg-port) [ $# -ge 2 ] || die "--exit-wg-port needs a value"; exit_wg=$2; shift 2 ;;
+            --exit-devices-port) [ $# -ge 2 ] || die "--exit-devices-port needs a value"; exit_dev=$2; shift 2 ;;
             --tailscale-authkey-file) [ $# -ge 2 ] || die "--tailscale-authkey-file needs a value"
                 ts_keyfile=$2; ts_keyfile_from=option; ts_key=''; ts_unsay; shift 2 ;;
             --tailscale-hostname) [ $# -ge 2 ] || die "--tailscale-hostname needs a value"; ts_host=$2; ts_unsay; shift 2 ;;
@@ -242,11 +257,12 @@ main() {
             fi
         fi
         [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
-    else
+    elif [ "$exit_node" -eq 0 ]; then
         [ -z "$bind" ] || die "--bind is for --edge; the StorageForge stack takes --localhost"
         [ -z "$domain" ] || die "--domain is for --edge"
         [ "$edge_public" -eq 0 ] || die "--edge-public is for --edge --bind"
     fi
+    exit_validate
     [ -z "$logo" ] || logo_check "$logo" || exit 1
     [ -z "$admin_user" ] || name_check "$admin_user" || exit 1
     [ -z "$admin_email" ] || email_check "$admin_email" || exit 1
@@ -365,6 +381,10 @@ main() {
 
     if [ "$edge" -eq 1 ]; then
         install_edge
+        exit 0
+    fi
+    if [ "$exit_node" -eq 1 ]; then
+        install_exit
         exit 0
     fi
 
@@ -764,6 +784,232 @@ To upgrade later, run this installer again with --edge.
 SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
 }
+# ── an SF Edge exit (--exit): docs/edge-exit.md, "Install" ───────────────────────────────────────────────────────────────
+# What the edge-exit step does on a managed host (storageforge_index/steps_edgeexit.py), from this checkout: the token in a file only
+# root reads and on no command line, CrowdSec's bouncer key made here once, then docker/edge-exit/compose.yml up, built from source.
+EXIT_NEVER='22 8006 8470 8471'     # management ports: never published by an exit nor forwarded to one (storageforge_edge/composefiles.py NEVER)
+EXIT_RELAY_FIRST=41000             # the relay ports docker/edge-exit/compose.yml publishes (STORAGEFORGE_EDGE_RELAY_PORTS there)
+EXIT_RELAY_PORTS=16
+
+# port_check N KEY: an exit's UDP port, 1024 to 65535, not a management port nor a relay port (why not in $aerr)
+port_check() {
+    aerr=''
+    if ! num_in "$1" 1024 65535; then aerr="$2 is a port from 1024 to 65535, not $1"; return 1; fi
+    case " $EXIT_NEVER " in *" $1 "*) aerr="$2: $1 is a management port, never published by an exit"; return 1 ;; esac
+    if [ "$1" -ge "$EXIT_RELAY_FIRST" ] && [ "$1" -lt $((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS)) ]; then
+        aerr="$2: $1 is one of the relay ports ($EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))), which the exit publishes for themselves"; return 1
+    fi
+}
+# exit_token_check TOKEN: the shape of an SF Edge enrolment token (the token itself is never in the message)
+exit_token_check() {
+    case $1 in
+        sfe1.?*|sfe2.?*) case $1 in *[!A-Za-z0-9._-]*) ;; *) [ ${#1} -gt 3000 ] || return 0 ;; esac ;;
+    esac
+    printf 'error: that is not an SF Edge enrolment token (sfe1.<secret>.<fingerprint>, or sfe2...), as the edge controller shows it once\n' >&2
+    return 1
+}
+
+# exit_validate: --exit and its options, before anything is done; the token read into exit_token
+exit_validate() {
+    if [ "$exit_node" -eq 0 ]; then
+        [ -z "$exit_tokenfile$exit_wg$exit_dev" ] || die "--exit-token-file, --exit-wg-port and --exit-devices-port are for --exit"
+        return 0
+    fi
+    [ "$edge" -eq 0 ] || die "give --edge or --exit, not both: each is installed on its own"
+    [ "$postgres$localhost$auto" = 000 ] || die "--postgres, --localhost and --auto-update are for the StorageForge stack, not an exit"
+    [ -z "$port" ] || die "--port is for the StorageForge stack: an exit publishes 80 and 443"
+    [ -z "$features$display_name$logo$site_name$admin_user$admin_email$auth_domain$auth_domains" ] || \
+        die "--features, --display-name, --logo, --site-name, --admin-user, --admin-email and --auth-domain are for the StorageForge stack, not an exit"
+    [ -z "$ts_keyfile$ts_host" ] && [ "$ts_yes" -eq 0 ] || die "an exit has no Tailscale container: it reaches its controller over the edge network"
+    ts=no
+    if [ -n "$exit_wg" ]; then port_check "$exit_wg" --exit-wg-port || die "$aerr"; fi
+    if [ -n "$exit_dev" ]; then
+        port_check "$exit_dev" --exit-devices-port || die "$aerr"
+        [ "$exit_dev" != "$exit_wg" ] || die "--exit-devices-port is the remote devices' port, not the edge network's"
+    fi
+    if [ -n "$exit_tokenfile" ]; then
+        secret_read "$exit_tokenfile" 'the exit token file' || die "$aerr"
+        exit_token_check "$secret" || { secret=''; exit 1; }
+        exit_token=$secret; secret=''
+    fi
+    [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
+}
+
+# kv_set FILE KEY VALUE: add or replace one line of an env file
+kv_set() {
+    if grep -q "^$2=" "$1" 2>/dev/null; then
+        tmp=$(mktemp) && grep -v "^$2=" "$1" > "$tmp" && cat "$tmp" > "$1" && rm -f "$tmp"
+    fi
+    printf '%s=%s\n' "$2" "$3" >> "$1"
+}
+
+install_exit() {
+    app=$dir/storageforge-indexer
+    ed=$app/docker/edge-exit
+    [ -f "$ed/compose.yml" ] || die "$target has no SF Edge exit (docker/edge-exit/compose.yml): use --branch proxy"
+    envf=$ed/.env
+    [ -f "$envf" ] || : > "$envf"
+    chmod 600 "$envf"
+    [ -n "$exit_wg" ] || exit_wg=$(env_get STORAGEFORGE_EDGE_WG_PORT "$envf")
+    [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
+    [ -n "$exit_dev" ] || exit_dev=$(env_get STORAGEFORGE_EDGE_DEVICES_PORT "$envf")
+    tokf=$dir/secrets/edge-exit.token
+    mkdir -p "$dir/secrets"; chmod 700 "$dir/secrets"
+    if [ -n "$exit_token" ]; then
+        rm -f "$tokf"
+        ( umask 077 && printf '%s\n' "$exit_token" > "$tokf" )
+        exit_token=''
+    elif [ ! -s "$tokf" ]; then
+        die "--exit-token-file FILE is needed the first time: the token the edge controller made for this exit (Tokens, or token new --kind exit)"
+    fi
+    kv_set "$envf" STORAGEFORGE_EDGE_WG_PORT "$exit_wg"
+    kv_set "$envf" STORAGEFORGE_EDGE_TOKEN_FILE "$tokf"
+    if [ -z "$(env_get STORAGEFORGE_EDGE_CROWDSEC_KEY "$envf")" ]; then       # made here once, and never leaves this machine
+        kv_set "$envf" STORAGEFORGE_EDGE_CROWDSEC_KEY "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+    fi
+    set -- -f compose.yml
+    if [ -n "$exit_dev" ]; then
+        kv_set "$envf" STORAGEFORGE_EDGE_DEVICES_PORT "$exit_dev"
+        printf '%s\n' '# the remote devices'"'"' port, written by install.sh --exit-devices-port' 'services:' '  exit:' "    ports: [\"$exit_dev:$exit_dev/udp\"]" > "$ed/compose.devices.yml"
+        set -- "$@" -f compose.devices.yml
+    fi
+    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
+    run="cd $ed && ${sudo_prefix}docker compose $* --env-file .env"
+    if [ "$start" -eq 0 ]; then
+        say "Ready in $ed. Start it with: $run up -d --build"
+        return 0
+    fi
+    say "Building and starting the exit (the first build takes a while: nginx, ModSecurity and the rest are built from source)"
+    cd "$ed"
+    $DOCKER compose "$@" --env-file .env up -d --build
+    say "Checking that it stays running"
+    i=0
+    while [ "$i" -lt 6 ]; do
+        sleep 5
+        [ -n "$($DOCKER compose "$@" --env-file .env ps --status running -q exit 2>/dev/null)" ] || \
+            die "the exit did not stay running: $run logs exit says why (a token used up or out of date, a controller it cannot reach yet, or no WireGuard in this kernel)"
+        i=$((i + 1))
+    done
+    udp="$exit_wg/udp${exit_dev:+, $exit_dev/udp}, $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
+    cat <<EOF
+
+The SF Edge exit ($target) runs in $ed: deny by default, behind its WAF. It publishes 80/tcp, 443/tcp and $udp,
+and nothing else. Its token is in $tokf, which only root reads, and on no command line.
+
+1. On this machine's public address, open 80/tcp, 443/tcp and $udp: forward them to this machine when it is
+   behind a router. Never 22, and never the edge controller's ports (8470, 8471).
+2. The edge controller calls the exit on $exit_wg/udp and enrols it over that tunnel: the Exits tab shows it once it has.
+   Its status: $run exec exit storageforge-edge-exit status
+3. Publish a resource on the controller (Resources) and give it this exit (docs/edge-exit.md).
+
+To upgrade later, run this installer again with --exit.
+SF Edge's exit is not lab-tested on the internet yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
+EOF
+}
+
+# ── an exit in a container on a Proxmox VE host: the host's firewall ─────────────────────────────────────────────────────────
+# exit_lxc_ports: the exit's ports for the host's side: given, else the ones a re-run recorded; needed before anything changes
+exit_lxc_ports() {
+    [ -n "$exit_wg" ] || exit_wg=$(rec_get exit_wg_port "$record")
+    [ -n "$exit_dev" ] || exit_dev=$(rec_get exit_devices_port "$record")
+    [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
+    if [ ! -r "$record" ] && [ -z "$exit_token" ]; then
+        die "--exit-token-file FILE is needed the first time: the token the edge controller made for this exit (Tokens, or token new --kind exit)"
+    fi
+}
+# exit_udp: the exit's WireGuard ports, the edge network's and the remote devices', in order, one a line
+exit_udp() { printf '%s\n' "$exit_wg" ${exit_dev:+"$exit_dev"} | sort -n -u; }
+
+# edgednat_ruleset IFACE EXIT PUBLIC: the table ip storageforge_edge_dnat, word for word as the edge-dnat step's generator writes it
+# (storageforge_edge/composefiles.py dnat_ruleset, with the relay ports the exit publishes), so that step can take it over later
+edgednat_ruleset() {
+    m="iifname \"$1\"${3:+ ip daddr $3}"
+    printf '%s\n' "# the edge exit's forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s), nothing else." \
+        'table ip storageforge_edge_dnat {' '	counter forwarded { comment "sent to the exit" }' '	chain prerouting {' \
+        '		type nat hook prerouting priority dstnat; policy accept;'
+    for p in 80 443; do printf '\t\t%s tcp dport %s counter name "forwarded" dnat to %s:%s\n' "$m" "$p" "$2" "$p"; done
+    for p in $(exit_udp); do
+        printf '\t\t%s udp dport %s counter name "forwarded" dnat to %s:%s comment "the edge network'"'"'s WireGuard"\n' "$m" "$p" "$2" "$p"
+    done
+    printf '\t\t%s udp dport %s-%s counter name "forwarded" dnat to %s comment "the edge network'"'"'s relay ports"\n' \
+        "$m" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$2"
+    printf '%s\n' '	}' '}'
+}
+
+# lxc_forward_rules: in the private bridge's forward chain, what is forwarded to the exit, and nothing else
+lxc_forward_rules() {
+    [ "$exit_node" -eq 1 ] || return 0
+    exit_lxc_ports
+    printf '\t\tiifname "%s" oifname "%s" ip daddr %s tcp dport { 80, 443 } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip"
+    printf '\t\tiifname "%s" oifname "%s" ip daddr %s udp dport { %s, %s-%s } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip" \
+        "$(exit_udp | paste -sd, - | sed 's/,/, /g')" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))"
+}
+
+# lxc_firewall: an exit's ports from this host's public address to its container (on the private bridge, the table ip
+# storageforge_edge_dnat), and the matching rules of the Proxmox VE firewall when it is on. Never 22, 8006, 8470 or 8471
+lxc_firewall() {
+    [ "$exit_node" -eq 1 ] || return 0
+    exit_lxc_ports
+    rec_set exit_wg_port "$exit_wg"
+    rec_set exit_devices_port "$exit_dev"
+    if [ "$lxc_priv" -eq 1 ]; then
+        dn=$PVE_ROOT/etc/storageforge/firewall
+        mkdir -p "$dn"
+        edgednat_ruleset "$pub_if" "$ct_ip" "$pub_addr" > "$dn/edgednat.nft.new"
+        # the same last word as the step's and storageforge-fwrules': a management port is never forwarded
+        if grep -Eq 'dport (22|8006|8470|8471)([^0-9]|$)|:(22|8006|8470|8471)([^0-9]|$)' "$dn/edgednat.nft.new"; then
+            rm -f "$dn/edgednat.nft.new"; die "these forwards would name a management port (22, 8006, 8470 or 8471), which is never forwarded to an exit"
+        fi
+        nft_take ip storageforge_edge_dnat "$dn/edgednat.nft.new" "$dn/edgednat.nft" \
+            "forwards 80/tcp, 443/tcp and $(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) and $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp from $pub_addr on $pub_if to the exit at $ct_ip, and nothing else (nft table ip storageforge_edge_dnat, /etc/storageforge/firewall/edgednat.nft, which the edge-dnat step can take over)"
+    fi
+    pve_fw_rules
+}
+
+# rec_set KEY VALUE: one value of the container's record
+rec_set() {
+    [ -f "$record" ] || return 0
+    tmp=$(mktemp) && grep -v "^$1=" "$record" > "$tmp"; printf '%s=%s\n' "$1" "$2" >> "$tmp"; cat "$tmp" > "$record"; rm -f "$tmp"
+}
+
+# pve_fw_rules: when the Proxmox VE firewall is on (the datacenter's, or the container's), the exit's ports as IN rules of the
+# container (/etc/pve/firewall/ID.fw), marked as the installer's. The firewall itself is never turned on or off
+pve_fw_rules() {
+    fw=$PVE_ROOT/etc/pve/firewall
+    on=0
+    for f in "$fw/cluster.fw" "$fw/$ct_id.fw"; do
+        grep -Eq '^[[:space:]]*enable:[[:space:]]*1' "$f" 2>/dev/null && on=1
+    done
+    [ "$on" -eq 1 ] || return 0
+    mark='# storageforge-lxc: the SF Edge exit'
+    rules=$(printf 'IN ACCEPT -p tcp -dport 80 -log nolog %s\nIN ACCEPT -p tcp -dport 443 -log nolog %s\n' "$mark" "$mark"
+            for p in $(exit_udp); do printf 'IN ACCEPT -p udp -dport %s -log nolog %s\n' "$p" "$mark"; done
+            printf 'IN ACCEPT -p udp -dport %s:%s -log nolog %s\n' "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$mark")
+    old=$(grep -vF "$mark" "$fw/$ct_id.fw" 2>/dev/null || true)
+    if printf '%s\n' "$old" | grep -q '^\[RULES\]'; then
+        new=$(printf '%s\n' "$old" | R=$rules awk '{ print } /^\[RULES\]/ { print ENVIRON["R"] }')
+    else
+        new=$(printf '%s\n\n[RULES]\n%s\n' "$old" "$rules" | sed '/./,$!d')
+    fi
+    # /etc/pve is Proxmox's cluster file system: written in place, not renamed into
+    if [ "$(cat "$fw/$ct_id.fw" 2>/dev/null)" != "$new" ]; then
+        mkdir -p "$fw"
+        printf '%s\n' "$new" > "$fw/$ct_id.fw"
+        host_did "the Proxmox VE firewall is on: added IN rules for the exit's ports to the container's (/etc/pve/firewall/$ct_id.fw)"
+    fi
+}
+
+# lxc_end_role: an exit's ports, forwarded by this host or to be forwarded by the router in front
+lxc_end_role() {
+    [ "$exit_node" -eq 1 ] || return 0
+    udp="$(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
+    if [ "$lxc_priv" -eq 1 ]; then
+        printf '\nThis host forwards 80/tcp, 443/tcp and %s from %s (%s) to the exit at %s.\n22, 8006 and the edge controller'"'"'s ports stay this host'"'"'s, or nobody'"'"'s.\n' "$udp" "$pub_addr" "$pub_if" "$ct_ip"
+    else
+        printf '\nThe exit has its own address, %s: forward 80/tcp, 443/tcp and %s to it on the router in front of it.\n' "$ct_ip" "$udp"
+    fi
+}
+
 # next_steps: what a branch adds to the last steps, after the first host: on the proxy branch, SF Edge (docs/edge.md)
 next_steps() {
     cat <<EOF
@@ -839,17 +1085,43 @@ Automatic updates are on: each hour, a newer signed $channel release is installe
 LXC_INBOX=/root/.storageforge-install     # in the container: what is pushed in. The secrets are removed after the run
 LXC_NET_DEFAULT=10.89.0.1/24
 
-# What a branch with more to install (the proxy branch's SF Edge) changes, and nothing else:
-lxc_role() { echo storageforge; }                              # which installation the container is for: one container each
-lxc_role_defaults() { lxc_def_host=storageforge; lxc_def_memory=4096; }   # its host name and memory
-lxc_role_private() { return 1; }                               # true when it goes on a private bridge by default (an exit)
-lxc_role_words() { :; }                                        # its own options for the run inside, words without spaces
-lxc_role_secrets() { :; }                                      # its own secrets, into the answers file $1 (lxc_push_secret)
-lxc_firewall() { :; }                                          # what it needs on the host's firewall, once the address is known
-lxc_forward_rules() { :; }                                     # more lines for the private bridge's forward chain
-lxc_loader_lines() { echo 'load ip storageforge_lxc /etc/storageforge-lxc/lxc.nft'; }   # the tables loaded at boot
-lxc_end_role() { :; }                                          # what it adds to the last words
-lxc_self_url() { echo "$INSTALL_URL"; }                        # where this installer is fetched again when it was piped to sh
+# What a branch with more to install changes, and nothing else. On this branch: SF Edge's controller (--edge, the role edge) and an exit (--exit, the role exit) each have a container of their own
+lxc_role() { if [ "$exit_node" -eq 1 ]; then echo exit; elif [ "$edge" -eq 1 ]; then echo edge; else echo storageforge; fi; }
+lxc_role_defaults() {
+    case $(lxc_role) in
+        exit) lxc_def_host=sf-exit; lxc_def_memory=2048; exit_lxc_ports ;;
+        edge) lxc_def_host=sf-edge; lxc_def_memory=2048 ;;
+        *) lxc_def_host=storageforge; lxc_def_memory=4096 ;;
+    esac
+}
+lxc_role_private() { [ "$exit_node" -eq 1 ]; }
+# lxc_firewall, lxc_forward_rules and lxc_end_role: with the exit's, after install_exit
+lxc_role_words() {
+    if [ "$exit_node" -eq 1 ]; then
+        echo --exit
+        [ -z "$exit_wg" ] || echo "--exit-wg-port $exit_wg"
+        [ -z "$exit_dev" ] || echo "--exit-devices-port $exit_dev"
+    elif [ "$edge" -eq 1 ]; then
+        echo --edge
+        [ -z "$domain" ] || echo "--domain $domain"
+        # its page on the container's own address, unless said otherwise: 127.0.0.1 there would reach nobody
+        if [ -n "$bind" ]; then echo "--bind $bind"; elif [ "$localhost" -eq 0 ]; then echo "--bind $ct_ip"; fi
+        [ "$edge_public" -eq 0 ] || echo --edge-public
+    fi
+}
+lxc_role_secrets() {
+    [ "$exit_node" -eq 1 ] && [ -n "$exit_token" ] || return 0
+    printf '%s\n' "$exit_token" | lxc_push_secret exit-token
+    pushed="$pushed $LXC_INBOX/exit-token"
+    echo "exit_token_file=$LXC_INBOX/exit-token" >> "$1"
+}
+lxc_loader_lines() {
+    echo 'load ip storageforge_lxc /etc/storageforge-lxc/lxc.nft'
+    echo 'load ip storageforge_edge_dnat /etc/storageforge/firewall/edgednat.nft'
+}
+lxc_self_url() {
+    if [ "$exit_node" -eq 1 ] || [ "$edge" -eq 1 ]; then echo "${INSTALL_URL%/main/install.sh}/proxy/install.sh"; else echo "$INSTALL_URL"; fi
+}
 
 # lxc_option NAME VALUE: one --lxc-NAME option, checked (why not in $aerr)
 lxc_option() {
@@ -1894,6 +2166,13 @@ answer() {
             got=$(ts_key_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
             secret=''; ts_keyfile=$v; ts_keyfile_from=answers ;;
         edge) yes_no "$v" || return 1; edge=$yn ;;
+        exit) yes_no "$v" || return 1; exit_node=$yn ;;
+        exit_token_file)
+            secret_read "$v" 'the exit token file' || return 1
+            got=$(exit_token_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
+            secret=''; exit_tokenfile=$v ;;
+        exit_wg_port) port_check "$v" 'exit_wg_port' || return 1; exit_wg=$v ;;
+        exit_devices_port) port_check "$v" 'exit_devices_port' || return 1; exit_dev=$v ;;
         edge_public) yes_no "$v" || return 1; edge_public=$yn ;;
         domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; domain=$got ;;
         bind) got=$(bind_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; bind=$v ;;

@@ -57,6 +57,40 @@ guest's own address. A plan saved before this that still asks for `api_port` is 
 host, and a Proxmox VE firewall that filters forwarded traffic has to let these ports through. TCP and UDP resources on other ports
 are not forwarded by it.
 
+### With install.sh
+
+`install.sh --exit` does step 2 on the machine it runs on, from the `proxy` branch:
+
+    install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
+    sh install.sh --exit --exit-token-file ./edge-exit.token --exit-wg-port 53311 [--exit-devices-port 53312]
+
+It writes the token to `secrets/edge-exit.token` (0600, never on a command line), `docker/edge-exit/.env` (0600) with the WireGuard
+port, the token file and a CrowdSec key made once, and for `--exit-devices-port` a `compose.devices.yml` that publishes that port too;
+then it builds and starts the exit and checks it stays running. The ports are refused when they are a management port (22, 8006,
+8470, 8471), below 1024, or among the relay ports (41000-41015), and `--exit` takes none of the StorageForge stack's options. A re-run
+needs neither the token nor the ports: it keeps the ones it has. The answers keys are `exit=yes`, `exit_token_file`, `exit_wg_port`
+and `exit_devices_port`. The wizard has no exit edition: give the options.
+
+**On a Proxmox VE host**, run as root, it makes an LXC container for the exit (`sf-exit`, 2048 MB; [On a Proxmox VE
+host](install.md#on-a-proxmox-ve-host)) and installs it there, and sets the host's firewall up for it:
+
+- When the host's own address (the default route's interface) is public, the container goes behind a bridge of its own
+  (`--lxc-private` is the default; `lxc_private=no` in the answers, `--lxc-bridge` or `--lxc-ip` says otherwise), and the host
+  forwards 80/tcp, 443/tcp, the WireGuard port(s) and the relay ports 41000-41015/udp from its public address to the container, in the
+  table `ip storageforge_edge_dnat` at `/etc/storageforge/firewall/edgednat.nft`, word for word as the `edge-dnat` step writes it, so
+  that step can take it over later. 22, 8006, 8470 and 8471 are never forwarded: they stay the host's. The bridge's forward chain
+  accepts those forwarded ports and drops anything else from outside to the container. Both tables are checked with `nft -c` before
+  they are loaded, and `storageforge-lxc-firewall.service` loads them at each boot.
+- When the host's address is private (behind a router), the container is on `vmbr0` with an address of its own, and the installer
+  says which ports to forward to it on the router: the host does not forward them, as the answers would leave by another way.
+- When the Proxmox VE firewall is on (the datacenter's or the container's), IN rules for those ports are added to the container's
+  `/etc/pve/firewall/ID.fw`, marked `# storageforge-lxc: the SF Edge exit`. The firewall itself is never turned on or off.
+
+The token goes into the container as a file of mode 0600 and is removed after the run. A re-run uses the same container and the
+recorded ports and changes nothing on the host when nothing has to change. To undo the host's part by hand: `nft delete table ip
+storageforge_edge_dnat`, then remove `edgednat.nft` and the marked lines of the container's firewall file, and the rest as in
+[On a Proxmox VE host](install.md#on-a-proxmox-ve-host).
+
 ## Publishing a resource
 
 On the edge controller (Resources): add the resource (its name, domain and protocol; a TCP or UDP one has a port of its own), give it
