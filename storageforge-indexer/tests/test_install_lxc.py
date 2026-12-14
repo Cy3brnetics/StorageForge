@@ -75,7 +75,7 @@ echo "pveam $*" >> "$T/calls"
 case $1 in
   list) [ -f "$T/templates" ] && sed 's|^|local:vztmpl/|' "$T/templates" ;;
   update) ;;
-  available) printf 'system          debian-12-standard_12.12-1_amd64.tar.zst\nsystem          debian-13-standard_13.1-1_amd64.tar.zst\nsystem          debian-13-standard_13.1-2_amd64.tar.zst\nsystem          alpine-3.22-default_20250617_amd64.tar.xz\n' ;;
+  available) printf 'system          debian-12-standard_12.12-1_amd64.tar.zst\nsystem          debian-13-standard_13.1-1_amd64.tar.zst\nsystem          debian-13-standard_13.1-2_amd64.tar.zst\nsystem          debian-13-standard_13.6-1_arm64.tar.zst\nsystem          alpine-3.22-default_20250617_amd64.tar.xz\n' ;;
   download) echo "$3" >> "$T/templates" ;;
 esac
 '''

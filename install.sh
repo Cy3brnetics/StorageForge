@@ -1049,11 +1049,12 @@ lxc_template() {
     tmpls=$(pvesm status --content vztmpl 2>/dev/null | awk 'NR > 1 && $3 == "active" { print $1 }')
     tmpl_st=$(printf '%s\n' "$tmpls" | grep -x local || printf '%s\n' "$tmpls" | head -n 1)
     [ -n "$tmpl_st" ] || die "no active storage here holds container templates (content vztmpl)"
-    tmpl=$(pveam list "$tmpl_st" 2>/dev/null | awk '{ sub(/.*\//, "", $1); print $1 }' | grep -E '^debian-1[23]-standard_' | sort -V | tail -n 1 || true)
+    arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)      # the list has other architectures' templates too
+    tmpl=$(pveam list "$tmpl_st" 2>/dev/null | awk '{ sub(/.*\//, "", $1); print $1 }' | grep -E "^debian-1[23]-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
     case $tmpl in debian-13-*) return 0 ;; esac
     pveam update >/dev/null 2>&1 || warn "pveam update failed: using the list of templates there is"
-    new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E '^debian-13-standard_' | sort -V | tail -n 1 || true)
-    [ -n "$new" ] || new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E '^debian-12-standard_' | sort -V | tail -n 1 || true)
+    new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E "^debian-13-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
+    [ -n "$new" ] || new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E "^debian-12-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
     if [ -n "$new" ] && [ "$new" != "$tmpl" ]; then
         say "Downloading the template $new to $tmpl_st"
         pveam download "$tmpl_st" "$new" || die "pveam download $tmpl_st $new failed"
