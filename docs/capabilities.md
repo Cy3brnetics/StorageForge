@@ -425,6 +425,7 @@
       - traffic view
       - path probe and relay matrix
       - relays and signed paths
+      - learning relay for pairs behind NAT at both ends
       - path drill
       - operator devices
       - lockdown

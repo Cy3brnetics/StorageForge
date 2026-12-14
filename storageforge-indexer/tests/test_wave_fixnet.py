@@ -123,7 +123,7 @@ class WgPskLine(pqnet.PskStepBase):
         if sc:
             r = subprocess.run([sc, '-s', 'bash', str(f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout)
-            steps = changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 't_wg_interface', 't_wg_peer')
+            steps = changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep', 't_wg_interface', 't_wg_peer')
             r = subprocess.run([sc, '-s', 'bash', '-e', 'SC2154', '-'], input=steps, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout)
         # a wg that refuses the key: the hook says so and wg-quick goes on, so the interface stays up without it

@@ -216,8 +216,10 @@ class GuardOnAHost(unittest.TestCase):
                     'SF_SYSCTL_DIR': str(self.sysctl)}
         self.ns = Namespace()
         self.addCleanup(lambda: self.ns.close())
-        self.sh('sysctl -q -w net.ipv4.ip_forward=0')
+        self.sh(self.LINKS)
         self.n = network()
+
+    LINKS = 'sysctl -q -w net.ipv4.ip_forward=0 && ip link add sf0 type dummy && ip link add eth0 type dummy'
 
     def sh(self, script):
         r = self.ns.run(script, self.env)
@@ -226,7 +228,7 @@ class GuardOnAHost(unittest.TestCase):
 
     def step(self, text, cut='10.203.15.192/26', fwd='1', scope='operators', state='present'):
         body = changes.bash_fn(steps_infra.BASH, 'fw_need_nft', 'fw_arm', 'fw_note') + steps_sfnetrules.BASH
-        words = [state, '10', base64.b64encode(text.encode()).decode(), hashlib.sha256(text.encode()).hexdigest(), '0', cut, fwd, 'sf0', scope]
+        words = [state, '10', base64.b64encode(text.encode()).decode(), hashlib.sha256(text.encode()).hexdigest(), '0', cut, fwd, 'sf0', scope, '', 'sf0' if fwd == '1' else '']
         out = self.sh(self.HARNESS + body + '\nt_sfnet_rules ' + ' '.join(f"'{w}'" for w in words) + '\nexit $((PROBLEMS > 0))\n')
         self.assertNotIn('conflict', out)
         return out
@@ -235,11 +237,14 @@ class GuardOnAHost(unittest.TestCase):
         return {line.split()[-1] for line in self.sh('nft list tables').splitlines() if line.startswith('table ')}
 
     def forwarding(self):
-        return self.sh('sysctl -n net.ipv4.ip_forward').strip()
+        """An access hub forwards on the interface alone: what its devices reach comes and goes over it. '1' when sf0 forwards and
+        the host as a whole and eth0 do not; '0' when none does."""
+        got = self.sh('sysctl -n net.ipv4.ip_forward net.ipv4.conf.sf0.forwarding net.ipv4.conf.eth0.forwarding').split()
+        return {('0', '1', '0'): '1', ('0', '0', '0'): '0'}.get(tuple(got), ' '.join(got))
 
     def test_forwarding_goes_on_with_the_rules_and_a_rollback_shuts_the_devices_out(self):
         self.step(ar.operators_ruleset(self.n, 'hub-a', 'sf0', 22))
-        self.assertEqual(self.tables(), {'storageforge_sfnet'})
+        self.assertEqual(self.tables(), {'storageforge_sfnet', 'storageforge_opfwd'})
         self.assertEqual(self.forwarding(), '1')
         self.assertTrue((self.sysctl / '90-storageforge-operators.conf').exists())
         journal = (self.dir / 'journal').read_text()
@@ -256,10 +261,10 @@ class GuardOnAHost(unittest.TestCase):
         # a reboot keeps the guard; the next load that knows the devices takes it away
         self.ns.close()
         self.ns = Namespace()
-        self.sh('sysctl -q -w net.ipv4.ip_forward=0 && "$FW" boot')
+        self.sh(self.LINKS + ' && "$FW" boot')
         self.assertIn('storageforge_sfnet_guard', self.tables())
         self.step(ar.operators_ruleset(self.n, 'hub-a', 'sf0', 22))
-        self.assertEqual(self.tables(), {'storageforge_sfnet'})
+        self.assertEqual(self.tables(), {'storageforge_sfnet', 'storageforge_opfwd'})
         self.sh('"$FW" confirm')
         # the last device homed here goes: the next load turns forwarding back, under the timer too
         self.step(ar.operators_ruleset(network(devices=[]), 'hub-a', 'sf0', 22), fwd='0')
@@ -270,7 +275,9 @@ class GuardOnAHost(unittest.TestCase):
         self.step(ar.operators_ruleset(self.n, 'hub-a', 'sf0', 22))
         self.ns.close()
         self.ns = Namespace()
-        self.sh('sysctl -q -w net.ipv4.ip_forward=1')       # what systemd-sysctl does with the drop-in at boot, before the boot unit
+        self.sh(self.LINKS)
+        self.sh(f'sysctl -q -p {self.sysctl}/90-storageforge-operators.conf')   # what systemd-sysctl does with the drop-in at boot, before the boot unit
+        self.assertEqual(self.forwarding(), '1')
         self.sh('"$FW" boot')
         self.assertEqual(self.tables(), {'storageforge_sfnet_guard'})
         self.assertEqual(self.forwarding(), '0')
@@ -280,9 +287,9 @@ class GuardOnAHost(unittest.TestCase):
         self.assertIn('sfnet-default-deny', sfnet_text)
         self.sh('"$FW" confirm')
         self.step('', state='absent', scope='')
-        self.assertEqual(self.tables(), {'storageforge_sfnet_guard'})
+        self.assertEqual(self.tables(), {'storageforge_sfnet_guard', 'storageforge_opfwd'}, 'forwarding stays as it was, on sf0 alone')
         self.sh('"$FW" revert')
-        self.assertEqual(self.tables(), {'storageforge_sfnet'})
+        self.assertEqual(self.tables(), {'storageforge_sfnet', 'storageforge_opfwd'})
 
 
 class Kept(unittest.TestCase):

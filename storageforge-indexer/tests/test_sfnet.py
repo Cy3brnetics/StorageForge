@@ -182,7 +182,7 @@ esac
         from storageforge_index import changes, steps_infra
         plan = changes.normalize({'name': 'p', 'tasks': [{'type': 'wg-peer', 'host': 'nas', 'params': params}]})
         p = plan['tasks'][0]['params']
-        body = re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
+        body = changes.bash_fn(steps_infra.BASH, 'wg_route_sweep') + re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
         call = ' '.join(shlex.quote(str(p.get(a) or '')) for a in changes.ARGS['wg-peer'])
         prelude = 'ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; info() { :; }; act() { echo "changed: $*"; }; try() { "$@"; }\n'
         ran = subprocess.run(['bash', '-c', prelude + body + f'\nt_wg_peer {call}\n'], capture_output=True, text=True, env=self.env)

@@ -534,7 +534,7 @@ def register(web, ctx):
     def api_sfnet_plan():
         # a pair of peers without its preshared key gets one in the vault first: the plan names it, and its apply sends it
         made = sfnetwork.plan(conn(), actor(), lambda: Vault(db, conn()).unlock())
-        core.audit(conn(), actor(), 'sfnet.plan', 'ok', str(made['plan_id'] or ''), {'tasks': made['tasks']})
+        core.audit(conn(), actor(), 'sfnet.plan', 'ok', str(made['plan_id'] or ''), {'tasks': made['tasks'], 'kept': made.get('kept') or []})
         return jsonify(made)
 
     @web.post('/api/sfnet/psk')

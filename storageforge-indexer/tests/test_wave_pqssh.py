@@ -472,6 +472,7 @@ class SiteGuard(unittest.TestCase):
                          r'GIT_SSH_COMMAND="ssh \$\{SSHO\[\*\]\}"'],
         'breakglass.py': [r'ssh -L 8442:'],                                                     # the docstring: a person's own ssh, to the socket
         'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r"if not shutil\.which\('ssh-copy-id'\)"],   # is it there
+        'mgmtgw.py': [r"'www-ssl', 'ssh'\)"],                                                 # RouterOS's /ip service names (ros-service-from)
         'moves.py': [r'ssh "\$kex"', r'"ssh \$kex ', r'ssh-copy-id \$\{S_SRC_LOGIN', r'sudo ssh-copy-id',      # advice to a person
                      r'"\$\(command -v ssh\)" "\$\{kex:\+\$kex \}"',
                      r"in words: 'restic backup01:/srv"],                                   # a docstring's example of a repository
@@ -490,6 +491,7 @@ class SiteGuard(unittest.TestCase):
                       r'rclone sshfs mount\.davfs'],                                            # the commands a scan looks for
         'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'ok "ssh client: \$\(command -v ssh\)"'],
         'reset.py': [r"for d in \('ssh', 'home'"],                                              # a data folder
+        'rostranspiler.py': [r"'ftp', 'ssh', 'telnet'"],                                       # RouterOS's /ip service names
         'runner.py': [r'ssh -o IdentityAgent=<sock>'],                                          # docstring
         'sfagent.py': [r'──ssh storageforge-agentctl@host──►'],                               # the module docstring's picture
         'scriptkit.py': [r'ssh "\$kex"', r'ssh -o ControlPath="\$CTL/s" -O exit', r'ssh "\$\{SSHO\[@\]\}"', r'scp -q "\$KEX"',

@@ -7,8 +7,10 @@
    acknowledgements; for a host under lockdown, its findings, its lifeline, its exposure check and what a person does when the
    private network is down (its runbook and break-glass method). Enforce goes the canary first, then small batches; Unlock all
    takes every lockdown off, the last enforced first. Every change asks for the second factor again and is audited; a plan goes
-   to Changes. Every string goes through t() (locales/en.json); names and addresses reach the page as text only. Loaded after
-   sfnetview.js, whose helpers it uses. */
+   to Changes. The last section is this controller's own web UI (stage D): offered only once an operator device is confirmed over the
+   private network and the link can lock the UI where it runs; a lock is started here, confirmed from an operator device over the
+   private network before its deadline (or taken away by itself), and taken off. Every string goes through t() (locales/en.json);
+   names and addresses reach the page as text only. Loaded after sfnetview.js, whose helpers it uses. */
 
 const LKD = { host: null, pf: {}, sel: new Set() };
 
@@ -160,10 +162,54 @@ async function lkdDetails(h, d, may) {
       h.require_sfnet ? sfnAct(t('lock.off_lan'), t('lock.plan.offlan.title', { hosts: host }), () => lkdPlan([host], 'off', 'lan'), 'btn ghost sm') : '') : '');
 }
 
+// this controller's own web UI (lockdown.ui_*, /api/lockdown/ui-start, ui-confirm, ui-off): the link locks it, a confirm from an
+// operator device over the private network keeps it
+async function lkdUiStart() {
+  const f = await formDialog({ title: t('lock.ui.start.title'), body: t('lock.ui.start.body'), confirm: t('lock.ui.start.confirm'), fields: [
+    { name: 'minutes', label: t('lock.ui.minutes'), value: '10', inputmode: 'numeric', validate: (v) => (/^[1-9]\d{0,2}$/.test(v) && Number(v) <= 120 ? '' : t('lock.ui.minutes.bad')) },
+    { name: 'breakglass', label: t('lock.ui.bg.field'), maxlength: 2000 }] });
+  if (!f) return false;
+  const bg = (f.breakglass || '').split(/[\s,]+/).filter(Boolean);
+  try {
+    await postJSON('/api/lockdown/ui-start', { minutes: Number(f.minutes), breakglass: bg });
+  } catch (err) {
+    const why = (err.body && err.body.refusals) || [];
+    notify(why.length ? why.map((r) => r.text).join(' · ') : sfnErr(err), 'error');
+  }
+  return true;
+}
+
+function lkdUi(u, may) {
+  const phase = sfNode('p', { class: u.phase === 'locked' ? 'st-ok' : u.phase === 'window' ? 'st-warn' : 'muted' }, t(`lock.ui.phase.${u.phase}`),
+    u.phase === 'window' && u.deadline ? sfNode('span', {}, ' · ', t('lock.ui.deadline'), ' ', timeEl(u.deadline)) : '');
+  const link = u.link ? sfNode('p', { class: 'muted small' }, t('lock.ui.link', { state: u.link.state }),
+    u.link.dropped ? sfNode('span', {}, ' · ', t('lock.ui.link.dropped', { n: u.link.dropped })) : '') : '';
+  // a refusal that no step on this page can lift (the way this controller is set up) is said first, with the setup that allows the lock
+  const setup = (u.refusals || []).find((r) => r.code === 'no-front' || r.code === 'userland-proxy');
+  const why = !u.offered && u.phase === 'off' ? sfNode('div', { class: 'stack' },
+    setup ? sfNode('p', { class: 'st-warn' }, t(`lock.ui.setup.${setup.code}`)) : '', sfNode('p', { class: 'muted' }, t('lock.ui.not_offered')),
+    sfNode('ul', { class: 'list' }, u.refusals.map((r) => sfNode('li', {}, r.text)))) : '';
+  const done = u.phase === 'locked' && u.confirmed_by ? sfNode('p', { class: 'muted small' }, t('lock.ui.confirmed', { by: u.confirmed_by, source: u.source || '' })) : '';
+  const bg = u.phase !== 'off' ? sfNode('p', { class: 'muted small' }, u.breakglass.length ? t('lock.ui.bg', { list: u.breakglass.join(', ') }) : t('lock.ui.bg.none')) : '';
+  const findings = u.findings.length ? sfNode('ul', { class: 'list' }, u.findings.map((f) => sfNode('li', { class: f.level === 'crit' ? 'st-failed' : 'st-warn' }, f.text))) : '';
+  const acts = may ? sfNode('div', { class: 'row wrap' },
+    u.offered && u.phase !== 'window' ? sfnAct(t('lock.ui.start'), t('lock.ui.start.title'), lkdUiStart, 'btn sm') : '',
+    u.phase === 'window' ? sfnAct(t('lock.ui.confirm'), t('lock.ui.confirm.title'), async () => {
+      try {
+        await postJSON('/api/lockdown/ui-confirm', {});
+        notify(t('lock.ui.confirm.done'), 'ok');
+      } catch (err) { notify(sfnErr(err), 'error'); }
+      return true;
+    }, 'btn sm') : '',
+    u.phase === 'window' || u.phase === 'locked' ? sfnAct(t('lock.ui.off'), t('lock.ui.off.title'), () => postJSON('/api/lockdown/ui-off', {}), 'btn ghost sm') : '') : '';
+  return sfNode('section', { id: 'lkd-ui', class: 'stack', 'aria-labelledby': 'lkd-ui-h' }, sfNode('h3', { id: 'lkd-ui-h' }, t('lock.ui.h')),
+    sfNode('p', { class: 'muted small' }, t('lock.ui.lede')), phase, link, done, bg, findings, why, acts);
+}
+
 async function lockdownTab(content) {
   const d = await getJSON('/api/lockdown');
   const may = can('security.manage');
-  if (!d.hosts.length) { content.replaceChildren(sfNode('p', { class: 'muted' }, t('lock.no_hosts'))); return; }
+  if (!d.hosts.length) { content.replaceChildren(sfNode('p', { class: 'muted' }, t('lock.no_hosts')), d.ui ? lkdUi(d.ui, may) : ''); return; }
   const pick = (h) => {
     const box = sfNode('input', { type: 'checkbox', 'aria-label': t('lock.select', { host: h.host }), checked: LKD.sel.has(h.host) });
     box.addEventListener('change', () => { if (box.checked) LKD.sel.add(h.host); else LKD.sel.delete(h.host); });
@@ -188,5 +234,5 @@ async function lockdownTab(content) {
     sfNode('p', { class: 'muted small' }, t('lock.enforce_lede', { size: d.batch_size })),
     d.canary ? sfNode('p', { class: 'muted small' }, t('lock.canary.is', { host: d.canary })) : '',
     d.controller_machine ? sfNode('p', { class: 'muted small' }, t('lock.controller_machine', { host: d.controller_machine })) : '',
-    rows, several, shown ? await lkdDetails(shown, d, may) : '');
+    rows, several, shown ? await lkdDetails(shown, d, may) : '', d.ui ? lkdUi(d.ui, may) : '');
 }

@@ -261,7 +261,9 @@ async function deviceCard(name) {
     btn('Compose', () => { MG.target = d.name; setView('compose'); }),
     el('a', { class: 'mg-btn', href: `#/topology?focus=${encodeURIComponent(`dev:${d.name}`)}&hops=1` }, 'Topology'),
     el('a', { class: 'mg-btn', href: `#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
+    d.platform === 'routeros' && can('devices.apply') ? btn(t('mgw.sf.button'), () => serviceFrom(d, svcOut)) : null,
     can('devices.manage') ? btn('Remove', async () => { await call(`/api/devices/${encodeURIComponent(d.name)}`, 'DELETE'); MG.device = null; setView('devices'); }, 'danger') : null);
+  const svcOut = el('div', {});
   const nonLo = (net.interfaces || []).filter((i) => i.kind !== 'loopback');
   const portsGrid = nonLo.length ? el('div', { class: 'pve-ports' }, ...nonLo.map((i) => {
     const up = String(i.state).toLowerCase() === 'up';
@@ -304,9 +306,41 @@ async function deviceCard(name) {
   }
   syncSec();
   const kex = d.encrypted && d.platform !== 'snmp' && typeof pqKexLine === 'function' ? pqKexLine('device', d.name) : null;      // its SSH key exchange (pqsshview.js)
-  return el('div', { class: 'mg-card' }, head, out, kex, el('div', { style: 'margin:8px 0' }, seg),
+  return el('div', { class: 'mg-card' }, head, out, svcOut, kex, el('div', { style: 'margin:8px 0' }, seg),
     (net.unreadable || []).length ? el('p', { class: 'warn small' }, `Could not read: ${net.unreadable.join(', ')}`) : null,
     secNet, secSeen, secFw, secCfg);
+}
+
+/* ros-service-from (mgmtgw.py): the device's administration services let in from its management subnet's gateways alone, and the
+   break-glass addresses given. A report first, then an apply under the device's own rollback timer, as any change. */
+async function serviceFrom(d, box) {
+  const f = await formDialog({ title: t('mgw.sf.h', { device: d.name }), body: t('mgw.sf.body'),
+    fields: [{ name: 'breakglass', label: t('mgw.sf.breakglass'), maxlength: 400, placeholder: '192.168.88.10' }], confirm: t('mgw.sf.check') });
+  if (!f) return;
+  try {
+    const rep = await call(`/api/devices/${encodeURIComponent(d.name)}/service-from`, 'POST', { breakglass: f.breakglass || '' });
+    if (rep.error) { box.replaceChildren(el('p', { class: 'bad' }, rep.error)); return; }
+    const secs = el('input', { type: 'number', min: 60, max: 3600, value: 180, 'aria-label': t('mgw.sf.secs'), size: 6 });
+    const hold = el('input', { type: 'checkbox', 'aria-label': t('mgw.sf.hold') });
+    const state = el('p', { class: 'small muted' });
+    const parts = [el('h2', {}, t('mgw.sf.report', { device: d.name })), el('p', { class: 'small' }, t('mgw.sf.through', { subnet: rep.subnet, gateways: rep.gateways.join(', ') })),
+      el('pre', {}, rep.native)];
+    if (rep.cuts_off?.cuts) parts.push(el('p', { class: 'bad' }, t('mgw.sf.cuts', { why: rep.cuts_off.why })));
+    else if (rep.cuts_off?.cuts === null) parts.push(el('p', { class: 'warn' }, t('mgw.sf.unknown', { why: rep.cuts_off.why })));
+    else if (rep.cuts_off?.why) parts.push(el('p', { class: 'small muted' }, rep.cuts_off.why));
+    if (rep.can_apply) {
+      parts.push(el('div', { class: 'mg-row' }, el('label', { class: 'fld' }, t('mgw.sf.secs'), secs), el('label', { class: 'fld' }, t('mgw.sf.hold'), hold),
+        btn(t('mgw.sf.apply'), async () => {
+          state.textContent = t('mgw.sf.applying');
+          try {
+            const r = await call(`/api/devices/changes/${rep.id}/apply`, 'POST', { rollback: Number(secs.value), hold: hold.checked });
+            follow(rep.id, state);
+            state.textContent = r.error || r.message || t('mgw.sf.applied', { at: fmtClock(r.rollback_at) });
+          } catch (err) { state.textContent = err.message; state.className = 'small bad'; }
+        }, rep.cuts_off?.cuts ? 'danger' : 'pri')), state);
+    }
+    box.replaceChildren(el('div', { class: 'mg-card' }, parts));
+  } catch (err) { box.replaceChildren(el('p', { class: 'bad' }, err.message)); }
 }
 
 // ── compose ─────────────────────────────────────────────────────────

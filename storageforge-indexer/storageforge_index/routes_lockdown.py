@@ -3,14 +3,16 @@ preflight (which tries the admin ports over the storage network and changes noth
 security.manage, the password and a fresh second factor again (ctx.step_up), and is in the audit log: a host's ports, exemptions,
 break-glass record and lifeline, a typed acknowledgement, a reviewed fix, and the plans: observe, enforce (canary first) and off,
 one host, a few, or every locked host in reverse canary order ("unlock all"). A plan is saved for Changes, where it is reviewed and
-deployed; nothing here reaches a host.
+deployed; nothing here reaches a host. The controller's own UI (stage D) is the link's, not a plan's: ui-start writes the window for
+the link, ui-confirm keeps it, only from an operator device's address over the private network as the server saw it (never a header a
+client set) and as the link's own table saw it, and ui-off takes it away.
 
 What another page guards keeps its own permission here too: a plan (and a move step pointed at the storage network) takes plans.edit,
 an API connection pointed at another address keys.manage. The preflight's probes of the ports are each made at most once a minute
 (steps_lockdown._cached_probe), whoever asks. A body out of shape is a 400, a host that was never scanned a 404."""
 from __future__ import annotations
 
-from flask import jsonify, request
+from flask import current_app, jsonify, request
 from flask_login import current_user, login_required
 
 from . import lockdown
@@ -154,4 +156,49 @@ def register(web, ctx):
         except lockdown.LockdownError as exc:
             return refused(exc)
         core.audit(conn(), actor(), 'lockdown.settings', 'ok', str(got['controller_machine'] or ''), {})
+        return jsonify(got)
+
+    # ── the controller's own UI (stage D) ──
+    @web.post('/api/lockdown/ui-start')
+    @login_required
+    @password_confirmed
+    @step_up
+    def api_lockdown_ui_start():
+        """{minutes?, breakglass?: [address]}: the UI lock's window. The link loads the table at once and takes it away at the deadline
+        unless ui-confirm comes from an operator device over the private network first. Refused unless it is offered (ui.refusals)."""
+        body = json_body()
+        if (bad := shaped(body, breakglass=(list, str))):
+            return bad
+        try:
+            got = lockdown.ui_start(conn(), actor(), body.get('minutes'), body.get('breakglass'))
+        except lockdown.LockdownError as exc:
+            core.audit(conn(), actor(), 'lockdown.ui', 'denied', 'start', {'why': str(exc)[:300]})
+            return refused(exc)
+        core.audit(conn(), actor(), 'lockdown.ui', 'ok', 'start', {'seq': got['seq'], 'deadline': got['deadline'], 'breakglass': got['breakglass']})
+        return jsonify(got)
+
+    @web.post('/api/lockdown/ui-confirm')
+    @login_required
+    @password_confirmed
+    @step_up
+    def api_lockdown_ui_confirm():
+        """Keep the UI lock. Only from an operator device's address over the private network: the address the server saw (its own
+        socket's peer, or the one its trusted proxy met), which the link's table must have seen arrive on sf0."""
+        source = lockdown.request_source(request.environ, current_app.extensions.get('storageforge.trusted'))
+        try:
+            got = lockdown.ui_confirm(conn(), actor(), source)
+        except lockdown.LockdownError as exc:
+            core.audit(conn(), actor(), 'lockdown.ui', 'denied', 'confirm', {'source': source, 'why': str(exc)[:300]})
+            return refused(exc)
+        core.audit(conn(), actor(), 'lockdown.ui', 'ok', 'confirm', {'seq': got['seq'], 'source': source})
+        return jsonify(got)
+
+    @web.post('/api/lockdown/ui-off')
+    @login_required
+    @password_confirmed
+    @step_up
+    def api_lockdown_ui_off():
+        """Take the UI lock away: the link removes its table at its next pass."""
+        got = lockdown.ui_off(conn(), actor())
+        core.audit(conn(), actor(), 'lockdown.ui', 'ok', 'off', {'seq': got['seq']})
         return jsonify(got)

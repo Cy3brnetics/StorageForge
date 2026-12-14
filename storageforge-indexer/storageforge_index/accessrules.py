@@ -41,7 +41,9 @@ probe), the administration ports from the operator devices' own /32s (sfnetdevic
 loads it, with a rollback timer and no other way): counters per rule and per member, then a rate-limited `log` and the final drop. The
 same table holds a forward chain that drops everything between the interface and SF Edge's `sfe-*`, both ways, so a member that also
 runs a site connector never joins the two networks; on an access hub it also forwards the operator devices homed there to the members'
-administration ports, with TCP's MSS clamped, and drops whatever else they send or would be sent.
+administration ports, with TCP's MSS clamped, and drops whatever else they send or would be sent, and on a management gateway
+(mgmtgw.py) it forwards the controller and the operator devices into its subnets on their administration ports, masqueraded by a NAT
+chain of the same table, and drops everything else between the interface and those subnets.
 
 Pure functions here, and the tables (access_lists, access_rules, access_counters, migration 099) below them.
 """
@@ -65,6 +67,8 @@ FWD_KEYS = {'fwd-to-edge': 'to', 'fwd-from-edge': 'from'}   # the forward chain'
 # an access hub's forward counters for operator devices (_operator_forward): what each is, as the Traffic tab names it
 OPERATOR_FWD = {'fwd-operator': ('allow', 'admin'), 'fwd-operator-reply': ('allow', 'reply'), 'fwd-operator-drop': ('deny', 'other'),
                 'fwd-mesh-drop': ('deny', 'mesh'), 'fwd-operator-mss': ('allow', 'mss')}
+# a management gateway's forward counters (_gateway_forward): what each is, as the Traffic tab names it
+GATEWAY_FWD = {'fwd-gw': ('allow', 'admin'), 'fwd-gw-reply': ('allow', 'reply'), 'fwd-gw-drop': ('deny', 'other')}
 OPEN_INPUT = 'sfnet-open-input'    # the last rule of an access hub's table that has no default deny (operators_ruleset)
 EDGE_IFACES = 'sfe-*'             # SF Edge's interfaces (sfe-<8 hex>): nothing is forwarded between them and the storage network
 KINDS = ('sfnet', 'http', 'tcp', 'udp')
@@ -693,6 +697,13 @@ def _operator_forward(network: dict, host: str, iface: str, ssh_ports=()) -> lis
     if own:
         out.append(f'{both} ip saddr {{ {", ".join(mine)} }} ip daddr . tcp dport {{ {", ".join(f"{a} . {p}" for a, p in own)} }} '
                    'counter accept comment "sfnet-fwd-operator"')
+    # the management subnets a gateway carries (mgmtgw.py), on their administration ports: the hub routes them to that gateway
+    for rec in sorted((r for r in sfnet.mgmt_subnets(network) if r['carried']), key=lambda r: ipaddress.ip_network(r['subnet'])):
+        tcp, udp = gateway_ports(rec)
+        for proto, ports in (('tcp', tcp), ('udp', udp)):
+            if ports:
+                out.append(f'{both} ip saddr {{ {", ".join(mine)} }} ip daddr {rec["subnet"]} {proto} dport {{ {", ".join(map(str, ports))} }} '
+                           'counter accept comment "sfnet-fwd-operator"')
     out += [f'{both} ip saddr {cut} counter drop comment "sfnet-fwd-operator-drop"',
             f'{both} ip daddr {cut} counter drop comment "sfnet-fwd-operator-drop"']
     if network.get('topology') != 'hub':
@@ -700,7 +711,63 @@ def _operator_forward(network: dict, host: str, iface: str, ssh_ports=()) -> lis
     return out
 
 
-def operators_ruleset(network: dict, host: str, iface: str = 'sf0', ssh_port: int = 22, member_ports=()) -> str:
+def gateway_ports(rec: dict) -> tuple[list[int], list[int]]:
+    """(TCP ports, UDP ports) a management subnet's gateway forwards to: the record's own, else sfnet.GATEWAY_TCP and GATEWAY_UDP."""
+    from . import sfnet
+    tcp = sorted({int(p) for p in rec.get('tcp') or sfnet.GATEWAY_TCP})
+    udp = sorted({int(p) for p in (rec.get('udp') if rec.get('udp') is not None else sfnet.GATEWAY_UDP)})
+    return tcp, udp
+
+
+def gateway_sources(network: dict, controller_addresses=()) -> list[str]:
+    """Who a management gateway forwards for: the controller's own addresses on the network and the operator devices' /32s. Never
+    the range: no other member reaches a management subnet."""
+    members = _members(network)
+    ctl = network.get('controller')
+    out = [f'{a}/32' for a in (members.get(ctl, []) if ctl else []) if ':' not in a]
+    out += [f'{a}/32' for a in controller_addresses or () if ':' not in str(a) and f'{a}/32' not in out]
+    return out + [s for s in operator_sources(network) if s not in out]
+
+
+def _gateway_forward(network: dict, host: str, iface: str, controller_addresses=()) -> list[str]:
+    """A management gateway's forward rules (mgmtgw.py): from the controller and the operator devices, arriving on the interface, to
+    each subnet it is a gateway of (active or standby), on that subnet's administration ports, and the replies; anything else between
+    the interface and those subnets is dropped, both ways. Nothing for a member that is no gateway."""
+    from . import sfnet
+    recs = sfnet.gateway_records(network, host)
+    if not recs:
+        return []
+    srcs = gateway_sources(network, controller_addresses)
+    nets = sorted({r['subnet'] for r in recs}, key=lambda n: ipaddress.ip_network(n))
+    into, back = f'iifname "{iface}" oifname != "{iface}"', f'iifname != "{iface}" oifname "{iface}"'
+    out = ['# a management gateway: the controller and the operator devices reach these subnets\' administration ports, and nothing else (mgmtgw.py)',
+           f'{back} ip saddr {{ {", ".join(nets)} }} ct state established,related counter accept comment "sfnet-fwd-gw-reply"']
+    if srcs:
+        for r in sorted(recs, key=lambda x: ipaddress.ip_network(x['subnet'])):
+            tcp, udp = gateway_ports(r)
+            if tcp:
+                out.append(f'{into} ip saddr {{ {", ".join(srcs)} }} ip daddr {r["subnet"]} tcp dport {{ {", ".join(map(str, tcp))} }} counter accept '
+                           'comment "sfnet-fwd-gw"')
+            if udp:
+                out.append(f'{into} ip saddr {{ {", ".join(srcs)} }} ip daddr {r["subnet"]} udp dport {{ {", ".join(map(str, udp))} }} counter accept '
+                           'comment "sfnet-fwd-gw"')
+    out += [f'{into} ip daddr {{ {", ".join(nets)} }} counter drop comment "sfnet-fwd-gw-drop"',
+            f'{back} ip saddr {{ {", ".join(nets)} }} counter drop comment "sfnet-fwd-gw-drop"']
+    return out
+
+
+def _gateway_nat(network: dict, host: str, iface: str) -> list[str]:
+    """The NAT chain of a management gateway: what it forwards from the interface into its subnets leaves with the gateway's own LAN
+    address, so a device there answers the gateway, and its own access list (ros-service-from) names the gateways alone."""
+    from . import sfnet
+    nets = sorted({r['subnet'] for r in sfnet.gateway_records(network, host)}, key=lambda n: ipaddress.ip_network(n))
+    if not nets:
+        return []
+    return ['  chain postrouting {', '    type nat hook postrouting priority srcnat; policy accept;',
+            f'    iifname "{iface}" oifname != "{iface}" ip daddr {{ {", ".join(nets)} }} counter masquerade comment "sfnet-gw-masq"', '  }']
+
+
+def operators_ruleset(network: dict, host: str, iface: str = 'sf0', ssh_port: int = 22, member_ports=(), controller_addresses=()) -> str:
     """The table an access hub with no storage network rules loaded gets from the operator device plan: the same forward chain, and
     an input chain that lets the devices' /32s in on the administration ports, drops the rest of the operator slice, and lets
     everything else in as before, so no default deny comes with it (OPEN_INPUT marks it, and loaded() reads it as no table). The
@@ -728,7 +795,8 @@ def operators_ruleset(network: dict, host: str, iface: str = 'sf0', ssh_port: in
              f'    iifname "{iface}" oifname "{EDGE_IFACES}" counter drop comment "sfnet-fwd-to-edge"',
              f'    iifname "{EDGE_IFACES}" oifname "{iface}" counter drop comment "sfnet-fwd-from-edge"']
     head += [f'    {line}' for line in _operator_forward(network, host, iface, member_ports)]
-    head += ['  }', '}']
+    head += [f'    {line}' for line in _gateway_forward(network, host, iface, controller_addresses)]
+    head += ['  }', *_gateway_nat(network, host, iface), '}']
     return '\n'.join(head) + '\n'
 
 
@@ -791,7 +859,9 @@ def sfnet_ruleset(network: dict, host: str, rules: list[dict], lists: dict, ifac
     head.append(f'    iifname "{iface}" oifname "{EDGE_IFACES}" counter drop comment "sfnet-fwd-to-edge"')
     head.append(f'    iifname "{EDGE_IFACES}" oifname "{iface}" counter drop comment "sfnet-fwd-from-edge"')
     head += [f'    {line}' for line in _operator_forward(network, host, iface, member_ports)]
+    head += [f'    {line}' for line in _gateway_forward(network, host, iface, controller_addresses)]
     head.append('  }')
+    head += _gateway_nat(network, host, iface)
     head.append('}')
     return '\n'.join(head) + '\n'
 
@@ -1032,6 +1102,10 @@ def traffic(conn, now: float | None = None, days: int = 7) -> dict:
             row.update(rule=None, action='deny', edge=FWD_KEYS[key])
         elif key in OPERATOR_FWD:                       # an access hub forwarding for operator devices, or dropping what they may not reach
             row.update(rule=None, action=OPERATOR_FWD[key][0], operator=OPERATOR_FWD[key][1])
+        elif key in GATEWAY_FWD:                        # a management gateway forwarding into its subnets, or dropping what may not go there
+            row.update(rule=None, action=GATEWAY_FWD[key][0], gateway=GATEWAY_FWD[key][1])
+        elif key == 'gw-masq':
+            continue
         elif key == 'operator-in-drop':                 # an access hub with no default deny, dropping the operator slice's other ports
             row.update(rule=None, action='deny', operator='other')
         elif key in ('drop-log', OPEN_INPUT[6:]):
@@ -1087,7 +1161,7 @@ def member_ruleset(conn, host: str, scope: str = '', lock_ports=None) -> tuple[s
         names = set(_members(network))
         ports = [(at[h], p) for h, p in conn.all('SELECT hostname, ssh_port FROM hosts WHERE ssh_port IS NOT NULL') if h in names and at.get(h)]
     if scope == 'operators':
-        return operators_ruleset(network, host, sfnet.iface_of(network), int(port), ports), 0
+        return operators_ruleset(network, host, sfnet.iface_of(network), int(port), ports, extra), 0
     from . import lockdown
     row = lockdown.get(conn, host)
     if lock_ports:

@@ -214,6 +214,10 @@ def leave(conn: Conn, host, actor: str, key: str = KEY) -> dict:
             # a path through a member that is gone is a path nobody is told is gone
             raise sfnet.NetworkError(f'{name} is the access hub of operator device{"s" if len(homed) > 1 else ""} {", ".join(homed)}: revoke '
                                      f'{"them" if len(homed) > 1 else "it"} and enrol again through another hub first')
+        subnets = [r['subnet'] for r in sfnet.gateway_records(network, name)]
+        if subnets:
+            # a gateway that is gone keeps its subnet on record as carried by nobody, and its rules on the host
+            raise sfnet.NetworkError(f'{name} is a management gateway of {", ".join(subnets)}: take it off as the gateway first')
         member = dict(sfnet.revoke(network, name))
         if key == KEY:
             _guard(conn, before, network, f'taking {name} off the storage network')
@@ -292,9 +296,10 @@ def _stage(network: dict, m: dict, readings: dict) -> dict | None:
     return {'step': 'tell the peers', 'waiting': waiting} if waiting else {'step': 'switch', 'waiting': []}
 
 
-def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> str | None:
+def _controller_want(network: dict, readings: dict, psk: dict | None = None, ui: dict | None = None) -> str | None:
     """What the controller's link should be asked for now, or None when the controller is not a member through a link. psk: {peer
-    host: the vault secret of that pair's preshared key}, which the want file names and the link finds beside it (psk_files)."""
+    host: the vault secret of that pair's preshared key}, which the want file names and the link finds beside it (psk_files). ui: the
+    lock of the controller's own UI (lockdown.ui_section), written as the want file's uilock section."""
     name = sfcontroller.NAME
     me = sfnet.member(network, name) if network.get('controller') == name else None
     if me is None:
@@ -310,7 +315,13 @@ def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> 
         elif iface and iface.get('next_public_key'):
             rotation = ('cancel', None)
     # its peers are worked out as a host's are: against the network as it is once those ready to switch have
-    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation, psk=psk)
+    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation, psk=psk,
+                             ui=ui if me['state'] == 'active' else None)
+
+
+def _ui_section(conn: Conn, network: dict) -> dict | None:
+    from . import lockdown
+    return lockdown.ui_section(conn, network)
 
 
 def link_path_conf(conn: Conn, network: dict) -> str | None:
@@ -338,7 +349,8 @@ def controller(conn: Conn) -> dict:
     if network is None or not network.get('controller'):
         return out
     out['member'], out['link'] = network['controller'], network['controller'] == sfcontroller.NAME
-    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network), _psk_of(conn).get(sfcontroller.NAME)) != sfcontroller.wanted()
+    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network), _psk_of(conn).get(sfcontroller.NAME),
+                                                                            _ui_section(conn, network)) != sfcontroller.wanted()
     return out
 
 
@@ -392,7 +404,7 @@ def apply_controller(conn: Conn, actor: str, open_vault=None) -> dict:
         raise sfnet.NetworkError('the controller is not on the network through a link')
     _ensure_psk(conn, network, actor, open_vault, only=sfcontroller.NAME)
     refs = _psk_of(conn).get(sfcontroller.NAME) or {}
-    text = _controller_want(network, seen(conn, network), refs)
+    text = _controller_want(network, seen(conn, network), refs, _ui_section(conn, network))
     named = sorted({ref for line in text.splitlines() if line.startswith('p\t') for ref in line.split('\t')[5:6] if ref != '-'})
     values = {}
     try:
@@ -479,13 +491,14 @@ def placed(network: dict, readings: dict) -> dict:
     return {**network, 'devices': out}
 
 
-def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> list[dict]:
+def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None, kept_out: list | None = None) -> list[dict]:
     """The steps of the plan, host by host: the interface where a host has none yet, the half of a rotation that is due, then its
     peers. A host that is ready to switch to its next key does so first, and its peers move its address to that key in the same
     plan. The controller's own member is not in a plan: its link is asked instead (apply_controller). devices: the operator device
     plan's own call, which places every device's paths; any other plan keeps only the paths already placed (placed()).
     While the network relays, a relay member whose ports are not the ones staged gets sfnet-relay, with a rollback timer; staged_out,
-    a list, is given those allocations, which plan() keeps for the steps' scripts."""
+    a list, is given those allocations, which plan() keeps for the steps' scripts; kept_out, those of them kept only because a host
+    under lockdown rests on them (lockdown.keep_for_locked)."""
     observe(conn)
     network = _network(conn)
     readings = seen(conn, network)
@@ -501,6 +514,11 @@ def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> 
     if relaying(network) or any(isinstance(x.get('relay_units'), dict) and x['relay_units'].get('ports') for x in network['members']):
         cring, _, _, _, _, choice = _choose(conn, network, int(time.time()))
         want, _ = _staged(network, cring, choice)
+        # the guard's automatic side: an allocation a locked host's second path rests on stays (lockdown.keep_for_locked)
+        from . import lockdown
+        want, kept = lockdown.keep_for_locked(conn, network, [x for x in network.get('allocations') or [] if isinstance(x, dict)], want)
+        if kept_out is not None:
+            kept_out.extend(kept)
     if staged_out is not None:
         staged_out.extend(want)
     first, out = [], []
@@ -641,8 +659,10 @@ def path_conf(network: dict, host: str, conn: Conn | None = None, ring: dict | N
 
 
 def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list[dict]:
-    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, and absent
-    where it runs while the network does not measure. What runs is what the last reading's state says (its conf hash), or what
+    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, or is a
+    program older than this release's (its state's agent version below ringpath.VERSION: the step puts the new one in place and
+    restarts it, so a probe installed before learn lines, or before their clock-free slots, is upgraded in place), and absent where
+    it runs while the network does not measure. What runs is what the last reading's state says (its conf hash and version), or what
     the last apply put in place (m['path_probe'], record_path) while no reading has been taken since. Nothing for a member whose reading
     says it has no systemd: its peers probe it."""
     if m['state'] != 'active' or not m.get('public_key'):
@@ -658,7 +678,8 @@ def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list
         if not want:
             return []
         wid = ringpath.conf_id(want)
-        if (have and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
+        current = bool(have) and (have.get('agent') or 1) >= ringpath.VERSION
+        if (current and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
             return []
         return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'present'}}]
     if (have is not None and not (put.get('conf') == '' and not since_put)) or put.get('conf'):
@@ -681,8 +702,9 @@ def steer_file_of(doc: dict, host: str) -> str:
     """The steer file a member holds by the signed paths of this directory payload: the pairs it is the caller of, by the keys the
     directory lists; with none, only the seq and expiry, which clears what an older one steered."""
     keys = {p['host']: p.get('public_key') for p in doc.get('peers') or [] if isinstance(p, dict) and isinstance(p.get('host'), str)}
+    eps = {p['host']: p.get('endpoint') for p in doc.get('peers') or [] if isinstance(p, dict) and isinstance(p.get('host'), str) and p.get('endpoint')}
     ring = {'nodes': {h: {'public_key': k} for h, k in keys.items()}}
-    return ringpath.steer_text(ringpath.steer_lines(ring, steer_of(doc['paths'], {}, host)), doc['seq'], int(doc.get('expires') or 0),
+    return ringpath.steer_text(ringpath.steer_lines(ring, steer_of(doc['paths'], {}, host, eps)), doc['seq'], int(doc.get('expires') or 0),
                                made_by='the sfnet-directory step')
 
 
@@ -697,7 +719,8 @@ def _steer_tasks(conn: Conn, network: dict, m: dict, infra: tuple | None, doc: d
     if not st or st.get('unreadable'):
         return []
     have = (st.get('paths') or {}).get('seq') or 0
-    caller = any(e.get('caller') == m['host'] for e in doc['paths'].get('pairs') or [] if isinstance(e, dict))
+    caller = any(e.get('caller') == m['host'] or (e.get('learn') and m['host'] in (e.get('pair') or [])) for e in doc['paths'].get('pairs') or []
+                 if isinstance(e, dict))
     if have == doc['seq'] or not (caller or have):
         return []
     return [{'type': 'sfnet-directory', 'host': m['host'], 'params': {'state': 'present'}}] if _verifies_mldsa(conn, m['host']) else []
@@ -717,7 +740,11 @@ def steer_behind(conn: Conn, network: dict, infra: dict) -> list[str]:
     if doc is None or not relay_of(network)['measure']:
         return []
     out = []
-    for host in sorted({e.get('caller') for e in doc['paths'].get('pairs') or [] if isinstance(e, dict) and isinstance(e.get('caller'), str)}):
+    steering = set()
+    for e in doc['paths'].get('pairs') or []:
+        if isinstance(e, dict) and isinstance(e.get('caller'), str):
+            steering |= {e['caller']} | (set(e.get('pair') or []) if e.get('learn') else set())     # both ends steer a learning pair
+    for host in sorted(h for h in steering if isinstance(h, str)):
         if host == sfcontroller.NAME or host not in infra:
             continue
         st = (infra[host][0] or {}).get('path') or {}
@@ -807,13 +834,17 @@ LOCAL = tuple(ipaddress.ip_network(n) for n in ('0.0.0.0/8', '10.0.0.0/8', '100.
                                                  '192.168.0.0/16', '224.0.0.0/3', '::/127', '::ffff:0:0/96', 'fc00::/7', 'fe80::/10', 'ff00::/8'))
 
 
-def target_refusal(ring: dict, relay: str, callee: str) -> str | None:
+def target_refusal(ring: dict, relay: str, callee: str, learn: bool = False) -> str | None:
     """Why this relay may not forward to this callee's endpoint, or None: the controller's link (it runs no relay), an endpoint that
     is no IP address, two addresses of different families (an IPv4 relay never reaches an IPv6 endpoint), or an address the internet
-    does not route unless the relay and the callee share a failure domain (else a relay would send UDP into a LAN of its own)."""
+    does not route unless the relay and the callee share a failure domain (else a relay would send UDP into a LAN of its own). A
+    learning relay (learn: a pair with both ends behind NAT) sends to no endpoint of the network, only back to where the ends called
+    it from, so only the link is refused."""
     r, c = ring['nodes'].get(relay) or {}, ring['nodes'].get(callee) or {}
     if r.get('kind') == 'link':
         return 'the controller\'s link runs no relay'
+    if learn:
+        return None
     got, mine = sfnet.split_endpoint(c.get('endpoint')), sfnet.split_endpoint(r.get('endpoint'))
     if not got or not mine or got[1] is None:
         return 'no address to forward to'
@@ -836,7 +867,7 @@ def _staged(network: dict, ring: dict, choice: dict) -> tuple[list[dict], list[s
             continue
         keep = []
         for r in c['candidates']:
-            t = target_refusal(ring, r, c['callee'])
+            t = target_refusal(ring, r, c['callee'], bool(c.get('learn')))
             if t:
                 why.append(f'{r} for {c["a"]} and {c["b"]}: {t}')
             else:
@@ -863,7 +894,8 @@ def relay_work(network: dict, relay: str) -> list[dict]:
     """What this relay member carries, from the allocations the last network plan staged: [{'port', 'to', 'pair', 'caller', 'callee',
     'gen', 'pin'}]. to is the callee's own endpoint from the network (never one learnt); pin the caller's address where it has a fixed
     one (no NAT), from which alone the port then takes datagrams. An allocation whose callee has no IP endpoint, or of another family
-    than the relay's, is left out."""
+    than the relay's, is left out. A pair only a learning relay can carry has 'learn': True, no target and no pin, and 'keys': each
+    end's public keys (its key, and its next one while it rotates), caller first: what the learning relay knows the ends by."""
     me = sfnet.member(network, relay)
     if me is None or me.get('state') != 'active' or not me.get('relay'):
         return []
@@ -875,6 +907,13 @@ def relay_work(network: dict, relay: str) -> list[dict]:
         lo, hi = ringpath.RELAY_PORTS['sfnet']
         callee, caller = sfnet.member(network, x.get('callee') or ''), sfnet.member(network, x.get('caller') or '')
         if not lo <= x['port'] <= hi or callee is None or caller is None:
+            continue
+        if x.get('learn'):
+            keys = [[k for k in (m.get('public_key'), m.get('next_public_key')) if k and sfnet.WGKEY.fullmatch(k)] for m in (caller, callee)]
+            if mine is None or not all(keys) or set(keys[0]) & set(keys[1]):
+                continue
+            out.append({'port': x['port'], 'to': None, 'learn': True, 'keys': keys, 'pair': x['pair'], 'caller': x['caller'],
+                        'callee': x['callee'], 'gen': int(x.get('gen') or 1), 'pin': None})
             continue
         to = sfnet.format_endpoint(callee.get('endpoint'), callee.get('endpoint_port') or network['port'])
         got = sfnet.split_endpoint(to)
@@ -948,7 +987,8 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
             current[r['host']] = bool(put.get('sha')) and put.get('sha') == relay_sha(network, r['host'])
         if c is None or not c['possible'] or c['caller'] != x.get('caller') or not current.get((r or {}).get('host')) \
                 or x['port'] not in (put.get('ports') or []) \
-                or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee']):
+                or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee'], bool(c.get('learn'))) \
+                or bool(x.get('learn')) != bool(c.get('learn')):
             continue
         allocs.append(x)
     allocs, _ = ringpath.checked(ring, allocs, relayed)
@@ -960,14 +1000,17 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
         c = choice[key]
         direct = ring['nodes'][c['callee']].get('endpoint')
         if not ringpath.endpoint_ok(direct):
-            continue
+            if not c.get('learn'):
+                continue
+            direct = None                  # a learning pair's callee may have no endpoint at all: both ends call the relay
         xs = [x for _, x in sorted(by_pair[key], key=lambda ix: (0 if c['mode'] == 'relay' and ix[1]['relay'] == c['primary'] else 1, ix[0]))]
         relays = [{'relay': x['relay'], 'endpoint': ep, 'port': x['port'], 'gen': int(x.get('gen') or 1),
                    **({'near': True} if sfnet.relay_near(network, x['relay'], c['callee']) else {})}
                   for x in xs[:sfnet.MAX_PATH_RELAYS] if (ep := sfnet.relay_endpoint(network, x['relay'], x['port']))]
         if relays:
             pairs.append({'pair': [c['a'], c['b']], 'caller': c['caller'], 'callee': c['callee'], 'mode': c['mode'], 'direct': direct,
-                          'underlay': None, 'relays': relays})
+                          'underlay': None, 'relays': relays,
+                          **({'learn': True, 'anchor': ringpath.learn_anchor(c['caller'], c['callee'], sfcontroller.NAME)} if c.get('learn') else {})})
     if not pairs:
         return None
     pol = relay_of(network)['policy']
@@ -981,21 +1024,44 @@ def current_paths(conn: Conn, network: dict | None = None, now: int | None = Non
     return paths_section(network, ring, choice)
 
 
-def steer_of(section: dict | None, network: dict, host: str) -> dict:
-    """What a node steers by, from a paths section: the pairs it is the caller of, as agent_conf takes them."""
+def steer_of(section: dict | None, network: dict, host: str, endpoints: dict | None = None) -> dict:
+    """What a node steers by, from a paths section: the pairs it is the caller of, as agent_conf takes them, and on either end a pair
+    only a learning relay can carry ({'learn': True, 'via': ..., and with the paths' anchor, 'anchor': whether this end is it and
+    'direct': the other end's own endpoint when both ends have one, else None}). endpoints: {member: its endpoint as the directory
+    gives it}; by default from the network."""
+    if endpoints is None:
+        endpoints = {m['host']: sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network.get('port'))
+                     for m in network.get('members') or [] if m.get('endpoint') and m.get('state') == 'active'}
     out = {}
     for e in (section or {}).get('pairs') or []:
-        if e['caller'] == host:
+        if e.get('learn') and host in e['pair']:
+            other = e['callee'] if e['caller'] == host else e['caller']
+            out[other] = {'learn': True, 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
+            if 'anchor' in e:
+                out[other].update(anchor=e['anchor'] == host, direct=endpoints.get(other) if endpoints.get(host) else None)
+        elif e['caller'] == host:
             out[e['callee']] = {'direct': e['direct'], 'underlay': e.get('underlay'), 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
     return out
 
 
 def drill_lines(network: dict, host: str) -> list[str]:
-    """For the sfnet-path-drill step: a line per peer this member is the caller of with a relay staged (peer KEY ADDRESS NAME), and
-    each of those relays' failure domains (domain RELAY DOMAIN), so relays in one domain count as one path."""
-    out, relays = [], set()
+    """For the sfnet-path-drill step: a line per peer this member is the caller of with a relay staged (peer KEY ADDRESS NAME), a
+    line per pair only a learning relay can carry whose anchor this member is (learn KEY ADDRESS HOLD NAME: both ends steer such a
+    pair, and the other end comes round to the relay the drill holds this one on within HOLD seconds), and each of those relays'
+    failure domains (domain RELAY DOMAIN), so relays in one domain count as one path."""
+    out, relays, learning = [], set(), {}
     for x in network.get('allocations') or []:
-        if not isinstance(x, dict) or x.get('caller') != host:
+        if not isinstance(x, dict):
+            continue
+        if x.get('learn'):
+            if ringpath.learn_anchor(x.get('caller'), x.get('callee'), sfcontroller.NAME) != host or host not in (x.get('caller'), x.get('callee')):
+                continue
+            other = sfnet.member(network, x['caller'] if x.get('callee') == host else x.get('callee') or '')
+            if other and other.get('public_key') and other['state'] == 'active':
+                learning.setdefault(other['host'], (other, []))[1].append(x.get('relay'))
+                relays.add(x.get('relay'))
+            continue
+        if x.get('caller') != host:
             continue
         callee = sfnet.member(network, x.get('callee') or '')
         if callee and callee.get('public_key') and callee['state'] == 'active':
@@ -1003,6 +1069,11 @@ def drill_lines(network: dict, host: str) -> list[str]:
             if line not in out:
                 out.append(line)
         relays.add(x.get('relay'))
+    pol = relay_of(network)['policy']
+    for name in sorted(learning):
+        other, rs = learning[name]
+        hold = ringpath.learn_hold(min(len(set(rs)), sfnet.MAX_PATH_RELAYS), pol['probe_every'], pol['misses'])
+        out.append(f'learn {other["public_key"]} {other["address"]} {hold} {other["host"]}')
     for r in sorted(x for x in relays if x):
         d = (sfnet.member(network, r) or {}).get('domain')
         if d and ' ' not in str(r) and DOMAIN.fullmatch(str(d)) and ' ' not in str(d):
@@ -1062,7 +1133,7 @@ def paths(conn: Conn, now: int | None = None) -> dict:
     placed_ports = {m['host']: set(m['relay_units'].get('ports') or []) for m in network['members']
                     if isinstance(m.get('relay_units'), dict) and m['relay_units'].get('sha') and m['relay_units']['sha'] == relay_sha(network, m['host'])} if on else {}
     relays = [{'relay': x['relay'], 'port': x['port'], 'pair': sorted(str(x['pair']).split('\n')), 'caller': x['caller'], 'callee': x['callee'],
-               'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set())}
+               'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set()), 'learn': bool(x.get('learn'))}
               for x in network.get('allocations') or [] if isinstance(x, dict) and type(x.get('port')) is int] if on else []
     problems += steer_behind(conn, network, infra) if on else []
     for name in ringpath.unprobed(ring):
@@ -1093,12 +1164,13 @@ def plan(conn: Conn, actor: str, open_vault=None) -> dict:
     observe(conn)
     _ensure_psk(conn, _network(conn), actor, open_vault)
     want: list = []
-    todo = tasks(conn, staged_out=want)
+    kept: list = []
+    todo = tasks(conn, staged_out=want, kept_out=kept)
     _keep_allocations(conn, want, actor)
     if not todo:
-        return {'plan_id': None, 'tasks': 0}
+        return {'plan_id': None, 'tasks': 0, 'kept': kept}
     name = f'Storage network {now_text(seconds=True)}'
-    return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name}
+    return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name, 'kept': kept}
 
 
 def _keep_allocations(conn: Conn, want: list[dict], actor: str) -> None:
