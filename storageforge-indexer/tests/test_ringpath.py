@@ -124,14 +124,20 @@ class Choice(unittest.TestCase):
         later = rp.choose(r, m, rp.kept({key_: got}), None, NOW + 180)[key_]
         self.assertEqual((later['primary'], later['better']), ('d', None))
 
-    def test_no_relay_when_the_callee_cannot_be_reached_by_one(self):
+    def test_no_static_relay_when_the_callee_cannot_be_reached_by_one_but_a_learning_one(self):
         r = ring(node('a', endpoint=None), node('b', nat=True, endpoint='198.51.100.9:4000'), node('c'))
         m = seen({('a', 'b'): row('down', NOW - 600), ('a', 'c'): row('up'), ('b', 'c'): row('up')})
         got = rp.choose(r, m, None, None, NOW)[rp.pair_key('a', 'b')]
-        self.assertEqual((got['caller'], got['callee'], got['possible'], got['mode'], got['why']), ('a', 'b', False, 'direct', 'no-relay'))
-        # a forwarded port can be reached
+        # the storage network carries it through a learning relay (phase 9): both ends call c
+        self.assertEqual((got['caller'], got['callee'], got['possible'], got['learn'], got['mode'], got['primary']), ('a', 'b', True, True, 'relay', 'c'))
+        # the edge network has none: no relay possible
+        e = ring(node('a', endpoint=None), node('b', nat=True, endpoint='198.51.100.9:4000'), node('c'), network='sfedge')
+        got = rp.choose(e, m, None, None, NOW)[rp.pair_key('a', 'b')]
+        self.assertEqual((got['caller'], got['callee'], got['possible'], got['learn'], got['mode'], got['why']), ('a', 'b', False, False, 'direct', 'no-relay'))
+        # a forwarded port can be reached: a static relay
         r['nodes']['b']['forwarded'] = True
-        self.assertEqual(rp.choose(r, m, None, None, NOW)[rp.pair_key('a', 'b')]['mode'], 'relay')
+        got = rp.choose(r, m, None, None, NOW)[rp.pair_key('a', 'b')]
+        self.assertEqual((got['mode'], got['learn']), ('relay', False))
 
 
     def test_a_node_clock_that_is_off_moves_nothing_and_a_time_after_written_is_refused(self):
@@ -291,7 +297,8 @@ class Vectors(unittest.TestCase):
         # and its one change to WireGuard is in set_ep. The storage network's configuration is observe mode, which steers nothing.
         for verb in ('ip route', 'nft ', 'iptables', 'allowed-ips', 'wg setconf', 'wg syncconf'):
             self.assertNotIn(verb, rp.AGENT)
-        self.assertEqual(rp.AGENT.count('wg set "$IFACE"'), 1)
+        self.assertEqual(rp.AGENT.count('wg set "$IFACE"'), 2, 'set_ep, and set_ep_learn, which adds the keepalive a learning pair needs')
+        self.assertEqual(rp.AGENT.count('wg set "$IFACE" peer "$1" endpoint "$2"'), 2)
         conf = rp.agent_conf(rp.sfnet_ring(NET, sfcontroller.NAME), 'pi', 'sf0', '/tmp/s.json')
         self.assertIn('mode observe', conf.splitlines())
         self.assertFalse([line for line in conf.splitlines() if line.split(' ', 1)[0] in ('path', 'via')])
@@ -409,10 +416,11 @@ class StorageNetwork(unittest.TestCase):
         self.read('pi', self.state('pi', {sfcontroller.NAME: down, 'relay1': up, 'nas': up}))
         self.read('relay1', self.state('relay1', {sfcontroller.NAME: up}))
         before = json.dumps(sfnetwork.load(self.conn), sort_keys=True)
-        # the link has no endpoint, so it steers for the pair; pi, its callee, is behind a NAT no relay can send through
+        # the link has no endpoint, so it steers for the pair; pi, its callee, is behind a NAT no relay can send through: only a
+        # learning relay can carry the pair, and relay1 reaches both
         got = sfnetwork.paths(self.conn)
         pi = next(p for p in got['pairs'] if 'pi' in (p['a'], p['b']))
-        self.assertEqual((pi['direct'], pi['caller'], pi['mode'], pi['why']), ('down', sfcontroller.NAME, 'direct', 'no-relay'))
+        self.assertEqual((pi['direct'], pi['caller'], pi['mode'], pi['learn'], pi['primary'], pi['why']), ('down', sfcontroller.NAME, 'relay', True, 'relay1', 'down'))
         # with an endpoint of its own, the link is the callee: pi steers, and relay1 reaches both
         network = sfnetwork.load(self.conn)
         sfnetwork.sfnet.member(network, sfcontroller.NAME)['endpoint'] = '192.0.2.99'

@@ -276,20 +276,22 @@ class Planned(unittest.TestCase):
         self.assertEqual(self.relays(), [], 'not measuring: nothing relays')
         sfnetwork.set_measure(self.conn, True, 'gabe')
         self.assertEqual(self.relays(), [('relay1', 'present', '10')])
-        # the controller's link calls nas, which relay1 can reach: relay1 carries it on the first port
+        # the controller's link calls nas, which relay1 can reach: relay1 carries it on the first port. The link and pi are both
+        # behind NAT (the link has no endpoint): relay1 carries that pair as a learning relay, on the next port (test_sfnet_learn)
         want: list = []
         sfnetwork.tasks(self.conn, staged_out=want)
-        self.assertEqual([(x['pair'], x['relay'], x['port'], x['caller'], x['callee']) for x in want],
+        self.assertEqual([(x['pair'], x['relay'], x['port'], x['caller'], x['callee']) for x in want if not x.get('learn')],
                          [(sfnet.pair_key(sfcontroller.NAME, 'nas'), 'relay1', 44000, sfcontroller.NAME, 'nas')])
+        self.assertEqual([(x['pair'], x['relay'], x['port']) for x in want if x.get('learn')], [(sfnet.pair_key(sfcontroller.NAME, 'pi'), 'relay1', 44001)])
         # every task of the kind on any plan the network makes carries a rollback; the plan keeps the allocations for the scripts
         made = sfnetwork.plan(self.conn, 'gabe', self.open_vault)
         self.assertTrue(made['plan_id'])
         self.assertEqual(sfnetwork.load(self.conn)['allocations'], want)
         work = sfnetwork.relay_work(sfnetwork.load(self.conn), 'relay1')
-        self.assertEqual([(x['port'], x['to'], x['pin']) for x in work], [(44000, '192.0.2.10:51903', None)])
+        self.assertEqual([(x['port'], x['to'], x['pin']) for x in work], [(44000, '192.0.2.10:51903', None), (44001, None, None)])
         # once the step said what runs there, and its timer was confirmed, nothing is planned again; another member never gets the step
         blob = steps_sfnetpath.relay_blob(work).encode()
-        out = f'  ok        this host relays 1 port(s): 44000\nRELAY-UNITS {hashlib.sha256(blob).hexdigest()} 44000\nFW-ROLLBACK armed\n'
+        out = f'  ok        this host relays 2 port(s): 44000 44001\nRELAY-UNITS {hashlib.sha256(blob).hexdigest()} 44000 44001\nFW-ROLLBACK armed\n'
         self.assertNotIn('on_output', changes.EXTRA['sfnet-relay'], 'what a run printed is not enough: its timer may take it back')
         self.applied(made['plan_id'], 'relay1', out, confirmed=False)
         self.assertEqual(self.relays(), [('relay1', 'present', '10')], 'never confirmed: the timer took it back, and it is planned again')
@@ -305,11 +307,11 @@ class Planned(unittest.TestCase):
         alerts.set_setting(self.conn, 'sfnet', {k: v for k, v in network.items() if k != 'devices'}, 'test')
         sfnetwork.set_measure(self.conn, True, 'gabe')
         allocs, why = sfnetwork.staged(self.conn)
-        self.assertEqual(allocs, [])
+        self.assertEqual([x for x in allocs if not x.get('learn')], [], 'the link and pi, both behind NAT, have a learning relay: no target')
         self.assertTrue(any('not a public address' in w for w in why), why)
         sfnetwork.set_relay(self.conn, 'nas', 'gabe', domain='office')            # relay1 is in office too
         allocs, why = sfnetwork.staged(self.conn)
-        self.assertEqual([x['relay'] for x in allocs], ['relay1'])
+        self.assertEqual([x['relay'] for x in allocs if not x.get('learn')], ['relay1'])
 
     def test_the_signed_paths_name_only_relays_in_place_and_the_probe_reads_its_steer_file(self):
         sfnetwork.set_measure(self.conn, True, 'gabe')
@@ -319,12 +321,12 @@ class Planned(unittest.TestCase):
         # a port of that number in place, forwarding as other allocations had it (a plan never applied since): not named
         sfnetwork.record_relay(self.conn, 'relay1', [44000], 'e' * 64)
         self.assertIsNone(sfnetwork.current_paths(self.conn), 'the port runs, but not to where these allocations send it')
-        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [False])
+        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [False, False])
         got = sfnetwork.paths(self.conn)
         self.assertEqual((got['relaying'], got['observe']), (True, False))
-        self.assertEqual([(x['relay'], x['port'], x['placed']) for x in got['relays']], [('relay1', 44000, False)])
+        self.assertEqual([(x['relay'], x['port'], x['placed'], x['learn']) for x in got['relays']], [('relay1', 44000, False, False), ('relay1', 44001, False, True)])
         sfnetwork.record_relay(self.conn, 'relay1', [44000], sfnetwork.relay_sha(sfnetwork.load(self.conn), 'relay1'))
-        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [True])
+        self.assertEqual([x['placed'] for x in sfnetwork.paths(self.conn)['relays']], [True, False], 'the learning port is not said to run')
         from storageforge_index import cryptoinventory
         rows = {r['id']: r for r in cryptoinventory._wireguard(self.conn)}
         self.assertEqual(rows['sfnet-relays']['status'], 'hybrid')
