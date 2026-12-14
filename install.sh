@@ -522,11 +522,11 @@ main() {
         if [ -n "$cert_names" ]; then
             cert_names=$(printf '%s' "$cert_names" | sed 's/,/, /g')
             open_step="$open_step
-   The certificate was made before and does not name $cert_names, so browsers warn about the name. To make a new
-   one that does (docs/operations.md, Certificates):
+   The certificate was made before and does not name $cert_names, so browsers warn about the name. For one that
+   does, ask for a web authority that covers it (Setup does the same); each device then installs the authority once
+   (docs/operations.md, Certificates):
 
-     cd $app && ${sudo_prefix}docker compose run --rm --no-deps --entrypoint sh init-secrets -c 'rm -f /secrets/proxy/tls_cert /secrets/proxy/tls_key'
-     cd $app && ${sudo_prefix}docker compose up -d
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index tls request new-authority
 "
         fi
     fi
@@ -587,7 +587,8 @@ StorageForge $target is running in $app. From here to the first working connecti
 $admin_step
 
 $open_step
-   The certificate is self-signed. Before you accept it, compare its fingerprint with:
+   Browsers warn until they trust the certificate: a new install's is signed by a web authority of its own, which each
+   device installs once (docs/operations.md, Certificates). Before you install or accept either, compare its fingerprint with:
 
      cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step
 
@@ -1215,7 +1216,8 @@ EOF
 
 On the private bridge it is reached from this host only. From your computer, through this host:
   ssh -L ${port:-8443}:$ct_ip:${port:-8443} root@${pub_addr:-<this host>}
-then open https://localhost:${port:-8443}
+then point ${auth_domain:-its sign-in name} at 127.0.0.1 in your computer's hosts file and open
+https://${auth_domain:-<its sign-in name>}:${port:-8443} (the certificate names the sign-in names, never localhost)
 EOF
     fi
     if [ -n "$host_changes" ]; then

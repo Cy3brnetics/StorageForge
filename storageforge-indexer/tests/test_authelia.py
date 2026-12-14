@@ -158,7 +158,9 @@ class Spoofing(Base):
         self.assertEqual(compose['services']['storageforge']['environment'][identity.SECRET_ENV], '/run/sf-secrets/proxy_auth')
         self.assertIn('sf-tls:/run/secrets:ro', compose['services']['proxy']['volumes'])
         holders = sorted(n for n, svc in compose['services'].items() if any(str(v).startswith(('sf-secrets:', 'sf-tls:')) for v in svc.get('volumes', [])))
-        self.assertEqual(holders, ['admin', 'init-secrets', 'proxy', 'storageforge'], 'the secret is in no other container')
+        # and the tls-signer, which writes the certificate into sf-tls as nginx's own uid and has no network at all
+        self.assertEqual(holders, ['admin', 'init-secrets', 'proxy', 'storageforge', 'tls-signer'], 'the secret is in no other container')
+        self.assertEqual((compose['services']['tls-signer']['network_mode'], compose['services']['tls-signer']['user']), ('none', '101:101'))
         dockerfile = (ROOT / 'Dockerfile').read_text()
         self.assertIn("s#/run/secrets/proxy_auth.conf#/check/proxy_auth.conf#", dockerfile, 'nginx -t at build sees a throwaway secret')
         self.assertIn('cp app-hop.orig /ok/nginx-app-hop.conf', dockerfile, 'and the image gets the hop that reads the real one')
@@ -350,7 +352,7 @@ class StackSecret(unittest.TestCase):
         for d in tmp.glob('secrets/*'):               # root writes into its 0500 folders and over 0400 files; this test is not root
             d.chmod(0o700)
             for f in d.iterdir():
-                f.chmod(0o600)
+                f.chmod(0o700 if f.is_dir() else 0o600)
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, timeout=60, cwd=str(tmp))
 
     def test_the_entrypoint_makes_the_secret_once_and_gives_nginx_the_line_that_sends_it(self):

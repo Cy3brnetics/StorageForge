@@ -279,14 +279,51 @@ Running [the installer](install.md#upgrading-to-the-sign-in-service) again over 
 
 ## Certificates
 
-The self-signed certificate lasts 825 days. An alert opens 30 days before the end and goes critical at 7. To replace it, delete it from its volume and deploy again:
+**The web authority.** A fresh install makes a certificate authority of its own for the web UI (the `init-secrets` service, at the
+first deploy) and signs the web certificate with it. A device installs the authority once: from Setup, or from
+`https://<sign-in name>:<port>/ca`. Its fingerprint (SHA-256) is in the first deploy's log:
+
+```bash
+docker compose logs init-secrets | grep -i fingerprint
+```
+
+The authority is constrained to exactly the names and addresses this server goes by when it is made: the sign-in names
+(`STORAGEFORGE_AUTH_DOMAIN`, `STORAGEFORGE_AUTH_DOMAINS`), `STORAGEFORGE_TLS_NAMES`, the host's short name with its `.local` and `.lan`
+forms, its full name, and its addresses. Never `localhost`, a loopback address, a wildcard or the tailnet's name (that one has a
+certificate from the tailnet). A device that trusts it trusts it for those names and nothing else, so a stolen authority key can vouch
+for no other site. Open the web UI by one of those names: `https://localhost` and `https://127.0.0.1` are not on the certificate.
+
+**The tls-signer service** is the only holder of the authority's key (volume `sf-webca`) and of the web certificate's key (`sf-tls`,
+which the proxy reads); the app holds neither. It checks every minute, and reissues the certificate (397 days) when 30 days or less are
+left or when a name the authority covers is missing from it. The proxy picks up a new certificate within 30 seconds, without a
+restart, and devices need nothing new. An alert opens if the certificate gets within 30 days of its end anyway, and goes critical at 7:
+then look at `docker compose logs tls-signer`. What it last did is in `docker compose exec storageforge storageforge-index tls state`.
+
+**A name the authority does not cover** (a sign-in name added to `.env` later) is never signed: the old certificate keeps serving, and
+the deploy's log, the signer's log and Setup say so. **Make a new authority** in Setup to cover it: the certificate is reissued at once,
+and every device must install the new authority (the old one no longer matches).
+
+**An install from before the authority** keeps its self-signed certificate, byte for byte, until you choose **Switch to an authority**
+in Setup: that makes the authority and reissues the certificate; browsers then need the authority installed once. Nothing changes
+before that. The same three actions from a shell, for the signer to carry out within seconds:
+
+```bash
+docker compose exec storageforge storageforge-index tls request switch          # or: reissue, new-authority
+docker compose exec storageforge storageforge-index tls state
+```
+
+Hosts that report over `https` trust the authority once there is one, so a reissue changes nothing for them. After a switch or a new
+authority, deploy your jobs again, because each one trusts what it was deployed with. SF Files pinned to the old certificate
+(`storageforge-files index set --pin`) is given the authority instead: `--cafile` with the authority's certificate.
+
+**Your own certificate**: put `tls_cert` and `tls_key` in `./secrets` and delete the ones in the volume, then deploy:
 
 ```bash
 docker compose run --rm --no-deps --entrypoint sh init-secrets -c 'rm -f /secrets/proxy/tls_cert /secrets/proxy/tls_key'
 docker compose up -d
 ```
 
-To use your own, put `tls_cert` and `tls_key` in `./secrets` before that second command. Either way, deploy your jobs again afterwards if they report over `https`, because each one trusts the certificate it was deployed with.
+A certificate the authority did not sign is kept as it is: the signer never replaces it unless you ask to switch.
 
 ## Post-quantum TLS
 

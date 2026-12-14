@@ -45,6 +45,7 @@ HEAVY = {
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker
+    'test_tlssigner_docker.SignerAndProxy',  # the proxy and the tls-signer images, built and run: a reissue served without a restart
     'test_image_update.RealDockerUpdate',    # an update and its rollback on a failed healthcheck, by the real Docker
     'test_workload_capture.RealDockerCapture',   # a container started by the real Docker, scanned and captured as compose
     'test_infra.RealIptables',
@@ -91,6 +92,8 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_tlssigner.ProxyEntrypoint',   # the proxy's entrypoint, compiled with cc, in front of a stand-in nginx for a few seconds
+    'test_tlssigner.Init',              # the CLI in a subprocess
     'test_files_editor.EditingInNode',   # the editor engine and its input model in node (skips without it)
     'test_files_upload.Scanner',        # a stand-in clamd on a Unix socket of its own, speaking clamd's protocol
     'test_files_upload.UploadRoute',

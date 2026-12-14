@@ -3095,6 +3095,39 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_tls(args) -> int:
+    """The web authority and the web certificate (tlssigner.py): init at deploy, the signer service, its state, and a request."""
+    from . import tlssigner
+    env = dict(os.environ)
+
+    def say(line):
+        print(f'init-secrets: {line}', file=sys.stderr)
+    if args.tls_cmd == 'init':
+        host = tlssigner.host_info(args.hostname or None, args.fqdn if args.hostname else None)
+        state = tlssigner.init(args.webca, args.tls, args.req, env, host=host, log=say)
+        if state['leaf_fingerprint']:
+            say(f'web certificate SHA-256 Fingerprint={state["leaf_fingerprint"]}')
+        if state['mode'] == 'authority':
+            name = (env.get('STORAGEFORGE_AUTH_DOMAIN') or '').strip().lower() or (state['names'] or state['addresses'] or ['<this machine>'])[0]
+            port = env.get('STORAGEFORGE_HTTPS_PORT') or '8443'
+            say(f'web authority SHA-256 Fingerprint={state["ca_fingerprint"]}')
+            say(f'install the authority from Setup or https://{name}:{port}/ca on each device, once')
+        for n in state['uncovered']:
+            say(tlssigner.warn_uncovered(state, n))
+        if state['error']:
+            say(f'warning: {state["error"]}')
+        return 0 if state['leaf_fingerprint'] or state['mode'] == 'self-signed' else 1
+    if args.tls_cmd == 'signer':
+        tlssigner.loop(args.webca, args.tls, args.req, env)
+        return 0
+    if args.tls_cmd == 'request':
+        print(tlssigner.request(args.req, args.kind, args.by))
+        return 0
+    state = tlssigner.read_state(args.req)
+    print(json.dumps(state, indent=2))
+    return 0 if state else 1
+
+
 def cmd_healthcheck(args) -> int:
     import urllib.request
     try:
@@ -4134,6 +4167,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sc.set_defaults(fn=cmd_schedule)
 
+    from . import tlssigner
+    tl = sub.add_parser('tls', help='the web authority and the certificate it signs (the tls-signer service; docs/operations.md, Certificates)')
+    tls_sub = tl.add_subparsers(dest='tls_cmd', required=True)
+    folders = {'webca': ('--webca', tlssigner.WEBCA_DIR, "the authority's folder (the signer's alone)"),
+               'tls': ('--tls', tlssigner.TLS_DIR, "the proxy's certificate folder"),
+               'req': ('--req', tlssigner.TLSREQ_DIR, 'the folder shared with the app: public/ and requests/')}
+    for name, help_, keys in (('init', 'at deploy (init-secrets): an authority and its certificate on a fresh install; keep one that is there', ('webca', 'tls', 'req')),
+                              ('signer', 'the tls-signer service: reissue when due and when asked', ('webca', 'tls', 'req')),
+                              ('state', "print state.json: the mode, fingerprints, names and what the authority does not cover", ('req',)),
+                              ('request', 'ask the signer for a reissue, a switch to an authority or a new authority', ('req',))):
+        x = tls_sub.add_parser(name, help=help_)
+        for k in keys:
+            flag, default, h = folders[k]
+            x.add_argument(flag, default=default, help=f'{h} (default {default})')
+        if name == 'init':
+            x.add_argument('--hostname', help="the host's name (default: this machine's)")
+            x.add_argument('--fqdn', default='', help='its full name, with --hostname')
+        if name == 'request':
+            x.add_argument('kind', choices=tlssigner.KINDS)
+            x.add_argument('--by', default='cli', help='who asks, for the record')
+    tl.set_defaults(fn=cmd_tls)
+
     hc = sub.add_parser('healthcheck', help='probe /healthz (for Docker HEALTHCHECK)')
     hc.add_argument('--url', default=f"http://127.0.0.1:{os.environ.get('STORAGEFORGE_PORT', '8080')}/healthz")
     hc.set_defaults(fn=cmd_healthcheck)
@@ -4143,7 +4198,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if getattr(args, 'db', None) and getattr(args, 'cmd', None) not in ('serve', 'restore', 'reset', 'migrate', 'healthcheck'):
+        if getattr(args, 'db', None) and getattr(args, 'cmd', None) not in ('serve', 'restore', 'reset', 'migrate', 'healthcheck', 'tls'):
             from . import sfnetwork
             sfnetwork.carry(Database(args.db))      # a scan or a deploy from the command line takes the StorageForge network as the server does
             from . import pqpolicy

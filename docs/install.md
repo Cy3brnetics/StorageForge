@@ -203,7 +203,7 @@ Put settings in a file `.env` beside `docker-compose.yml`. One is required, the 
 # .env
 STORAGEFORGE_AUTH_DOMAIN=storageforge.lan              # required: the name browsers open the web UI by, with a dot in it
 # STORAGEFORGE_AUTH_DOMAINS=nas.example.org            # more names people sign in by, separated by commas
-STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the self-signed certificate
+STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the web authority and its certificate
 STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is published on
 # STORAGEFORGE_HTTPS_BIND=127.0.0.1                    # only this machine, for a reverse proxy in front
 # STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf           # refuse browsers and hosts without post-quantum key exchange
@@ -226,7 +226,7 @@ The first start runs the one-shot `init-secrets` service, then exits. It makes t
 
 - the vault secret, which unlocks the encrypted key vault;
 - the session secret;
-- the self-signed certificate.
+- the web authority and the certificate it signs (an install from before keeps its self-signed certificate until you switch: docs/operations.md, Certificates).
 
 The `storageforge` service then writes the sign-in service's configuration, secrets and internal certificate (`authelia init`, at each start), and the `authelia` service starts once it is healthy.
 

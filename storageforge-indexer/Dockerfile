@@ -120,6 +120,13 @@ RUN sed -i 's/=.*//' /etc/apk/world \
  && make -j"$(nproc)" \
  && strip objs/nginx \
  && install -D -m 0755 objs/nginx /out/usr/bin/nginx
+# the proxy's entrypoint (docker/proxy-entrypoint.c): nginx, reloaded when the tls-signer replaces the certificate. A program, as the
+# proxy image has no shell; with the same hardening as nginx
+COPY docker/proxy-entrypoint.c /src/proxy-entrypoint.c
+RUN cc -O2 -Wall -Wextra -Werror -fPIE -fstack-protector-strong -fstack-clash-protection -fcf-protection -D_FORTIFY_SOURCE=3 \
+       -pie -Wl,-z,relro,-z,now,-z,noexecstack -o /src/storageforge-proxy /src/proxy-entrypoint.c \
+ && strip /src/storageforge-proxy \
+ && install -D -m 0755 /src/storageforge-proxy /out-proxy/usr/bin/storageforge-proxy
 
 # ── enclave: the key enclave's micro VM image, a kernel and an initramfs holding one static program (docs/security.md, "Key
 # enclave"). The steps are enclave/image/inside.sh, the ones enclave/image/build.sh runs: the versions and the time below are
@@ -278,6 +285,7 @@ RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
 # No shell and no package manager from here on: apk del leaves busybox's links behind, so the loop takes them out.
 # The apk database stays as the record scanners read.
 COPY --from=nginx /out/ /
+COPY --from=nginx /out-proxy/ /
 RUN ["/usr/bin/nginx", "-V"]
 # nginx.conf (post-quantum first) is the default; docker-compose.yml's command picks nginx-pq-only.conf with STORAGEFORGE_PROXY_CONF
 COPY --from=proxy-check /ok/ /etc/nginx/
@@ -285,7 +293,8 @@ EXPOSE 8443
 STOPSIGNAL SIGQUIT
 USER 101:101
 # -e: nginx opens its error log before it reads the config, and the only place this container may write is /tmp.
-ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
+# storageforge-proxy starts nginx with these arguments and reloads it when the web certificate changes (docker/proxy-entrypoint.c).
+ENTRYPOINT ["/usr/bin/storageforge-proxy", "/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 
 # ── tunnel: sshd for remote nodes that dial in (docker-compose.remote.yml), and nothing that could serve a shell ─
 FROM ${BASE_IMAGE} AS tunnel

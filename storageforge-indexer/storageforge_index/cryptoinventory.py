@@ -587,7 +587,7 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
                        'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
     out += _tls_clients(conn)
-    out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
+    out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (signed by the web authority; self-signed on an install from before it) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
     out.append(row('web-authority', 'TLS', 'The web authority and the web certificate', 'ECDSA P-256 (web authority and the web certificate)',
                    'classical-exception', 'Browsers accept no post-quantum certificates; name-constrained to this server\'s names; recorded 2026-12-14 by the owner\'s design.'))
@@ -1010,7 +1010,6 @@ ACCOUNTED = {
                             'rsa': 'ssh-user-keys', 'nist-curve': ('ssh-user-keys', 'webauthn'), 'webauthn': 'webauthn'},
     'wire/src/noise.rs': {'x25519': 'agent-tunnel', 'curve25519': 'agent-tunnel'},
     'docker/init-secrets.sh': {'nist-curve': 'tls-certificates'},
-    'docker/init-volumes.sh': {'nist-curve': 'tls-certificates'},
     'docker/nginx*.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},
     'docker/files/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},     # SF Files' own proxy: the same groups, hybrids first
     'docker/tunnel/entrypoint.sh': {'ed25519': 'ssh-host-keys', 'ssh-keygen-t': 'ssh-host-keys'},
