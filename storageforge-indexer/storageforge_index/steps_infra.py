@@ -602,7 +602,7 @@ case $cmd in
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
   state) state ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|edgednat-has|edgednat-same|edgednat-check|edgednat-set|edgednat-back|edgednat-del|edgeui-has|edgeui-same|edgeui-check|edgeui-set|edgeui-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending|state"|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|opfwd-has|opfwd-on|opfwd-off|edgednat-has|edgednat-same|edgednat-check|edgednat-set|edgednat-back|edgednat-del|edgeui-has|edgeui-same|edgeui-check|edgeui-set|edgeui-del|lock-check|lock-set|lock-back|lock-off|arm|note|confirm|revert|confirm-check|pending|state|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del" >&2; exit 2 ;;
 esac
 """
 
