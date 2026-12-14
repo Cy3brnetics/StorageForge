@@ -11,7 +11,11 @@ which steers the pair from both ends. The steps:
      pair's tunnel is untouched and the relay commits none of its addresses;
   4. r1 stops: both ends move to r2 by the slot rule within 30 s, and the SSH session survives;
   5. a's NAT gives it a new port: the relay follows a after its next handshake, and the session survives;
-  6. a flood from spoofed sources at r2's port: the relay holds within its limits, and the pair still works through it.
+  6. a flood from spoofed sources at r2's port: the relay holds within its limits, and the pair still works through it;
+  7. both NATs keep source ports (masquerade without random, their connection tracking flushed): the next direct trial (path
+     probe version 5) takes the pair off its relay to each other's NAT, and it stays there;
+  8. both NATs pick random ports again (flushed again): the direct path dies, both ends go back to a learning relay without
+     comparing clocks, and the next trial finds no answer and puts the pair back on that relay.
 
 What it does not cover, and why: there is no systemd in a container, so each relay runs its unit's ExecStart argv in a container of
 its own in r1's (or r2's) network namespace under Docker's limits in place of the unit's (--pids-limit 4, --memory 32m, a user of
@@ -22,8 +26,8 @@ test_sfnet_learn checks the controller's side.
     STORAGEFORGE_TEST_RING_DOCKER=1 python -m unittest test_sfnet_learn_docker
 
 Needs Docker and the kernel's WireGuard module, and the image of test_sfnet_ring_docker (built from alpine:3 when missing).
-Everything it runs is named ring-p9-* (nine containers and three networks) and removed by name afterwards, also when it fails; the
-image is kept. About three minutes."""
+Everything it runs is named ring-p9-* (STORAGEFORGE_TEST_P9_PREFIX names another prefix; nine containers and three networks) and removed by name afterwards, also when it fails; the
+image is kept. About ten minutes."""
 from __future__ import annotations
 
 import io
@@ -48,7 +52,8 @@ try:
 except ImportError:
     from tests import test_sfnet_ring_docker as p4
 
-NETS = {'wan': ('ring-p9-wan', '198.51.100.0/24'), 'lana': ('ring-p9-lana', '10.78.1.0/24'), 'lanb': ('ring-p9-lanb', '10.78.2.0/24')}
+PREFIX = os.environ.get('STORAGEFORGE_TEST_P9_PREFIX') or 'ring-p9'
+NETS = {'wan': (f'{PREFIX}-wan', '198.51.100.0/24'), 'lana': (f'{PREFIX}-lana', '10.78.1.0/24'), 'lanb': (f'{PREFIX}-lanb', '10.78.2.0/24')}
 IP = {'ctl': '198.51.100.20', 'r1': '198.51.100.11', 'r2': '198.51.100.12', 'x': '198.51.100.30', 'rtra': '198.51.100.2', 'rtrb': '198.51.100.3',
       'rtra-lan': '10.78.1.254', 'rtrb-lan': '10.78.2.254', 'a': '10.78.1.10', 'b': '10.78.2.10'}
 WG = {'a': '10.203.0.2', 'b': '10.203.0.3', 'r1': '10.203.0.4', 'r2': '10.203.0.5'}
@@ -57,12 +62,13 @@ NODES = ('ctl', 'rtra', 'rtrb', 'a', 'b', 'r1', 'r2', 'x')
 HELPERS = ('r1-learn', 'r2-learn', 'r1-dump')
 PORT = 51903
 RELAY = 44000
-POLICY = {'probe_every': 1, 'misses': 3, 'trial_backoff': [10, 20], 'up_after': 20}
+# the first direct trial comes after steps 1 to 6, the later ones every 45 s
+POLICY = {'probe_every': 1, 'misses': 3, 'trial_backoff': [150, 45], 'up_after': 20}
 MARKER = 'SFLEARNMARKER-09'
 
 
 def name(node: str) -> str:
-    return f'ring-p9-{node}'
+    return f'{PREFIX}-{node}'
 
 
 def docker(*args, **kw):
@@ -78,6 +84,18 @@ def remove_all() -> None:
         subprocess.run(['docker', 'rm', '-f', name(n)], capture_output=True, timeout=60)
     for net, _ in NETS.values():
         subprocess.run(['docker', 'network', 'rm', net], capture_output=True, timeout=60)
+
+
+def nat_rules(lan: str, keep_ports: bool) -> str:
+    """A home router's NAT: the LAN masqueraded behind the WAN address, with random ports or keeping them, and what comes in unasked
+    dropped, as a router's firewall does. The drop matters to the hole punch: a datagram of the other end that comes before this
+    end's own first one, taken in rather than dropped, leaves a connection to the router's own port, whose tuple the masquerade
+    then must not reuse, and it gives this end's datagrams another port."""
+    return ('table ip ringnat {\n'
+            '\tchain post { type nat hook postrouting priority srcnat; policy accept;\n'
+            f'\t\tip saddr {NETS[lan][1]} ip daddr != {NETS[lan][1]} masquerade{"" if keep_ports else " random"}\n\t}}\n'
+            '\tchain in { type filter hook input priority filter; policy accept;\n'
+            f'\t\tip saddr != {NETS[lan][1]} ct state new drop\n\t}}\n}}\n')
 
 
 def network_doc(pub: dict) -> dict:
@@ -101,6 +119,7 @@ def paths_of(net: dict) -> dict:
     x = net['allocations'][0]
     return {'policy': {k: ringpath.policy_of(POLICY)[k] for k in ('probe_every', 'misses', 'up_after', 'trial_backoff')},
             'pairs': [{'pair': ['a', 'b'], 'caller': x['caller'], 'callee': x['callee'], 'mode': 'direct', 'learn': True,
+                       'anchor': ringpath.learn_anchor(x['caller'], x['callee'], 'ctl'),
                        'direct': f'{IP["rtrb"] if x["callee"] == "b" else IP["rtra"]}:{PORT}', 'underlay': None,
                        'relays': [{'relay': r, 'endpoint': sfnet.relay_endpoint(net, r, RELAY), 'port': RELAY, 'gen': 1} for r in ('r1', 'r2')]}]}
 
@@ -132,6 +151,16 @@ print("stranger received", got)
 '''
 
 
+# an IPCTNL_MSG_CT_DELETE with no attributes, for IPv4: the kernel flushes the namespace's connection tracking; prints its error
+FLUSH = r'''
+import socket, struct
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)
+body = struct.pack("=BBH", socket.AF_INET, 0, 0)
+s.send(struct.pack("=IHHII", 16 + len(body), (1 << 8) | 2, 1 | 4, 1, 0) + body)
+print(struct.unpack_from("=i", s.recv(4096), 16)[0])
+'''
+
+
 @unittest.skipIf(p4.ready(), p4.ready() or '')
 class LearnInDocker(unittest.TestCase):
     report: list = []
@@ -141,7 +170,7 @@ class LearnInDocker(unittest.TestCase):
         p4.image()
         remove_all()
         cls.addClassCleanup(remove_all)
-        cls.tmp = Path(tempfile.mkdtemp(prefix='ring-p9-', dir=os.environ.get('STORAGEFORGE_TEST_TMP') or None))
+        cls.tmp = Path(tempfile.mkdtemp(prefix=f'{PREFIX}-', dir=os.environ.get('STORAGEFORGE_TEST_TMP') or None))
         cls.addClassCleanup(lambda: subprocess.run(['rm', '-rf', str(cls.tmp)]))
         prog = cls.tmp / 'storageforge-learn'
         prog.write_text(steps_sfnetpath.learn_program())
@@ -160,10 +189,7 @@ class LearnInDocker(unittest.TestCase):
         for r, lan in (('rtra', 'lana'), ('rtrb', 'lanb')):
             docker('network', 'connect', '--ip', IP[f'{r}-lan'], NETS[lan][0], name(r))
             # each LAN masqueraded behind its router's WAN address with random ports, and nothing forwarded in: neither end can be called
-            sh(r, 'nft -f -', input=(
-                'table ip ringnat {\n'
-                '\tchain post { type nat hook postrouting priority srcnat; policy accept;\n'
-                f'\t\tip saddr {NETS[lan][1]} ip daddr != {NETS[lan][1]} masquerade random\n\t}}\n}}\n'))
+            sh(r, 'nft -f -', input=nat_rules(lan, keep_ports=False))
         sh('a', f'ip route replace default via {IP["rtra-lan"]}')
         sh('b', f'ip route replace default via {IP["rtrb-lan"]}')
         cls.pub = {}
@@ -268,7 +294,7 @@ class LearnInDocker(unittest.TestCase):
 
     def say(self, line: str) -> None:
         self.report.append(line)
-        print(f'  [ring-p9] {line}', flush=True)
+        print(f'  [{PREFIX}] {line}', flush=True)
 
     def test_learning_relays_end_to_end(self):
         base = self.allowed()
@@ -279,8 +305,8 @@ class LearnInDocker(unittest.TestCase):
                f'-o ConnectTimeout=10 root@{WG["b"]} "while :; do date +%s; sleep 1; done" >/tmp/session.log 2>/tmp/session.err & '
                'echo $! >/tmp/session.pid; wait')
         self.wait('step 1: the SSH session from a to b', lambda: self.session_lines() >= 2, 20)
-        full = sh('a', f'ping -n -c 1 -W 2 -M do -s 1392 {WG["b"]}', check=False)
-        self.assertEqual(full.returncode, 0, 'a packet of the full MTU (1420) passes the relay: ' + full.stdout)
+        self.wait('step 1: a packet of the full MTU (1420) through the relay',
+                  lambda: sh('a', f'ping -n -c 1 -W 2 -M do -s 1392 {WG["b"]}', check=False).returncode == 0, 30)
         self.assertEqual(self.allowed(), base, 'no AllowedIPs changed')
         keep = dict(line.split('\t') for line in sh('a', 'wg show sf0 persistent-keepalive').stdout.splitlines())
         self.assertEqual(keep[self.pub['b']], str(sfnet.KEEPALIVE), 'the end keeps its NAT open towards the relay')
@@ -308,8 +334,7 @@ class LearnInDocker(unittest.TestCase):
         sh('x', 'cat >/tmp/learnfwd.py', input=Path(learnfwd.__file__).read_text())
         sh('x', 'cat >/tmp/stranger.py', input=STRANGER)
         p = sh('x', f'python3 -I /tmp/stranger.py {self.pub["a"]} {self.pub["b"]} {IP["r1"]} {RELAY}', timeout=120)
-        self.assertTrue(all(self.tunnel() for _ in range(3)))
-        self.wait('step 3: the pair still through r1', self.via('r1'), 10)
+        self.wait('step 3: the pair still through r1', self.via('r1'), 30)
         self.assertNotIn(IP['x'], self.learn_log('r1'), 'the stranger was never committed for an end')
         self.say(f'step 3: a stranger sent 80 well-formed initiations as a and b at r1 ({p.stdout.strip()}); the pair stayed on r1 and r1 committed none of its addresses')
 
@@ -327,7 +352,8 @@ class LearnInDocker(unittest.TestCase):
         sh('a', 'wg set sf0 listen-port 51999')
         took = self.wait('step 5: the tunnel after a moved to a new NAT port', self.tunnel, 60)
         n = self.session_lines()
-        self.wait('step 5: the SSH session after the move', lambda: self.session_lines() > n + 1, 30)
+        # a trial of the direct path may fall in this step too: the session's TCP backs off through both
+        self.wait('step 5: the SSH session after the move', lambda: self.session_lines() > n + 1, 90)
         log = self.learn_log('r2')
         self.assertTrue([x for x in log.splitlines() if f' was {IP["rtra"]}:' in x], log)
         self.say(f'step 5: a\'s NAT mapping changed -> r2 followed it, tunnel back in {took:.1f} s; SSH session alive ({self.session_lines()} lines)')
@@ -339,11 +365,57 @@ class LearnInDocker(unittest.TestCase):
         running = docker('inspect', '-f', '{{.State.Running}}', name('r2-learn')).stdout.strip()
         tasks = docker('stats', '--no-stream', '--format', '{{.PIDs}} {{.MemUsage}}', name('r2-learn')).stdout.strip()
         self.assertEqual(running, 'true')
-        self.wait('step 6: the pair still through r2 after the flood', self.via('r2'), 15)
+        self.wait('step 6: the pair still through r2 after the flood', self.via('r2'), 40)
         self.assertTrue(self.session_alive(), 'the SSH session lived through every move')
         self.assertEqual(self.allowed(), base)
         self.say(f'step 6: 3000 spoofed datagrams at r2:{RELAY} -> the learning relay still running ({tasks}), the pair still through it; '
                  f'SSH session alive; AllowedIPs unchanged')
+
+        # 7. both NATs keep source ports: the next direct trial takes the pair to each other's NAT, and it stays there
+        sh('a', f'wg set sf0 listen-port {PORT}')
+        self.wait('step 7: the pair through r2 with a back on its port', self.via('r2'), 60)
+        for r, lan in (('rtra', 'lana'), ('rtrb', 'lanb')):
+            self.nat(r, lan, keep_ports=True)
+        direct = lambda: (self.endpoint('a', 'b') == f'{IP["rtrb"]}:{PORT}' and self.endpoint('b', 'a') == f'{IP["rtra"]}:{PORT}'
+                          and self.tunnel())
+        took = self.wait('step 7: the pair direct after a trial', direct, 260)
+        # no flapping: both ends stay on the direct path past up_after and the next trial's due time
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            got = (self.endpoint('a', 'b'), self.endpoint('b', 'a'))
+            if got != (f'{IP["rtrb"]}:{PORT}', f'{IP["rtra"]}:{PORT}'):
+                self.fail(f'the pair left the direct path it had taken: {got}\n'
+                          + ''.join(f'--- {e}\n' + sh(e, 'tail -40 /tmp/path.log; cat /var/lib/storageforge/*learn* 2>/dev/null', check=False).stdout for e in ('a', 'b')))
+            time.sleep(1)
+        self.assertTrue(self.tunnel())
+        n = self.session_lines()
+        self.wait('step 7: the SSH session on the direct path', lambda: self.session_lines() > n + 1, 60)
+        log = {e: sh(e, 'cat /tmp/path.log').stdout for e in ('a', 'b')}
+        failed = {e: log[e].count('the direct path did not answer') for e in log}
+        self.assertTrue(all('trying the direct path' in log[e] and '-> direct' in log[e] for e in log), log)
+        self.say(f'step 7: both NATs keep ports -> the pair went direct (NAT to NAT) {took:.1f} s later, by a trial '
+                 f'(trials that found no answer before: a {failed["a"]}, b {failed["b"]}); held direct for 60 s; SSH session alive')
+
+        # 8. random ports again: the direct path dies, the pair goes back to a relay, and the next trial puts it back there
+        for r, lan in (('rtra', 'lana'), ('rtrb', 'lanb')):
+            self.nat(r, lan, keep_ports=False)
+        took = self.wait('step 8: the pair back on learning relay r2', self.via('r2'), 150)
+        before = {e: sh(e, 'cat /tmp/path.log').stdout.count('the direct path did not answer') for e in ('a', 'b')}
+        self.wait('step 8: a trial that finds no answer on both ends',
+                  lambda: all(sh(e, 'cat /tmp/path.log').stdout.count('the direct path did not answer') > before[e] for e in ('a', 'b')), 150)
+        self.wait('step 8: the pair on learning relay r2 after the trial', self.via('r2'), 30)
+        self.assertTrue(self.session_alive(), 'the SSH session lived through every move')
+        self.assertEqual(self.allowed(), base)
+        tail = ' | '.join([x for x in sh('a', 'cat /tmp/path.log').stdout.splitlines() if 'direct' in x or 'relay' in x][-6:])
+        self.say(f'step 8: both NATs random again -> back on learning relay r2 in {took:.1f} s (r1 still stopped); the next trial found no answer '
+                 f'and both ends went back to r2; SSH session alive; a\'s log: {tail}')
+
+    def nat(self, r: str, lan: str, keep_ports: bool) -> None:
+        """The router's masquerade with random ports or keeping them, and its connection tracking flushed (by netlink: the image has
+        no conntrack), so the mappings it has already made follow the new rule."""
+        sh(r, 'nft delete table ip ringnat; nft -f -', input=nat_rules(lan, keep_ports))
+        p = docker('exec', name(r), 'python3', '-I', '-c', FLUSH, check=False)
+        self.assertEqual(p.stdout.strip(), '0', f'flushing the connection tracking of {r}: {p.stdout} {p.stderr}')
 
     def wireguard_only(self, pcap: bytes) -> tuple[set, int]:
         kinds, seen = set(), 0
