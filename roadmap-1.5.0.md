@@ -62,7 +62,7 @@ The Toolbox catalog stays as it is: an entry says how to install and run a progr
 | **detect** | How to tell the version: a probe (an argv) and a parse rule | Read during scans, never by a separate connection |
 | **packages** | The package names per package manager, and fallbacks (EPEL, backports) | Replaces `NEEDS`, `PKG_ADD`'s fallbacks, `CIFS_KERNEL`, and the per-module tables |
 | **commands** | Named argv templates (`create_export`, `reload`, `status_json`) | Always an argv list, never a shell string. Each placeholder is typed |
-| **files** | Config file templates (`exports.d` line, `smb.conf` share, `wg-quick` interface, Nebula `config.yml`, a systemd unit) | Written in the profile template language (2.3) with the escaping of the file's syntax |
+| **files** | Config file templates (`exports.d` line, `smb.conf` share, `wg-quick` interface, Nebula `config.yml`, a systemd unit) | Written in Jinja, within StorageForge's subset (2.3), escaped by the file's syntax |
 | **parsers** | How to read the tool's output: JSON path, key and value, table columns, a section splitter (`@@section`), or a regular expression with named groups | Regular expressions run with a time limit, in a linear-time engine. A parser returns a typed record, or a named error |
 | **defaults** | Ports, paths, MTU, timeouts, retention, ranges | Each with a type and the range an admin may set it to |
 | **explain** | One or two plain sentences for each command and file: what it does on the host, and why | Shown in the UI next to everything the profile makes (2.5) |
@@ -70,11 +70,22 @@ The Toolbox catalog stays as it is: an entry says how to install and run a progr
 
 Each field of the schema is marked by the schema, never by the profile's author, as **plain** or **boundary**. Boundary fields are the ones that give access, hold keys or decide crypto: KEX lists, certificate lifetimes, sudoers lines, privileged groups, firewall table priorities and default policies, export options such as `no_root_squash` and `sec=`, CHAP and DH-CHAP settings, LUKS ciphers, the agent's runtime commands.
 
-### 2.3 The template language
+### 2.3 Templates people already know
 
-StorageForge gets a small template language of its own, specified on one page (XP-04): placeholders, `if` on a typed value, `for` over a typed list, and nothing else. No expressions, no calls, no includes from outside the profile, no way to reach the controller. Each file template declares its syntax (`shell-word`, `ini`, `exports`, `smb`, `nft`, `yaml`, `systemd`, `xml`), and every placeholder is escaped for it. Every value has passed the identifier rules of [concepts rule 6](docs/concepts.md#the-rules) before it gets there.
+Profiles use languages admins already know, not one of StorageForge's own (the owner, 2026-12-13: "so users don't have to relearn what they already know"; Ansible and Terraform named as good starts).
 
-Recommended over Jinja2's sandbox (decision A-D1). It is small enough to specify completely, so the Rust edition implements the same language from the spec and both editions render byte for byte the same file (part B). Its escaping can be proved per syntax. And there is no sandbox to escape.
+**The documents are YAML**, as Ansible playbooks and the Toolbox catalog are. **The file templates are Jinja**, the template language of Ansible (and of Salt and many others): `{{ value }}`, `{% if %}`, `{% for %}`, filters with `|`. An admin who has written an Ansible template can read and edit a profile's templates on sight.
+
+Why Jinja and not Terraform's templates. Terraform's `templatefile` syntax (`${ }`, `%{ if }`) is HCL's, and HCL has no maintained template evaluator for Python. Jinja has an evaluator on both sides that two editions can render byte for byte with: **Jinja2** in Python, already in StorageForge's dependencies through Flask, and **MiniJinja** in Rust, written by Jinja2's own author to be compatible with it. Terraform users are met elsewhere: the Terraform and Puppet exports StorageForge already makes read their values from the same profiles, and an operator can bring a value from a Terraform variable file into a profile's inputs (XP-97).
+
+What StorageForge adds to Jinja, and what it takes away:
+
+1. **A defined subset** (XP-04), listed in the contract: the statements (`if`, `elif`, `else`, `for`, `set`, comments, whitespace control), the tests, and a short list of filters, with every case in it covered by a golden test that both engines must pass. Templates are checked when saved, and one that uses anything outside the subset is refused with the line and the reason.
+2. **No reach outside the profile.** Neither engine gets a loader, so `include`, `import` and `extends` have nothing to load. The values given to a template are plain data (text, numbers, booleans, lists, maps) built from typed, checked inputs, never program objects. That leaves Jinja's sandbox nothing to guard, as well as running inside it (Jinja2's `SandboxedEnvironment` in Python, MiniJinja's empty environment in Rust).
+3. **Escaping by the file's syntax, always.** Each file template declares its syntax (`shell-word`, `ini`, `exports`, `smb`, `nft`, `yaml`, `systemd`, `xml`). Every `{{ }}` output passes through that syntax's escaper on the way out (Jinja2's `finalize` and MiniJinja's formatter do this in each engine), so a template author can't forget it. A raw output exists only in shipped profiles, and only in a boundary field. Every value has also passed the identifier rules of [concepts rule 6](docs/concepts.md#the-rules) before it gets there.
+4. **Filters for the work:** `shell_quote`, `ini_value`, `nft_set`, `cidr`, `octal`, `bool_word` (`yes`/`no`, `true`/`false`, `1`/`0`), and the escapers by name, implemented once per engine and tested together.
+
+Parsers are written the way Ansible users already know them too: JSON paths where the tool has JSON output, named capture groups otherwise.
 
 ### 2.4 Principles
 
@@ -85,7 +96,7 @@ Recommended over Jinja2's sandbox (decision A-D1). It is small enough to specify
 5. **Boundary fields have floors.** A shipped policy profile carries the floor (the PQ directive's hybrids, the shortest key, the weakest cipher allowed). An operator can go above a floor freely. Going below one needs `integrations.boundary`, step-up, and a written reason, and it becomes a recorded exception in the crypto inventory and the security page, as the PQ exceptions are today.
 6. **Behaviour is unchanged by default.** A shipped profile that replaces code reproduces today's output byte for byte, proved by a golden test of the generated scripts before and after. The only exception is a fix that is its own commit with its own changelog line.
 7. **Everything is audited and permissioned.** New permissions: `integrations.view`, `integrations.manage` (plain fields, medium risk) and `integrations.boundary` (high risk, can lead to root). Every save, pin, import and pack update is an audit row.
-8. **One format for both editions.** The profile format, the template language and the golden tests are specified in the contract (part B, section 4). The Python engine is their first implementation, and the Rust edition's is the second.
+8. **One format for both editions.** The profile format, the Jinja subset and the golden tests are specified in the contract (part B, section 4). The Python engine is their first implementation, and the Rust edition's is the second.
 
 ### 2.5 In the admin UI
 
@@ -134,7 +145,7 @@ No user sees a difference, apart from the fixes in the bug log.
 | **XP-01** | One source for each duplicated concept, still in code: the PQ KEX list (`pqpolicy`, the job-script copy, `docker/tunnel/sshd_config` generated at build from the same list, the inventory), TLS groups (`pqtls`, `tlspeers`, `cryptoinventory`, both nginx files generated from one table), privileged groups (one list with a reason per group, used by `authkeys`, `sfagent`, host users and the agent through its manifest), the package maps (`NEEDS`, `PKG_ADD`, `CIFS_KERNEL`, ClamAV, `pkglist`, `access`, `steps_infra`), the NTS servers, the snapshot name format (`shares.py` and `tasks.py`), the rsnapshot config (B-05), `zpool create` in Bash and Ansible | open |
 | **XP-02** | One systemd unit and timer builder, replacing the inline `[Unit]` text in about 25 modules, with the hardening directives in one place. Output byte for byte the same | open |
 | **XP-03** | The profile format, as a spec in `docs/superpowers/specs/`: the families, the parts, plain and boundary fields, resolution, pinning, the three sources, packs and their signing, with the decisions in section 6 asked | open |
-| **XP-04** | The template language, as a spec: grammar, the escaping for each file syntax, errors, and a conformance list of cases a second implementation must pass | open |
+| **XP-04** | The Jinja subset, as a spec (2.3): the statements, tests and filters allowed, the escapers for each file syntax, the errors on save, and a conformance list of cases both Jinja2 and MiniJinja must render byte for byte. Includes a check that Jinja2 and MiniJinja agree on every case before the subset is fixed | open |
 | **XP-05** | The settings inventory: every settings key and `STORAGEFORGE_*` variable, its type, default, range, who reads it, and whether it belongs in the settings registry, a profile, or stays an install-time variable | open |
 | **XP-06** | The version stamp: every generated script, unit and job conf records the StorageForge version and, from 1.1.0, its profile pins in its header, so a scan can tell what a host is carrying | open |
 
@@ -144,7 +155,7 @@ No user sees a difference, apart from the fixes in the bug log.
 | :--- | :--- | :--- |
 | **XP-10** | The profile store: profiles and their immutable versions (sha256, author, note, source), soft delete, limits, modelled on `cloudinit_store`. Migrations for SQLite and PostgreSQL (B) | open |
 | **XP-11** | The schema checker: each family's JSON Schema, plain and boundary fields, types and ranges. A profile that fails is refused with the field and the reason | open |
-| **XP-12** | The template engine (XP-04) and the parser engine (JSON path, key and value, columns, sections, time-limited regular expressions), with the golden test runner | open |
+| **XP-12** | Jinja2 set up to the subset (XP-04): no loader, plain data, the escaping `finalize`, the filters, the save-time check. The parser engine (JSON path, key and value, columns, sections, time-limited regular expressions), with the golden test runner | open |
 | **XP-13** | Resolution: from a host's scan to a profile per family, with site, host and plan pins, the refusal for boundary profiles, the labelled nearest match for plain ones | open |
 | **XP-14** | Plan pins: steps that use a profile pin `id@revision:sha`, the plan hash includes it, and *profile update available* on deployed plans, with the host-side diff | open |
 | **XP-15** | Profile packs: a signed, serial-numbered bundle of shipped profiles, verified on every read, never rolled back, as the Toolbox catalog is. The release key's public half goes into the signers file of both the catalog and the packs (B) | open |
@@ -224,9 +235,9 @@ No user sees a difference, apart from the fixes in the bug log.
 | **XP-94** | **Platform API profiles**: auth scheme, prefix, endpoints and field maps per API version, the permission guide and the privilege names per version (`apiguide`), so a new Proxmox, TrueNAS or Xen Orchestra release is a pack update (B) | open |
 | **XP-95** | Notification channels as profiles: request shape, auth, secret fields; Matrix and SMTP as the first two added without new code | open |
 | **XP-96** | The Toolbox's code-side schema (`PMS` with apk, the Quadlet template) read from profiles | open |
-| **XP-97** | Import and export of operator profiles, signed, between installs (decision A-D5) | open |
+| **XP-97** | Import and export of operator profiles, signed, between installs (decision A-D5). Values for a profile's inputs taken from an Ansible variables file or a Terraform `.tfvars` file, so an existing inventory can fill them | open |
 | **XP-98** | The Why link everywhere, and the Compatibility page complete for every family | open |
-| **XP-100** | **Handover: the contract repository** made, with the profile format, the template language, every shipped profile and its golden tests (part B, section 4) | open |
+| **XP-100** | **Handover: the contract repository** made, with the profile format, the Jinja subset, every shipped profile and its golden tests (part B, section 4) | open |
 | **XP-101** | **Handover: a spec sheet for every feature**, finishing what rule 7 wrote in each version. `docs/capabilities.md` is the checklist, and `docs/features/` gains the missing pages (Toolbox, agent, enclave, platform APIs, network devices, post-quantum, workloads, cloud-init) | open |
 | **XP-102** | **Handover: the API contract**, an OpenAPI description of every route, its permission and its errors, checked against the running server in CI | open |
 | **XP-103** | **Handover: the data contracts**: every stored format a second edition must read to import an install (tables, plan and design formats, the audit chain, the vault's sealed formats through the enclave), and every wire format (the agent's, the enclave's, the sfnet directory's, signatures) | open |
@@ -240,13 +251,13 @@ Everything marked (B) stops and tells the owner before it merges, as a security 
 Two lines part A doesn't cross:
 
 1. **A profile can't add a step.** It fills in how an existing step does its work. A new kind of thing on a host is still code, reviewed as code.
-2. **A profile can't reach the controller.** The template language has no calls, and rendered output goes only into the signed script for the host.
+2. **A profile can't reach the controller.** Templates get no loader and only plain data, and rendered output goes only into the signed script for the host.
 
 ## 6. Decisions for the owner
 
 | # | Question | Recommendation |
 | :--- | :--- | :--- |
-| **A-D1** | The template language: StorageForge's own small one, or Jinja2's sandbox | Our own (2.3). It can be fully specified for the Rust edition, and it has no sandbox to escape |
+| **A-D1** | The template language | Decided by the owner, 2026-12-13: an existing one people know. Jinja (Ansible's), in a defined subset, with YAML documents (2.3). Terraform's HCL templates looked at and not chosen: no Python evaluator |
 | **A-D2** | May an operator change boundary fields at all | Yes, above the shipped floors freely; below them only with `integrations.boundary`, step-up, a reason, and a visible recorded exception |
 | **A-D3** | A host whose tool version no profile covers | Refuse for boundary profiles; for plain ones, offer the nearest, labelled *not lab-tested for this version* |
 | **A-D4** | Profile packs between releases | Offered to the admin as an update with its diff; applied automatically only for plain profiles, and only when the admin turns that on |

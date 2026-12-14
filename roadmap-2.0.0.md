@@ -95,7 +95,7 @@ Its own repository (decision B-D3), pinned by commit from both code repositories
 | `specs/` | The spec sheets, by area (hosts, scanning, search, views, planning, deploying, jobs, shares, storage, backup, network, security, vault and enclave, agent, toolbox, platform APIs, workloads, cloud-init, accounts and sign-in, notifications, admin, the file browser), and `proxy/` and `mcp/` for the branch features |
 | `api/` | `openapi.yaml`: every route, its permission, its request and response, its errors and status codes |
 | `data/` | Stored formats a second edition must read to import an install; wire formats both editions speak (the agent's tunnel, the enclave's vsock protocol, the sfnet directory, SSHSIG and ML-DSA-87 signature formats, profile packs, the Toolbox catalog) |
-| `profiles/` | The profile format, the template language, every shipped profile with its golden tests (from part A) |
+| `profiles/` | The profile format, the Jinja subset, every shipped profile with its golden tests (from part A) |
 | `conformance/` | Test cases as data, each with an ID and the spec rule it proves: HTTP exchanges, CLI runs with expected output, and lab cases (a host's state before, an action, the state after) |
 | `runner/` | The conformance runner, written new for the contract from its own format spec. It drives an edition only through its API, its CLI and the lab hosts |
 | `bench/` | The benchmarks (section 1) |
@@ -161,7 +161,7 @@ Each phase ends with an alpha tag on the Rust repository's `main` and a report t
 | **RW-13** | The database layer for SQLite and PostgreSQL, and the Rust edition's own migrations. It reads nothing of the Python edition's except through the import (RW-91) | open |
 | **RW-14** | The HTTP server, with the OpenAPI checks in CI against both editions from the first route (section 2.1): paths, fields, error shapes and status codes as the contract has them | open |
 | **RW-15** | Logs, the feature switches, branding with no product name in the UI | open |
-| **RW-16** | The profile engine: format, template language, parsers, golden tests, all from the contract, passing every shipped profile's tests byte for byte | open |
+| **RW-16** | The profile engine: format, the Jinja subset rendered with MiniJinja, parsers, golden tests, all from the contract, passing every shipped profile's tests byte for byte | open |
 
 ### R2 to R9
 
