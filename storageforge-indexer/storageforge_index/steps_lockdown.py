@@ -40,7 +40,7 @@ LOCK_CONFIRM_SCRIPT = ('#!/usr/bin/env bash\n# Written by StorageForge. Reaching
 
 # Uses act, ok, conflict, fw_tool and fw_need_nft of the change script. No apostrophes: the script text is checked for them.
 BASH = r"""
-t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=${5:-} ports=${6:-} w stamp out
+t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=${5:-} ports=${6:-} w stamp out x t
   if [[ ! $roll =~ ^[1-9][0-9]{0,3}$ ]]; then
     conflict "a lockdown needs a rollback timer: a wrong table can cut the controller off"; return 0
   fi
@@ -69,6 +69,10 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   if ! "$FW" sfnet-has; then
     conflict "the storage network rules are not loaded here: without their default deny, moving administration onto $iface widens what reaches it"; return 0
   fi
+  # the controller and the operator devices reach the locked ports over the storage network: the plan loads that rule first
+  if ! nft list table inet storageforge_sfnet 2>/dev/null | grep -q "comment \"sfnet-self-admin\""; then
+    conflict "the storage network rules here do not let the controller and the operator devices in on the locked ports (sfnet-self-admin): the lockdown plan loads them first"; return 0
+  fi
   if [[ -z $table || ! $sum =~ ^[0-9a-f]{64}$ ]]; then conflict "this plan brings no lockdown table for this host"; return 0; fi
   w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
   if ! printf "%s" "$table" | base64 -d >"$w/lockdown.nft" 2>/dev/null || [[ $(sha256sum "$w/lockdown.nft" | cut -c1-64) != "$sum" ]]; then
@@ -77,6 +81,16 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   if grep -qE "(^|[[:space:]])drop([[:space:]]|$)" "$w/lockdown.nft"; then
     rm -rf -- "$w"; conflict "an observe table holds a drop: nothing changed"; return 0
   fi
+  # an interface is exempted only when it is a tunnel here (link/none: WireGuard, tun, a tailnet) and carries no default route
+  for x in $(grep -oE "iifname \"[A-Za-z0-9_.-]+\" [a-z0-9{}, ]+ comment \"lock-exempt-[0-9]+\"" "$w/lockdown.nft" | cut -d\" -f2); do
+    t=$(ip -o link show dev "$x" 2>/dev/null | grep -oE "link/[a-z0-9_]+" | head -n 1)
+    if [[ $t != link/none ]]; then
+      rm -rf -- "$w"; conflict "the exempted interface $x is no tunnel interface here (${t:-not there}): only a tailnet, WireGuard or tun interface is exempted by name"; return 0
+    fi
+    if { ip -4 route show default; ip -6 route show default; } 2>/dev/null | grep -qE "(^|[[:space:]])dev $x([[:space:]]|$)"; then
+      rm -rf -- "$w"; conflict "the exempted interface $x carries the default route here: exempting it would let every source past the lockdown"; return 0
+    fi
+  done
   if "$FW" lock-same "$w/lockdown.nft"; then
     rm -rf -- "$w"; ok "the lockdown observes ports $ports: logged and counted off $iface, nothing dropped"; echo "LOCKDOWN-MODE observe"; return 0
   fi
@@ -229,6 +243,11 @@ changes.register('mgmt-lockdown', {'group': 'Firewall', 'label': 'Administration
             'nothing. Enforce comes with a later version. Needs a rollback timer.'},
     ('mode', 'rollback', 'iface'), lambda p: f'Administration only over the private network: {p.get("mode") or "observe"}', _check, _ansible, args_of=_args)
 changes.VALIDATE['mgmt-lockdown'] = _validate
+_FROM_LOCKDOWN = ('a lockdown step is planned from the Lockdown tab of the storage network, where its preconditions, a fresh second factor '
+                  'and the audit log apply: it cannot be saved here')
+changes.ORIGIN_ONLY['mgmt-lockdown'] = (lockdown.ORIGIN, _FROM_LOCKDOWN)
+changes.ORIGIN_FIELDS[('sfnet-rules', 'lockports')] = (lockdown.ORIGIN, 'the ports a lockdown opens on the storage network come only with a lockdown '
+                                                                        'plan, from the Lockdown tab of the storage network')
 changes.EXTRA['mgmt-lockdown']['on_confirmed'] = _confirmed
 changes.PLAN_CHECKS.append(_plan_check)
 changes.EXTRA_BASH.append(BASH)

@@ -379,13 +379,16 @@ def peer_address(conn: Conn, h: dict, options: dict) -> str | None:
 
 
 def _peer_via_item(conn: Conn, sh: dict, dh: dict) -> tuple[str, str]:
+    """What a step with peer_via sfnet does: sh is the host reached, dh the one reaching it. The job tries the storage network address
+    first and the host's own address after it (jobs._peer_routes), so a member gone from the network is a warning, not a failure."""
     a = peer_address(conn, sh, {'peer_via': 'sfnet'})
     if not a:
-        return 'crit', f'{sh["name"]} is no active member of the storage network: the job cannot reach it there'
+        return 'warn', f'{sh["name"]} is no active member of the storage network: the job reaches it at its own address, {sh["ssh_host"]}, until it is'
     from . import sfnet, sfnetwork
     if not sfnet.member(sfnetwork.load(conn), dh['name']):
-        return 'crit', f'{dh["name"]} is no member of the storage network: it cannot reach {sh["name"]} there'
-    return 'note', f'{dh["name"]} reaches {sh["name"]} over the storage network, at {a}; its host key is the one pinned for it'
+        return 'warn', f'{dh["name"]} is no member of the storage network: it tries {sh["name"]} at {a} and then at its own address, {sh["ssh_host"]}'
+    return 'note', (f'{dh["name"]} reaches {sh["name"]} over the storage network, at {a}, and at its own address ({sh["ssh_host"]}) when that does '
+                    'not answer; its host key is the one pinned for it either way')
 
 
 def set_peer_via(conn: Conn, plan_id: int, step_id: str, via: str, actor: str) -> int:
@@ -882,6 +885,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 if not o.get('routes') and (rh['ssh_host'] or '').startswith('127.77.'):
                     say('crit', f'{rh["name"]} is a remote node, reachable only from the controller through its tunnel, so {sh["name"]} '
                                 'cannot reach it: add a route, such as a mesh address')
+                if o.get('peer_via') == 'sfnet':
+                    say(*_peer_via_item(conn, rh, sh))
             dm = mount_of(rh, repo)
             planned = max((t for t in _planned_mounts(conn, rh['name']) if _under(repo, t)), key=len, default=None)
             info['dst'] = {'mount': dm and dm['target'], 'planned_mount': None}

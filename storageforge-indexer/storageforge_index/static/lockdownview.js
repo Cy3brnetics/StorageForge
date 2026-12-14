@@ -83,6 +83,9 @@ function lkdExemptText(e) {
   return `${e.iface ? t('lock.exempt.iface', { iface: e.iface }) : e.cidr} · ${e.ports.length ? e.ports.join(', ') : t('lock.ports.all')} · ${e.why}`;
 }
 
+// a fix keeps the permission its own page asks for: a move step plans.edit, an API connection keys.manage (routes_lockdown.py)
+function lkdMayFix(fix) { return fix.type === 'moves' ? can('plans.edit') : fix.type === 'apiconn' ? can('keys.manage') : true; }
+
 async function lkdDetails(h, d, may) {
   const host = h.host, sec = (id, kids) => sfNode('section', { id: `lkd-${id}`, class: 'stack', 'aria-labelledby': `lkd-${id}-h` }, sfNode('h4', { id: `lkd-${id}-h` }, t(`lock.${id}.h`)), ...kids);
   const pf = LKD.pf[host];
@@ -92,7 +95,7 @@ async function lkdDetails(h, d, may) {
     : sfNode('p', { class: 'muted' }, t('lock.check.none'));
   const deps = pf ? (pf.dependents.length ? infTable([t('lock.col.what'), t('lock.col.state'), ''], pf.dependents.map((x) => [x.text,
     sfNode('span', { class: x.resolved ? 'st-ok' : 'st-warn' }, t(x.resolved ? 'lock.dep.done' : 'lock.dep.open')),
-    may && x.fix && !x.resolved ? sfnAct(t(`lock.fix.${x.fix.type}`), t('lock.fix.title'), async () => {
+    may && x.fix && !x.resolved && lkdMayFix(x.fix) ? sfnAct(t(`lock.fix.${x.fix.type}`), t('lock.fix.title'), async () => {
       if (x.fix.type === 'exempt') return lkdExempt(host, x.fix.entry);
       await postJSON(`/api/lockdown/${encodeURIComponent(host)}/fix`, { fix: x.fix });
       delete LKD.pf[host];
@@ -127,7 +130,7 @@ async function lkdDetails(h, d, may) {
     sec('exempt', [exempt]),
     sec('bg', [sfNode('p', { class: 'muted small' }, t('lock.bg.lede')), bg, may ? sfnAct(t('lock.bg.add'), t('lock.bg.title', { host }), () => lkdBreakglass(h)) : '']),
     sec('acks', acks),
-    may ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe'), t('lock.plan.observe.title', { hosts: host }), () => lkdPlan([host], 'observe'), 'btn sm'),
+    may && can('plans.edit') ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe'), t('lock.plan.observe.title', { hosts: host }), () => lkdPlan([host], 'observe'), 'btn sm'),
       h.mode !== 'absent' || h.on_host === 'observe' ? sfnAct(t('lock.off'), t('lock.plan.absent.title', { hosts: host }), () => lkdPlan([host], 'absent'), 'btn ghost sm') : '') : '');
 }
 
@@ -144,7 +147,7 @@ async function lockdownTab(content) {
     may && h.member ? pick(h) : '', h.member ? h.host : sfNode('span', {}, h.host, ' ', sfNode('span', { class: 'muted small' }, t('lock.no_member'))),
     lkdMode(h), lkdObserving(h), lkdCut(h),
     sfnAct(LKD.host === h.host ? t('lock.hide') : t('lock.show'), t('lock.show.title', { host: h.host }), () => { LKD.host = LKD.host === h.host ? null : h.host; })]));
-  const several = may ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe.selected'), t('lock.observe.selected.title'), () => {
+  const several = may && can('plans.edit') ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe.selected'), t('lock.observe.selected.title'), () => {
     if (!LKD.sel.size) { notify(t('lock.select.none'), 'error'); return false; }
     return lkdPlan([...LKD.sel], 'observe');
   }, 'btn sm')) : '';

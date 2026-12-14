@@ -48,6 +48,11 @@ EXTRA_BASH: list[str] = []
 VALIDATE: dict = {}    # step type -> (params, where) raising ValueError: a rule across fields (docker-daemon: at least one setting), kept apart from TYPES, which is served as JSON
 LONG_RUN: dict = {}    # step type -> (params) true when one run of it may take hours (a data move, a disk import): the deploy gives the plan receiving.LONG_RUN, not the default 1800 s
 PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved: steps_vm.py fills a VM step from its spec
+# Steps (and fields of a step) that only one part of the controller saves, with why: save_plan refuses them from anywhere else
+# (the Changes page, the CLI, an edit of the saved plan). steps_lockdown.py: a lockdown step, and the sfnet-rules step's lockports,
+# come only from lockdown.plan, behind security.manage, a fresh second factor, the preconditions and the audit log.
+ORIGIN_ONLY: dict = {}      # type -> (origin, why)
+ORIGIN_FIELDS: dict = {}    # (type, field) -> (origin, why): refused when the field is set
 PLAN_CHECKS: list = []  # (conn, plan) -> [(task number, level, text)]: what only the plan's tasks taken together show (steps_lockdown.py: a batch's order rules)
 # step type -> (db, conn, plan, task, mode, actor, out) -> exit code: a step StorageForge carries out itself, in the controller, not in a host's
 # script (steps_xo.py: a VM made through Xen Orchestra's API). Its task's host names the platform connection (api:NAME). The plan's script
@@ -1051,10 +1056,28 @@ def get_plan(conn: Conn, plan_id: int) -> dict:
             'ran_at': _ran_at(deploy.deployed(conn, kind='changes'), rows[0][0], body)}
 
 
-def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None, typed: bool = False) -> int:
+def origin_refusal(body: dict, origin: str | None) -> str | None:
+    """Why a plan with these tasks may not be saved from this origin (ORIGIN_ONLY, ORIGIN_FIELDS), or None."""
+    for i, t in enumerate((body or {}).get('tasks') or [], 1):
+        if not isinstance(t, dict):
+            continue
+        need = ORIGIN_ONLY.get(t.get('type'))
+        if need and need[0] != origin:
+            return f'task {i}: {need[1]}'
+        for (kind, field), (want, why) in ORIGIN_FIELDS.items():
+            if t.get('type') == kind and ((t.get('params') or {}).get(field) not in (None, '')) and want != origin:
+                return f'task {i}: {why}'
+    return None
+
+
+def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None, typed: bool = False, origin: str | None = None) -> int:
     """typed: a person saves it (the web routes, the OS page, the rollback stager), so each destructive step needs its target
-    typed again; a confirm_on_save step the stored plan already holds unchanged keeps going without one."""
+    typed again; a confirm_on_save step the stored plan already holds unchanged keeps going without one. origin: the part of the
+    controller saving it, for the steps only that part saves (ORIGIN_ONLY): any other save of them is refused."""
     from .cloudinit_store import lock_plan_versions
+
+    if (why := origin_refusal(body, origin)):
+        raise ValueError(why)
 
     kept = frozenset()
     if typed and plan_id is not None:

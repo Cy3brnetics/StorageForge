@@ -188,6 +188,7 @@ MEDIUM = {
     'test_sfnet_relays.LinkV3',      # the controller's link starting and stopping the path probe, in bash against stand-ins
     'test_sfnet_relays.RelayOnAHost',    # the sfnet-relay step with storageforge-fwrules and the real nft of a network namespace
     'test_lockdown.StepOnAHost',     # the mgmt-lockdown step with storageforge-fwrules and the real nft of a network namespace, SYNs injected
+    'test_lockdown.AdminRuleOnAHost',   # the plan's sfnet-rules table with the admin rule, loaded in a network namespace, then the step
     'test_sfnet_relays.Pull',        # the directory pull script on both ends of a relayed pair: real ssh-keygen and openssl, a stand-in wg
     'test_sfnet_ring_docker.RingInDocker',   # relays for real in Docker: WireGuard, socat, nft, tcpdump (STORAGEFORGE_TEST_RING_DOCKER=1)
     'test_sfnetdevices.NftCheck',    # nft reading every member's table with an access hub's forward rules, in a network namespace of its own

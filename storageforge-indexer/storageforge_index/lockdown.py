@@ -34,13 +34,16 @@ from .db import Conn
 TABLE = 'storageforge_lockdown'
 PRIORITY = -145                     # after storageforge-fwrules' own (-150), before the storage network's default deny (-140)
 LOG_PREFIX = 'sf-lockdown '
-LOG_RATE = '10/minute'
+LOG_RATE = '10/minute'             # every source together: what the log can grow by
+LOG_PER_SOURCE = '2/minute'        # one source: a flood from a few sources cannot fill the log's share alone
+LOG_SOURCES = 4096                 # sources remembered for that, each for 10 minutes; one more is not logged, and is still counted
 MODES = ('observe', 'enforce', 'absent')
 PLANNED = ('observe', 'absent')     # what this version plans
 ENFORCE_LATER = 'enforce comes with a later version: this version plans observe and absent only'
 DRILL_FRESH = 24 * 3600             # a path drill counts for a day
 OBSERVE_MIN = 24 * 3600             # what an enforce will wait for (recorded now: observe_since)
 SETTINGS_KEY = 'lockdown'
+ORIGIN = 'lockdown'                # changes.save_plan: only plan() saves a mgmt-lockdown step, or an sfnet-rules step with lockports
 DEFAULTS = {'default_rollback': 10, 'batch_size': 3, 'lifeline': True, 'lifeline_minutes': 30, 'controller_machine': None}
 CGNAT = ipaddress.ip_network('100.64.0.0/10')      # Tailscale's addresses, and also an ISP's: never exempted as a range
 
@@ -65,6 +68,7 @@ PANELS = (
 TLS_PORTS = frozenset({443, 8006, 8007, 8443, 9090, 9443, 10000})
 IFACE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}')        # a whole name, no wildcard: what the kernel allows, less '@', ':' and '*'
 TAILNET_IFACE = re.compile(r'tailscale\d{0,3}')
+TUNNEL_TYPE = 'none'               # ip link's link/<type> of a layer-3 tunnel with no link layer: WireGuard, tun (tailscale0)
 WHY = re.compile(r'[^\0\r\n]{3,200}')
 EXEMPT_LINE = re.compile(r'(?P<what>\S+)\s+(?P<ports>\*|\d{1,5}(?:,\d{1,5}){0,31})\s+(?P<why>.+)')
 ACKS = {'single_path': '{host} has one path', 'skip_observe': 'skip observe on {host}'}
@@ -174,6 +178,30 @@ def exempt_entry(e: dict, ports: list[int] | None = None) -> dict:
     return {'cidr': str(net), 'ports': p, 'why': why}
 
 
+def iface_problem(reading: dict | None, iface: str, controller_lan=(), *, sure: bool = True) -> str | None:
+    """Why an interface may not be exempted on this host, or None. Only a layer-3 tunnel is (a tailnet's tailscale0, a WireGuard or
+    tun interface: no link layer, type 65534), never the interface of the default route nor one on the controller's own LAN: an
+    exemption of either would take every LAN source past the lockdown (link/none in ip link). sure: refuse too when the reading cannot tell (an interface
+    it does not show, a reading from before it said each one's link type); with sure False only what the reading shows wrong refuses."""
+    ld = (reading or {}).get('lockdown') or {}
+    kinds = ld.get('kinds') or {}
+    if iface in (ld.get('default') or []):
+        return f'{iface} carries the default route: exempting it would let every source past the lockdown'
+    for cidr in (ld.get('addresses') or {}).get(iface) or []:
+        try:
+            net = ipaddress.ip_interface(cidr).network
+        except ValueError:
+            continue
+        hit = [a for a in controller_lan if _ip(a) and ipaddress.ip_address(a) in net]
+        if hit:
+            return f'{iface} is on the controller\'s own LAN ({", ".join(hit)}): exempting it would make the lockdown impossible to prove'
+    if iface in kinds and kinds[iface] != TUNNEL_TYPE:
+        return f'{iface} is no tunnel interface (it has a link layer): only a tailnet, WireGuard or tun interface is exempted by name; exempt an address instead'
+    if sure and iface not in kinds:
+        return f'the last reading of this host does not show {iface} as a tunnel interface: bring it up, scan the host, then plan'
+    return None
+
+
 def exempt_lines(exempt: list[dict]) -> str:
     """The exemptions as the step's field holds them: one per line, `CIDR|iface:NAME PORTS|* WHY`."""
     return '\n'.join(f'{("iface:" + e["iface"]) if e.get("iface") else e["cidr"]} {",".join(str(p) for p in e["ports"]) or "*"} {e["why"]}' for e in exempt)
@@ -235,35 +263,64 @@ def nft_text(iface: str, ports: list[int], exempt: list[dict], mode: str = 'obse
         else:
             fam = 'ip6' if ':' in e['cidr'] else 'ip'
             body.append(f'{fam} saddr {e["cidr"]} tcp dport {pset(e["ports"])} accept comment "lock-exempt-{i}"')
-    body.append(f'tcp dport {pset(None)} limit rate {LOG_RATE} burst 20 packets log prefix "{LOG_PREFIX}" level info comment "lock-log"')
+    # the log: at most LOG_PER_SOURCE from one source (remembered in a set of its own), then at most LOG_RATE from all of them
+    for fam, key in (('4', 'ip saddr'), ('6', 'ip6 saddr')):
+        body.append(f'tcp dport {pset(None)} update @lock_src{fam} {{ {key} limit rate {LOG_PER_SOURCE} burst 3 packets }} '
+                    f'limit rate {LOG_RATE} burst 20 packets counter log prefix "{LOG_PREFIX}" level info comment "lock-log{fam}"')
     body += [f'tcp dport {p} counter comment "lock-port-{p}"' for p in ports]
     head = ['# Lockdown in observe mode, written by the controller (lockdown.py): who reaches an administration port other than over',
             f'# {iface} is logged and counted, and let through. Nothing is dropped. Change it with a plan: a change made here is undone.',
-            f'table inet {TABLE} {{', '  chain input {', f'    type filter hook input priority {PRIORITY}; policy accept;']
-    return '\n'.join(head + [f'    {x}' for x in body] + ['  }', '}']) + '\n'
+            f'table inet {TABLE} {{']
+    sets = [f'  set lock_src{fam} {{ type {t}; size {LOG_SOURCES}; flags dynamic,timeout; timeout 10m; }}' for fam, t in (('4', 'ipv4_addr'), ('6', 'ipv6_addr'))]
+    chain = ['  chain input {', f'    type filter hook input priority {PRIORITY}; policy accept;']
+    return '\n'.join(head + sets + chain + [f'    {x}' for x in body] + ['  }', '}']) + '\n'
 
 
 # ── what readings say ────────────────────────────────────────────────
-KV = re.compile(r'\b(IN|SRC|DST|PROTO|DPT)=(\S*)')
-LOG_LINE = re.compile(r'^(?:(?P<at>\d{9,11}(?:\.\d{1,9})?)\s)?.*?' + re.escape(LOG_PREFIX.strip()) + r' (?P<rest>.*)$')
+KV = re.compile(r'(?:^| )(IN|OUT|SRC|DST|PROTO|DPT)=(\S*)')
+# The kernel's own line, and nothing else: anything that reaches a log can hold the words "sf-lockdown IN=", a login name tried over
+# SSH among them. The reading's lines come from journalctl -k (the kernel's transport only), and are anchored to "<time> <host>
+# kernel: " right before the prefix; a stored line counts only when the journal says the kernel wrote it (stored_log_lines).
+LOG_LINE = re.compile(r'^(?P<at>\d{9,11}(?:\.\d{1,9})?) [A-Za-z0-9_.-]{1,253} kernel: (?:\[ *\d+\.\d+\] )?' + re.escape(LOG_PREFIX) + r'(?P<rest>IN=.*)$')
+LOG_MESSAGE = re.compile(r'^(?:\[ *\d+\.\d+\] )?' + re.escape(LOG_PREFIX) + r'(?P<rest>IN=.*)$')
 
 
-def parse_log(line: str) -> dict | None:
-    """One line of the lockdown's log, as journalctl -o short-unix writes it ('1734000000.123 pve1 kernel: sf-lockdown IN=vmbr0 OUT=
-    ... SRC=192.168.1.20 DST=192.168.1.10 ... PROTO=TCP SPT=51515 DPT=8006 ...'): {'at', 'iface', 'source', 'port'}. None otherwise."""
-    m = LOG_LINE.match(str(line or ''))
+def parse_log(line: str, *, message: bool = False, at: float | None = None) -> dict | None:
+    """One line of the lockdown's log, as journalctl -k -o short-unix writes it ('1734000000.123 pve1 kernel: sf-lockdown IN=vmbr0 OUT=
+    ... SRC=192.168.1.20 DST=192.168.1.10 ... PROTO=TCP SPT=51515 DPT=8006 ...'), or (message) the kernel's message alone as the
+    journal stores it, at that time: {'at', 'iface', 'source', 'port'}. None for anything else, a line where the prefix is not
+    where the kernel puts it, and one without the fields the kernel always writes (IN, SRC, DST, PROTO, DPT)."""
+    m = (LOG_MESSAGE if message else LOG_LINE).match(str(line or ''))
     if not m:
         return None
-    kv = dict(KV.findall(m['rest']))
+    kv: dict = {}
+    for k, v in KV.findall(m['rest']):
+        kv.setdefault(k, v)                 # the first: where the kernel writes it
+    if not all(k in kv for k in ('IN', 'SRC', 'DST', 'PROTO', 'DPT')) or kv['PROTO'].upper() != 'TCP':
+        return None
+    try:
+        ipaddress.ip_address(kv['DST'])
+    except ValueError:
+        return None
     src, port = kv.get('SRC') or '', kv.get('DPT') or ''
     try:
         src = ipaddress.ip_address(src).compressed
     except ValueError:
         return None
-    if not port.isdigit() or not 0 < int(port) < 65536 or (kv.get('PROTO') or 'TCP').upper() != 'TCP':
+    if not port.isdigit() or not 0 < int(port) < 65536:
         return None
     iface = kv.get('IN') or None
-    return {'at': float(m['at']) if m['at'] else None, 'iface': iface if iface and IFACE.fullmatch(iface) else None, 'source': src, 'port': int(port)}
+    when = at if message else float(m['at'])
+    return {'at': when, 'iface': iface if iface and IFACE.fullmatch(iface) else None, 'source': src, 'port': int(port)}
+
+
+def stored_log_lines(conn: Conn, host: str, since: float) -> list[tuple[int, str]]:
+    """(at_us, message) of the log lines the host's logs brought in (hostlogs) that the kernel wrote: ident kernel with no process and
+    no user, as the journal records its kernel transport (a program that calls itself kernel still has its _PID and _UID), from a
+    scan or the agent's signed push. Not netconsole's, which comes over UDP and so from whoever can send to it."""
+    return conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h) AND at_us >= :s AND message LIKE :like
+                       AND ident = 'kernel' AND pid IS NULL AND uid IS NULL AND (via IS NULL OR via = 'agent')
+                       ORDER BY at_us DESC LIMIT 5000""", {'h': host, 's': int(since * 1e6), 'like': f'%{LOG_PREFIX.strip()}%'})
 
 
 def table_on_host(reading: dict | None) -> str | None:
@@ -347,13 +404,11 @@ def would_cut(conn: Conn, host: str, reading: dict | None = None, since: float |
     since = since if since is not None else now - 7 * 86400
     seen: dict = {}
     lines = list(((reading or {}).get('lockdown') or {}).get('log') or [])
-    rows = conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h) AND at_us >= :s AND message LIKE :like
-                       ORDER BY at_us DESC LIMIT 5000""", {'h': host, 's': int(since * 1e6), 'like': f'%{LOG_PREFIX.strip()}%'})
     events = [d for d in (parse_log(x) for x in lines) if d]
-    for at_us, msg in rows:
-        d = parse_log(msg)
+    for at_us, msg in stored_log_lines(conn, host, since):
+        d = parse_log(msg, message=True, at=at_us / 1e6)
         if d:
-            events.append({**d, 'at': d['at'] or at_us / 1e6})
+            events.append(d)
     controller, cluster, known = _controller_lan(conn, host), _cluster(reading), _known(conn)
     own = {a for a, n in known.items() if n.lower() == host.lower()}
     dedup = set()
@@ -422,12 +477,23 @@ def set_host(conn: Conn, host, actor: str, *, ports=None, exempt=None, breakglas
         cols['ports_json'] = json.dumps(_ports(ports))
     if exempt is not None:
         locked = ports_of(conn, host, row={'ports': json.loads(cols['ports_json'])} if 'ports_json' in cols else None)
-        cols['exempt_json'] = json.dumps([exempt_entry(e, locked) for e in exempt])
+        entries = [exempt_entry(e, locked) for e in exempt]
+        _iface_refusals(conn, host, entries)
+        cols['exempt_json'] = json.dumps(entries)
     if breakglass is not None:
         cols['breakglass_json'] = json.dumps(breakglass_entries(breakglass))
     if lifeline is not None:
         cols['lifeline'] = 1 if lifeline else 0
     return _put(conn, host, actor, **cols)
+
+
+def _iface_refusals(conn: Conn, host: str, entries: list[dict]) -> None:
+    from . import inframeasure
+    reading = inframeasure.reading(conn, host)
+    for e in entries:
+        why = e.get('iface') and iface_problem(reading, e['iface'], _controller_lan(conn, host), sure=False)
+        if why:
+            raise LockdownError(why, [{'code': 'exempt-iface', 'text': why}])
 
 
 def breakglass_entries(v) -> list[dict]:
@@ -629,13 +695,24 @@ def apply_fix(conn: Conn, host, fix: dict, actor: str, seen: dict | None = None)
     if kind == 'exempt':
         row = get(conn, host) or {}
         e = exempt_entry(fix.get('entry') or {}, ports_of(conn, host, row=row))
+        _iface_refusals(conn, host, [e])
         have = row.get('exempt') or []
         if e not in have:
             have = [*have, e]
         return {'type': 'exempt', 'row': _put(conn, host, actor, exempt_json=json.dumps(have))}
     if kind == 'moves':
         from . import moves
-        return {'type': 'moves', 'plan_id': moves.set_peer_via(conn, int(fix.get('plan_id') or 0), str(fix.get('step') or ''), 'sfnet', actor)}
+        try:
+            pid = int(fix.get('plan_id') or 0)
+        except (TypeError, ValueError):
+            raise LockdownError('a move fix names a move plan by its number') from None
+        step = str(fix.get('step') or '')
+        names = {host.lower(), *(a.lower() for a in (_address_of(conn, host),) if a)}
+        ours = [j for j in _move_runs(conn) if j['plan_id'] == pid and str(j['step']) == step
+                and any((_canonical(conn, x) or x).lower() in names or x.lower() in names for x in (j['runner'], j['target']))]
+        if not ours:
+            raise LockdownError(f'move plan #{pid} has no step {step} between {host} and another host: only such a step is pointed at the storage network from here')
+        return {'type': 'moves', 'plan_id': moves.set_peer_via(conn, pid, step, 'sfnet', actor)}
     if kind == 'apiconn':
         from . import apiconn
         row = apiconn.get(conn, int(fix.get('conn_id') or 0))
@@ -686,10 +763,14 @@ def _admins(conn: Conn) -> int:
 
 
 def preflight(conn: Conn, host, *, exempt: list[dict] | None = None, ports: list[int] | None = None, probe=None, now: float | None = None,
-              reading: dict | None = None, network: dict | None = None) -> dict:
+              reading: dict | None = None, network: dict | None = None, mode: str = 'observe') -> dict:
     """Every precondition of observe for one host: {'host', 'ok', 'checks': [{'code', 'level' (ok, refuse, warn), 'text'}], 'refusals',
     'warnings', 'ports', 'address', 'dependents'}. exempt and ports: what a plan would load, instead of the stored ones. probe(address,
-    port, tls) raises OSError when the port does not answer over the storage network."""
+    port, tls) raises OSError when the port does not answer over the storage network.
+
+    mode observe: the storage network rules let the controller in on SSH only until the lockdown plan's own sfnet-rules step loads
+    them with the admin rule (sfnet-self-admin) for the locked ports, so SSH must answer now and another port that does not is a
+    warning: that step opens it, and the host's lockdown step refuses unless the rule is loaded. Enforce will need every one to answer."""
     from . import accessrules, console, inframeasure, sfnetdevices, sfnetwork
     now = time.time() if now is None else now
     host = _host(conn, host)
@@ -749,8 +830,19 @@ def preflight(conn: Conn, host, *, exempt: list[dict] | None = None, ports: list
                 probe(address, p, p in TLS_PORTS)
             except OSError:
                 deaf.append(p)
-    say('ports', bool(address) and not deaf, f'every locked port answers over the storage network: {", ".join(str(p) for p in locked)}' if address and not deaf
-        else ('no address to try the ports at' if not address else f'these ports do not answer over the storage network: {", ".join(str(p) for p in deaf)}'))
+    ssh = _ssh_port(conn, host)
+    must = deaf if mode != 'observe' else [p for p in deaf if p == ssh]
+    say('ports', bool(address) and not must, f'every locked port answers over the storage network: {", ".join(str(p) for p in locked)}' if address and not deaf
+        else ('no address to try the ports at' if not address else
+              f'these ports do not answer over the storage network: {", ".join(str(p) for p in must)}' if must else
+              f'SSH answers over the storage network: {ssh}'))
+    later = [p for p in deaf if p not in must]
+    if address and later:
+        bound = {int(x['port']): str(x.get('addr') or '') for x in (reading or {}).get('listeners') or [] if isinstance(x.get('port'), int)}
+        alone = [p for p in later if bound.get(p) not in ('', '0.0.0.0', '::', '*', '[::]', address)]
+        say('ports-later', False, f'{", ".join(str(p) for p in later)} do not answer over the storage network yet: the plan opens them there to the controller '
+                                  'and the operator devices (sfnet-self-admin), and enforce will need them to answer'
+            + (f'. {", ".join(f"{p} listens on {bound[p]} only" for p in alone)}: it will not answer at {address} until it listens there' if alone else ''), level='warn')
     # 7. a person can still get in: an operator device with a fresh handshake
     fresh = sfnetdevices.fresh_handshake(conn, now)
     say('operator', fresh, 'an operator device had a handshake with its hub in the last 10 minutes' if fresh
@@ -783,6 +875,12 @@ def preflight(conn: Conn, host, *, exempt: list[dict] | None = None, ports: list
     else:
         say('controller-lan', not hit, f'the controller comes from {", ".join(lan)} on the LAN, which is not exempted' if not hit
             else f'the exemptions cover the controller\'s own LAN address ({", ".join(hit)}): the lockdown could never be shown to work')
+    # an interface is exempted only when it is a tunnel, and not the default route's nor on the controller's LAN (the host's step
+    # checks the first two again, on the host itself)
+    for e in exempt:
+        if e.get('iface'):
+            why = iface_problem(reading, e['iface'], lan)
+            say('exempt-iface', not why, why or f'{e["iface"]} is a tunnel interface, apart from the LAN')
     # 13. two admin-capable accounts (the vault is checked by the plans that stage keys, not by observe)
     n = _admins(conn)
     say('accounts', n >= 2, f'{n} accounts may administer security' if n >= 2 else f'only {n} account may administer security: make a second before enforce', level='warn')
@@ -890,16 +988,19 @@ def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, inc
         if mode == 'observe':
             pf = preflight(conn, n, exempt=ex, ports=locked, probe=probe, network=network)
             refusals += [{**r, 'host': n, 'text': f'{n}: {r["text"]}'} for r in pf['refusals']]
+            # first the storage network rules again, with the admin rule for these ports: the controller and the operator devices
+            # reach them over the network from then on (the host's lockdown step refuses without it)
+            tasks.append({'host': n, 'type': 'sfnet-rules', 'params': {'state': 'present', 'rollback': minutes, 'lockports': ','.join(str(p) for p in locked)}})
         tasks.append({'host': n, 'type': 'mgmt-lockdown', 'params': {'mode': mode, 'iface': iface, 'ports': ','.join(str(p) for p in locked),
                                                                      'exempt': exempt_lines(ex), 'rollback': minutes, 'lifeline': bool(row.get('lifeline', True))}})
     if refusals:
         raise LockdownError('; '.join(r['text'] for r in refusals), refusals)
     name = f'Lockdown {mode} {now_text(seconds=True)}'
-    pid = changes.save_plan(conn, {'name': name, 'tasks': tasks}, actor)
-    for t in tasks:
-        ex = parse_exempt_lines(t['params']['exempt'])
-        _put(conn, t['host'], actor, mode=mode, plan_id=pid, exempt_json=json.dumps(ex))
-    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in tasks]}
+    pid = changes.save_plan(conn, {'name': name, 'tasks': tasks}, actor, origin=ORIGIN)
+    mine = [t for t in tasks if t['type'] == 'mgmt-lockdown']
+    for t in mine:              # the mode changes only when the host confirms the step (confirmed): a plan never deployed changes nothing
+        _put(conn, t['host'], actor, plan_id=pid, exempt_json=json.dumps(parse_exempt_lines(t['params']['exempt'])))
+    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in mine]}
 
 
 def off_plan(conn: Conn, hosts, rollback, *, actor: str) -> dict:
@@ -918,7 +1019,7 @@ def lifeline_findings(conn: Conn, host: str) -> list[dict]:
 
 
 def state(conn: Conn, host: str | None = None) -> dict:
-    """Every member's lockdown, or one host's: {'hosts': [{host, member, mode (planned), on_host (what its last reading shows),
+    """Every member's lockdown, or one host's: {'hosts': [{host, member, mode (as its host last confirmed it), on_host (what its last reading shows),
     observe_since, observe_hours, observe_ready (24 h), pending, local_off, ports, panels, exempt, breakglass, acks, lifeline,
     would_cut: {'loaded', 'counters', 'sources'}}], 'settings', 'enforce': False}."""
     from . import inframeasure, sfcontroller, sfnetwork

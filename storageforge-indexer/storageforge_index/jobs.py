@@ -177,7 +177,7 @@ def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
             'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': o['verify'],
             'keep': ' '.join(keep), 'lowest': next((lv for lv in LEVELS if o['keep'].get(lv)), 'daily'),
             'paused': jid in paused,
-            'routes': o.get('routes') or [], 'dedup': bool(o.get('dedup')), 'hash': o.get('hash') or 'sha256',
+            'routes': _peer_routes(conn, sh, o) if sh['name'] != dh['name'] else (o.get('routes') or []), 'dedup': bool(o.get('dedup')), 'hash': o.get('hash') or 'sha256',
             'dedup_hardlink': bool(o.get('dedup_hardlink')), 'dedup_min_kb': o.get('dedup_min_kb') or 1024,
             'transport': o.get('transport') or 'rsync', 'preflight': bool(o.get('preflight')),
             'reserve_gb': o.get('reserve_gb', 1), 'extent_dedup': o.get('extent_dedup'),
@@ -263,14 +263,22 @@ def _other_jobs_section(others: list[dict]) -> str:
 
 
 def _peer(conn: Conn, h: dict, o: dict, step) -> str:
-    """The address a job reaches the other host at: its storage network address for a step with peer_via sfnet (lockdown.py), which
-    must then be an active member, else its SSH address. The host key it checks is the one pinned for the host either way."""
-    if o.get('peer_via') != 'sfnet':
-        return h['ssh_host']
-    a = moves.peer_address(conn, h, o)
+    """The address a job reaches the other host at first: its storage network address for a step with peer_via sfnet (lockdown.py)
+    while it is an active member, else its SSH address (the step's check says so). The host key it checks is the one pinned for the
+    host either way."""
+    return moves.peer_address(conn, h, o) or h['ssh_host']
+
+
+def _peer_routes(conn: Conn | None, h: dict | None, o: dict) -> list[dict]:
+    """The routes a job tries in turn (storageforge-job's resolve_route). peer_via sfnet with h an active member: its storage network
+    address first, then its own, so a job still runs while the storage network is down; the lockdown's observe cuts nothing, and a
+    later enforce (require_sfnet) is what takes the second away. Then the step's own routes."""
+    routes = list(o.get('routes') or [])
+    a = moves.peer_address(conn, h, o) if conn is not None and h else None
     if not a:
-        raise ValueError(f'step {step}: {h["name"]} is no active member of the storage network, which this step reaches it over')
-    return a
+        return routes
+    first = [{'via': 'sfnet', 'address': a, 'iface': None}, {'via': 'lan', 'address': h['ssh_host'], 'iface': None}]
+    return first + [r for r in routes if r.get('address') not in (a, h['ssh_host'])]
 
 
 def _repo_addr(host: dict, conn: Conn | None = None, o: dict | None = None, step=None) -> str:
@@ -315,7 +323,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
         'flags': 'onefs' if o['one_fs'] else '', 'excludes': s['excludes'], 'schedule': o['schedule'],
         'window': o['window'], 'bw_day': o['bwlimit'], 'bw_night': o['bwlimit_night'], 'night': o['night'],
         'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': None if o['check'] == 'none' else o['check'],
-        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': (o.get('routes') or []) if rh else [], 'dedup': False, 'hash': 'sha256',
+        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': _peer_routes(conn, rh, o) if rh else [], 'dedup': False, 'hash': 'sha256',
         'dedup_hardlink': False, 'dedup_min_kb': 1024, 'transport': 'rsync', 'preflight': False, 'reserve_gb': 1, 'extent_dedup': None,
         'hostkey': hostkey, 'backup': bk, **({'repo_server': rh['name']} if rh else {}),
         **({'offsite': o.get('offsite', True) is not False} if o['repo_kind'] == 'backend' else {}),

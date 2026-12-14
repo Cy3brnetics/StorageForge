@@ -455,7 +455,7 @@ def check_tls(conn: Conn, row: dict) -> dict:
     peer = tls_peer(row)
     # read in the transaction that keeps the answer, before the peer's row, in the order remove() takes them
     return tlspeers.check(conn, 'api-connection', peer, f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port),
-                          exists=lambda c: tlspeers.connection_exists(c, peer))
+                          exists=lambda c: tlspeers.connection_exists(c, peer), connect=row.get('connect_via') or None)
 
 
 def _split(base_url: str) -> tuple[str, int]:
@@ -504,7 +504,7 @@ def pin(conn: Conn, conn_id, sha256: str, actor: str, seen: dict | None = None) 
     want = (sha256 or '').strip().upper()
     if not re.fullmatch(r'([0-9A-F]{2}:){31}[0-9A-F]{2}', want):
         raise ConnError('the fingerprint is 32 pairs of hex digits separated by colons, as the platform shows it')
-    now = (seen or offered(row['base_url']))['sha256']
+    now = (seen or offered(row['base_url'], connect=row.get('connect_via') or None))['sha256']      # where it is reached: its storage network address once pointed there
     if now != want:
         raise ConnError(f'{row["base_url"]} now presents a different certificate than the one you accepted: nothing was pinned')
     conn.execute("""UPDATE platform_connections SET cert_sha256 = :f, cert_offered = NULL, cert_pinned_by = :a, cert_pinned_at = :t,
@@ -606,7 +606,7 @@ class Client:
         try:
             c.connect()
             der = c.sock.getpeercert(binary_form=True) or b''
-            tlspeers.observe('api-connection', tls_peer(self.row), f'{self.row.get("name")} ({self.kind})', tlspeers.address_of(self.host, self.port), c.sock)
+            tlspeers.observe('api-connection', tls_peer(self.row), f'{self.row.get("name")} ({self.kind})', tlspeers.address_of(via or self.host, self.port), c.sock)
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             c.close()
             raise ApiError(f'{self.host}:{self.port} did not answer: {self.clean(exc)}') from None

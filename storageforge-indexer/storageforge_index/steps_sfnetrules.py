@@ -116,7 +116,7 @@ def _args(conn, t) -> list[str]:
     if params.get('state') == 'absent':
         return ['', '', '0', *ops, '']
     try:
-        text, n = accessrules.member_ruleset(conn, host, scope)
+        text, n = accessrules.member_ruleset(conn, host, scope, params.get('lockports') or None)
     except (accessrules.AccessError, LookupError):
         return ['', '', '0', '', '0', '', '']
     raw = text.encode()
@@ -136,7 +136,7 @@ def _check(conn, c, h, p, say):
         say('warn', f'takes the default deny off {iface} on {h["name"]}: every member can reach every port of it there again')
         return
     try:
-        text, n = accessrules.member_ruleset(conn, h['name'], p.get('scope') or '')
+        text, n = accessrules.member_ruleset(conn, h['name'], p.get('scope') or '', p.get('lockports') or None)
     except accessrules.AccessError as exc:
         say('crit', str(exc))
         return
@@ -166,7 +166,8 @@ def _ansible(t, conn=None):
 
 changes.register('sfnet-rules', {'group': 'Firewall', 'label': 'Storage network rules', 'fields': [
     F('state', 'choice', 'Load or take off', options=['present', 'absent'], default='present'), ROLLBACK,
-    F('scope', 'choice', 'What to load', options=['', 'operators'], added=True)],
+    F('scope', 'choice', 'What to load', options=['', 'operators'], added=True),
+    F('lockports', 'ports', 'Administration ports a lockdown plan opens to the controller and the operator devices', added=True)],
     'help': 'Default deny on the storage network interface: what the network needs for itself, the rules from the storage '
             'network page in order, then log and drop. Needs a rollback timer.'},
     ('state', 'rollback'), lambda p: _when(p['state'], 'Storage network rules (default deny)'), _check, _ansible, args_of=_args)

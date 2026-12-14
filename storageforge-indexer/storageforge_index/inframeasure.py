@@ -49,7 +49,15 @@ sec path
 # Proxmox cluster's peers from corosync's nodelist, and while the lockdown table is loaded, its log of the last 24 hours: who
 # would have been cut off from an administration port (observe mode counts and logs, and drops nothing)
 sec lockdown
-if has ip; then try ip -o link show | awk -F': ' '{ n = $2; sub(/@.*/, "", n); if (n != "") print "l\t" n }' | head -n 200; fi
+# each interface with its link type (none: a tunnel with no link layer, as WireGuard and tun are), the default routes' interfaces,
+# and each interface's addresses: an interface is exempted by name only when it is a tunnel apart from the LAN
+if has ip; then
+  try ip -o link show | awk '{ n = $2; sub(/:$/, "", n); sub(/@.*/, "", n); t = ""
+    for (i = 3; i <= NF; i++) if ($i ~ /^link\//) { t = substr($i, 6); break }
+    if (n != "") print "l\t" n "\t" t }' | head -n 200
+  { ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print "r\t" $(i + 1) }' | head -n 16
+  try ip -o addr show | awk '{ print "a\t" $2 "\t" $4 }' | head -n 400
+fi
 for f in /etc/pve/corosync.conf /etc/corosync/corosync.conf; do
   [ -r "$f" ] || continue
   awk '/^[ \t]*node[ \t]*\{/ { inn = 1; n = ""; a = "" } inn && /^[ \t]*name:/ { n = $2 } inn && /^[ \t]*ring0_addr:/ { a = $2 }
@@ -471,20 +479,33 @@ def parse_path(lines: list[str]) -> dict | None:
 
 
 def parse_lockdown(lines: list[str]) -> dict:
-    """The lockdown section: {'interfaces', 'cluster': [{'name', 'address'}], 'loaded': the lockdown table is there, 'log': the lines of
-    its log (lockdown.parse_log reads each)}. Anything out of shape is left out."""
+    """The lockdown section: {'interfaces', 'kinds': {interface: its link type, none for a tunnel}, 'default': the default routes'
+    interfaces, 'addresses': {interface: [address/prefix]}, 'cluster': [{'name', 'address'}], 'loaded': the lockdown table is there,
+    'log': the lines of its log (lockdown.parse_log reads each)}. Anything out of shape is left out."""
     ifaces, cluster, log, loaded = [], [], [], False
+    kinds: dict = {}
+    default: list = []
+    addresses: dict = {}
+    name = re.compile(r'[A-Za-z0-9_.:-]{1,15}')
     for line in lines:
         parts = line.rstrip('\n').split('\t', 2)
-        if parts[0] == 'l' and len(parts) == 2 and re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', parts[1]) and parts[1] not in ifaces:
+        if parts[0] == 'l' and len(parts) in (2, 3) and name.fullmatch(parts[1]) and parts[1] not in ifaces:
             ifaces.append(parts[1])
+            if len(parts) == 3 and re.fullmatch(r'[a-z0-9_]{1,24}', parts[2]):
+                kinds[parts[1]] = parts[2]
+        elif parts[0] == 'r' and len(parts) == 2 and name.fullmatch(parts[1]) and parts[1] not in default:
+            default.append(parts[1])
+        elif parts[0] == 'a' and len(parts) == 3 and name.fullmatch(parts[1]) and re.fullmatch(r'[0-9A-Fa-f:.]{2,45}/\d{1,3}', parts[2]):
+            addresses.setdefault(parts[1], [])
+            if len(addresses[parts[1]]) < 32:
+                addresses[parts[1]].append(parts[2])
         elif parts[0] == 'c' and len(parts) == 3 and re.fullmatch(r'[0-9A-Za-z.:-]{1,253}', parts[2]) and len(cluster) < 64:
             cluster.append({'name': parts[1][:63] if re.fullmatch(r'[A-Za-z0-9._-]{0,63}', parts[1]) else '', 'address': parts[2]})
         elif parts[0] == 't' and len(parts) == 2 and parts[1] == 'loaded':
             loaded = True
         elif parts[0] == 'j' and len(parts) >= 2 and len(log) < 400:
             log.append('\t'.join(parts[1:])[:600])
-    return {'interfaces': ifaces[:200], 'cluster': cluster, 'loaded': loaded, 'log': log}
+    return {'interfaces': ifaces[:200], 'kinds': kinds, 'default': default[:16], 'addresses': addresses, 'cluster': cluster, 'loaded': loaded, 'log': log}
 
 
 def parse_init(lines: list[str]) -> str | None:

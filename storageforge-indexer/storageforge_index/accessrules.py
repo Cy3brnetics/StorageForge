@@ -1026,9 +1026,12 @@ def at_time(when: dt.datetime) -> dict:
 ROLLBACK_MAX = 9999                  # minutes: the most the host script takes (four digits), as the other firewall steps
 
 
-def member_ruleset(conn, host: str, scope: str = '') -> tuple[str, int]:
+def member_ruleset(conn, host: str, scope: str = '', lock_ports=None) -> tuple[str, int]:
     """(the nft table for this member, how many stored rules are in it), from the network, the rules and the lists as they are now.
-    scope 'operators': the access hub's table without the default deny (operators_ruleset), and no stored rule in it."""
+    scope 'operators': the access hub's table without the default deny (operators_ruleset), and no stored rule in it. lock_ports:
+    the ports a lockdown plan is about to fence (its sfnet-rules step's lockports), which the admin rule lets in from the controller
+    and the operator devices before the host has confirmed the lockdown; each must be one the lockdown fences on this host. Without
+    them, the admin rule is there once the host has confirmed observe (lockdown.confirmed)."""
     from . import agenttunnel, sfnet, sfnetwork
     network = sfnetwork.load(conn)
     if not network:
@@ -1051,7 +1054,16 @@ def member_ruleset(conn, host: str, scope: str = '') -> tuple[str, int]:
         return operators_ruleset(network, host, sfnet.iface_of(network), int(port), ports), 0
     from . import lockdown
     row = lockdown.get(conn, host)
-    locked = lockdown.ports_of(conn, host, row=row) if row and row['mode'] != 'absent' else []
+    if lock_ports:
+        try:
+            locked = lockdown._ports(lock_ports)
+        except lockdown.LockdownError as exc:
+            raise AccessError(f'lockports: {exc}') from None
+        fenced = lockdown.ports_of(conn, host, row=row)
+        if any(p not in fenced for p in locked):
+            raise AccessError(f'lockports names ports the lockdown does not fence on {host}: {", ".join(str(p) for p in locked if p not in fenced)}')
+    else:
+        locked = lockdown.ports_of(conn, host, row=row) if row and row['mode'] != 'absent' else []
     text = sfnet_ruleset(network, host, rules, lists, sfnet.iface_of(network), int(port), extra, agenttunnel.DEFAULT_PORT, ports, locked)
     return text, len(rules_for(rules, host))
 
