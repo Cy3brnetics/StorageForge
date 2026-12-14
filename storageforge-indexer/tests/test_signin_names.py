@@ -354,7 +354,8 @@ class InitSecrets(unittest.TestCase):
         for d in self.tmp.glob('secrets/*'):
             d.chmod(0o700)
             for f in d.iterdir():
-                f.chmod(0o700 if f.is_dir() else 0o600)
+                if not f.is_symlink():            # as root's would be: a link the test plants is left as it is
+                    f.chmod(0o700 if f.is_dir() else 0o600)
         e = {k: v for k, v in os.environ.items() if k not in NAMES_ENV and k != 'STORAGEFORGE_TLS_NAMES'}
         e.update(PATH=f'{self.tmp / "bin"}:{os.environ["PATH"]}', PYTHONPATH=str(ROOT), **env)
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, timeout=120, cwd=str(self.tmp), env=e)
@@ -436,7 +437,8 @@ class InitSecrets(unittest.TestCase):
         for name in ('tls_cert', 'tls_key'):
             self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
         script = (DOCKER / 'init-volumes.sh').read_text()
-        self.assertIn('chown root:101 "$PROXY" "$PROXY"/*\nchown 101:101 "$PROXY/tls_cert" "$PROXY/tls_key"', script)
+        self.assertIn('own root:101 1770 "$PROXY"\nown root:101 0440 "$PROXY"/*\nown 101:101 0400 "$PROXY/tls_cert" "$PROXY/tls_key"', script)
+        self.assertIn('chown -h "$o" "$f"', script, 'never through a link')
         # a deploy where tls init fails (here: no Python for it) and nothing it makes exists yet, but a certificate does
         shutil.rmtree(self.tmp / 'secrets' / 'tlsreq')
         shutil.rmtree(self.tmp / 'secrets' / 'webca')
@@ -446,6 +448,44 @@ class InitSecrets(unittest.TestCase):
         self.assertIn('the web certificate was kept as it is', r.stderr)
         self.assertTrue((self.tmp / 'secrets' / 'tlsreq' / 'requests').is_dir())
         self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'tlsreq' / 'requests').stat().st_mode), 0o730)
+
+    def test_links_the_signer_could_plant_are_removed_and_never_followed(self):
+        """sf-tls, sf-webca and sf-tlsreq are writable by the tls-signer's uid; init-volumes.sh runs as root. A link there to a file of
+        the init container (here: one outside the volumes), a dangling tls_cert link (with a seed to copy), a FIFO and a folder are
+        removed and logged before anything is written, copied, chowned or chmodded, and the deploy goes on."""
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        outside = self.tmp / 'outside'
+        outside.write_text('precious')
+        outside.chmod(0o640)
+        made = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '30',
+                               '-subj', '/CN=seed', '-keyout', str(self.tmp / 'seed' / 'tls_key'), '-out', str(self.tmp / 'seed' / 'tls_cert')],
+                              capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        webca_dir, public = self.tmp / 'secrets' / 'webca', self.tmp / 'secrets' / 'tlsreq' / 'public'
+        for f in (self.proxy / 'tls_cert', self.proxy / 'tls_key', self.proxy / 'proxy_auth.conf', public / 'ca.crt', webca_dir / 'ca.crt'):
+            f.chmod(0o600)
+            f.unlink()
+        (self.proxy / 'tls_cert').symlink_to(self.tmp / 'nowhere')            # dangling: the seed copy must not write through it
+        (self.proxy / 'tls_key').symlink_to(outside)
+        (self.proxy / 'proxy_auth.conf').symlink_to(outside)
+        (self.proxy / 'x').symlink_to(outside)
+        os.mkfifo(self.proxy / 'fifo')
+        (self.proxy / 'folder').mkdir()
+        (public / 'ca.crt').symlink_to(outside)
+        (webca_dir / 'ca.crt').symlink_to(outside)
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((outside.read_text(), stat.S_IMODE(outside.stat().st_mode)), ('precious', 0o640), 'the target is untouched')
+        self.assertFalse((self.tmp / 'nowhere').exists(), 'nothing written through the dangling link')
+        for f in (self.proxy / 'x', self.proxy / 'fifo', self.proxy / 'folder'):
+            self.assertFalse(f.exists() or f.is_symlink(), f)
+            self.assertIn(f'warning: removed {f}', r.stderr)
+        for f in (self.proxy / 'tls_cert', self.proxy / 'tls_key', self.proxy / 'proxy_auth.conf', public / 'ca.crt'):
+            self.assertFalse(f.is_symlink(), f)
+        self.assertIn('tls_cert copied from ./secrets', r.stderr)
+        (self.app / 'tls_cert').chmod(0o600)
+        self.assertNotIn('precious', (self.app / 'tls_cert').read_text())
 
     def test_a_name_that_is_not_one_stops_the_deploy(self):
         for env, why in (({'STORAGEFORGE_AUTH_DOMAINS': '*.home.lan'}, 'not a domain name'), ({'STORAGEFORGE_AUTH_DOMAINS': '10.0.0.1'}, 'not a domain name'),

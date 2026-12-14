@@ -289,8 +289,19 @@ class RuntimeStack(unittest.TestCase):
         self.assertEqual(self.curl(NAME, ca).returncode, 0)
         state = json.loads(self.helper('cat', '/tlsreq/public/state.json').stdout)
         self.assertEqual((state['leaf_fingerprint'], state['last_request']['ok']), (second, True))
+        # links the signer's uid plants in sf-tls, to a secret of the init container's and to nothing: the next deploy removes them
+        # and changes nothing through them
+        def secret_stat():
+            return docker('run', '--rm', '--name', RT + 'helper', '--network', 'none', '--user', '0:0', '-v', f'{RT}secrets:/s:ro',
+                          '--entrypoint', 'stat', RT_IMAGE, '-c', '%u:%g %a %s', '/s/vault_secret').stdout
+        before = secret_stat()
+        r = as_signer('ln -s /secrets/app/vault_secret /t/evil && ln -s /nowhere /t/dangling')
+        self.assertEqual(r.returncode, 0, r.stderr)
         # a second deploy's init keeps what the signer made, byte for byte, and the stack still serves it
-        docker('run', '--rm', *run_args(self.svc['init-secrets'], RT_IMAGE, RT + 'init', self.tmp / 'seed'), timeout=300)
+        again = docker('run', '--rm', *run_args(self.svc['init-secrets'], RT_IMAGE, RT + 'init', self.tmp / 'seed'), timeout=300)
+        self.assertEqual(secret_stat(), before)
+        self.assertIn('warning: removed /secrets/proxy/evil', again.stderr)
+        self.assertNotEqual(as_signer('test -e /t/evil || test -L /t/evil || test -L /t/dangling').returncode, 0)
         self.assertEqual(json.loads(self.helper('cat', '/tlsreq/public/state.json').stdout)['leaf_fingerprint'], second)
 
 

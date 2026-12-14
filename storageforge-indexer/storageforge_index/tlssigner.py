@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 import socket
+import stat
 import sys
 import time
 import uuid
@@ -141,10 +142,33 @@ def _write(path: Path, data: bytes, mode: int) -> None:
 
 
 def _read(path: Path) -> bytes | None:
+    """A plain file's bytes, never through a link (init runs as root over folders the signer can write): None for anything else."""
     try:
-        return path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(os.dup(fd), 'rb') as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def _folder(path: Path) -> Path:
+    """A real folder at path: a link or anything else there is removed first, so nothing is written through it."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        st = None
+    if st is None:
+        path.parent.mkdir(parents=True, exist_ok=True)      # the volume itself, where it is not a mount (tests)
+        os.mkdir(path)
+    return path
 
 
 def _cert(pem: bytes | None):
@@ -255,7 +279,7 @@ class _Signer:
 
     @property
     def leaf(self) -> bytes | None:
-        return _read(self.tls_dir / 'tls_cert') if (self.tls_dir / 'tls_key').exists() else None
+        return _read(self.tls_dir / 'tls_cert') if _read(self.tls_dir / 'tls_key') else None
 
     def ours(self) -> bool:
         """The certificate served is one this authority signed (then the signer looks after it; else it is the operator's)."""
@@ -271,7 +295,6 @@ class _Signer:
         if not self.dns and not self.ips:
             raise RuntimeError('this server goes by no name or address an authority could vouch for')
         ca, key = webca.make_authority(self.dns, self.ips, label(self.env, self.host, name))
-        self.webca_dir.mkdir(parents=True, exist_ok=True)
         _write(self.webca_dir / 'ca.key', key, 0o600)
         _write(self.webca_dir / 'ca.crt', ca, 0o644)
         self.log.append(f'a new web authority, SHA-256 {webca.fingerprint(ca)}, for: {", ".join(self.dns + self.ips)}')
@@ -286,7 +309,6 @@ class _Signer:
         if not dns and not ips:
             raise RuntimeError('the authority covers none of the names this server goes by now: make a new authority')
         cert, leaf_key = webca.sign_leaf(ca, key, dns, ips)
-        self.tls_dir.mkdir(parents=True, exist_ok=True)
         _write(self.tls_dir / 'tls_key', leaf_key, 0o600)
         _write(self.tls_dir / 'tls_cert', cert, 0o644)
         self.log.append(f'the web certificate was issued, SHA-256 {webca.fingerprint(cert)}, for: {", ".join(dns + ips)}')
@@ -356,7 +378,7 @@ class _Signer:
 
 def _load_host(webca_dir: Path) -> dict | None:
     try:
-        host = json.loads((webca_dir / 'host.json').read_text())
+        host = json.loads(_read(webca_dir / 'host.json') or b'')
     except (OSError, ValueError):
         return None
     return host if isinstance(host, dict) else None
@@ -376,7 +398,7 @@ def run_once(webca_dir, tls_dir, req_dir, env: dict, now=None, host: dict | None
 
 
 def _run_once(webca_dir: Path, tls_dir: Path, req_dir: Path, env: dict, now, host: dict | None, log) -> dict:
-    (req_dir / 'requests').mkdir(parents=True, exist_ok=True)
+    _folder(req_dir / 'requests')
     host = host or _load_host(webca_dir) or host_info()
     s = _Signer(webca_dir, tls_dir, req_dir, env, host, now or _now())
     last = read_state(req_dir).get('last_request')
@@ -404,7 +426,7 @@ def _run_once(webca_dir: Path, tls_dir: Path, req_dir: Path, env: dict, now, hos
         s.log.append(error)
     state = s.state(last, error)
     public = req_dir / 'public'
-    public.mkdir(parents=True, exist_ok=True)
+    _folder(public)
     if state['mode'] == 'authority':
         if _read(public / 'ca.crt') != s.ca:
             _write(public / 'ca.crt', s.ca, 0o644)
@@ -421,7 +443,7 @@ def init(webca_dir, tls_dir, req_dir, env: dict, host: dict | None = None, log=N
     webca_dir = Path(webca_dir)
     host = host or host_info()
     webca_dir.mkdir(parents=True, exist_ok=True)
-    (Path(req_dir) / 'requests').mkdir(parents=True, exist_ok=True)
+    _folder(Path(req_dir) / 'requests')
     _write(webca_dir / 'host.json', json.dumps(host).encode(), 0o644)
     return run_once(webca_dir, tls_dir, req_dir, env, host=host, log=log)
 

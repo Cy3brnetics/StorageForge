@@ -18,6 +18,33 @@ APP=/secrets/app PROXY=/secrets/proxy SEED=/seed WEBCA=/secrets/webca TLSREQ=/se
 
 log() { printf 'init-secrets: %s\n' "$*" >&2; }
 
+# sf-tls, sf-webca and sf-tlsreq are the tls-signer's to write (uid 101), and this runs as root: whatever it finds there that it did
+# not make, a link (which every cp, write, chown and chmod below would follow, to any file of this container), a FIFO, a device or a
+# folder, is removed before anything here touches them. $2...: the folders that belong there
+sweep() {
+  dir=$1; shift
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if [ ! -L "$f" ]; then
+      [ -f "$f" ] && continue
+      if [ -d "$f" ]; then case " $* " in *" ${f##*/} "*) continue ;; esac; fi
+    fi
+    rm -rf -- "$f"; log "warning: removed $f: a link or not a plain file, which nothing here makes"
+  done
+}
+# owner, mode, then paths: each a real file or folder, never through a link
+own() {
+  o=$1 m=$2; shift 2
+  for f; do
+    [ ! -L "$f" ] && [ -e "$f" ] || continue
+    chown -h "$o" "$f" && chmod "$m" "$f"
+  done
+}
+sweep "$PROXY"
+sweep "$WEBCA"
+sweep "$TLSREQ" public requests
+sweep "$TLSREQ/public"
+
 # only with docker-compose.remote.yml: what the app writes and the tunnel reads, and what the tunnel keeps and shows the app
 if [ -d /secrets/tunnel-keys ]; then
   chown 10001:10001 /secrets/tunnel-keys; chmod 0755 /secrets/tunnel-keys
@@ -117,7 +144,9 @@ python -m storageforge_index tls init --webca "$WEBCA" --tls "$PROXY" --req "$TL
   || { log "error: no web certificate could be made (above: why)"; exit 64; }
 # what hosts trust when they post their reports (STORAGEFORGE_REPORT_CA_FILE): the authority, which outlives every reissue, once
 # the certificate is one it signed; else the certificate itself. The public halves only: the keys stay with the signer and the proxy
-if [ -s "$TLSREQ/public/ca.crt" ]; then cp "$TLSREQ/public/ca.crt" "$APP/tls_cert"; else cp "$PROXY/tls_cert" "$APP/tls_cert"; fi
+sweep "$TLSREQ/public"                                   # as tls init left it; a signer that ran meanwhile could have changed it
+if [ -f "$TLSREQ/public/ca.crt" ] && [ ! -L "$TLSREQ/public/ca.crt" ]; then cp "$TLSREQ/public/ca.crt" "$APP/tls_cert"
+elif [ -f "$PROXY/tls_cert" ] && [ ! -L "$PROXY/tls_cert" ]; then cp "$PROXY/tls_cert" "$APP/tls_cert"; fi
 
 mkdir -p "$WEBCA" "$TLSREQ/requests" "$TLSREQ/public"      # also when tls init could not run: the deploy goes on
 chown -R 10001:10001 "$APP" "$VAULT"
@@ -125,17 +154,17 @@ chown -R 10001:10001 "$APP" "$VAULT"
 # its key, and nothing else: the lines nginx includes are root's (0440, read by nginx through its group), so whoever holds the signer
 # cannot rewrite nginx's configuration. A certificate an install from before left (uid 101) stays the signer's to replace. The proxy
 # mounts the folder read-only.
-chown -R 101:101 "$WEBCA" "$TLSREQ"
-chown 101:10001 "$TLSREQ/requests"
-chown root:101 "$PROXY" "$PROXY"/*
-chown 101:101 "$PROXY/tls_cert" "$PROXY/tls_key"
-chmod 0500 "$APP" "$VAULT"
-chmod 1770 "$PROXY"
-chmod 0700 "$WEBCA"
-chmod 0400 "$APP"/* "$VAULT"/*
-chmod 0440 "$PROXY"/*
-chmod 0400 "$PROXY/tls_cert" "$PROXY/tls_key"
-chmod 0600 "$WEBCA/ca.key" 2>/dev/null || true
+sweep "$PROXY"
+sweep "$WEBCA"
+own root:101 1770 "$PROXY"
+own root:101 0440 "$PROXY"/*
+own 101:101 0400 "$PROXY/tls_cert" "$PROXY/tls_key"
+own 101:101 0700 "$WEBCA"
+own 101:101 0600 "$WEBCA/ca.key"
+own 101:101 0644 "$WEBCA/ca.crt" "$WEBCA/host.json"
 # tlsreq: the app (uid 10001) reads public/ and leaves requests in requests/, which it may write to but not list; the signer owns both
-chmod 0755 "$TLSREQ" "$TLSREQ/public"
-chmod 0730 "$TLSREQ/requests"
+own 101:101 0755 "$TLSREQ" "$TLSREQ/public"
+own 101:101 0644 "$TLSREQ/public"/*
+own 101:10001 0730 "$TLSREQ/requests"
+chmod 0500 "$APP" "$VAULT"
+chmod 0400 "$APP"/* "$VAULT"/*
