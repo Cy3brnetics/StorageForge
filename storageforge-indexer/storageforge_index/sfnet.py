@@ -753,11 +753,13 @@ def wg_lines(*what):
         return subprocess.run(["wg", "show", iface, *what], capture_output=True, text=True).stdout
     except OSError:
         return ""
-own = wg_lines("public-key").strip()
+# only paths whose ML-DSA-87 half was checked are read at all: without them the interface is not asked anything
+taken = pq_checked and isinstance(doc.get("paths"), dict)
+own = wg_lines("public-key").strip() if taken else ""
 keys = {p.get("host"): p.get("public_key") for p in doc.get("peers") or [] if isinstance(p, dict)}
 me = next((h for h, k in keys.items() if k and k == own), None)
 now_at = {}
-for line in wg_lines("endpoints").splitlines():
+for line in (wg_lines("endpoints") if taken else "").splitlines():
     k, _, v = line.partition("\t")
     now_at[k.strip()] = v.strip()
 mine = {}
@@ -784,10 +786,12 @@ KEY = re.compile(r"[A-Za-z0-9+/]{43}=")
 EP = re.compile(r"(?:\[[0-9a-fA-F:.]{2,45}\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}")
 def write_steer():
-    if me is None or "paths" not in doc:
+    if "paths" not in doc:
         return
     if not pq_checked:
         print("the relay paths are not taken: their post-quantum (ML-DSA-87) signature cannot be checked here", file=sys.stderr)
+        return
+    if me is None:
         return
     lines = []
     for other in sorted(o for o, e in mine.items() if e.get("caller") == me):
