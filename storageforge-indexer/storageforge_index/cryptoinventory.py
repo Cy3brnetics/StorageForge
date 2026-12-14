@@ -701,8 +701,11 @@ def _wireguard(conn) -> list[dict]:
         relaying = False
     if relaying:
         out.append(row('sfnet-relays', 'WireGuard', 'SFNet relays', 'none of their own: a pair\'s WireGuard datagrams passed on as they are', 'hybrid',
-                       'A relay member runs socat for each pair it carries: it holds no key, cannot read or change what it passes on, and the pair\'s '
-                       'own handshake (X25519 with the pair\'s preshared key) is what protects it. Which relay a pair takes comes from the signed paths.'))
+                       'A relay member runs socat for each pair it carries, or for a pair with both ends behind NAT the learning relay '
+                       '(storageforge-learn), which tells the two ends apart by the mac1 of their handshakes: a BLAKE2s MAC keyed with the '
+                       'recipient\'s public key, so it proves only that the sender knows that key, and authenticates no one and nothing. Either '
+                       'way the relay holds no key, cannot read or change what it passes on, and the pair\'s own handshake (X25519 with the '
+                       'pair\'s preshared key) is what protects it. Which relay a pair takes comes from the signed paths (Ed25519 and ML-DSA-87).'))
     try:
         out += sfnetdevices.inventory_rows(conn, every)
     except Exception:

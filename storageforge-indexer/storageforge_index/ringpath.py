@@ -8,7 +8,8 @@ network (storageforge_edge/edgepath.py).
     caller_of(a, b)                    the end of a pair that steers: the less reachable one, ties by name
     eligible(ring, relay, a, b)        None when the node may relay the pair, else why not
     matrix(states, now, policy, ring, at)   what the probes saw, one row per pair: up, down or unknown, since when, the round trip
-    choose(ring, matrix, prev, policy, now)   per pair that matters: direct or relay, the caller, the primary relay, the backups
+    choose(ring, matrix, prev, policy, now)   per pair that matters: direct or relay, the caller, the primary relay, the backups, and
+                                       whether only a learning relay can carry it (learn: both ends behind NAT, storage network)
     allocations(ring, choice)          a port on each relay for each relayed pair it would carry
     validate(ring, allocations)        refuses chains, cross-network relays and ports from the other network's range
     checked(ring, allocations)         the allocations validate() takes, pair by pair, and why the others are refused
@@ -29,6 +30,16 @@ choose() says what it would do; nothing is shipped to a node and no endpoint mov
 (about 6 s). choose() relays a pair only once its direct path has been down for down_after (60 s), and takes it back to direct only
 after up_after (180 s) up; another relay replaces a working primary only when it is more than better_by per cent faster for up_after.
 A row older than stale_after says nothing: choose() neither switches on it nor takes a pair back on it.
+
+**Both ends behind NAT (phase 9).** A static relay sends to the callee's own endpoint, so a pair neither of whose ends a relay can
+reach cannot use one. On the storage network such a pair is carried by a learning relay instead (learnfwd.py, storageforge-learn): both
+ends point the other's endpoint at the relay's port, with a keepalive, and the relay learns which source is which end from their
+handshakes. choose() marks such a pair `learn`; both its ends probe it, and both steer it (learn lines): to the primary when the direct
+path is down, and while relayed and down to the relay of the current slot of SLOT_ROUNDS probe rounds (at least LEARN_MIN_SLOT
+seconds), the same on both ends by their clocks, so two ends that lost each other meet again within a slot. The slot is that long
+because WireGuard keeps its session when its endpoint moves and makes a new handshake only after about 15 seconds of hearing nothing,
+and a relay the pair is new to passes nothing before that handshake. A learning pair does not try its direct path again by
+itself: it goes back when its paths no longer carry it. The edge network has no learning relay: there such a pair has none.
 
 **Clocks.** A probe stamps its times with its own clock. matrix() takes each state's times as ages from its `written` and counts them
 back from when the controller got the state (`at`), so a node's clock that is off moves nothing, and a time after `written` is refused.
@@ -61,8 +72,12 @@ STEER_FILE = '/var/lib/storageforge/sfnet-steer.conf'   # the path and via lines
 FORCE_FILE = '/run/storageforge/path.force'             # a drill's: one pair held on one path for a while (it expires by itself)
 PROGRAM = '/usr/local/sbin/storageforge-path'
 UNIT = 'storageforge-path.service'
-VERSION = 3
+VERSION = 4                        # 4: learn lines, for a pair with both ends behind NAT (a learning relay)
 MAX_STEER = 256 * 1024
+SLOT_ROUNDS = 10                   # a learning pair down on its relay moves to the relay of the slot of this many probe rounds
+LEARN_MIN_SLOT = 30                # seconds, the shortest slot: a new relay carries the pair after WireGuard's next handshake (~15 s)
+LEARN_KEEPALIVE = 25               # seconds: the keepalive an end of a learning pair keeps towards its relay (sfnet.KEEPALIVE)
+LEARN_NETWORKS = ('sfnet',)        # the networks with a learning relay
 
 
 class RingError(ValueError):
@@ -105,6 +120,12 @@ def callable_(node: dict) -> bool:
     """Whether a relay can send to this node, or a caller to it as a relay: a fixed endpoint, or a forwarded one. A NAT that only
     STUN found is not."""
     return _reach(node) >= 2
+
+
+def learns(ring: dict, a: dict, b: dict) -> bool:
+    """Whether a pair can be relayed only by a learning relay: neither end has an endpoint a relay can send to, on a network that
+    has one (the storage network)."""
+    return ring.get('network') in LEARN_NETWORKS and not callable_(a) and not callable_(b)
 
 
 def caller_of(a: dict, b: dict) -> str:
@@ -263,7 +284,8 @@ def choose(ring: dict, m: dict, prev: dict | None = None, policy: dict | None = 
         before = prev.get(key) or {}
         was = before.get('mode') == 'relay'
         cands = candidates(ring, m, a, b, relayed - {key})
-        possible = callable_(nodes[callee])
+        learn = learns(ring, nodes[a], nodes[b])
+        possible = callable_(nodes[callee]) or learn
         age = now - direct['since'] if direct.get('since') is not None else 0
         if not possible:
             mode, why = 'direct', 'no-relay'
@@ -301,7 +323,7 @@ def choose(ring: dict, m: dict, prev: dict | None = None, policy: dict | None = 
             load[r] = load.get(r, 0) + 1
         out[key] = {'a': a, 'b': b, 'caller': caller, 'callee': callee, 'mode': mode, 'primary': primary, 'backups': backups,
                     'candidates': names, 'direct': direct['state'], 'direct_since': direct.get('since'), 'possible': possible,
-                    'why': why, 'better': better}
+                    'learn': learn, 'why': why, 'better': better}
     return out
 
 
@@ -320,7 +342,8 @@ def _ports_of(ring: dict, relay: str) -> int:
 
 
 def allocations(ring: dict, choice: dict, existing=()) -> list[dict]:
-    """[{'pair', 'relay', 'port', 'caller', 'callee', 'gen'}]: a port on each relay of each relayed pair, from the network's range.
+    """[{'pair', 'relay', 'port', 'caller', 'callee', 'gen'}, and 'learn': True for a pair only a learning relay can carry]: a port
+    on each relay of each relayed pair, from the network's range.
     An allocation that already exists for the same pair and relay keeps its port and generation. A relay that publishes only part of
     the range (relay_ports) is given ports from that part, and none past it: once it is full it is left out of further pairs."""
     lo, hi = RELAY_PORTS[ring['network']]
@@ -346,7 +369,8 @@ def allocations(ring: dict, choice: dict, existing=()) -> list[dict]:
                     raise RingError(f'{r} has no relay port left in {lo}-{hi}')
                 gen = 1
             taken.setdefault(r, set()).add(port)
-            out.append({'pair': key, 'relay': r, 'port': port, 'caller': c['caller'], 'callee': c['callee'], 'gen': gen})
+            out.append({'pair': key, 'relay': r, 'port': port, 'caller': c['caller'], 'callee': c['callee'], 'gen': gen,
+                        **({'learn': True} if c.get('learn') else {})})
     return out
 
 
@@ -455,7 +479,8 @@ def sfnet_ring(network: dict, link: str, agents=None, how=None, link_agent: bool
 
 
 def probes_of(ring: dict, name: str) -> list[str]:
-    """The peers this node's probe measures: those it is the caller for, and those whose other end runs no probe."""
+    """The peers this node's probe measures: those it is the caller for, those whose other end runs no probe, and those it shares a
+    pair with that only a learning relay can carry (both ends steer such a pair, so both probe it)."""
     nodes, out = ring['nodes'], []
     me = nodes.get(name)
     if me is None or me.get('agent') is False:
@@ -466,7 +491,7 @@ def probes_of(ring: dict, name: str) -> list[str]:
         other = b if a == name else a
         if other not in nodes:
             continue
-        if caller_of(me, nodes[other]) == name or nodes[other].get('agent') is False:
+        if caller_of(me, nodes[other]) == name or nodes[other].get('agent') is False or learns(ring, me, nodes[other]):
             out.append(other)
     return sorted(out)
 
@@ -497,6 +522,7 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
     steer: {peer: {'direct': 'address:port', 'underlay': 'icmp' | None, 'via': [(relay, 'address:port'), ...]}}, from a signed
     paths file, for the pairs this node is the caller of: with it the mode is steer, and per peer a path line (its direct endpoint,
     whether its underlay address answers a ping) and one via line per relay, primary first. Without it, observe: nothing switches.
+    A pair only a learning relay can carry is {'learn': True, 'via': [...]}, for either end: one learn line per relay, primary first.
 
     steer_file: where the node itself keeps those lines (steer_text()), written by whatever took the signed paths on the node and
     verified them (the storage network's pull script), read again each round. With it the mode is steer too, and the probe steers
@@ -520,6 +546,9 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
     paths = []
     for peer, key, _ in keyed:
         want = (steer or {}).get(peer)
+        if isinstance(want, dict) and want.get('learn'):
+            paths += _learn_lines(key, peer, name, want)
+            continue
         if not isinstance(want, dict) or not endpoint_ok(want.get('direct')):
             continue
         vias = [(r, ep) for r, ep in want.get('via') or [] if r != peer and r != name and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
@@ -544,12 +573,22 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
     return text + f'conf {conf_sha(text)}\n'
 
 
+def _learn_lines(key: str, peer: str, me: str | None, want: dict) -> list[str]:
+    """The learn lines of a pair only a learning relay can carry: one per relay, primary first."""
+    return [f'learn {key} {ep} {r}' for r, ep in want.get('via') or []
+            if r != peer and r != me and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
+
+
 def steer_lines(ring: dict, steer: dict | None) -> list[str]:
-    """The path and via lines of a steer (as agent_conf takes it), by the callee's key from the ring: what a steer file holds."""
+    """The path and via lines of a steer (as agent_conf takes it), by the callee's key from the ring, and the learn lines of a pair
+    only a learning relay can carry, by the other end's key: what a steer file holds."""
     out = []
     for peer in sorted(steer or {}):
         p, want = ring['nodes'].get(peer) or {}, steer[peer]
         key = p.get('public_key') or ''
+        if sfnet.WGKEY.fullmatch(key) and isinstance(want, dict) and want.get('learn'):
+            out += _learn_lines(key, peer, None, want)
+            continue
         if not (sfnet.WGKEY.fullmatch(key) and isinstance(want, dict) and endpoint_ok(want.get('direct'))):
             continue
         vias = [(r, ep) for r, ep in want.get('via') or [] if r != peer and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
@@ -697,6 +736,48 @@ def steer(mode: str, via: int, state: str, now: int, next_trial: int, backoff_i:
     return 'stay', via, '-', next_trial, backoff_i, hold_until
 
 
+def learn_slot(every: int) -> int:
+    """The seconds of a learning pair's slot for a probe that measures every `every` seconds, as AGENT's LSLOT."""
+    return max(every * SLOT_ROUNDS, LEARN_MIN_SLOT)
+
+
+def learn_decide(mode: str, cur: int, state: str, now: int, n: int, slot: int) -> tuple[str, int, str]:
+    """One round's decision for a pair only a learning relay can carry, on either end, as AGENT's learn_decide() gives it (both held
+    to LEARN_VECTORS). mode direct or relay; cur the index of its relay among the pair's relays (-1 when direct, or when its relay
+    was taken out); state what judge() says of the path in use; n how many relays; slot the seconds of a slot (SLOT_ROUNDS rounds).
+    Returns (action, relay index, cause): stay, or relay (to that index). Direct and down: the primary, on both ends at once. On a
+    relay and down: the relay of the slot now ((now // slot) % n), which both ends work out alike, so ends that lost each other meet
+    within a slot; when that is the relay in use, it waits for the next slot."""
+    if n <= 0:
+        return 'stay', -1, 'no-candidate'
+    if mode != 'relay':
+        return ('relay', 0, 'down') if state == 'down' else ('stay', -1, '-')
+    j = (now // slot) % n
+    if cur < 0:
+        return 'relay', j, 'withdrawn'
+    if state == 'down' and j != cur:
+        return 'relay', j, 'relay-down'
+    return 'stay', cur, '-'
+
+
+# (name, (mode, cur, state, now, n), what learn_decide() gives) with a slot of 20 s
+LEARN_SLOT = 20
+LEARN_VECTORS = (
+    ('direct and up: nothing', ('direct', -1, 'up', 1000, 2), ('stay', -1, '-')),
+    ('direct, not measured yet: nothing', ('direct', -1, 'unknown', 1000, 2), ('stay', -1, '-')),
+    ('direct and down: the primary', ('direct', -1, 'down', 1010, 2), ('relay', 0, 'down')),
+    ('direct and down, no relay: it stays', ('direct', -1, 'down', 1010, 0), ('stay', -1, 'no-candidate')),
+    ('on the primary and up: it stays', ('relay', 0, 'up', 1030, 2), ('stay', 0, '-')),
+    ('on the primary and down in its own slot: it waits', ('relay', 0, 'down', 1000, 2), ('stay', 0, '-')),
+    ('on the primary and down in the next slot: the backup', ('relay', 0, 'down', 1020, 2), ('relay', 1, 'relay-down')),
+    ('on the backup and down: back to the primary in its slot', ('relay', 1, 'down', 1040, 2), ('relay', 0, 'relay-down')),
+    ('two ends on two relays, both down: the same relay for both', ('relay', 2, 'down', 1080, 3), ('relay', 0, 'relay-down')),
+    ('the other end of that, a few seconds off', ('relay', 1, 'down', 1085, 3), ('relay', 0, 'relay-down')),
+    ('its relay taken out of the paths: the relay of the slot', ('relay', -1, 'up', 1020, 2), ('relay', 1, 'withdrawn')),
+    ('one relay, down: it stays there', ('relay', 0, 'down', 1020, 1), ('stay', 0, '-')),
+)
+
+
 def trial_after(passed: bool, now: int, backoff_i: int, backoff: list[int], up_after: int) -> tuple[str, int, int, int]:
     """(mode, next_trial, backoff_i, hold_until) after a trial of the direct path (or its underlay ping, which failed): passed, the
     pair is direct and held for up_after; failed, it stays relayed and the next trial is one backoff step further on."""
@@ -743,13 +824,15 @@ AGENT = r"""#!/usr/bin/env bash
 # In observe mode it changes nothing: no endpoint, no route, no rule. In steer mode (its configuration made from a signed paths file,
 # or naming a steer file that whatever verified the signed paths on this node wrote) it also steers the peers it is the caller of:
 # when the direct path is down it points the peer's endpoint at a relay (wg set ... endpoint), walks the relays primary first,
-# skipping one whose own leg it knows is dead, and tries the direct path again on a backoff. A drill (the force file, root's, which
-# expires by itself) holds one pair on one path for a while. It never changes a peer's allowed addresses, a route or a rule.
+# skipping one whose own leg it knows is dead, and tries the direct path again on a backoff. A pair with both ends behind NAT (learn
+# lines) is steered from both ends to a learning relay, with a keepalive towards it. A drill (the force file, root's, which expires
+# by itself) holds one pair on one path for a while. It never changes a peer's allowed addresses, a route or a rule.
 #   storageforge-path [run]       probe for ever (STORAGEFORGE_PATH_ONCE=1: one round)
 #   storageforge-path judge [N]   read "answered rx now" lines and print "state misses since" after each (the test vectors)
 #   storageforge-path decide "BACKOFF" UPAFTER
 #                                 read steering inputs and print the decisions (the test vectors): "mode via state now next_trial
 #                                 backoff_i hold_until alive rerank", or "trial passed now backoff_i"
+#   storageforge-path learn SLOT  read "mode cur state now n" lines and print the learning pair's decisions (the test vectors)
 #   storageforge-path state       print the state file
 #   storageforge-path version
 set -u
@@ -763,6 +846,7 @@ KEY_RE='^[A-Za-z0-9+/]{43}=$'
 ADDR_RE='^[0-9a-fA-F.:]{2,45}$'
 EP_RE='^(\[[0-9a-fA-F:.]{2,45}\]|[0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]{1,5}$'
 LEGDEAD=300                       # a relay's own leg is dead here when its handshake is older than this
+LKEEP=@KEEPALIVE@                  # the keepalive an end of a learning pair keeps towards its relay, so its NAT keeps the way open
 
 say() { printf 'storageforge-path: %s\n' "$*" >&2; }
 
@@ -846,6 +930,39 @@ decide_lines() { # the steering vectors
   done
 }
 
+# One round's decision for a pair only a learning relay can carry, on either end: ringpath.learn_decide is the same, and both are
+# held to ringpath.LEARN_VECTORS. Prints "action relay-index cause"; action is stay or relay.
+learn_decide() { # mode cur state now n slot
+  local md=$1 cur=$2 st=$3 now=$4 n=$5 slot=$6 j
+  if (( n <= 0 )); then printf 'stay -1 no-candidate\n'; return; fi
+  if [[ $md != relay ]]; then
+    if [[ $st == down ]]; then printf 'relay 0 down\n'; else printf 'stay -1 -\n'; fi
+    return
+  fi
+  j=$(( (now / slot) % n ))
+  if (( cur < 0 )); then printf 'relay %s withdrawn\n' "$j"; return; fi
+  if [[ $st == down ]] && (( j != cur )); then printf 'relay %s relay-down\n' "$j"; return; fi
+  printf 'stay %s -\n' "$cur"
+}
+
+learn_lines() { # the learning vectors
+  local a b c d e
+  while read -r a b c d e; do
+    [[ $a =~ ^(direct|relay)$ && $b =~ ^-?[0-9]+$ && $c =~ ^(up|down|unknown)$ && $d =~ ^[0-9]+$ && $e =~ ^[0-9]+$ ]] || { say "not a learn line"; return 1; }
+    learn_decide "$a" "$b" "$c" "$d" "$e" "${1:-20}"
+  done
+}
+
+# a learn line: a relay that learns both ends of the pair with this peer, primary first
+learn_line() { # key endpoint name...
+  local a=$1 b=$2 rname="$3${4:+ $4}"
+  if [[ $a =~ $KEY_RE && $b =~ $EP_RE && $rname =~ $NAME_RE ]]; then
+    VEP+=("$b"); VNAME+=("$rname"); LVIA[$a]="${LVIA[$a]:-}${LVIA[$a]:+ }$(( ${#VEP[@]} - 1 ))"
+  else
+    say "a learn line is not right and is left out: $a $b"
+  fi
+}
+
 # a path or via line, from the configuration or the steer file
 steer_line() { # kind a b c d
   local k=$1 a=$2 b=$3 c=$4 d=$5
@@ -878,19 +995,20 @@ load_steer() {
       seq) [[ $a =~ ^[0-9]{1,15}$ ]] && PSEQ=$a ;;
       expires) [[ $a =~ ^[0-9]{1,15}$ ]] && PEXP=$a ;;
       path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
+      learn) learn_line "$a" "$b" "$c" "${d:-}" ;;
       *) say "the steer file has a line this version does not know: $k" ;;
     esac
   done < "$PATHSF"
 }
 
 # the configuration, read again each round, so a new one is taken without a restart. A line that is not right is left out and said.
-declare -A SDIR SUND SVIA
+declare -A SDIR SUND SVIA LVIA
 load_conf() {
   local k a b c d i ok
   local -a bo
   SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180 PATHSF= PSEQ=0 PEXP=0
   PKEY=() PADDR=() PHOW=() PNAME=() BACKOFF=(60 120 300 900) VEP=() VNAME=()
-  SDIR=() SUND=() SVIA=()
+  SDIR=() SUND=() SVIA=() LVIA=()
   [[ -r $CONF ]] || { say "no configuration at $CONF"; return 1; }
   while read -r k a b c d; do
     case $k in
@@ -918,6 +1036,7 @@ load_conf() {
           say "a peer line is not right and is left out: $a $b $c"
         fi ;;
       path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
+      learn) learn_line "$a" "$b" "$c" "${d:-}" ;;
       paths) [[ $a == /* && $a != *..* && -z $b ]] && PATHSF=$a ;;
       *) say "unknown line: $k" ;;
     esac
@@ -932,9 +1051,16 @@ load_conf() {
       for ((i = 0; i < NPEERS; i++)); do [[ ${PKEY[i]} == "$k" ]] && ok=1; done
       [[ $ok == 1 && -n ${SVIA[$k]:-} ]] || { say "a path for a peer it does not probe, or with no relay, is left out"; unset "SDIR[$k]"; }
     done
+    for k in "${!LVIA[@]}"; do
+      ok=0
+      for ((i = 0; i < NPEERS; i++)); do [[ ${PKEY[i]} == "$k" ]] && ok=1; done
+      [[ $ok == 1 ]] || { say "a learning relay for a peer it does not probe is left out"; unset "LVIA[$k]"; }
+    done
   else
-    SDIR=() SVIA=()
+    SDIR=() SVIA=() LVIA=()
   fi
+  LSLOT=$(( EVERY * @SLOT_ROUNDS@ ))
+  (( LSLOT < @LEARN_MIN_SLOT@ )) && LSLOT=@LEARN_MIN_SLOT@
   return 0
 }
 
@@ -1021,6 +1147,43 @@ set_ep() { # key endpoint: the only change it makes to WireGuard
   EPN[$1]=$2
 }
 
+set_ep_learn() { # key endpoint: a learning pair's end points the peer at its relay, with the keepalive that keeps its NAT open
+  wg set "$IFACE" peer "$1" endpoint "$2" persistent-keepalive "$LKEEP" 2>/dev/null || { say "could not point the peer at $2"; return 1; }
+  EPN[$1]=$2
+}
+
+# a pair only a learning relay can carry: both ends steer it alike (learn_decide), with no trial of the direct path
+learn_peer() { # index now
+  local i=$1 now=$2 f key j n cur act idx cause from
+  local -a list
+  f=${PNAME[i]} key=${PKEY[i]}
+  read -ra list <<<"${LVIA[$key]}"
+  n=${#list[@]}
+  cur=-1
+  if [[ ${MD[$f]:-direct} == relay ]]; then
+    for ((j = 0; j < n; j++)); do [[ ${VNAME[list[j]]} == "${VI[$f]}" ]] && cur=$j; done
+  else
+    # a probe started again finds the peer on one of its learning relays: it is there
+    for ((j = 0; j < n; j++)); do
+      if [[ -n ${EPN[$key]:-} && ${EPN[$key]} == "${VEP[list[j]]}" ]]; then MD[$f]=relay VI[$f]=${VNAME[list[j]]} VE[$f]=${VEP[list[j]]} cur=$j; break; fi
+    done
+  fi
+  read -r act idx cause < <(learn_decide "${MD[$f]:-direct}" "$cur" "${ST[$f]:-unknown}" "$now" "$n" "$LSLOT")
+  from=direct
+  [[ ${MD[$f]:-direct} == relay ]] && from="relay:${VI[$f]}"
+  if [[ $act == relay ]]; then
+    j=${list[idx]}
+    if set_ep_learn "$key" "${VEP[j]}"; then
+      MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]}
+      switched "$f" "$from" "relay:${VNAME[j]}" "$cause" "$now"
+      restart_judge "$f" "$now"
+    fi
+  elif [[ ${MD[$f]:-direct} == relay && ${EPN[$key]:-} != "${VE[$f]}" ]]; then
+    set_ep_learn "$key" "${VE[$f]}" && say "$f: pointed at learning relay ${VI[$f]} again"
+  fi
+  return 0
+}
+
 restart_judge() { # peer now: a new path is judged from nothing
   ST[$1]=unknown MS[$1]=0 SN[$1]=$2 RXB[$1]=-1
 }
@@ -1038,6 +1201,7 @@ switched() { # peer from to cause now: kept in the state (the last 20), said in 
 steer_peer() { # index now
   local i=$1 now=$2 f key dir j n vx alive rr st act idx cause nt bk hu r line ok a mode list from
   f=${PNAME[i]} key=${PKEY[i]}
+  if [[ -n ${LVIA[$key]:-} ]]; then learn_peer "$i" "$now"; return 0; fi
   dir=${SDIR[$key]:-}
   if [[ -z $dir ]]; then
     # no signed path for it (any more): a relayed peer goes back to its direct endpoint
@@ -1229,9 +1393,11 @@ case ${1:-run} in
   run) run ;;
   judge) judge_lines "${2:-3}" ;;
   decide) decide_lines "${2:-60 120 300 900}" "${3:-180}" ;;
+  learn) learn_lines "${2:-20}" ;;
   state) load_conf >/dev/null 2>&1; cat -- "${STATE:-@STATE@}" ;;
   version) echo "PATH-VERSION $PATH_VERSION" ;;
-  *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|state|version]"; exit 2 ;;
+  *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|learn SLOT|state|version]"; exit 2 ;;
 esac
 """.replace('@VERSION@', str(VERSION)).replace('@CONF@', CONF_FILE).replace('@STATE@', STATE_FILE) \
-    .replace('@FORCE@', FORCE_FILE).replace('@MAXSTEER@', str(MAX_STEER))
+    .replace('@FORCE@', FORCE_FILE).replace('@MAXSTEER@', str(MAX_STEER)) \
+    .replace('@KEEPALIVE@', str(LEARN_KEEPALIVE)).replace('@SLOT_ROUNDS@', str(SLOT_ROUNDS)).replace('@LEARN_MIN_SLOT@', str(LEARN_MIN_SLOT))

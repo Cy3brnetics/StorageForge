@@ -1,7 +1,8 @@
 """The storage network's relay paths on a member (the ring design, section 3): three steps.
 
     sfnet-path        the path probe (ringpath.AGENT, storageforge-path) as a systemd service
-    sfnet-relay       a relay member's forwarders: one socat unit per pair it carries, the meters in front, a rollback timer
+    sfnet-relay       a relay member's forwarders: one unit per pair it carries (socat, or the learning relay for a pair with both
+                      ends behind NAT), the meters in front, a rollback timer
     sfnet-path-drill  each path of each pair the member steers tried in turn: does it have two independent paths?
 
 The probe pings each peer the member is the caller for over the network's interface every 2 seconds, reads `wg show`, and writes
@@ -201,6 +202,11 @@ RELAY_CHILDREN = RELAY_TASKS - 4
 RELAY_MEMORY = '32M'
 RELAY_TABLE = 'storageforge_relay'
 _LABEL = re.compile(r'[^A-Za-z0-9 ._:-]')
+# The learning relay (learnfwd.py) for a pair with both ends behind NAT: no target to send to, so not socat. One Python process per
+# port, of the standard library alone, which learns the two ends from their handshakes (its docstring says how, and what an
+# attacker can do). It shares the units' name, their limits and the table's meters with socat's, and is installed beside them.
+LEARN_PROGRAM = '/usr/local/sbin/storageforge-learn'
+LEARN_TASKS = 4                        # one thread; a fork is never needed
 
 
 def _label(text) -> str:
@@ -259,6 +265,59 @@ WantedBy=multi-user.target
 """
 
 
+def learn_program() -> str:
+    """The learning relay's program text, as it is installed on a relay member."""
+    from pathlib import Path
+    from . import learnfwd
+    return Path(learnfwd.__file__).read_text(encoding='utf-8')
+
+
+def learn_unit(port: int, keys: list, what: str = '') -> str:
+    """storageforge-relay@PORT.service for a pair only a learning relay can carry: storageforge-learn on the port, knowing the two
+    ends by their public keys (keys: each end's keys, its key and its next one while it rotates), under the socat unit's limits."""
+    from . import sfnet
+    ends = [[k for k in e if isinstance(k, str) and sfnet.WGKEY.fullmatch(k)] for e in keys]
+    if len(ends) != 2 or not all(ends):
+        raise ValueError('a learning relay needs the public keys of both ends of its pair')
+    argv = f'python3 -I -S {LEARN_PROGRAM} run --port {int(port)} ' + ' '.join(f'--key {",".join(e)}' for e in ends)
+    return f"""[Unit]
+Description=Learning relay of the private network: UDP {int(port)} between two peers behind NAT{f" ({_label(what)})" if what else ""}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={argv}
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+TasksMax={LEARN_TASKS}
+MemoryMax={RELAY_MEMORY}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def relay_nft(work: list[dict]) -> str:
     """The relay member's table: per port, a source other than the caller dropped where the caller has a fixed address (pin), then
     over RELAY_RATE from one source, then over RELAY_TOTAL from all of them, then a counter. It accepts nothing: the firewall tool
@@ -269,10 +328,19 @@ def relay_nft(work: list[dict]) -> str:
              '\tset relay_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }',
              '\tchain input {', '\t\ttype filter hook input priority -160; policy accept;']
     for x in sorted(work, key=lambda x: x['port']):
+        what = f'relay {x["port"]}: {_label(" and ".join(x["pair"].split(chr(10))))}, generation {int(x.get("gen") or 1)}'
+        if x.get('learn'):
+            # a learning relay: either end may call from either family, from no fixed address (both are behind NAT)
+            lines += [f'\t\tmeta nfproto {nf} udp dport {x["port"]} update @{st} {{ {fam} saddr limit rate over {RELAY_RATE} burst {RELAY_BURST} packets }} '
+                      f'counter name "relay_dropped" drop comment "{what}, learning: over the rate"'
+                      for nf, fam, st in (('ipv4', 'ip', 'relay_rate4'), ('ipv6', 'ip6', 'relay_rate6'))]
+            lines += [f'\t\tudp dport {x["port"]} limit rate over {RELAY_TOTAL} burst {RELAY_TOTAL_BURST} packets counter name "relay_dropped" drop '
+                      f'comment "{what}, learning: over the rate of all sources"',
+                      f'\t\tudp dport {x["port"]} counter comment "{what}, learning"']
+            continue
         addr, _ = _ep(x['to'])
         fam, st = ('ip6', 'relay_rate6') if ':' in addr else ('ip', 'relay_rate4')
         nf = 'ipv6' if fam == 'ip6' else 'ipv4'
-        what = f'relay {x["port"]}: {_label(" and ".join(x["pair"].split(chr(10))))}, generation {int(x.get("gen") or 1)}'
         m = f'meta nfproto {nf} udp dport {x["port"]}'
         if x.get('pin'):
             lines.append(f'\t\t{m} {fam} saddr != {x["pin"]} counter name "relay_dropped" drop comment "{what}: not from the caller"')
@@ -285,9 +353,15 @@ def relay_nft(work: list[dict]) -> str:
 
 
 def relay_blob(work: list[dict]) -> str:
-    """What the step carries for a relay member: a line per port (relay PORT base64-of-its-unit) and the table (nft base64)."""
-    out = [f'relay {int(x["port"])} {base64.b64encode(relay_unit(x["port"], x["to"], x["pair"].replace(chr(10), " and ")).encode()).decode()}'
-           for x in sorted(work, key=lambda x: x['port'])]
+    """What the step carries for a relay member: a line per port (relay PORT base64-of-its-unit for socat, learn PORT ... for a
+    learning relay), the learning relay's program when a port needs it (prog base64), and the table (nft base64)."""
+    out = []
+    for x in sorted(work, key=lambda x: x['port']):
+        what = x['pair'].replace(chr(10), ' and ')
+        unit = learn_unit(x['port'], x['keys'], what) if x.get('learn') else relay_unit(x['port'], x['to'], what)
+        out.append(f'{"learn" if x.get("learn") else "relay"} {int(x["port"])} {base64.b64encode(unit.encode()).decode()}')
+    if any(x.get('learn') for x in work):
+        out.append(f'prog {base64.b64encode(learn_program().encode()).decode()}')
     if work:
         out.append(f'nft {base64.b64encode(relay_nft(work).encode()).decode()}')
     return '\n'.join(out) + ('\n' if out else '')
@@ -297,7 +371,7 @@ def relay_blob(work: list[dict]) -> str:
 RELAY_BASH = r"""
 t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n=${5:-0} udir=${SF_UNIT_DIR:-/etc/systemd/system} w stamp k p b u id m
   local -a want=() have=() undo=() add=() drop=() newunit=() open=() shut=()
-  local nftsame=1 nftnew=0
+  local nftsame=1 nftnew=0 needsocat=0 needpy=0 progdo=0 prog=${SF_SBIN:-/usr/local/sbin}/storageforge-learn
   if [[ ! $roll =~ ^[1-9][0-9]{0,3}$ ]]; then
     conflict "a relay needs a rollback timer: it opens ports and starts services on this host"; return 0
   fi
@@ -317,13 +391,27 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
     fi
     while read -r k p b; do
       case $k in
-        relay) [[ $p =~ ^44[0-9]{3}$ ]] || { rm -rf -- "$w"; conflict "a relay port is not one of 44000-44999: nothing changed"; return 0; }
+        relay|learn) [[ $p =~ ^44[0-9]{3}$ ]] || { rm -rf -- "$w"; conflict "a relay port is not one of 44000-44999: nothing changed"; return 0; }
                printf "%s" "$b" | base64 -d >"$w/units/$p" 2>/dev/null || { rm -rf -- "$w"; conflict "a relay unit did not decode: nothing changed"; return 0; }
-               want+=("$p") ;;
+               want+=("$p")
+               if [[ $k == learn ]]; then needpy=1; else needsocat=1; fi ;;
+        prog) printf "%s" "$p" | base64 -d >"$w/prog" 2>/dev/null || { rm -rf -- "$w"; conflict "the learning relay did not decode: nothing changed"; return 0; } ;;
         nft) printf "%s" "$p" | base64 -d >"$w/relay.nft" 2>/dev/null || { rm -rf -- "$w"; conflict "the relay table did not decode: nothing changed"; return 0; } ;;
       esac
     done <"$w/blob"
-    if ! command -v socat >/dev/null; then
+    if ((needpy)) && [[ ! -s $w/prog ]]; then rm -rf -- "$w"; conflict "a learning relay port came without its program: nothing changed"; return 0; fi
+    if ((needpy)) && ! command -v python3 >/dev/null; then
+      if ((!APPLY)); then info "python3 is not installed: the run installs it, for the learning relay"
+      else
+        for m in apt-get dnf yum zypper pacman apk; do command -v "$m" >/dev/null && break; done
+        pkg_add "$m" python3 >/dev/null 2>&1
+        command -v python3 >/dev/null || { rm -rf -- "$w"; conflict "python3 did not install: a learning relay needs it"; return 0; }
+      fi
+    fi
+    if ((needpy)) && command -v python3 >/dev/null && [[ $(python3 -I -S "$w/prog" version 2>/dev/null) != LEARN-VERSION* ]]; then
+      rm -rf -- "$w"; conflict "the learning relay does not run with the python3 here (3.6 or later runs it): nothing changed"; return 0
+    fi
+    if ((needsocat)) && ! command -v socat >/dev/null; then
       if ((!APPLY)); then info "socat is not installed: the run installs it"
       else
         for m in apt-get dnf yum zypper pacman apk; do command -v "$m" >/dev/null && break; done
@@ -331,7 +419,7 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
         command -v socat >/dev/null || { rm -rf -- "$w"; conflict "socat did not install: a relay needs it"; return 0; }
       fi
     fi
-    if command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
+    if ((needsocat)) && command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
       rm -rf -- "$w"; conflict "socat here is older than 1.7.4 and has no max-children, without which a flood stops the relay: nothing changed"; return 0
     fi
   fi
@@ -351,12 +439,15 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
   done
   if [[ -s $w/relay.nft ]]; then "$FW" relay-same "$w/relay.nft" || nftsame=0
   elif "$FW" relay-has; then nftsame=0; fi
+  # the learning relay's program: put in place where a port needs it, taken away where none does
+  if ((needpy)); then cmp -s -- "$w/prog" "$prog" || progdo=1
+  elif [[ -e $prog ]]; then progdo=2; fi
   if [[ $state == absent ]]; then
     for p in "${have[@]}"; do id=$(fw_id allow udp "$p" - - input); "$FW" has "$id" allow udp "$p" - - input && shut+=("$p"); done
   else
     for p in "${drop[@]}"; do id=$(fw_id allow udp "$p" - - input); "$FW" has "$id" allow udp "$p" - - input && shut+=("$p"); done
   fi
-  if ((${#add[@]} == 0 && ${#drop[@]} == 0 && ${#open[@]} == 0 && ${#shut[@]} == 0 && nftsame)); then
+  if ((${#add[@]} == 0 && ${#drop[@]} == 0 && ${#open[@]} == 0 && ${#shut[@]} == 0 && nftsame && progdo == 0)); then
     rm -rf -- "$w"
     if [[ $state == absent ]]; then ok "this host relays nothing"; else ok "this host relays ${#want[@]} port(s): ${want[*]}"; fi
     echo "RELAY-UNITS ${sum:--} ${want[*]}"; return 0
@@ -365,11 +456,15 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
     conflict "nft refuses the relay table: $(head -c 300 "$w/err" | tr "\n" " ")"; rm -rf -- "$w"; return 0
   fi
   if [[ $state == absent ]]; then m="stop the relay of the storage network on this host: ${#have[@]} port(s) closed and their services removed"
-  else m="relay ${#want[@]} pair(s) of the storage network: UDP ${want[*]}, each a socat service with no capability, under meters"; fi
+  else m="relay ${#want[@]} pair(s) of the storage network: UDP ${want[*]}, each a service with no capability (socat, or the learning relay for a pair behind NAT at both ends), under meters"; fi
   if ! act "$m, undone in $roll minutes unless confirmed"; then rm -rf -- "$w"; return 0; fi
   stamp=${STAMP:-$(date +%Y%m%d-%H%M%S)}-$$
   # the way back, in the order the changes are made (the timer undoes the last first)
   ((nftsame)) || undo+=("$FW relay-back $stamp")
+  if ((progdo)); then
+    if [[ -e $prog ]]; then cp -f -- "$prog" "$prog.before-$stamp"; undo+=("mv -f -- $prog.before-$stamp $prog")
+    else undo+=("rm -f -- $prog"); fi
+  fi
   for p in "${open[@]}"; do undo+=("$FW remove $(fw_id allow udp "$p" - - input) allow udp $p - - input"); done
   for p in "${shut[@]}"; do undo+=("$FW ensure $(fw_id allow udp "$p" - - input) allow udp $p - - input"); done
   for p in "${newunit[@]}" "${drop[@]}"; do
@@ -392,6 +487,10 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
     rm -f -- "$udir/storageforge-relay@$p.service"
   done
   for p in "${shut[@]}"; do "$FW" remove "$(fw_id allow udp "$p" - - input)" allow udp "$p" - - input; done
+  if ((progdo == 1)); then
+    mkdir -p -- "$(dirname -- "$prog")"
+    install -m 0755 "$w/prog" "$prog.part" && mv -f -- "$prog.part" "$prog" || { rm -rf -- "$w"; conflict "could not put the learning relay in place"; return 0; }
+  fi
   mkdir -p -- "$udir"
   for p in "${newunit[@]}"; do
     install -m 0644 "$w/units/$p" "$udir/.storageforge-relay@$p.service.part" && mv -f -- "$udir/.storageforge-relay@$p.service.part" "$udir/storageforge-relay@$p.service" \
@@ -406,6 +505,7 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
     systemctl enable -q "storageforge-relay@$p.service" >/dev/null 2>&1 && systemctl restart "storageforge-relay@$p.service" >/dev/null 2>&1 \
       || { conflict "systemd would not start the relay service for UDP $p"; return 0; }
   done
+  ((progdo == 2)) && rm -f -- "$prog"
   if [[ $state == absent ]]; then ok "this host relays nothing now"; else ok "this host relays ${#want[@]} port(s): ${want[*]}"; fi
   echo "RELAY-UNITS ${sum:--} ${want[*]}"
 }
@@ -445,6 +545,13 @@ def _relay_check(conn, c, h, p, say):
         return
     for x in work:
         a, b = x['pair'].split('\n')
+        if x.get('learn'):
+            say('note', f'UDP {x["port"]}: relays {a} and {b}, both behind NAT, as storageforge-relay@{x["port"]}.service: the learning relay '
+                        f'({LEARN_PROGRAM}, Python\'s standard library), which both ends call. It learns an end only from a handshake whose '
+                        'mac1 is keyed for the other, commits it only when the other end answers it, and passes sealed datagrams between the '
+                        f'two by their receiver index, as a user of its own with no capability, a read-only system, at most {LEARN_TASKS} '
+                        f'tasks and {RELAY_MEMORY} of memory')
+            continue
         say('note', f'UDP {x["port"]}: relays {a} and {b} ({x["caller"]} calls), sealed datagrams to {x["to"]} and back, as '
                     f'storageforge-relay@{x["port"]}.service: socat as a user of its own with no capability, a read-only system, at most '
                     f'{RELAY_TASKS} processes and {RELAY_MEMORY} of memory' + (f'; only from {x["pin"]}' if x.get('pin') else ''))
@@ -460,8 +567,9 @@ def _relay_ansible(t, conn=None):
 
 changes.register('sfnet-relay', {'group': 'Network', 'label': 'Storage network relay', 'fields': [
     F('state', 'choice', 'Relay or stop', options=['present', 'absent'], default='present'), ROLLBACK],
-    'help': 'A relay member of the storage network: one socat service per pair it carries, copying sealed WireGuard datagrams from a '
-            'port of 44000-44999 to the callee, behind rate meters. No forwarding, no key. Needs a rollback timer.'},
+    'help': 'A relay member of the storage network: one service per pair it carries, copying sealed WireGuard datagrams from a '
+            'port of 44000-44999 to the callee (socat), or between two ends behind NAT that both call it (the learning relay), behind '
+            'rate meters. No forwarding, no key. Needs a rollback timer.'},
     ('state', 'rollback'), lambda p: _when(p['state'], 'Storage network relay'), _relay_check, _relay_ansible, args_of=_relay_args)
 changes.VALIDATE['sfnet-relay'] = _relay_validate
 changes.EXTRA_BASH.append(RELAY_BASH)

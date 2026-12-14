@@ -656,8 +656,10 @@ MAX_PATH_RELAYS = 5
 
 def check_paths(paths) -> dict:
     """The paths section of a directory, checked: {'policy': {...}, 'pairs': [{'pair': [a, b], 'caller', 'callee', 'mode',
-    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}]}]}; near: the relay shares the callee's failure domain. NetworkError when it is not one: names, endpoints
-    and ports of the storage network's relay range only, at most five relays a pair, a relay never an end of its own pair."""
+    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}], 'learn'?}]}; near: the relay shares the callee's failure domain;
+    learn: only a learning relay carries the pair (both ends behind NAT): both ends steer it, and its direct may be None. NetworkError
+    when it is not one: names, endpoints and ports of the storage network's relay range only, at most five relays a pair, a relay never
+    an end of its own pair."""
     from . import ringpath
     lo, hi = ringpath.RELAY_PORTS['sfnet']
     if not isinstance(paths, dict) or not isinstance(paths.get('pairs'), list) or len(paths['pairs']) > MAX_PATH_PAIRS \
@@ -667,7 +669,8 @@ def check_paths(paths) -> dict:
         pair = e.get('pair') if isinstance(e, dict) else None
         if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and 0 < len(x) <= 120 and '\n' not in x for x in pair)
                 and pair[0] < pair[1] and e.get('caller') in pair and e.get('callee') in pair and e['caller'] != e['callee']
-                and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and ringpath.endpoint_ok(e.get('direct'))
+                and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and type(e.get('learn', False)) is bool
+                and (ringpath.endpoint_ok(e.get('direct')) or (e.get('learn') is True and e.get('direct') is None))
                 and isinstance(e.get('relays'), list) and 1 <= len(e['relays']) <= MAX_PATH_RELAYS):
             raise NetworkError('a pair of the paths section is not right')
         for r in e['relays']:
@@ -779,7 +782,8 @@ def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
 # while it is at one of the pair's relays (the caller's probe put it there, or on the callee WireGuard followed the caller to it):
 # the callee's pull then never sends the pair back to the direct address that is down. For the pairs it is the caller of, it writes
 # the path and via lines its path probe steers by (ringpath.steer_text, which this matches line for line) to the steer file, in
-# place whole: only from paths whose ML-DSA-87 half it checked, so a host that cannot check it keeps the last file it could.
+# place whole, and for a pair only a learning relay can carry, on either end, its learn lines: only from paths whose ML-DSA-87 half
+# it checked, so a host that cannot check it keeps the last file it could.
 _PULL_PATHS = r'''
 import ipaddress, re
 STEER = pathlib.Path(os.environ.get("SFNET_STEER") or "@STEER@")
@@ -842,8 +846,12 @@ def write_steer():
     if me is None:
         return
     lines = []
-    for other in sorted(o for o, e in mine.items() if e.get("caller") == me):
+    for other in sorted(o for o, e in mine.items() if e.get("caller") == me or e.get("learn") is True):
         e, key = mine[other], keys.get(other) or ""
+        if KEY.fullmatch(key) and e.get("learn") is True:
+            lines += [f"learn {key} {r['endpoint']} {r['relay']}" for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") not in (other, me)
+                      and NAME.fullmatch(str(r.get("relay"))) and EP.fullmatch(str(r.get("endpoint") or ""))]
+            continue
         if not (KEY.fullmatch(key) and EP.fullmatch(str(e.get("direct") or ""))):
             continue
         vias = [(r["relay"], r["endpoint"]) for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") != other
@@ -858,7 +866,8 @@ def write_steer():
     part.write_text(text)
     os.chmod(part, 0o644)
     os.replace(part, STEER)
-    print("the path probe steers", len([x for x in lines if x.startswith("path ")]), "pair(s) by the signed paths, seq", doc["seq"])
+    print("the path probe steers", len([x for x in lines if x.startswith("path ")]) + len({x.split()[1] for x in lines if x.startswith("learn ")}),
+          "pair(s) by the signed paths, seq", doc["seq"])
 '''
 
 

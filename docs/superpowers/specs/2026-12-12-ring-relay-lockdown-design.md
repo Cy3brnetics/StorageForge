@@ -360,7 +360,7 @@ Relaying is one hop and ciphertext only, with no routing daemon. Every pair keep
 - sfedge: exits. A site is eligible only if the operator gives it a reachable endpoint and sets `relay: true`.
 - Each member carries a failure-domain tag `domain` (site or uplink). A pair's ranked relays must span distinct domains wherever possible.
 
-**Both ends behind NAT.** Such a pair, or a callee whose NAT is not full-cone or forwarded, cannot be relayed by a static forwarder. The UI shows it as "no relay possible". See the decisions below for the optional learning forwarder.
+**Both ends behind NAT.** Such a pair, or a callee whose NAT is not full-cone or forwarded, cannot be relayed by a static forwarder. The UI shows it as "no relay possible". On the storage network such a pair is carried by the learning forwarder of phase 9 (decision 6): both ends dial the relay, which learns them from verified handshakes. The edge network still shows "no relay possible".
 
 ### Relay data path (stock only)
 
@@ -700,7 +700,7 @@ Each phase is independently testable and pushed when green.
 
 **Phase 8 (main, later): mgmt gateways and `ros-service-from`.** Test: a CHR in the existing routeros harness accepts winbox, api and ssh only from the gateway, and the device revert fires without confirm.
 
-**Phase 9 (optional, owner decision): learning forwarder for pairs with both ends behind NAT.** See the decisions below.
+**Phase 9 (built): learning forwarder for pairs with both ends behind NAT.** `learnfwd.py`, installed by `sfnet-relay` as `storageforge-learn` under the same unit name, table and rollback timer as socat. It learns an end only from an initiation whose mac1 verifies, commits on the far end's type 2 response with the matching receiver index from where the initiation went, and passes data by receiver index between committed addresses; both ends steer the pair (agent version 4, `learn` lines in the steer file and the link's configuration). Threat model in the module and in `docs/security.md`. Test: crafted messages for every rule, kernel WireGuard behind two nft masquerade NATs in network namespaces, and containers with two relays, a stranger, a NAT rebind and a flood (`tests/test_sfnet_learn_docker.py`).
 
 ## Decisions that need the owner
 
@@ -711,7 +711,7 @@ Each has the default the build will use if not answered.
 3. **Site DNS ports.** 53 and 853, with DoH on 8853, all on the operator's LAN bind address. *Default: 8853; 443 only if chosen.*
 4. **Two connectors per site** (HA pair). *Default: supported but not required; DHCP lists both when present.*
 5. **Which sfnet members may relay.** *Default: opt-in role per host, plus the controller link.*
-6. **Pairs with both ends behind NAT.** One option is a small learning UDP forwarder (stdlib Python). It would learn a side only from a handshake initiation whose mac1 verifies, and commit only after a type 2 response from the far side carries the matching receiver index, so a forged initiation cannot redirect a leg. It is a new moving part. *Default: not built; shown as "no relay possible".*
+6. **Pairs with both ends behind NAT.** One option is a small learning UDP forwarder (stdlib Python). It would learn a side only from a handshake initiation whose mac1 verifies, and commit only after a type 2 response from the far side carries the matching receiver index, so a forged initiation cannot redirect a leg. It is a new moving part. *Default: not built; shown as "no relay possible".* **Built in phase 9** (the owner's answer below).
 7. **Lifeline.** *Default: on, 30 minutes, SSH only, controller and break-glass sources only.*
 8. **Lockdown of the controller's own machine and UI.** *Default: the machine is excluded; uilock is offered as the last stage once an operator device is confirmed.*
 9. **Operator access.** *Default: two hubs with two fixed profiles per device, not direct peering with every host. Owner and admin roles may enrol a device.*
@@ -721,7 +721,7 @@ Each has the default the build will use if not answered.
 
 ## What is not solved
 
-- **Pairs with both ends behind NAT, or a callee behind a symmetric NAT without a port forward.** They cannot be relayed in v1. Under lockdown they need a single-path acknowledgement.
+- **Pairs with both ends behind NAT, or a callee behind a symmetric NAT without a port forward.** On the storage network they are relayed by the learning forwarder (phase 9), with limits: an attacker who knows both ends' public keys (they are in the directory) can poison its bootstrap, or a moment when both ends have been silent for 30 seconds, and so deny service through that relay; a learning pair does not try its direct path again by itself; its relay slots need clocks within a few seconds; the drill does not hold it, so under lockdown it needs a single-path acknowledgement or two relays in two failure domains. On the edge network they still cannot be relayed.
 - **Metadata at relays.** A relay still sees which endpoints talk, when and how much. It can drop traffic and is replaced only after detection.
 - **Access hubs see operator plaintext** at the IP layer: inner SSH and TLS still protect the content, but plain-HTTP BMC panels behind a gateway are exposed on the gateway's LAN leg. These are flagged as findings.
 - **Phones switch between path A and path B by hand** (or with on-demand rules). There is no automatic failover inside one profile.

@@ -690,7 +690,8 @@ def _steer_tasks(conn: Conn, network: dict, m: dict, infra: tuple | None, doc: d
     if not st or st.get('unreadable'):
         return []
     have = (st.get('paths') or {}).get('seq') or 0
-    caller = any(e.get('caller') == m['host'] for e in doc['paths'].get('pairs') or [] if isinstance(e, dict))
+    caller = any(e.get('caller') == m['host'] or (e.get('learn') and m['host'] in (e.get('pair') or [])) for e in doc['paths'].get('pairs') or []
+                 if isinstance(e, dict))
     if have == doc['seq'] or not (caller or have):
         return []
     return [{'type': 'sfnet-directory', 'host': m['host'], 'params': {'state': 'present'}}] if _verifies_mldsa(conn, m['host']) else []
@@ -710,7 +711,11 @@ def steer_behind(conn: Conn, network: dict, infra: dict) -> list[str]:
     if doc is None or not relay_of(network)['measure']:
         return []
     out = []
-    for host in sorted({e.get('caller') for e in doc['paths'].get('pairs') or [] if isinstance(e, dict) and isinstance(e.get('caller'), str)}):
+    steering = set()
+    for e in doc['paths'].get('pairs') or []:
+        if isinstance(e, dict) and isinstance(e.get('caller'), str):
+            steering |= {e['caller']} | (set(e.get('pair') or []) if e.get('learn') else set())     # both ends steer a learning pair
+    for host in sorted(h for h in steering if isinstance(h, str)):
         if host == sfcontroller.NAME or host not in infra:
             continue
         st = (infra[host][0] or {}).get('path') or {}
@@ -800,13 +805,17 @@ LOCAL = tuple(ipaddress.ip_network(n) for n in ('0.0.0.0/8', '10.0.0.0/8', '100.
                                                  '192.168.0.0/16', '224.0.0.0/3', '::/127', '::ffff:0:0/96', 'fc00::/7', 'fe80::/10', 'ff00::/8'))
 
 
-def target_refusal(ring: dict, relay: str, callee: str) -> str | None:
+def target_refusal(ring: dict, relay: str, callee: str, learn: bool = False) -> str | None:
     """Why this relay may not forward to this callee's endpoint, or None: the controller's link (it runs no relay), an endpoint that
     is no IP address, two addresses of different families (an IPv4 relay never reaches an IPv6 endpoint), or an address the internet
-    does not route unless the relay and the callee share a failure domain (else a relay would send UDP into a LAN of its own)."""
+    does not route unless the relay and the callee share a failure domain (else a relay would send UDP into a LAN of its own). A
+    learning relay (learn: a pair with both ends behind NAT) sends to no endpoint of the network, only back to where the ends called
+    it from, so only the link is refused."""
     r, c = ring['nodes'].get(relay) or {}, ring['nodes'].get(callee) or {}
     if r.get('kind') == 'link':
         return 'the controller\'s link runs no relay'
+    if learn:
+        return None
     got, mine = sfnet.split_endpoint(c.get('endpoint')), sfnet.split_endpoint(r.get('endpoint'))
     if not got or not mine or got[1] is None:
         return 'no address to forward to'
@@ -829,7 +838,7 @@ def _staged(network: dict, ring: dict, choice: dict) -> tuple[list[dict], list[s
             continue
         keep = []
         for r in c['candidates']:
-            t = target_refusal(ring, r, c['callee'])
+            t = target_refusal(ring, r, c['callee'], bool(c.get('learn')))
             if t:
                 why.append(f'{r} for {c["a"]} and {c["b"]}: {t}')
             else:
@@ -856,7 +865,8 @@ def relay_work(network: dict, relay: str) -> list[dict]:
     """What this relay member carries, from the allocations the last network plan staged: [{'port', 'to', 'pair', 'caller', 'callee',
     'gen', 'pin'}]. to is the callee's own endpoint from the network (never one learnt); pin the caller's address where it has a fixed
     one (no NAT), from which alone the port then takes datagrams. An allocation whose callee has no IP endpoint, or of another family
-    than the relay's, is left out."""
+    than the relay's, is left out. A pair only a learning relay can carry has 'learn': True, no target and no pin, and 'keys': each
+    end's public keys (its key, and its next one while it rotates), caller first: what the learning relay knows the ends by."""
     me = sfnet.member(network, relay)
     if me is None or me.get('state') != 'active' or not me.get('relay'):
         return []
@@ -868,6 +878,13 @@ def relay_work(network: dict, relay: str) -> list[dict]:
         lo, hi = ringpath.RELAY_PORTS['sfnet']
         callee, caller = sfnet.member(network, x.get('callee') or ''), sfnet.member(network, x.get('caller') or '')
         if not lo <= x['port'] <= hi or callee is None or caller is None:
+            continue
+        if x.get('learn'):
+            keys = [[k for k in (m.get('public_key'), m.get('next_public_key')) if k and sfnet.WGKEY.fullmatch(k)] for m in (caller, callee)]
+            if mine is None or not all(keys) or set(keys[0]) & set(keys[1]):
+                continue
+            out.append({'port': x['port'], 'to': None, 'learn': True, 'keys': keys, 'pair': x['pair'], 'caller': x['caller'],
+                        'callee': x['callee'], 'gen': int(x.get('gen') or 1), 'pin': None})
             continue
         to = sfnet.format_endpoint(callee.get('endpoint'), callee.get('endpoint_port') or network['port'])
         got = sfnet.split_endpoint(to)
@@ -941,7 +958,8 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
             current[r['host']] = bool(put.get('sha')) and put.get('sha') == relay_sha(network, r['host'])
         if c is None or not c['possible'] or c['caller'] != x.get('caller') or not current.get((r or {}).get('host')) \
                 or x['port'] not in (put.get('ports') or []) \
-                or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee']):
+                or ringpath.eligible(ring, x['relay'], c['a'], c['b']) or target_refusal(ring, x['relay'], c['callee'], bool(c.get('learn'))) \
+                or bool(x.get('learn')) != bool(c.get('learn')):
             continue
         allocs.append(x)
     allocs, _ = ringpath.checked(ring, allocs, relayed)
@@ -953,14 +971,16 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
         c = choice[key]
         direct = ring['nodes'][c['callee']].get('endpoint')
         if not ringpath.endpoint_ok(direct):
-            continue
+            if not c.get('learn'):
+                continue
+            direct = None                  # a learning pair's callee may have no endpoint at all: both ends call the relay
         xs = [x for _, x in sorted(by_pair[key], key=lambda ix: (0 if c['mode'] == 'relay' and ix[1]['relay'] == c['primary'] else 1, ix[0]))]
         relays = [{'relay': x['relay'], 'endpoint': ep, 'port': x['port'], 'gen': int(x.get('gen') or 1),
                    **({'near': True} if sfnet.relay_near(network, x['relay'], c['callee']) else {})}
                   for x in xs[:sfnet.MAX_PATH_RELAYS] if (ep := sfnet.relay_endpoint(network, x['relay'], x['port']))]
         if relays:
             pairs.append({'pair': [c['a'], c['b']], 'caller': c['caller'], 'callee': c['callee'], 'mode': c['mode'], 'direct': direct,
-                          'underlay': None, 'relays': relays})
+                          'underlay': None, 'relays': relays, **({'learn': True} if c.get('learn') else {})})
     if not pairs:
         return None
     pol = relay_of(network)['policy']
@@ -975,10 +995,14 @@ def current_paths(conn: Conn, network: dict | None = None, now: int | None = Non
 
 
 def steer_of(section: dict | None, network: dict, host: str) -> dict:
-    """What a node steers by, from a paths section: the pairs it is the caller of, as agent_conf takes them."""
+    """What a node steers by, from a paths section: the pairs it is the caller of, as agent_conf takes them, and on either end a pair
+    only a learning relay can carry ({'learn': True, 'via': ...})."""
     out = {}
     for e in (section or {}).get('pairs') or []:
-        if e['caller'] == host:
+        if e.get('learn') and host in e['pair']:
+            other = e['callee'] if e['caller'] == host else e['caller']
+            out[other] = {'learn': True, 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
+        elif e['caller'] == host:
             out[e['callee']] = {'direct': e['direct'], 'underlay': e.get('underlay'), 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
     return out
 
@@ -988,7 +1012,8 @@ def drill_lines(network: dict, host: str) -> list[str]:
     each of those relays' failure domains (domain RELAY DOMAIN), so relays in one domain count as one path."""
     out, relays = [], set()
     for x in network.get('allocations') or []:
-        if not isinstance(x, dict) or x.get('caller') != host:
+        # a learning pair has no direct path to hold it on, and both its ends steer it: the drill holds the pairs one end steers
+        if not isinstance(x, dict) or x.get('caller') != host or x.get('learn'):
             continue
         callee = sfnet.member(network, x.get('callee') or '')
         if callee and callee.get('public_key') and callee['state'] == 'active':
@@ -1055,7 +1080,7 @@ def paths(conn: Conn, now: int | None = None) -> dict:
     placed_ports = {m['host']: set(m['relay_units'].get('ports') or []) for m in network['members']
                     if isinstance(m.get('relay_units'), dict) and m['relay_units'].get('sha') and m['relay_units']['sha'] == relay_sha(network, m['host'])} if on else {}
     relays = [{'relay': x['relay'], 'port': x['port'], 'pair': sorted(str(x['pair']).split('\n')), 'caller': x['caller'], 'callee': x['callee'],
-               'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set())}
+               'gen': int(x.get('gen') or 1), 'placed': x['port'] in placed_ports.get(x['relay'], set()), 'learn': bool(x.get('learn'))}
               for x in network.get('allocations') or [] if isinstance(x, dict) and type(x.get('port')) is int] if on else []
     problems += steer_behind(conn, network, infra) if on else []
     for name in ringpath.unprobed(ring):

@@ -48,8 +48,10 @@ async function ringMember(n) {
 
 function ringPair(d, p) {
   const relays = p.mode === 'relay' ? [p.primary, ...p.backups] : p.candidates;
+  const learn = p.learn ? sfNode('span', { class: 'muted small', title: t('ring.learn.title') }, ' ', t('ring.learn')) : '';
   const via = !p.possible ? sfNode('span', { class: 'st-warn' }, t('ring.no_relay'))
-    : relays.length ? relays.map((r) => ringName(d, r)).join(', ') : sfNode('span', { class: 'muted' }, t('ring.no_candidate'));
+    : relays.length ? sfNode('span', {}, relays.map((r) => ringName(d, r)).join(', '), learn)
+      : sfNode('span', { class: 'muted' }, t(p.learn ? 'ring.no_learner' : 'ring.no_candidate'));
   const would = p.mode === 'relay' ? sfNode('span', { class: 'st-warn' }, t('ring.would.relay')) : sfNode('span', { class: 'st-ok' }, t('ring.would.direct'));
   return [`${ringName(d, p.a)} ↔ ${ringName(d, p.b)}`, ringName(d, p.caller), ringState(p.direct), would, via, t(`ring.why.${p.why}`)];
 }
@@ -76,8 +78,9 @@ async function ringPaths(content) {
       d.pairs.map((p) => ringPair(d, p)))
     : sfNode('p', { class: 'muted' }, t('ring.pairs.none'));
   const relays = (d.relays || []).length
-    ? infTable([t('ring.col.member'), t('ring.col.port'), t('ring.col.pair'), t('ring.col.caller'), t('ring.col.placed')],
-      d.relays.map((x) => [ringName(d, x.relay), String(x.port), x.pair.map((n) => ringName(d, n)).join(' ↔ '), ringName(d, x.caller),
+    ? infTable([t('ring.col.member'), t('ring.col.port'), t('ring.col.kind'), t('ring.col.pair'), t('ring.col.caller'), t('ring.col.placed')],
+      d.relays.map((x) => [ringName(d, x.relay), String(x.port), t(x.learn ? 'ring.kind.learn' : 'ring.kind.static'), x.pair.map((n) => ringName(d, n)).join(' ↔ '),
+        x.learn ? t('ring.both_ends') : ringName(d, x.caller),
         sfNode('span', { class: x.placed ? 'st-ok' : 'st-warn' }, t(x.placed ? 'ring.placed.yes' : 'ring.placed.no'))]))
     : sfNode('p', { class: 'muted' }, t('ring.relays.none'));
   const problems = (d.problems || []).length ? sfNode('ul', { class: 'list' }, d.problems.map((x) => sfNode('li', {}, sfNode('span', { class: 'st-failed' }, x)))) : null;
