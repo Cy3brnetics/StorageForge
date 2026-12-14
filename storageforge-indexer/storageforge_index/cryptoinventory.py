@@ -589,6 +589,8 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
     out += _tls_clients(conn)
     out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    out.append(row('web-authority', 'TLS', 'The web authority and the web certificate', 'ECDSA P-256 (web authority and the web certificate)',
+                   'classical-exception', 'Browsers accept no post-quantum certificates; name-constrained to this server\'s names; recorded 2026-12-14 by the owner\'s design.'))
     out.append(row('tls-share-rclone', 'TLS', 'rclone serve / S3 / WebDAV share TLS',
                    'Go crypto/tls (X25519MLKEM768 from Go 1.24+, draft X25519Kyber768Draft00 on Go 1.23, classical X25519 before Go 1.24)',
                    'classical-no-pq',
@@ -986,6 +988,7 @@ ACCOUNTED = {
     'storageforge_index/users.py': {'webauthn': 'webauthn'},
     'storageforge_index/vault.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/webauthn.py': {'ecdsa': 'webauthn', 'nist-curve': 'webauthn', 'webauthn': 'webauthn'},
+    'storageforge_index/webca.py': {'ecdsa': 'web-authority', 'nist-curve': 'web-authority'},
     'storageforge_index/wlexport.py': {'pgp': 'upstream-signatures'},
     'agent/examples/sigcheck.rs': {'ed25519': 'agent-signing'},
     'agent/src/batchsig.rs': {'ed25519': 'agent-batch-signatures'},
