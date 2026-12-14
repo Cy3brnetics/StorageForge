@@ -925,6 +925,10 @@ def open_client(db, conn: Conn, row: dict, **kw) -> Client:
     from .vault import Vault
     if not row.get('cert_sha256'):
         raise NotPinned(f'the certificate of {row["base_url"]} has not been accepted yet: the token was not released')
+    if not row.get('connect_via') and row.get('host') and conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': row['host']}):
+        # under lockdown the panel answers over the storage network only: the recorded address there, or nothing (lockdown.py)
+        from .remote import NO_LAN
+        raise ApiError(f'{row["host"]}: {NO_LAN}. Point {row["name"]} at its private network address (the Lockdown tab proposes it): the token was not released')
     with Vault(db, conn).unlock() as v:
         cred = v.credential(row['secret_name'], platform=platform_of(row['kind'], row['name']))
     try:

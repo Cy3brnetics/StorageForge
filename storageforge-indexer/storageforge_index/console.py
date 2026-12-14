@@ -97,7 +97,13 @@ def routes(conn, host: str) -> list[dict]:
             out.append({'route': f'path-{p.path_id}', 'label': p.label, 'address': p.address, 'port': port or 22, 'dial_port': p.port})
             have.add(p.address)
     if conn.scalar('SELECT require_sfnet FROM hosts WHERE host_id = :h', {'h': hid}):
-        out = [r for r in out if r['route'] == 'storageforge']        # reached over the storage network only
+        # under lockdown: the private network only, and break-glass where its recorded method applies: the LAN address while the
+        # host's lifeline is open (it opened SSH to the controller's LAN address by itself). A hypervisor console is the serial kind.
+        lan_route = next((r for r in out if r['route'] == 'lan'), None)
+        out = [r for r in out if r['route'] == 'storageforge']
+        from . import lockdown
+        if lan_route and lockdown.lifeline_open(conn, host):
+            out.append({**lan_route, 'route': 'breakglass', 'label': 'Break-glass (lifeline)', 'breakglass': 'lifeline'})
     return out
 
 

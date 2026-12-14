@@ -161,6 +161,8 @@ def _nft_expr(rule: dict, expr: dict):
         return
     elif ct and ct.get('key') == 'status' and right == 'dnat' and not negated:      # fw4's zones: only what a port forward already chose
         rule['ct_dnat'] = True
+    elif ct and ct.get('key') == 'proto-dst' and ct.get('dir') == 'original' and not negated and _nft_ports(right) is not None:
+        rule['orig_dports'] = _nft_ports(right)      # the port a DNATed connection was made to (the lockdown's forward chain)
     elif ct and ct.get('key') == 'state':
         rule['ct'] = _nft_value(right) if not isinstance(right, list) else ','.join(map(str, right))
     else:
