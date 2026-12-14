@@ -22,7 +22,13 @@
 # --edge installs SF Edge's controller alone (docker-compose.edge.yml), without the rest of StorageForge: its page and API over
 # TLS behind a reverse proxy, and Authelia for the sign-in. Installing SF Edge from StorageForge is the preferred way; this is the
 # way without it (docs/edge-standalone.md). It runs the proxy branch unless you name another. The questions offer it as an
-# edition, "Edge controller only".
+# edition, "Edge controller only". --exit installs an SF Edge exit (docker/edge-exit/compose.yml) with the token an edge controller
+# made for it (docs/edge-exit.md, "Install"); on a Proxmox VE host it also forwards the exit's ports to its container.
+#
+# Run as root on a Proxmox VE host, it installs into a new LXC container instead of onto the host (asked, or the default without
+# questions; --no-lxc installs on the host as before): an unprivileged Debian container with Docker inside, made with pct, into
+# which it pushes itself and runs again with the same answers. An installation already on the host stays there. docs/install.md,
+# "On a Proxmox VE host".
 #
 # Licensed under the Apache License, version 2.0. Read it before you run it: curl -fsSL <url> -o install.sh && less install.sh
 set -eu
@@ -30,6 +36,8 @@ set -eu
 REPO_URL=${STORAGEFORGE_REPO:-https://github.com/Cy3brnetics/StorageForge.git}
 INSTALL_URL=https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh
 TTY=${STORAGEFORGE_TTY:-/dev/tty}       # where the questions are asked; only tests set another
+PVE_ROOT=${STORAGEFORGE_PVE_ROOT:-}     # what a Proxmox VE host's files are under; only tests set it (and run as themselves)
+SELF=$0                                 # this script, to push into a container (nothing when it was piped to sh)
 
 # The web UI's features that can be turned off (Admin → Features; storageforge-index features). Kept in step with
 # storageforge_index/features.py, which a test checks. Everything not listed here (Topology, Datacenter, hosts and scans,
@@ -98,6 +106,15 @@ Usage: install.sh [options]
                        (anything but a private, loopback, CGNAT, link-local or ULA one, and 0.0.0.0 or ::) is refused
   --edge-public        with --edge --bind: allow a public address after all. The page is then on the internet, guarded only
                        by its sign-in: it is never there by default (docs/edge-standalone.md)
+  --exit               install an SF Edge exit (docker/edge-exit/compose.yml), not the StorageForge stack; it runs the proxy
+                       branch unless --branch or --ref says otherwise (docs/edge-exit.md). It publishes 80/tcp, 443/tcp, the
+                       edge network's WireGuard port, the relay ports 41000-41015/udp and the remote devices' port, if given
+  --exit-token-file FILE
+                       with --exit: the enrolment token the edge controller made for it (Tokens), in a file of yours or
+                       root's with mode 0600. Needed the first time; it is copied to DIR/secrets/edge-exit.token (0600)
+  --exit-wg-port N     with --exit: the edge network's WireGuard port (the controller's Network tab). Needed the first time
+  --exit-devices-port N
+                       with --exit: the remote devices' WireGuard port, when the exit has some (the Devices tab)
   --tailscale-authkey-file FILE
                        join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
                        key in $STORAGEFORGE_TS_AUTHKEY (which wins over an answers file's tailscale_authkey_file). It is
@@ -113,6 +130,26 @@ Usage: install.sh [options]
   --non-interactive    ask nothing, even in a terminal
   --plain              ask in plain numbered questions, not whiptail or dialog (good with a screen reader)
   -h, --help           show this help
+
+On a Proxmox VE host (run as root), it installs into a new LXC container by default: unprivileged, with nesting and keyctl
+for Docker, started at boot, from the newest Debian template. These set it up (each also an answers-file key: lxc_id, ...):
+  --no-lxc             install on the Proxmox VE host itself instead (lxc=no). An installation already on the host is
+                       always updated there, never moved
+  --lxc                install into a container even when the questions would have asked (lxc=yes)
+  --lxc-id N           the container's ID (default: the next free one). A re-run finds the container it made before
+                       (/etc/storageforge-lxc) and installs into it again: it never makes a second one
+  --lxc-storage NAME   where its disk goes (default: local-lvm, else local-zfs, else the first storage for containers)
+  --lxc-bridge NAME    the bridge its network is on (default vmbr0)
+  --lxc-ip CIDR        its address, such as 192.168.1.50/24 (default: DHCP)
+  --lxc-gw ADDR        its gateway, with --lxc-ip
+  --lxc-cores N        CPU cores (default 2)
+  --lxc-memory MB      memory in MB (default 4096; 2048 for SF Edge's parts)
+  --lxc-disk GB        disk size in GB (default 16)
+  --lxc-hostname NAME  its host name (default storageforge)
+  --lxc-private        put it on a private bridge of its own behind this host (a new vmbrN with 10.89.0.1/24, and NAT out
+                       of the interface of the default route) instead of on vmbr0
+  --lxc-private-net CIDR
+                       the private bridge's address on this host (default 10.89.0.1/24); the container takes the next one
 
 With no options, in a terminal, it asks for each of these and shows the command that installs the same way, and can write
 the answers to a file for --answers. Passwords and keys are never in either.
@@ -136,9 +173,12 @@ main() {
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     edge=0; bind=''; domain=''; edge_public=0
+    exit_node=0; exit_token=''; exit_tokenfile=''; exit_wg=''; exit_dev=''      # --exit: the token is read into exit_token, never argv
     ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
     ts_from=''; ts_keyfile_from=''; ts_unowned=0              # answers or option: where ts=no and ts_keyfile came from
     interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
+    dir_given=0; lxc=''; lxc_mode=0; lxc_private=''; lxc_net=''      # lxc: '' not said, yes or no; lxc_private: '' not said, yes or no
+    lxc_id=''; lxc_storage=''; lxc_bridge=''; lxc_ip=''; lxc_gw=''; lxc_cores=''; lxc_memory=''; lxc_disk=''; lxc_hostname=''
     # The answers file first, so that the options given as well win over it
     prev=''
     for a in "$@"; do
@@ -155,7 +195,7 @@ main() {
         esac
         nopts=$((nopts + 1))
         case $1 in
-            --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir=$2; shift 2 ;;
+            --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir=$2; dir_given=1; shift 2 ;;
             --branch) [ $# -ge 2 ] || die "--branch needs a value"; branch=$2; shift 2 ;;
             --ref) [ $# -ge 2 ] || die "--ref needs a value"; ref=$2; shift 2 ;;
             --postgres) postgres=1; shift ;;
@@ -175,15 +215,27 @@ main() {
             --bind) [ $# -ge 2 ] || die "--bind needs a value"; bind=$2; shift 2 ;;
             --domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
             --edge-public) edge_public=1; shift ;;
+            --exit) exit_node=1; shift ;;
+            --exit-token-file) [ $# -ge 2 ] || die "--exit-token-file needs a value"; exit_tokenfile=$2; shift 2 ;;
+            --exit-wg-port) [ $# -ge 2 ] || die "--exit-wg-port needs a value"; exit_wg=$2; shift 2 ;;
+            --exit-devices-port) [ $# -ge 2 ] || die "--exit-devices-port needs a value"; exit_dev=$2; shift 2 ;;
             --tailscale-authkey-file) [ $# -ge 2 ] || die "--tailscale-authkey-file needs a value"
                 ts_keyfile=$2; ts_keyfile_from=option; ts_key=''; ts_unsay; shift 2 ;;
             --tailscale-hostname) [ $# -ge 2 ] || die "--tailscale-hostname needs a value"; ts_host=$2; ts_unsay; shift 2 ;;
             --no-tailscale) ts=no; ts_from=option; ts_key=''; ts_keyfile=''; ts_host=''; shift ;;
+            --lxc) lxc=yes; shift ;;
+            --no-lxc) lxc=no; shift ;;
+            --lxc-private) lxc_private=yes; shift ;;
+            --lxc-*)
+                [ $# -ge 2 ] || die "$1 needs a value"
+                lxc_option "${1#--}" "$2" || die "$1: $aerr"
+                shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
     done
     [ -n "$branch" ] && [ -n "$ref" ] && die "give --branch or --ref, not both"
+    lxc_validate
     case $branch in ''|main|mcp|proxy|mcp-proxy|sf-files) ;; *) die "unknown branch '$branch': main, mcp, proxy, mcp-proxy or sf-files" ;; esac
     case $port in ''|*[!0-9]*) [ -z "$port" ] || die "--port takes a number" ;; esac
     if [ -n "$port" ] && { [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; }; then die "--port takes a number from 1 to 65535"; fi
@@ -205,11 +257,12 @@ main() {
             fi
         fi
         [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
-    else
+    elif [ "$exit_node" -eq 0 ]; then
         [ -z "$bind" ] || die "--bind is for --edge; the StorageForge stack takes --localhost"
         [ -z "$domain" ] || die "--domain is for --edge"
         [ "$edge_public" -eq 0 ] || die "--edge-public is for --edge --bind"
     fi
+    exit_validate
     [ -z "$logo" ] || logo_check "$logo" || exit 1
     [ -z "$admin_user" ] || name_check "$admin_user" || exit 1
     [ -z "$admin_email" ] || email_check "$admin_email" || exit 1
@@ -248,6 +301,16 @@ main() {
     fi
     if [ "$interactive" -eq 1 ]; then
         tty_ok || die "--interactive needs a terminal to ask in; give the options instead (install.sh --help)"
+    fi
+
+    # ── a Proxmox VE host: into a container of its own ───────────────────────────────────────────────────────────────────
+    # Before anything about Docker, which the host itself does not need then
+    lxc_decide
+    if [ "$lxc_mode" -eq 1 ]; then
+        DOCKER=docker; sudo_prefix=''
+        [ "$interactive" -eq 0 ] || wizard
+        lxc_main
+        exit 0
     fi
 
     # ── what it needs ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -318,6 +381,10 @@ main() {
 
     if [ "$edge" -eq 1 ]; then
         install_edge
+        exit 0
+    fi
+    if [ "$exit_node" -eq 1 ]; then
+        install_exit
         exit 0
     fi
 
@@ -717,6 +784,238 @@ To upgrade later, run this installer again with --edge.
 SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
 }
+# ── an SF Edge exit (--exit): docs/edge-exit.md, "Install" ───────────────────────────────────────────────────────────────
+# What the edge-exit step does on a managed host (storageforge_index/steps_edgeexit.py), from this checkout: the token in a file only
+# root reads and on no command line, CrowdSec's bouncer key made here once, then docker/edge-exit/compose.yml up, built from source.
+EXIT_NEVER='22 8006 8470 8471'     # management ports: never published by an exit nor forwarded to one (storageforge_edge/composefiles.py NEVER)
+EXIT_RELAY_FIRST=41000             # the relay ports docker/edge-exit/compose.yml publishes (STORAGEFORGE_EDGE_RELAY_PORTS there)
+EXIT_RELAY_PORTS=16
+
+# port_check N KEY: an exit's UDP port, 1024 to 65535, not a management port nor a relay port (why not in $aerr)
+port_check() {
+    aerr=''
+    if ! num_in "$1" 1024 65535; then aerr="$2 is a port from 1024 to 65535, not $1"; return 1; fi
+    case " $EXIT_NEVER " in *" $1 "*) aerr="$2: $1 is a management port, never published by an exit"; return 1 ;; esac
+    if [ "$1" -ge "$EXIT_RELAY_FIRST" ] && [ "$1" -lt $((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS)) ]; then
+        aerr="$2: $1 is one of the relay ports ($EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))), which the exit publishes for themselves"; return 1
+    fi
+}
+# exit_token_check TOKEN: the shape of an SF Edge enrolment token (the token itself is never in the message)
+exit_token_check() {
+    case $1 in
+        sfe1.?*|sfe2.?*) case $1 in *[!A-Za-z0-9._-]*) ;; *) [ ${#1} -gt 3000 ] || return 0 ;; esac ;;
+    esac
+    printf 'error: that is not an SF Edge enrolment token (sfe1.<secret>.<fingerprint>, or sfe2...), as the edge controller shows it once\n' >&2
+    return 1
+}
+
+# exit_validate: --exit and its options, before anything is done; the token read into exit_token
+exit_validate() {
+    if [ "$exit_node" -eq 0 ]; then
+        [ -z "$exit_tokenfile$exit_wg$exit_dev" ] || die "--exit-token-file, --exit-wg-port and --exit-devices-port are for --exit"
+        return 0
+    fi
+    [ "$edge" -eq 0 ] || die "give --edge or --exit, not both: each is installed on its own"
+    [ "$postgres$localhost$auto" = 000 ] || die "--postgres, --localhost and --auto-update are for the StorageForge stack, not an exit"
+    [ -z "$port" ] || die "--port is for the StorageForge stack: an exit publishes 80 and 443"
+    [ -z "$features$display_name$logo$site_name$admin_user$admin_email$auth_domain$auth_domains" ] || \
+        die "--features, --display-name, --logo, --site-name, --admin-user, --admin-email and --auth-domain are for the StorageForge stack, not an exit"
+    [ -z "$ts_keyfile$ts_host" ] && [ "$ts_yes" -eq 0 ] || die "an exit has no Tailscale container: it reaches its controller over the edge network"
+    ts=no
+    if [ -n "$exit_wg" ]; then port_check "$exit_wg" --exit-wg-port || die "$aerr"; fi
+    if [ -n "$exit_dev" ]; then
+        port_check "$exit_dev" --exit-devices-port || die "$aerr"
+        [ "$exit_dev" != "$exit_wg" ] || die "--exit-devices-port is the remote devices' port, not the edge network's"
+    fi
+    if [ -n "$exit_tokenfile" ]; then
+        secret_read "$exit_tokenfile" 'the exit token file' || die "$aerr"
+        exit_token_check "$secret" || { secret=''; exit 1; }
+        exit_token=$secret; secret=''
+    fi
+    [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
+}
+
+# kv_set FILE KEY VALUE: add or replace one line of an env file
+kv_set() {
+    if grep -q "^$2=" "$1" 2>/dev/null; then
+        tmp=$(mktemp) && grep -v "^$2=" "$1" > "$tmp" && cat "$tmp" > "$1" && rm -f "$tmp"
+    fi
+    printf '%s=%s\n' "$2" "$3" >> "$1"
+}
+
+install_exit() {
+    app=$dir/storageforge-indexer
+    ed=$app/docker/edge-exit
+    [ -f "$ed/compose.yml" ] || die "$target has no SF Edge exit (docker/edge-exit/compose.yml): use --branch proxy"
+    envf=$ed/.env
+    [ -f "$envf" ] || : > "$envf"
+    chmod 600 "$envf"
+    [ -n "$exit_wg" ] || exit_wg=$(env_get STORAGEFORGE_EDGE_WG_PORT "$envf")
+    [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
+    [ -n "$exit_dev" ] || exit_dev=$(env_get STORAGEFORGE_EDGE_DEVICES_PORT "$envf")
+    tokf=$dir/secrets/edge-exit.token
+    mkdir -p "$dir/secrets"; chmod 700 "$dir/secrets"
+    if [ -n "$exit_token" ]; then
+        rm -f "$tokf"
+        ( umask 077 && printf '%s\n' "$exit_token" > "$tokf" )
+        exit_token=''
+    elif [ ! -s "$tokf" ]; then
+        die "--exit-token-file FILE is needed the first time: the token the edge controller made for this exit (Tokens, or token new --kind exit)"
+    fi
+    kv_set "$envf" STORAGEFORGE_EDGE_WG_PORT "$exit_wg"
+    kv_set "$envf" STORAGEFORGE_EDGE_TOKEN_FILE "$tokf"
+    if [ -z "$(env_get STORAGEFORGE_EDGE_CROWDSEC_KEY "$envf")" ]; then       # made here once, and never leaves this machine
+        kv_set "$envf" STORAGEFORGE_EDGE_CROWDSEC_KEY "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+    fi
+    # the CrowdSec key as a file too: Docker Compose takes no secret but a file for a read-only service such as the exit (compose.yml
+    # names it from the environment, which Compose 5 refuses there), and the crowdsec service still reads it from .env
+    keyf=$dir/secrets/edge-exit.crowdsec-key
+    ( umask 077 && env_get STORAGEFORGE_EDGE_CROWDSEC_KEY "$envf" > "$keyf" )
+    printf '%s\n' '# the CrowdSec key as a file, written by install.sh: Compose takes no other kind of secret for a read-only service' \
+        'secrets:' '  crowdsec-bouncer-key: !override' "    file: $keyf" > "$ed/compose.secrets.yml"
+    set -- -f compose.yml -f compose.secrets.yml
+    if [ -n "$exit_dev" ]; then
+        kv_set "$envf" STORAGEFORGE_EDGE_DEVICES_PORT "$exit_dev"
+        printf '%s\n' '# the remote devices'"'"' port, written by install.sh --exit-devices-port' 'services:' '  exit:' "    ports: [\"$exit_dev:$exit_dev/udp\"]" > "$ed/compose.devices.yml"
+        set -- "$@" -f compose.devices.yml
+    fi
+    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
+    run="cd $ed && ${sudo_prefix}docker compose $* --env-file .env"
+    if [ "$start" -eq 0 ]; then
+        say "Ready in $ed. Start it with: $run up -d --build"
+        return 0
+    fi
+    say "Building and starting the exit (the first build takes a while: nginx, ModSecurity and the rest are built from source)"
+    cd "$ed"
+    $DOCKER compose "$@" --env-file .env up -d --build
+    say "Checking that it stays running"
+    i=0
+    while [ "$i" -lt 6 ]; do
+        sleep 5
+        [ -n "$($DOCKER compose "$@" --env-file .env ps --status running -q exit 2>/dev/null)" ] || \
+            die "the exit did not stay running: $run logs exit says why (a token used up or out of date, a controller it cannot reach yet, or no WireGuard in this kernel)"
+        i=$((i + 1))
+    done
+    udp="$exit_wg/udp${exit_dev:+, $exit_dev/udp}, $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
+    cat <<EOF
+
+The SF Edge exit ($target) runs in $ed: deny by default, behind its WAF. It publishes 80/tcp, 443/tcp and $udp,
+and nothing else. Its token is in $tokf, which only root reads, and on no command line.
+
+1. On this machine's public address, open 80/tcp, 443/tcp and $udp: forward them to this machine when it is
+   behind a router. Never 22, and never the edge controller's ports (8470, 8471).
+2. The edge controller calls the exit on $exit_wg/udp and enrols it over that tunnel: the Exits tab shows it once it has.
+   Its status: $run exec exit storageforge-edge-exit status
+3. Publish a resource on the controller (Resources) and give it this exit (docs/edge-exit.md).
+
+To upgrade later, run this installer again with --exit.
+SF Edge's exit is not lab-tested on the internet yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
+EOF
+}
+
+# ── an exit in a container on a Proxmox VE host: the host's firewall ─────────────────────────────────────────────────────────
+# exit_lxc_ports: the exit's ports for the host's side: given, else the ones a re-run recorded; needed before anything changes
+exit_lxc_ports() {
+    [ -n "$exit_wg" ] || exit_wg=$(rec_get exit_wg_port "$record")
+    [ -n "$exit_dev" ] || exit_dev=$(rec_get exit_devices_port "$record")
+    [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
+    if [ ! -r "$record" ] && [ -z "$exit_token" ]; then
+        die "--exit-token-file FILE is needed the first time: the token the edge controller made for this exit (Tokens, or token new --kind exit)"
+    fi
+}
+# exit_udp: the exit's WireGuard ports, the edge network's and the remote devices', in order, one a line
+exit_udp() { printf '%s\n' "$exit_wg" ${exit_dev:+"$exit_dev"} | sort -n -u; }
+
+# edgednat_ruleset IFACE EXIT PUBLIC: the table ip storageforge_edge_dnat, word for word as the edge-dnat step's generator writes it
+# (storageforge_edge/composefiles.py dnat_ruleset, with the relay ports the exit publishes), so that step can take it over later
+edgednat_ruleset() {
+    m="iifname \"$1\"${3:+ ip daddr $3}"
+    printf '%s\n' "# the edge exit's forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s), nothing else." \
+        'table ip storageforge_edge_dnat {' '	counter forwarded { comment "sent to the exit" }' '	chain prerouting {' \
+        '		type nat hook prerouting priority dstnat; policy accept;'
+    for p in 80 443; do printf '\t\t%s tcp dport %s counter name "forwarded" dnat to %s:%s\n' "$m" "$p" "$2" "$p"; done
+    for p in $(exit_udp); do
+        printf '\t\t%s udp dport %s counter name "forwarded" dnat to %s:%s comment "the edge network'"'"'s WireGuard"\n' "$m" "$p" "$2" "$p"
+    done
+    printf '\t\t%s udp dport %s-%s counter name "forwarded" dnat to %s comment "the edge network'"'"'s relay ports"\n' \
+        "$m" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$2"
+    printf '%s\n' '	}' '}'
+}
+
+# lxc_forward_rules: in the private bridge's forward chain, what is forwarded to the exit, and nothing else
+lxc_forward_rules() {
+    [ "$exit_node" -eq 1 ] || return 0
+    exit_lxc_ports
+    printf '\t\tiifname "%s" oifname "%s" ip daddr %s tcp dport { 80, 443 } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip"
+    printf '\t\tiifname "%s" oifname "%s" ip daddr %s udp dport { %s, %s-%s } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip" \
+        "$(exit_udp | paste -sd, - | sed 's/,/, /g')" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))"
+}
+
+# lxc_firewall: an exit's ports from this host's public address to its container (on the private bridge, the table ip
+# storageforge_edge_dnat), and the matching rules of the Proxmox VE firewall when it is on. Never 22, 8006, 8470 or 8471
+lxc_firewall() {
+    [ "$exit_node" -eq 1 ] || return 0
+    exit_lxc_ports
+    rec_set exit_wg_port "$exit_wg"
+    rec_set exit_devices_port "$exit_dev"
+    if [ "$lxc_priv" -eq 1 ]; then
+        dn=$PVE_ROOT/etc/storageforge/firewall
+        mkdir -p "$dn"
+        edgednat_ruleset "$pub_if" "$ct_ip" "$pub_addr" > "$dn/edgednat.nft.new"
+        # the same last word as the step's and storageforge-fwrules': a management port is never forwarded
+        if grep -Eq 'dport (22|8006|8470|8471)([^0-9]|$)|:(22|8006|8470|8471)([^0-9]|$)' "$dn/edgednat.nft.new"; then
+            rm -f "$dn/edgednat.nft.new"; die "these forwards would name a management port (22, 8006, 8470 or 8471), which is never forwarded to an exit"
+        fi
+        nft_take ip storageforge_edge_dnat "$dn/edgednat.nft.new" "$dn/edgednat.nft" \
+            "forwards 80/tcp, 443/tcp and $(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) and $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp from $pub_addr on $pub_if to the exit at $ct_ip, and nothing else (nft table ip storageforge_edge_dnat, /etc/storageforge/firewall/edgednat.nft, which the edge-dnat step can take over)"
+    fi
+    pve_fw_rules
+}
+
+# rec_set KEY VALUE: one value of the container's record
+rec_set() {
+    [ -f "$record" ] || return 0
+    tmp=$(mktemp) && grep -v "^$1=" "$record" > "$tmp"; printf '%s=%s\n' "$1" "$2" >> "$tmp"; cat "$tmp" > "$record"; rm -f "$tmp"
+}
+
+# pve_fw_rules: when the Proxmox VE firewall is on (the datacenter's, or the container's), the exit's ports as IN rules of the
+# container (/etc/pve/firewall/ID.fw), marked as the installer's. The firewall itself is never turned on or off
+pve_fw_rules() {
+    fw=$PVE_ROOT/etc/pve/firewall
+    on=0
+    for f in "$fw/cluster.fw" "$fw/$ct_id.fw"; do
+        grep -Eq '^[[:space:]]*enable:[[:space:]]*1' "$f" 2>/dev/null && on=1
+    done
+    [ "$on" -eq 1 ] || return 0
+    mark='# storageforge-lxc: the SF Edge exit'
+    rules=$(printf 'IN ACCEPT -p tcp -dport 80 -log nolog %s\nIN ACCEPT -p tcp -dport 443 -log nolog %s\n' "$mark" "$mark"
+            for p in $(exit_udp); do printf 'IN ACCEPT -p udp -dport %s -log nolog %s\n' "$p" "$mark"; done
+            printf 'IN ACCEPT -p udp -dport %s:%s -log nolog %s\n' "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$mark")
+    old=$(grep -vF "$mark" "$fw/$ct_id.fw" 2>/dev/null || true)
+    if printf '%s\n' "$old" | grep -q '^\[RULES\]'; then
+        new=$(printf '%s\n' "$old" | R=$rules awk '{ print } /^\[RULES\]/ { print ENVIRON["R"] }')
+    else
+        new=$(printf '%s\n\n[RULES]\n%s\n' "$old" "$rules" | sed '/./,$!d')
+    fi
+    # /etc/pve is Proxmox's cluster file system: written in place, not renamed into
+    if [ "$(cat "$fw/$ct_id.fw" 2>/dev/null)" != "$new" ]; then
+        mkdir -p "$fw"
+        printf '%s\n' "$new" > "$fw/$ct_id.fw"
+        host_did "the Proxmox VE firewall is on: added IN rules for the exit's ports to the container's (/etc/pve/firewall/$ct_id.fw)"
+    fi
+}
+
+# lxc_end_role: an exit's ports, forwarded by this host or to be forwarded by the router in front
+lxc_end_role() {
+    [ "$exit_node" -eq 1 ] || return 0
+    udp="$(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
+    if [ "$lxc_priv" -eq 1 ]; then
+        printf '\nThis host forwards 80/tcp, 443/tcp and %s from %s (%s) to the exit at %s.\n22, 8006 and the edge controller'"'"'s ports stay this host'"'"'s, or nobody'"'"'s.\n' "$udp" "$pub_addr" "$pub_if" "$ct_ip"
+    else
+        printf '\nThe exit has its own address, %s: forward 80/tcp, 443/tcp and %s to it on the router in front of it.\n' "$ct_ip" "$udp"
+    fi
+}
+
 # next_steps: what a branch adds to the last steps, after the first host: on the proxy branch, SF Edge (docs/edge.md)
 next_steps() {
     cat <<EOF
@@ -780,6 +1079,614 @@ UNIT
         auto_note="
 Automatic updates are on: each hour, a newer signed $channel release is installed. Turn them off with:
   ${SUDO:+$SUDO }systemctl disable --now storageforge-update.timer"
+    fi
+}
+
+# ── a Proxmox VE host: StorageForge in an LXC container (docs/install.md, "On a Proxmox VE host") ──────────────────────────
+# The container is unprivileged, with nesting and keyctl so Docker runs in it, from the newest Debian template. This script is pushed
+# into it with every secret as a file of mode 0600 (never on a command line), and run there with the same answers, --no-lxc and
+# --non-interactive. A re-run finds the container in /etc/storageforge-lxc and installs into it again. What it changes on the host
+# itself is said as it goes, and listed in /etc/storageforge-lxc/host-changes.
+
+LXC_INBOX=/root/.storageforge-install     # in the container: what is pushed in. The secrets are removed after the run
+LXC_NET_DEFAULT=10.89.0.1/24
+
+# What a branch with more to install changes, and nothing else. On this branch: SF Edge's controller (--edge, the role edge) and an exit (--exit, the role exit) each have a container of their own
+lxc_role() { if [ "$exit_node" -eq 1 ]; then echo exit; elif [ "$edge" -eq 1 ]; then echo edge; else echo storageforge; fi; }
+lxc_role_defaults() {
+    case $(lxc_role) in
+        exit) lxc_def_host=sf-exit; lxc_def_memory=2048; exit_lxc_ports ;;
+        edge) lxc_def_host=sf-edge; lxc_def_memory=2048 ;;
+        *) lxc_def_host=storageforge; lxc_def_memory=4096 ;;
+    esac
+}
+lxc_role_private() { [ "$exit_node" -eq 1 ]; }
+# lxc_firewall, lxc_forward_rules and lxc_end_role: with the exit's, after install_exit
+lxc_role_words() {
+    if [ "$exit_node" -eq 1 ]; then
+        echo --exit
+        [ -z "$exit_wg" ] || echo "--exit-wg-port $exit_wg"
+        [ -z "$exit_dev" ] || echo "--exit-devices-port $exit_dev"
+    elif [ "$edge" -eq 1 ]; then
+        echo --edge
+        [ -z "$domain" ] || echo "--domain $domain"
+        # its page on the container's own address, unless said otherwise: 127.0.0.1 there would reach nobody
+        if [ -n "$bind" ]; then echo "--bind $bind"; elif [ "$localhost" -eq 0 ]; then echo "--bind $ct_ip"; fi
+        [ "$edge_public" -eq 0 ] || echo --edge-public
+    fi
+}
+lxc_role_secrets() {
+    [ "$exit_node" -eq 1 ] && [ -n "$exit_token" ] || return 0
+    printf '%s\n' "$exit_token" | lxc_push_secret exit-token
+    pushed="$pushed $LXC_INBOX/exit-token"
+    echo "exit_token_file=$LXC_INBOX/exit-token" >> "$1"
+}
+lxc_loader_lines() {
+    echo 'load ip storageforge_lxc /etc/storageforge-lxc/lxc.nft'
+    echo 'load ip storageforge_edge_dnat /etc/storageforge/firewall/edgednat.nft'
+}
+lxc_self_url() {
+    if [ "$exit_node" -eq 1 ] || [ "$edge" -eq 1 ]; then echo "${INSTALL_URL%/main/install.sh}/proxy/install.sh"; else echo "$INSTALL_URL"; fi
+}
+
+# lxc_option NAME VALUE: one --lxc-NAME option, checked (why not in $aerr)
+lxc_option() {
+    aerr=''
+    case $1 in
+        lxc-id) case $2 in ''|0*|*[!0-9]*) aerr="the container ID is a number from 100 to 999999999, not $2"; return 1 ;; esac
+            if [ ${#2} -gt 9 ] || [ "$2" -lt 100 ]; then aerr="the container ID is a number from 100 to 999999999, not $2"; return 1; fi
+            lxc_id=$2 ;;
+        lxc-storage) printf '%s\n' "$2" | grep -Eqx '[A-Za-z][A-Za-z0-9_.-]{0,63}' || { aerr="a storage is named such as local-lvm, not $2"; return 1; }
+            lxc_storage=$2 ;;
+        lxc-bridge) printf '%s\n' "$2" | grep -Eqx '[A-Za-z][A-Za-z0-9_.-]{0,14}' || { aerr="a bridge is named such as vmbr0, not $2"; return 1; }
+            lxc_bridge=$2 ;;
+        lxc-ip) case $2 in dhcp) lxc_ip=dhcp; return 0 ;; esac
+            cidr_ok "$2" 8 32 || { aerr="the container's address is an IPv4 address with its prefix, such as 192.168.1.50/24, or dhcp: not $2"; return 1; }
+            lxc_ip=$2 ;;
+        lxc-gw) v4_int "$2" >/dev/null || { aerr="the gateway is an IPv4 address, not $2"; return 1; }
+            lxc_gw=$2 ;;
+        lxc-cores) num_in "$2" 1 128 || { aerr="the cores are 1 to 128, not $2"; return 1; }; lxc_cores=$2 ;;
+        lxc-memory) num_in "$2" 512 1048576 || { aerr="the memory is 512 to 1048576 MB, not $2"; return 1; }; lxc_memory=$2 ;;
+        lxc-disk) num_in "$2" 4 65536 || { aerr="the disk is 4 to 65536 GB, not $2"; return 1; }; lxc_disk=$2 ;;
+        lxc-hostname)
+            printf '%s\n' "$2" | grep -Eqx '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' || { aerr="a host name is lower-case letters, digits and hyphens, at most 63, not $2"; return 1; }
+            lxc_hostname=$2 ;;
+        lxc-private-net)
+            { cidr_ok "$2" 16 30 && v4_private "${2%/*}"; } || { aerr="the private bridge's address is a private IPv4 address of this host with its prefix (16 to 30), such as 10.89.0.1/24, not $2"; return 1; }
+            v4_split "$2"
+            { [ "$c_host" != "$c_net" ] && [ "$c_host" != "$c_last" ]; } || { aerr="$2 is its network's own or broadcast address: give the address of this host on it, such as 10.89.0.1/24"; return 1; }
+            lxc_net=$2 ;;
+        *) aerr="unknown option --$1"; return 1 ;;
+    esac
+}
+
+# lxc_validate: the --lxc options together, before anything is done
+lxc_validate() {
+    lxc_set=$lxc_id$lxc_storage$lxc_bridge$lxc_ip$lxc_gw$lxc_cores$lxc_memory$lxc_disk$lxc_hostname$lxc_net
+    [ "$lxc_private" != yes ] || lxc_set="${lxc_set}private"
+    if [ "$lxc" = no ] && [ -n "$lxc_set" ]; then die "give --no-lxc or the --lxc-* options, not both"; fi
+    [ -z "$lxc_gw" ] || case $lxc_ip in ''|dhcp) die "--lxc-gw goes with --lxc-ip ADDRESS/PREFIX" ;; esac
+    [ -z "$lxc_net" ] || [ "$lxc_private" != no ] || die "--lxc-private-net is for --lxc-private"
+    [ -z "$lxc_net" ] || lxc_private=yes
+    if [ "$lxc_private" = yes ]; then
+        [ -z "$lxc_bridge" ] || die "give --lxc-private or --lxc-bridge, not both: the private bridge is made for it"
+        [ -z "$lxc_gw" ] || die "give --lxc-private or --lxc-gw, not both: on the private bridge the gateway is this host"
+        [ "$lxc_ip" != dhcp ] || die "on the private bridge the container's address is fixed: give --lxc-ip ADDRESS/PREFIX in it, or nothing"
+        v4_split "${lxc_net:-$LXC_NET_DEFAULT}"
+        if [ -n "$lxc_ip" ]; then
+            n=$c_net; m=$c_mask; h=$c_host
+            v4_split "$lxc_ip"
+            { [ "$c_net" = "$n" ] && [ "$c_mask" = "$m" ]; } || die "--lxc-ip $lxc_ip is not on the private bridge's network ${lxc_net:-$LXC_NET_DEFAULT}"
+            { [ "$c_host" != "$h" ] && [ "$c_host" != "$c_net" ] && [ "$c_host" != "$c_last" ]; } || \
+                die "--lxc-ip $lxc_ip is the bridge's own address, or its network's or broadcast address"
+        fi
+    fi
+    return 0
+}
+
+# num_in N LOW HIGH: N is a whole number from LOW to HIGH
+num_in() {
+    case $1 in ''|*[!0-9]*) return 1 ;; esac
+    [ ${#1} -le 9 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+# v4_int ADDR: a dotted IPv4 address as a number, on stdout; false for anything else
+v4_int() {
+    case $1 in *[!0-9.]*|*..*|.*|*.|'') return 1 ;; esac
+    old_ifs=$IFS; IFS=.
+    # shellcheck disable=SC2086  # split on the dots; nothing else is in it
+    set -- $1
+    IFS=$old_ifs
+    [ $# -eq 4 ] || return 1
+    for o in "$@"; do
+        case $o in [0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) ;; *) return 1 ;; esac
+    done
+    echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 ))
+}
+int_v4() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
+# cidr_ok A.B.C.D/N LOW HIGH: an IPv4 address with a prefix from LOW to HIGH
+cidr_ok() {
+    case $1 in */*) ;; *) return 1 ;; esac
+    v4_int "${1%/*}" >/dev/null && num_in "${1#*/}" "$2" "$3"
+}
+# v4_split A.B.C.D/N: c_host, c_net, c_last (its broadcast address) and c_mask as numbers, and c_bits, the prefix
+v4_split() {
+    c_bits=${1#*/}; c_host=$(v4_int "${1%/*}")
+    c_mask=$(( (0xffffffff << (32 - c_bits)) & 0xffffffff ))
+    c_net=$(( c_host & c_mask )); c_last=$(( c_net | (~c_mask & 0xffffffff) ))
+}
+# v4_private ADDR: true for an address of a private network (RFC 1918), loopback, link-local or CGNAT (100.64.0.0/10)
+v4_private() {
+    a=$(v4_int "$1") || return 1
+    for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 100.64.0.0/10; do
+        v4_split "$r"
+        [ $(( a & c_mask )) -ne "$c_net" ] || return 0
+    done
+    return 1
+}
+
+# pve_host: true on a Proxmox VE host, as root, and not inside a container itself: /etc/pve mounted, pveversion and pct there
+pve_host() {
+    [ "$(id -u)" -eq 0 ] || [ -n "$PVE_ROOT" ] || return 1
+    [ -d "$PVE_ROOT/etc/pve" ] || return 1
+    { command -v pveversion && command -v pct; } >/dev/null 2>&1 || return 1
+    mountpoint -q "$PVE_ROOT/etc/pve" 2>/dev/null || return 1
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        if systemd-detect-virt --container --quiet >/dev/null 2>&1; then return 1; fi
+    else
+        [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ]
+    fi
+}
+
+lxc_record_file() { echo "$PVE_ROOT/etc/storageforge-lxc/$(lxc_role).conf"; }
+# rec_get KEY FILE: one value of a record
+rec_get() { [ -r "$2" ] || return 0; grep "^$1=" "$2" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
+
+# lxc_decide: whether to install into a container (lxc_mode=1): on a Proxmox VE host, unless --no-lxc, or the answer to the question,
+# or an installation already on the host says otherwise
+lxc_decide() {
+    lxc_mode=0
+    [ "$lxc" != no ] || return 0
+    if ! pve_host; then
+        [ "$lxc" != yes ] && [ -z "$lxc_set" ] && return 0
+        die "--lxc and the --lxc-* options are for a Proxmox VE host, run as root: this is not one, or not as root"
+    fi
+    record=$(lxc_record_file)
+    if [ -d "$dir/.git" ] && [ ! -r "$record" ]; then
+        if [ "$lxc" = yes ] || [ -n "$lxc_set" ]; then
+            die "StorageForge is installed on this host already, in $dir: it stays there and is updated there, never moved into a container. Run this again with --no-lxc"
+        fi
+        say "StorageForge is installed on this host already, in $dir: updating it there, not in a container"
+        return 0
+    fi
+    if [ ! -r "$record" ] && [ "$interactive" -eq 1 ] && [ "$lxc" != yes ] && [ -z "$lxc_set" ]; then
+        ui_pick
+        ask_menu 'Proxmox VE' 'This is a Proxmox VE host. Install into a new LXC container (recommended: the host keeps nothing but the container), or on the host itself, with Docker on it?' lxc \
+            lxc 'Into a new LXC container (unprivileged, Debian, Docker inside)' \
+            host 'On this host itself'
+        if [ "$ans" = host ]; then lxc=no; return 0; fi
+        lxc=yes
+    fi
+    lxc_mode=1
+}
+
+# host_did TEXT: one change made on the host, said now, listed at the end and kept in /etc/storageforge-lxc/host-changes
+host_did() {
+    say "On this host: $1"
+    host_changes="$host_changes
+  - $1"
+    mkdir -p "$PVE_ROOT/etc/storageforge-lxc"
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$PVE_ROOT/etc/storageforge-lxc/host-changes"
+}
+# put_file PATH MODE: stdin into PATH when it differs from what is there; true when it was written
+put_file() {
+    new=$(mktemp)
+    cat > "$new"
+    if [ -f "$1" ] && cmp -s "$new" "$1"; then rm -f "$new"; return 1; fi
+    mkdir -p "$(dirname "$1")"
+    cat "$new" > "$1"; rm -f "$new"
+    chmod "$2" "$1"
+}
+
+# lxc_self: this installer as a file to push, in $self (fetched again when it was piped to sh, which leaves no file)
+lxc_self() {
+    self=''
+    if [ -f "$SELF" ] && grep -q '^lxc_main()' "$SELF" 2>/dev/null; then self=$SELF; return 0; fi
+    url=$(lxc_self_url)
+    self=$(mktemp)
+    say "Fetching this installer again from $url, to run it inside the container"
+    curl -fsSL "$url" -o "$self" || die "could not download $url: download install.sh, then run it with sh install.sh"
+    grep -q -- '--no-lxc' "$self" || die "$url cannot install into a container: download this installer, then run it with sh install.sh"
+}
+
+lxc_main() {
+    role=$(lxc_role); record=$(lxc_record_file); host_changes=''; priv_br=''
+    [ -z "$admin_pw" ] || password_check "$admin_pw" || exit 1
+    say "This is a Proxmox VE host ($(pveversion 2>/dev/null | head -n 1)): installing into an LXC container, not onto the host"
+    lxc_self
+    lxc_role_defaults
+    lxc_plan
+    lxc_modules
+    [ "$lxc_priv" -eq 0 ] || lxc_private_bridge
+    [ "$lxc_priv" -eq 0 ] || lxc_nat            # before the container starts: it needs its way out for its packages
+    lxc_container
+    lxc_address
+    lxc_firewall
+    lxc_bootstrap
+    lxc_run_inside
+    lxc_end
+}
+
+# lxc_plan: the public interface and address (the default route's), whether the container goes on a private bridge, and its
+# address when that is known before it starts: from the record of a re-run, else the options, else the defaults
+lxc_plan() {
+    pub_if=$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    pub_addr=''
+    [ -z "$pub_if" ] || pub_addr=$(ip -4 -o addr show dev "$pub_if" 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+    ct_id=$(rec_get id "$record")
+    if [ -n "$ct_id" ] && ! pct status "$ct_id" >/dev/null 2>&1; then
+        warn "the container $ct_id this installer made before is gone: making a new one"
+        rm -f "$record"; ct_id=''
+    fi
+    if [ -n "$ct_id" ]; then
+        [ -z "$lxc_id" ] || [ "$lxc_id" = "$ct_id" ] || die "this host has its container for $role already, $ct_id ($record): give --lxc-id $ct_id, or nothing"
+        [ -z "$lxc_set" ] || warn "the container $ct_id is there already: the --lxc options do not change it (pct set does)"
+        lxc_priv=0; [ "$(rec_get private "$record")" != yes ] || lxc_priv=1
+        ct_ip=$(rec_get ip "$record"); priv_br=$(rec_get bridge "$record"); lxc_net=$(rec_get private_net "$record")
+        return 0
+    fi
+    lxc_priv=0
+    if [ "$lxc_private" = yes ]; then
+        lxc_priv=1
+    elif [ "$lxc_private" != no ] && [ -z "$lxc_ip$lxc_bridge" ] && lxc_role_private && [ -n "$pub_addr" ] && ! v4_private "$pub_addr"; then
+        lxc_priv=1
+        say "This host's address $pub_addr (on $pub_if) is public: the container goes on a private bridge behind it (as --lxc-private; --lxc-ip or --lxc-bridge puts it beside the host instead)"
+    fi
+    ct_ip=''
+    if [ "$lxc_priv" -eq 1 ]; then
+        [ -n "$pub_if" ] || die "this host has no default route: there is no interface for the private bridge's way out"
+        lxc_net=${lxc_net:-$LXC_NET_DEFAULT}
+        v4_split "$lxc_net"
+        if [ -n "$lxc_ip" ]; then ct_ip=${lxc_ip%/*}; else ct_ip=$(int_v4 $((c_host + 1))); fi
+        [ "$(v4_int "$ct_ip")" -lt "$c_last" ] || die "the private network $lxc_net has no address left after this host's: give --lxc-ip"
+    elif [ -n "$lxc_ip" ] && [ "$lxc_ip" != dhcp ]; then
+        ct_ip=${lxc_ip%/*}
+    fi
+}
+
+# lxc_modules: the kernel modules Docker, WireGuard and nftables need in the container, which cannot load one itself
+lxc_modules() {
+    mods='wireguard nf_tables nft_chain_nat nft_compat xt_conntrack xt_MASQUERADE xt_addrtype overlay'
+    [ "$ts" != join ] || mods="$mods tun"
+    for m in $mods; do
+        modprobe "$m" 2>/dev/null || warn "the kernel module $m could not be loaded: what needs it in the container will not work"
+    done
+    # shellcheck disable=SC2086  # one module a line
+    if { echo '# kernel modules for the StorageForge container (install.sh): a container cannot load them itself'; printf '%s\n' $mods; } \
+            | put_file "$PVE_ROOT/etc/modules-load.d/storageforge.conf" 644; then
+        host_did "loads the kernel modules $mods, now and at boot (/etc/modules-load.d/storageforge.conf)"
+    fi
+}
+
+# lxc_private_bridge: a bridge of its own (vmbrN, the first free N from 1) with this host's private address on it and no port, in
+# /etc/network/interfaces.d/storageforge, applied with ifreload. vmbr0 and the host's own addresses are never changed
+lxc_private_bridge() {
+    ifs=$PVE_ROOT/etc/network/interfaces
+    mine=$PVE_ROOT/etc/network/interfaces.d/storageforge
+    [ -n "$priv_br" ] || priv_br=$(awk '/^iface / { print $2; exit }' "$mine" 2>/dev/null || true)
+    v4_split "$lxc_net"
+    priv_cidr=$(int_v4 "$c_net")/$c_bits
+    if [ -z "$priv_br" ]; then
+        n=1
+        while ip -o link show dev "vmbr$n" >/dev/null 2>&1 || cat "$ifs" "$PVE_ROOT"/etc/network/interfaces.d/* 2>/dev/null | grep -Eq "^iface vmbr$n( |\$)"; do
+            n=$((n + 1))
+        done
+        priv_br=vmbr$n
+    fi
+    # the network is no one else's on this host
+    used=$(ip -4 route show "$priv_cidr" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | grep -vx "$priv_br" || true)
+    [ -z "$used" ] || die "$priv_cidr is in use on this host already (on $used): give another with --lxc-private-net"
+    if ! grep -Eqs '^[[:space:]]*source(-directory)?[[:space:]]+/etc/network/interfaces\.d' "$ifs"; then
+        printf '\nsource /etc/network/interfaces.d/*\n' >> "$ifs"
+        host_did "added 'source /etc/network/interfaces.d/*' to /etc/network/interfaces, which had no such line"
+    fi
+    if printf '%s\n' "# a private bridge for the StorageForge container, behind this host (install.sh --lxc-private): NAT out of $pub_if" \
+            "auto $priv_br" "iface $priv_br inet static" "	address $lxc_net" '	bridge-ports none' '	bridge-stp off' '	bridge-fd 0' \
+            | put_file "$mine" 644; then
+        host_did "made the bridge $priv_br with $lxc_net and no port (/etc/network/interfaces.d/storageforge), applied with ifreload -a"
+        ifreload -a || die "ifreload -a failed: see /etc/network/interfaces.d/storageforge"
+    fi
+}
+
+# lxc_nat: the private bridge's way out (masquerade out of the public interface), the forwards into it, and IPv4 forwarding, in the
+# table ip storageforge_lxc: checked with nft -c before it is loaded, and loaded again at each boot
+lxc_nat() {
+    v4_split "$lxc_net"
+    priv_cidr=$(int_v4 "$c_net")/$c_bits
+    mkdir -p "$PVE_ROOT/etc/storageforge-lxc"
+    {
+        echo "# the StorageForge container's private bridge ($priv_br, $priv_cidr), written by install.sh: its way out, and what may come in"
+        printf '%s\n' 'table ip storageforge_lxc {' '	chain postrouting {' '		type nat hook postrouting priority srcnat; policy accept;' \
+            "		ip saddr $priv_cidr oifname \"$pub_if\" counter masquerade" '	}' \
+            '	chain forward {' '		type filter hook forward priority filter; policy accept;' \
+            "		iifname \"$priv_br\" oifname \"$pub_if\" ip saddr $priv_cidr counter accept" \
+            "		iifname \"$pub_if\" oifname \"$priv_br\" ct state established,related counter accept"
+        lxc_forward_rules
+        printf '%s\n' "		iifname \"$pub_if\" oifname \"$priv_br\" counter drop comment \"nothing else from outside reaches the private bridge\"" '	}' '}'
+    } > "$PVE_ROOT/etc/storageforge-lxc/lxc.nft.new"
+    nft_take ip storageforge_lxc "$PVE_ROOT/etc/storageforge-lxc/lxc.nft.new" "$PVE_ROOT/etc/storageforge-lxc/lxc.nft" \
+        "NAT for $priv_cidr out of $pub_if; from $pub_if into $priv_br only replies and what is forwarded on purpose (nft table ip storageforge_lxc, /etc/storageforge-lxc/lxc.nft)"
+    if printf '# IPv4 forwarding, for the StorageForge container behind this host (install.sh)\nnet.ipv4.ip_forward = 1\n' \
+            | put_file "$PVE_ROOT/etc/sysctl.d/90-storageforge-lxc.conf" 644; then
+        host_did "turned IPv4 forwarding on, now and at boot (/etc/sysctl.d/90-storageforge-lxc.conf)"
+    fi
+    sysctl -q -w net.ipv4.ip_forward=1 >/dev/null || die "could not turn IPv4 forwarding on"
+}
+
+# nft_take FAMILY TABLE NEW SAVED WHAT: the table in the file NEW checked with nft -c, then saved as SAVED and loaded, unless it is
+# what is saved and loaded already; and the unit that loads it at boot
+nft_take() {
+    if [ -f "$4" ] && cmp -s "$3" "$4" && nft list table "$1" "$2" >/dev/null 2>&1; then
+        rm -f "$3"
+    else
+        { echo "table $1 $2 {}"; echo "delete table $1 $2"; cat "$3"; } | nft -c -f - || { rm -f "$3"; die "nft refused the table $1 $2: nothing was changed"; }
+        mkdir -p "$(dirname "$4")"
+        mv -f "$3" "$4"; chmod 644 "$4"
+        { echo "table $1 $2 {}"; echo "delete table $1 $2"; cat "$4"; } | nft -f - || die "nft could not load the table $1 $2"
+        host_did "$5"
+    fi
+    lxc_boot_unit
+}
+
+# lxc_boot_unit: storageforge-lxc-firewall.service, which loads the tables above at boot, before the network comes up. It touches no
+# other table, so it does not get in the way of pve-firewall
+lxc_boot_unit() {
+    units=${STORAGEFORGE_UNIT_DIR:-$PVE_ROOT/etc/systemd/system}
+    loader=$PVE_ROOT/usr/local/sbin/storageforge-lxc-firewall
+    {
+        # shellcheck disable=SC2016  # the loader's own $1, $2 and $3
+        printf '%s\n' '#!/bin/sh' '# Written by the StorageForge installer (install.sh on a Proxmox VE host): loads the nftables tables it set up, at boot.' \
+            'rc=0' 'load() { [ -r "$3" ] || return 0; { echo "table $1 $2 {}"; echo "delete table $1 $2"; cat "$3"; } | nft -f - || rc=1; }'
+        lxc_loader_lines
+        echo "exit \$rc"
+    } | put_file "$loader" 755 || true
+    if printf '%s\n' '[Unit]' 'Description=Load the nftables tables of the StorageForge container (install.sh)' 'DefaultDependencies=no' \
+            'Wants=network-pre.target' 'Before=network-pre.target shutdown.target' 'Conflicts=shutdown.target' '' \
+            '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/usr/local/sbin/storageforge-lxc-firewall' '' \
+            '[Install]' 'WantedBy=sysinit.target' | put_file "$units/storageforge-lxc-firewall.service" 644; then
+        systemctl daemon-reload
+        systemctl enable storageforge-lxc-firewall.service >/dev/null 2>&1 || die "could not enable storageforge-lxc-firewall.service"
+        host_did "the unit storageforge-lxc-firewall.service loads those tables at each boot (/usr/local/sbin/storageforge-lxc-firewall)"
+    fi
+}
+
+# lxc_container: the container, made once (ct_id): the newest Debian template, a storage for its disk, pct create; then started
+lxc_container() {
+    mkdir -p "$PVE_ROOT/etc/storageforge-lxc"
+    if [ -z "$ct_id" ]; then
+        if [ -n "$lxc_id" ]; then
+            ! pct status "$lxc_id" >/dev/null 2>&1 || die "there is a guest $lxc_id already, which this installer did not make: give another --lxc-id"
+            ct_id=$lxc_id
+        else
+            ct_id=$(pvesh get /cluster/nextid 2>/dev/null | tr -dc 0-9)
+            [ -n "$ct_id" ] || die "pvesh get /cluster/nextid gave no free ID: give --lxc-id"
+        fi
+        lxc_template
+        st=$lxc_storage
+        roots=$(pvesm status --content rootdir 2>/dev/null | awk 'NR > 1 && $3 == "active" { print $1 }')
+        if [ -n "$st" ]; then
+            printf '%s\n' "$roots" | grep -qx "$st" || die "--lxc-storage $st is not an active storage for containers here: $(printf '%s' "$roots" | tr '\n' ' ')"
+        else
+            for s in local-lvm local-zfs; do printf '%s\n' "$roots" | grep -qx "$s" && { st=$s; break; }; done
+            [ -n "$st" ] || st=$(printf '%s\n' "$roots" | head -n 1)
+            [ -n "$st" ] || die "no active storage here holds containers (content rootdir): give --lxc-storage"
+        fi
+        if [ "$lxc_priv" -eq 1 ]; then
+            v4_split "$lxc_net"
+            br=$priv_br
+            net0="name=eth0,bridge=$br,ip=$ct_ip/$c_bits,gw=${lxc_net%/*}"
+        else
+            br=${lxc_bridge:-vmbr0}
+            ip -o link show dev "$br" >/dev/null 2>&1 || die "there is no bridge $br on this host: give --lxc-bridge"
+            net0="name=eth0,bridge=$br,ip=${lxc_ip:-dhcp}${lxc_gw:+,gw=$lxc_gw}"
+        fi
+        hn=${lxc_hostname:-$lxc_def_host}
+        say "Making the container $ct_id ($hn): $tmpl, ${lxc_cores:-2} cores, ${lxc_memory:-$lxc_def_memory} MB, ${lxc_disk:-16} GB on $st, on $br"
+        pct create "$ct_id" "$tmpl_st:vztmpl/$tmpl" --hostname "$hn" --unprivileged 1 --features nesting=1,keyctl=1 --onboot 1 \
+            --cores "${lxc_cores:-2}" --memory "${lxc_memory:-$lxc_def_memory}" --swap 512 --rootfs "$st:${lxc_disk:-16}" \
+            --net0 "$net0" --ostype debian --tags storageforge \
+            --description "StorageForge ($role), made by install.sh. Running the installer again installs into it again." \
+            || die "pct create failed"
+        priv_yes=no; [ "$lxc_priv" -eq 0 ] || priv_yes=yes
+        printf '%s\n' "# the container the StorageForge installer made on this host: running it again installs into this one" "id=$ct_id" "hostname=$hn" \
+            "private=$priv_yes" "bridge=$br" "ip=$ct_ip" "private_net=$( [ "$lxc_priv" -eq 0 ] || echo "$lxc_net")" > "$record"
+        host_did "made the container $ct_id ($hn: unprivileged, nesting and keyctl, started at boot), recorded in /etc/storageforge-lxc/$role.conf"
+    else
+        say "Installing into the container $ct_id, which this installer made before ($record)"
+    fi
+    lxc_tun
+    if ! pct status "$ct_id" 2>/dev/null | grep -q running; then
+        pct start "$ct_id" || die "pct start $ct_id failed"
+    fi
+}
+
+# lxc_template: the newest debian-13-standard template (else 12) in $tmpl, on a storage for templates ($tmpl_st), downloaded once
+lxc_template() {
+    tmpls=$(pvesm status --content vztmpl 2>/dev/null | awk 'NR > 1 && $3 == "active" { print $1 }')
+    tmpl_st=$(printf '%s\n' "$tmpls" | grep -x local || printf '%s\n' "$tmpls" | head -n 1)
+    [ -n "$tmpl_st" ] || die "no active storage here holds container templates (content vztmpl)"
+    arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)      # the list has other architectures' templates too
+    tmpl=$(pveam list "$tmpl_st" 2>/dev/null | awk '{ sub(/.*\//, "", $1); print $1 }' | grep -E "^debian-1[23]-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
+    case $tmpl in debian-13-*) return 0 ;; esac
+    pveam update >/dev/null 2>&1 || warn "pveam update failed: using the list of templates there is"
+    new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E "^debian-13-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
+    [ -n "$new" ] || new=$(pveam available --section system 2>/dev/null | awk '{ print $2 }' | grep -E "^debian-12-standard_.*_$arch\\." | sort -V | tail -n 1 || true)
+    if [ -n "$new" ] && [ "$new" != "$tmpl" ]; then
+        say "Downloading the template $new to $tmpl_st"
+        pveam download "$tmpl_st" "$new" || die "pveam download $tmpl_st $new failed"
+        tmpl=$new
+    fi
+    [ -n "$tmpl" ] || die "no Debian 13 or 12 template could be found or downloaded (pveam available --section system)"
+}
+
+# lxc_tun: /dev/net/tun in the container, for the stack's Tailscale container: the device allowed and bound in, in /etc/pve/lxc/ID.conf
+lxc_tun() {
+    [ "$ts" = join ] || return 0
+    conf=$PVE_ROOT/etc/pve/lxc/$ct_id.conf
+    grep -q '^lxc.cgroup2.devices.allow: c 10:200 rwm' "$conf" 2>/dev/null && return 0
+    printf '%s\n' 'lxc.cgroup2.devices.allow: c 10:200 rwm' 'lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file' >> "$conf"
+    host_did "gave the container $ct_id /dev/net/tun, for Tailscale (/etc/pve/lxc/$ct_id.conf)"
+    if pct status "$ct_id" 2>/dev/null | grep -q running; then
+        pct reboot "$ct_id" || die "pct reboot $ct_id failed"
+    fi
+}
+
+# lxc_address: the container's IPv4 address (two minutes at most, for DHCP), in $ct_ip
+lxc_address() {
+    i=0
+    while :; do
+        got=$(pct exec "$ct_id" -- ip -4 -o addr show dev eth0 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+        [ -z "$got" ] || break
+        i=$((i + 1))
+        [ "$i" -le 60 ] || die "the container $ct_id has no IPv4 address after two minutes: is there DHCP on its bridge? Or give --lxc-ip"
+        sleep 2
+    done
+    ct_ip=$got
+}
+
+# lxc_bootstrap: curl, git and Docker with its compose plugin in the container (from Docker's own Debian repository), once
+lxc_bootstrap() {
+    say "Getting the container ready: git, curl, and Docker from Docker's Debian repository"
+    b=$(mktemp)
+    cat > "$b" <<'BOOT'
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C.UTF-8     # the locale of the shell pct exec came from is seldom in a new container: perl and apt would warn of it at length
+i=0
+until getent hosts deb.debian.org >/dev/null 2>&1 && getent hosts download.docker.com >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -le 60 ] || { echo "error: the container cannot reach the internet (deb.debian.org, download.docker.com), which it needs for its packages" >&2; exit 1; }
+    sleep 2
+done
+if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    apt-get update -q >/dev/null
+    apt-get install -y -q --no-install-recommends ca-certificates curl git >/dev/null
+fi
+if ! docker compose version >/dev/null 2>&1; then
+    . /etc/os-release
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n' \
+        "$(dpkg --print-architecture)" "$VERSION_CODENAME" > /etc/apt/sources.list.d/docker.list
+    apt-get update -q >/dev/null
+    apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+fi
+systemctl enable --now docker >/dev/null 2>&1 || true
+docker info >/dev/null
+BOOT
+    pct exec "$ct_id" -- install -d -m 0700 "$LXC_INBOX" || die "could not make $LXC_INBOX in the container"
+    lxc_push "$b" bootstrap.sh
+    rm -f "$b"
+    pct exec "$ct_id" -- sh "$LXC_INBOX/bootstrap.sh" || die "the container could not be made ready (above). Run this again once that is fixed"
+}
+
+# lxc_push LOCAL NAME: a file into the container's inbox, mode 0600 and root's
+lxc_push() { pct push "$ct_id" "$1" "$LXC_INBOX/$2" --perms 0600 --user 0 --group 0 || die "could not push $2 into the container"; }
+# lxc_push_secret NAME: stdin into the container's inbox as a file only root reads, through a file of mode 0600 here: never on argv.
+# The caller adds it to $pushed, which are removed after the run
+lxc_push_secret() {
+    stmp=$(umask 077 && mktemp)
+    cat > "$stmp"
+    lxc_push "$stmp" "$1"
+    rm -f "$stmp"
+}
+
+# lxc_run_inside: this installer, pushed in, run with the same answers (the secrets as files, named in an answers file), --no-lxc and
+# --non-interactive. Its output is this run's
+lxc_run_inside() {
+    pushed=''
+    lxc_push "$self" install.sh
+    [ "$self" = "$SELF" ] || rm -f "$self"
+    a=$(umask 077 && mktemp)
+    echo '# written by install.sh on the Proxmox VE host: the secrets, as files only root reads' > "$a"
+    if [ -n "$admin_pw" ]; then
+        printf '%s\n' "$admin_pw" | lxc_push_secret admin-password
+        pushed="$pushed $LXC_INBOX/admin-password"
+        echo "admin_password_file=$LXC_INBOX/admin-password" >> "$a"
+    fi
+    if [ "$ts" = join ] && [ -n "$ts_key" ]; then
+        printf '%s\n' "$ts_key" | lxc_push_secret ts-authkey
+        pushed="$pushed $LXC_INBOX/ts-authkey"
+        echo "tailscale_authkey_file=$LXC_INBOX/ts-authkey" >> "$a"
+    fi
+    lxc_role_secrets "$a"                      # adds to $pushed too
+    lxc_push "$a" answers
+    rm -f "$a"
+    set -- --non-interactive --no-lxc --answers "$LXC_INBOX/answers"
+    [ "$dir_given" -eq 0 ] || set -- "$@" --dir "$dir"
+    [ -z "$branch" ] || set -- "$@" --branch "$branch"
+    [ -z "$ref" ] || set -- "$@" --ref "$ref"
+    [ "$postgres" -eq 0 ] || set -- "$@" --postgres
+    [ "$localhost" -eq 0 ] || set -- "$@" --localhost
+    [ -z "$port" ] || set -- "$@" --port "$port"
+    [ -z "$auth_domain" ] || set -- "$@" --auth-domain "$auth_domain"
+    case ${auth_domains:-} in '') ;; *) set -- "$@" --auth-domains "$auth_domains" ;; esac
+    [ "$start" -eq 1 ] || set -- "$@" --no-start
+    [ "$auto" -eq 0 ] || set -- "$@" --auto-update
+    [ -z "$features" ] || set -- "$@" --features "$(features_csv "$features")"
+    [ -z "$display_name" ] || set -- "$@" --display-name "$display_name"
+    if [ -n "$logo" ]; then
+        lxc_push "$logo" "logo.${logo##*.}"
+        set -- "$@" --logo "$LXC_INBOX/logo.${logo##*.}"
+    fi
+    [ -z "$site_name" ] || set -- "$@" --site-name "$site_name"
+    [ -z "$admin_user" ] || set -- "$@" --admin-user "$admin_user"
+    [ -z "$admin_email" ] || set -- "$@" --admin-email "$admin_email"
+    [ -z "$ts_host" ] || set -- "$@" --tailscale-hostname "$ts_host"
+    [ "$ts" != no ] || set -- "$@" --no-tailscale
+    for w in $(lxc_role_words); do set -- "$@" "$w"; done
+    # a local repository (a git bundle) named by STORAGEFORGE_REPO goes in too
+    repo=${STORAGEFORGE_REPO:-}
+    if [ -n "$repo" ] && [ -f "$repo" ]; then
+        lxc_push "$repo" repo.bundle
+        repo=$LXC_INBOX/repo.bundle
+    fi
+    say "Running the installer in the container $ct_id"
+    rc=0
+    if [ -n "$repo" ]; then
+        pct exec "$ct_id" -- env "STORAGEFORGE_REPO=$repo" sh "$LXC_INBOX/install.sh" "$@" || rc=$?
+    else
+        pct exec "$ct_id" -- sh "$LXC_INBOX/install.sh" "$@" || rc=$?
+    fi
+    # the secrets were taken where they belong, or not at all: none stays in the inbox
+    # shellcheck disable=SC2086  # the paths have no spaces
+    pct exec "$ct_id" -- rm -f $pushed "$LXC_INBOX/answers" || warn "could not remove the secrets from $LXC_INBOX in the container: remove them yourself"
+    [ "$rc" -eq 0 ] || die "the installer in the container $ct_id stopped (above). Open a shell there with: pct enter $ct_id"
+}
+
+# lxc_end: how to reach it, and what changed on the host
+lxc_end() {
+    on_br=''; [ "$lxc_priv" -eq 0 ] || on_br=", on the private bridge $priv_br behind this host"
+    cat <<EOF
+
+It runs in the LXC container $ct_id, at $ct_ip$on_br. The commands above are run inside it:
+open a shell there with
+
+  pct enter $ct_id
+EOF
+    lxc_end_role
+    if [ "$lxc_priv" -eq 1 ] && [ "$role" = storageforge ]; then
+        cat <<EOF
+
+On the private bridge it is reached from this host only. From your computer, through this host:
+  ssh -L ${port:-8443}:$ct_ip:${port:-8443} root@${pub_addr:-<this host>}
+then open https://localhost:${port:-8443}
+EOF
+    fi
+    if [ -n "$host_changes" ]; then
+        printf '\nWhat this run changed on the Proxmox VE host itself (also kept in /etc/storageforge-lxc/host-changes):%s\n' "$host_changes"
+    else
+        printf '\nNothing was changed on the Proxmox VE host itself this time.\n'
     fi
 }
 
@@ -1235,7 +2142,8 @@ answer() {
     case $k in
         dir)
             # shellcheck disable=SC2088  # a ~ in the file, which no shell has expanded
-            case $v in /*) dir=$v ;; "~/"*) dir=$HOME/${v#"~/"} ;; *) aerr="dir is a full path, such as /opt/storageforge"; return 1 ;; esac ;;
+            case $v in /*) dir=$v ;; "~/"*) dir=$HOME/${v#"~/"} ;; *) aerr="dir is a full path, such as /opt/storageforge"; return 1 ;; esac
+            dir_given=1 ;;
         branch) case $v in release) branch='' ;; main|mcp|proxy|mcp-proxy|sf-files) branch=$v ;;
                     *) aerr="branch is release, main, mcp, proxy, mcp-proxy or sf-files, not $v"; return 1 ;; esac ;;
         ref) case $v in ''|-*|*[!A-Za-z0-9._/-]*) aerr="ref is a tag or a commit, not $v"; return 1 ;; esac; ref=$v ;;
@@ -1265,9 +2173,19 @@ answer() {
             got=$(ts_key_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
             secret=''; ts_keyfile=$v; ts_keyfile_from=answers ;;
         edge) yes_no "$v" || return 1; edge=$yn ;;
+        exit) yes_no "$v" || return 1; exit_node=$yn ;;
+        exit_token_file)
+            secret_read "$v" 'the exit token file' || return 1
+            got=$(exit_token_check "$secret" 2>&1) || { secret=''; aerr="$v: ${got#error: }"; return 1; }
+            secret=''; exit_tokenfile=$v ;;
+        exit_wg_port) port_check "$v" 'exit_wg_port' || return 1; exit_wg=$v ;;
+        exit_devices_port) port_check "$v" 'exit_devices_port' || return 1; exit_dev=$v ;;
         edge_public) yes_no "$v" || return 1; edge_public=$yn ;;
         domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; domain=$got ;;
         bind) got=$(bind_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; bind=$v ;;
+        lxc) yes_no "$v" || return 1; if [ "$yn" -eq 1 ]; then lxc=yes; else lxc=no; fi ;;
+        lxc_private) yes_no "$v" || return 1; if [ "$yn" -eq 1 ]; then lxc_private=yes; else lxc_private=no; fi ;;
+        lxc_*) lxc_option "$(echo "$k" | tr _ -)" "$v" || return 1 ;;
         *password*|*authkey*|*secret*|*token*)
             aerr="$k: a password or key is never put in the answers file. Give admin_password_file= or tailscale_authkey_file=, a file of yours with mode 0600, or STORAGEFORGE_ADMIN_PASSWORD and STORAGEFORGE_TS_AUTHKEY"
             return 1 ;;
@@ -1327,6 +2245,15 @@ write_answers() {
                 else printf '#tailscale_authkey_file=/root/ts-authkey\n'; fi ;;
             no) printf 'tailscale=no\n' ;;
         esac
+        if [ "${lxc_mode:-0}" -eq 1 ]; then
+            printf 'lxc=yes\n'
+            for kv in "id=${lxc_id:-}" "storage=${lxc_storage:-}" "bridge=${lxc_bridge:-}" "ip=${lxc_ip:-}" "gw=${lxc_gw:-}" "cores=${lxc_cores:-}" "memory=${lxc_memory:-}" \
+                    "disk=${lxc_disk:-}" "hostname=${lxc_hostname:-}" "private=${lxc_private:-}" "private_net=${lxc_net:-}"; do
+                [ -z "${kv#*=}" ] || printf 'lxc_%s\n' "$kv"
+            done
+        elif [ "${lxc:-}" = no ]; then
+            printf 'lxc=no\n'
+        fi
       } > "$1" )
 }
 
@@ -1492,6 +2419,7 @@ tell() {
 }
 
 step_location() {
+    [ "${lxc_mode:-0}" -eq 0 ] || return 0                 # in a container: its own /opt/storageforge, or --dir
     while :; do
         ask_input 'Install location' "The folder to install into. It holds the code and the settings (.env); the data and images live in Docker's own volumes.${upgrade_dir:+ The installation found there is upgraded.}" "$dir"
         d=${ans:-$dir}
@@ -1790,6 +2718,22 @@ reproduce() {
         [ -z "$ts_host" ] || printf ' --tailscale-hostname %s' "$(q "$ts_host")"
     fi
     [ "$start" -eq 1 ] || printf ' --no-start'
+    if [ "${lxc_mode:-0}" -eq 1 ]; then
+        printf ' --lxc'
+        [ -z "${lxc_id:-}" ] || printf ' --lxc-id %s' "${lxc_id:-}"
+        [ -z "${lxc_storage:-}" ] || printf ' --lxc-storage %s' "${lxc_storage:-}"
+        [ -z "${lxc_bridge:-}" ] || printf ' --lxc-bridge %s' "${lxc_bridge:-}"
+        [ -z "${lxc_ip:-}" ] || printf ' --lxc-ip %s' "${lxc_ip:-}"
+        [ -z "${lxc_gw:-}" ] || printf ' --lxc-gw %s' "${lxc_gw:-}"
+        [ -z "${lxc_cores:-}" ] || printf ' --lxc-cores %s' "${lxc_cores:-}"
+        [ -z "${lxc_memory:-}" ] || printf ' --lxc-memory %s' "${lxc_memory:-}"
+        [ -z "${lxc_disk:-}" ] || printf ' --lxc-disk %s' "${lxc_disk:-}"
+        [ -z "${lxc_hostname:-}" ] || printf ' --lxc-hostname %s' "${lxc_hostname:-}"
+        [ "${lxc_private:-}" != yes ] || printf ' --lxc-private'
+        [ -z "${lxc_net:-}" ] || printf ' --lxc-private-net %s' "${lxc_net:-}"
+    elif [ "${lxc:-}" = no ]; then
+        printf ' --no-lxc'
+    fi
     printf '\n'
 }
 
@@ -1842,8 +2786,10 @@ EOF
 (with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
     [ "$ts" != join ] || [ -n "$ts_keyfile" ] || pwnote="$pwnote
 (with the Tailscale key in STORAGEFORGE_TS_AUTHKEY or --tailscale-authkey-file FILE: it is never shown here)"
+    where=$dir
+    [ "${lxc_mode:-0}" -eq 0 ] || where="$dir, in a new LXC container on this Proxmox VE host (or the one made before)"
     cat <<EOF
-$what into:     $dir
+$what into:     $where
 Edition:        $edition
 Database:       $db
 Web UI:         port ${port:-8443}, $reach
