@@ -452,6 +452,14 @@ class Steer(unittest.TestCase):
         (self.fake / 'set').unlink()
         self.script(body.replace('@EP@', '192.0.2.10:51903'))
         self.assertFalse((self.fake / 'set').exists(), 'where it is already, nothing is set')
+        # an address of the peer that is none of its relays (a second uplink it roamed to by itself) is left alone, not reset each round
+        self.script(body.replace('@EP@', '203.0.113.77:51903'))
+        self.assertFalse((self.fake / 'set').exists(), 'only a relay of the pair is taken back from')
+
+    def test_the_state_is_readable_by_others_whatever_the_umask(self):
+        """The controller's link runs the probe under umask 077 as root, and the server reads the state as another user."""
+        self.script('umask 077\nload_conf || exit 1\nround')
+        self.assertEqual(os.stat(self.d / 'state.json').st_mode & 0o777, 0o644)
 
     def test_the_backoff_of_the_policy_is_taken_with_any_number_of_steps(self):
         """policy_of() takes 1 to 8 steps; the probe once took exactly 4 and kept 60 120 300 900 for anything else."""

@@ -1126,12 +1126,15 @@ steer_peer() { # index now
       fi ;;
   esac
   # a relayed peer stays pointed at its relay: a new set's configuration puts the direct endpoint back, this puts the relay back.
-  # A direct one stays at its direct endpoint: back from a relay, a packet the callee still sent through the relay moves WireGuard
-  # there by itself, and the callee, never hearing from the direct address, would keep the pair on the relay for good
+  # A direct one is taken off a relay of its own: back from a relay, a packet the callee still sent through it moves WireGuard there
+  # by itself, and the callee, never hearing from the direct address, would keep the pair on the relay for good. Only off a relay
+  # of the pair: an address of the peer it roamed to by itself (a second uplink, a forwarded port) is left where WireGuard put it
   if [[ ${MD[$f]:-direct} == relay && -n ${VE[$f]:-} && ${EPN[$key]:-} != "${VE[$f]}" ]]; then
     set_ep "$key" "${VE[$f]}" && say "$f: pointed at relay ${VI[$f]} again"
-  elif [[ ${MD[$f]:-direct} == direct && ${EPN[$key]:-} != "$dir" ]]; then
-    set_ep "$key" "$dir" && say "$f: pointed at its direct endpoint again"
+  elif [[ ${MD[$f]:-direct} == direct && -n ${EPN[$key]:-} && ${EPN[$key]} != "$dir" ]]; then
+    for j in "${list[@]}"; do
+      if [[ ${EPN[$key]} == "${VEP[j]}" ]]; then set_ep "$key" "$dir" && say "$f: taken off relay ${VNAME[j]}, back to its direct endpoint"; break; fi
+    done
   fi
   return 0
 }
@@ -1197,7 +1200,7 @@ write_state() { # now: the state, as one JSON object, put in place whole
     printf '}'
     [[ -n $PATHSF ]] && printf ',"paths":{"seq":%s,"expires":%s}' "$PSEQ" "$PEXP"
     printf '}\n'
-  } >"$STATE.part" && mv -f -- "$STATE.part" "$STATE" || say "could not write $STATE"
+  } >"$STATE.part" && chmod 0644 -- "$STATE.part" && mv -f -- "$STATE.part" "$STATE" || say "could not write $STATE"
 }
 
 nap() { # seconds, at least one
