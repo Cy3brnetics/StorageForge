@@ -371,7 +371,9 @@ gwguard_has() { [[ -r $DIR/gwguard.nft ]] || nft list table inet "$GWGUARD" >/de
 # controller names alone: the storage network interface, and on a management gateway its LAN legs. The drop-in keeps each key's value
 # from before (# before KEY: V) and the interfaces (# ifs: a,b); systemd-sysctl applies it at boot and, through udev, to an interface
 # made later, as wg-quick makes sf0. What arrives on an interface this turned on and would leave through one it did not name is dropped
-# by table inet storageforge_opfwd, so the host forwards between those interfaces and nowhere else for it. A drop-in from before version 7
+# by table inet storageforge_opfwd, so the host forwards between those interfaces and nowhere else for it; a connection the host itself
+# DNATs (a port Docker publishes) passes, as that is a port its owner published on purpose. An interface that forwarded already before
+# gets no such rule: its forwarding was the host's own. A drop-in from before version 7
 # turned on net.ipv4.ip_forward, the whole host (# before: V): opfwd-on with no interface writes that one still, only as the way back to it.
 OPTBL=storageforge_opfwd
 RE_IFS="^[A-Za-z0-9_.@-]{1,15}(,[A-Za-z0-9_.@-]{1,15}){0,15}$"
@@ -435,6 +437,7 @@ opfwd_on() { # [iface[,iface...]]: forwarding on those interfaces alone; with no
     { echo "table inet $OPTBL {"
       echo "  chain forward {"
       echo "    type filter hook forward priority -150; policy accept;"
+      echo "    iifname { $(IFS=,; echo "${mine[*]}") } oifname != { $(printf "\"%s\"," "${ifs[@]}" | sed "s/,$//") } ct status dnat accept comment \"sfnet-opfwd-dnat\""
       echo "    iifname { $(IFS=,; echo "${mine[*]}") } oifname != { $(printf "\"%s\"," "${ifs[@]}" | sed "s/,$//") } counter drop comment \"sfnet-opfwd\""
       echo "  }"
       echo "}"; } >"$DIR/opfwd.nft.new"
@@ -1015,6 +1018,21 @@ wg_psk_program() { cat <<'SF_WGPSK'
 @WGPSK@SF_WGPSK
 }
 
+# A route on the interface that no peer on it carries any longer goes: a management subnet taken away, or moved off this peer by a
+# failover to a gateway this host does not reach it through, or an operator device revoked, is not left routed into the tunnel until a
+# reboot. Only on an interface StorageForge made, never its own network (proto kernel), and only an apply changes anything.
+wg_route_sweep() { local iface=$1 dir=${SF_WG_DIR:-/etc/wireguard} carried dst rest
+  ((${APPLY:-0})) && [[ -e $dir/$iface.storageforge ]] && command -v ip >/dev/null || return 0
+  carried=" $(wg show "$iface" allowed-ips 2>/dev/null | cut -f2- | tr "\t\n" "  ") "
+  while read -r dst rest; do
+    [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || continue
+    [[ $dst == */* ]] || dst=$dst/32
+    [[ $carried == *" $dst "* ]] && continue
+    if ip -4 route del "$dst" dev "$iface" 2>/dev/null; then info "no peer on $iface carries $dst any longer: its route there is gone"; fi
+  done < <(ip -4 route show dev "$iface" 2>/dev/null | grep -v " proto kernel ")
+  return 0
+}
+
 # psk: the vault secret holding the pair's preshared key, which the apply of a plan run from StorageForge wrote to
 # /run/storageforge/secrets. wg reads it from a file in a private folder of its own, removed straight after, so the key is on no
 # command line. On an interface StorageForge made, the key is kept for restarts as the private key is: in a file of its own
@@ -1028,10 +1046,11 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
   [[ $now == "(none)" ]] && now=
   kept=${key//\//_}; kept=$dir/$iface.psk/${kept//+/-}
   if [[ $state == absent ]]; then
-    if ((have == 0)); then ok "that peer is not on $iface"; if ((${APPLY:-0})); then rm -f -- "$kept"; fi; return 0; fi
+    if ((have == 0)); then ok "that peer is not on $iface"; if ((${APPLY:-0})); then rm -f -- "$kept"; wg_route_sweep "$iface"; fi; return 0; fi
     act "revoke the peer on $iface" || return 0
     try wg set "$iface" peer "$key" remove
     rm -f -- "$kept"
+    wg_route_sweep "$iface"
   else
     local want_psk="" have_psk="" sd=/run/storageforge/secrets tmpd="" rc=0
     if [[ -n $psk ]]; then
@@ -1051,6 +1070,7 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
       have_psk=; want_psk=
       ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"
       if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
+      wg_route_sweep "$iface"
       return 0
     fi
     have_psk=
@@ -1073,6 +1093,7 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
         elif [[ $_c =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ && -z $(ip -4 route show exact "$_c" 2>/dev/null) ]]; then ip route add "$_c" dev "$iface" 2>/dev/null || true; fi
       done
     fi
+    ((rc == 0)) && wg_route_sweep "$iface"
     [[ -n $tmpd ]] && rm -rf -- "$tmpd"
     # the proof the controller takes that this end holds the pair's key: a release alone is not, as this step can fail after it
     if ((rc == 0)) && [[ -n $psk ]]; then echo "storageforge-psk-set $psk"; fi
@@ -1813,7 +1834,7 @@ def _ansible_bash(fn: str, args: tuple):
         # the network steps lean on these helpers, and a missing one would only look like "command not found, return 0"
         helpers = changes.bash_fn(BASH, 'net_manager', 'net_is_ssh_path', 'net_guard')
         if fn in ('t_wg_peer', 't_wg_interface'):     # the PostUp line that hands wg the kept preshared keys, and its program
-            helpers += changes.bash_fn(BASH, 'wg_psk_hook', 'wg_psk_program')
+            helpers += changes.bash_fn(BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep')
         # A rollback timer needs the storageforge-fwrules program: a playbook run refuses one instead of dropping it.
         fw = 'fw_arm() { [[ -n $1 ]] || return 0; conflict "a rollback timer is not available from an Ansible export: leave the rollback empty"; }; fw_tool() { :; }'
         fwprog = '/usr/local/sbin/storageforge-fwrules' if fn == 't_wg_forward' else '/bin/true'

@@ -39,10 +39,14 @@ want or state file, in a log or on a command line.
                         sequence number and a deadline: the link takes the table away at the deadline unless the controller wrote the
                         same sequence number as confirmed. One mechanism, the want file, and no timer of its own
     with_ui(text, ui)   the want file it was, with that section put in place (or taken away): nothing else in it changes
+    routes (link 5)     the link routes on sf0 each range a peer carries beyond the network's (a management subnet, mgmtgw.py), so the
+                        controller itself reaches what is behind a gateway, and takes a route away once no peer carries it. report()
+                        gives the routes it holds and the ranges it would not route for a route here on another interface
 """
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import re
 import time
@@ -59,9 +63,10 @@ ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-F
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 STAMP, VERSION = inframeasure.STAMP, inframeasure.PORT   # ASCII digits, bounded, as a host's reading is read
-LINK_VERSION = 4                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_VERSION = 5                          # the LINK below, which reports it; one that reports none is from before preshared keys
 LINK_PROBE = 3                            # the first link version that runs the path probe
 LINK_UILOCK = 4                           # the first that takes the uilock section and loads the UI's table
+LINK_ROUTES = 5                           # the first that routes what a peer carries beyond the network's range (a management subnet)
 UI_TABLE = 'storageforge_ui'
 UI_STATES = ('off', 'window', 'locked', 'expired', 'failed', 'down')
 MAX_UI_OPERATORS, MAX_UI_BREAKGLASS = 512, 64
@@ -94,7 +99,7 @@ def report() -> dict:
     listed: every peer the link has, named or not (a member in the middle of a rotation has two)."""
     path = _file(STATE_ENV, 'state')
     out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set(),
-           'ui': None, 'listening': set()}
+           'ui': None, 'listening': set(), 'routes': set(), 'route_clash': set()}
     if path is None:
         return out
     try:
@@ -122,10 +127,24 @@ def report() -> dict:
         out['ui'] = _ui_report(lines)
         out['listening'] = {int(f[1]) for f in (line.split('\t') for line in lines if line.startswith('ul\t'))
                             if len(f) == 2 and f[1].isdigit() and 0 < int(f[1]) < 65536}
+        for tag, key in (('ro', 'routes'), ('rc', 'route_clash')):
+            out[key] = {f[2] for f in (line.split('\t') for line in lines[:5000] if line.startswith(tag + '\t'))
+                        if len(f) == 3 and f[1] == sfnet.INTERFACE and _cidr(f[2])}
     return out
 
 
 UI_SEEN = re.compile(r'\d{1,3}(\.\d{1,3}){3}')
+
+
+def _cidr(text: str) -> bool:
+    """Whether a route the link reported is an IPv4 network as it writes one (a.b.c.d/n, no host bits)."""
+    if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}/\d{1,2}', text or ''):
+        return False
+    try:
+        ipaddress.ip_network(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _ui_report(lines: list[str]) -> dict | None:
@@ -342,9 +361,13 @@ LINK = r'''#!/usr/bin/env bash
 # table inet storageforge_ui with nft in the network it runs in: the port of the UI answers on $IFACE to the addresses of the operator devices, to
 # the break-glass addresses and on loopback, and to nobody else. It takes the table away at the deadline the u line carries unless the
 # controller wrote that sequence number as confirmed, when $IFACE is not up, and when it is stopped before that confirm.
+# Version 5 routes on $IFACE, in the network it runs in (where the traffic of the controller leaves), each range a peer carries beyond the
+# range of the network (a management subnet its gateway carries), and takes away a route on $IFACE that no peer carries any longer (a
+# subnet taken away, or moved to another gateway). A range that overlaps a route here on another interface is not routed, and the report
+# says so (rc lines); the routes held are ro lines.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
-VERSION=4
+VERSION=5
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
@@ -364,6 +387,7 @@ RE_TIME="^[0-9]{1,12}\$"
 RE_IP4="^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$"
 RE_IP6="^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\$"
 declare -A REF_OF=()
+declare -a CLASH=()
 DIRTY=0
 LASTX=""
 
@@ -414,6 +438,8 @@ state() { local tmp=$STATE.tmp ours=0
         if [[ $v == "(none)" ]]; then printf "k\t%s\t%s\t0\n" "$IFACE" "$k"; else printf "k\t%s\t%s\t1%s\n" "$IFACE" "$k" "${REF_OF[$k]:+$TAB${REF_OF[$k]}}"; fi
       done
       [[ -s $NEXT ]] && printf "n\t%s\t%s\n" "$IFACE" "$(wg pubkey <"$NEXT")"
+      ip -4 route show dev "$IFACE" 2>/dev/null | grep -v " proto kernel " | while read -r k v; do [[ $k =~ $RE_ADDR ]] && printf "ro\t%s\t%s\n" "$IFACE" "$k"; done
+      for k in "${CLASH[@]}"; do printf "rc\t%s\t%s\n" "$IFACE" "$k"; done
     fi
     ui_report
   } >"$tmp" 2>/dev/null
@@ -427,6 +453,35 @@ readpsk() { local f=$PSKS/$1; psk=""
   [[ -f $f && ! -L $f ]] && (( $(stat -c %s "$f") <= 128 )) || return 1
   IFS= read -r psk <"$f" || :
   [[ $psk =~ $RE_PSK ]] || { psk=""; return 1; }
+}
+
+# The routes (version 5). ip2n: a dotted address as a number; inside: whether a range lies within another.
+ip2n() { local IFS=. a b c d; read -r a b c d <<<"$1"; echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d )); }
+inside() { local a=${1%/*} p=${1#*/} n=${2%/*} q=${2#*/} m
+  ((10#$p >= 10#$q)) || return 1
+  m=$(( 10#$q == 0 ? 0 : (0xFFFFFFFF << (32 - 10#$q)) & 0xFFFFFFFF ))
+  (( ($(ip2n "$a") & m) == ($(ip2n "$n") & m) ))
+}
+routes_sync() { local own c dst rest; local -A keep=()
+  CLASH=()
+  own=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | while read -r _ _ _ v _; do printf "%s" "$v"; break; done)
+  [[ $own =~ $RE_ADDR ]] || return 0
+  for c in $(wg show "$IFACE" allowed-ips | cut -f2- | tr "\t\n" "  "); do
+    [[ $c =~ $RE_ADDR ]] || continue
+    inside "$c" "$own" && continue
+    # a LAN this end is on, or a route it has elsewhere, keeps its own: the range is not taken into the tunnel
+    if { ip -4 route show to match "$c"; ip -4 route show to root "$c"; } 2>/dev/null | grep -v "^default" | grep -vq " dev $IFACE\( \|$\)"; then
+      CLASH+=("$c"); continue
+    fi
+    keep[$c]=1
+    [[ -n $(ip -4 route show exact "$c" dev "$IFACE" 2>/dev/null) ]] || ip -4 route replace "$c" dev "$IFACE" 2>/dev/null || CLASH+=("$c")
+  done
+  while read -r dst rest; do
+    [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || continue
+    [[ $dst == */* ]] || dst=$dst/32
+    [[ -n ${keep[$dst]+x} ]] || ip -4 route del "$dst" dev "$IFACE" 2>/dev/null
+  done < <(ip -4 route show dev "$IFACE" 2>/dev/null | grep -v " proto kernel ")
+  return 0
 }
 
 once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key ref psk nowpsk tmpd
@@ -520,6 +575,7 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     ((d == 0)) || { setref "$key" ""; stop "a peer could not be set"; return 1; }
     if [[ $ref != - ]]; then setref "$key" "$ref" set; elif ((have == 0)); then setref "$key" ""; fi
   done
+  routes_sync
   state
 }
 
