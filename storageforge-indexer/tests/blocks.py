@@ -187,6 +187,7 @@ MEDIUM = {
     'test_sfnet_relays.Steer',       # the path probe in bash reading a steer file and a drill's force file, against stand-in ping and wg
     'test_sfnet_relays.LinkV3',      # the controller's link starting and stopping the path probe, in bash against stand-ins
     'test_sfnet_relays.RelayOnAHost',    # the sfnet-relay step with storageforge-fwrules and the real nft of a network namespace
+    'test_learnfwd.WireGuardThroughIt',  # two kernel WireGuard ends behind nft NATs in network namespaces, meeting at the learning relay
     'test_lockdown.StepOnAHost',     # the mgmt-lockdown step with storageforge-fwrules and the real nft of a network namespace, SYNs injected
     'test_lockdown.AdminRuleOnAHost',   # the plan's sfnet-rules table with the admin rule, loaded in a network namespace, then the step
     'test_lockdown_enforce.EnforceOnAHost',   # enforce in a network namespace: real connections from LAN, sf0 and a DNATed container; the lifeline
