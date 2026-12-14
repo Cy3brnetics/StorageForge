@@ -110,6 +110,11 @@ class Compose(unittest.TestCase):
         self.assertEqual(e['image'], IMG)
         self.assertEqual(sorted(e['sysctls']), sorted(theirs['services']['exit']['sysctls']))
         self.assertEqual(mine['secrets']['edge-exit-token'], {'file': '/etc/storageforge-edge-exit/token'})
+        # Compose refuses a secret from the environment for a read-only service ("`file` is the sole supported option"): both take a file
+        self.assertEqual(mine['secrets']['crowdsec-bouncer-key'], {'file': '/etc/storageforge-edge-exit/crowdsec-key'})
+        self.assertEqual(set(theirs['secrets']['crowdsec-bouncer-key']), {'file'})
+        for c in (mine, theirs):
+            self.assertTrue(all(set(v) == {'file'} for v in c['secrets'].values()), c['secrets'])
         self.assertEqual(mine['networks'], theirs['networks'], 'the workers network: internal, the same addresses')
         w = mine['services']['worker']
         self.assertEqual(w['image'], se.worker_image(IMG))
@@ -214,6 +219,9 @@ esac
             self.assertEqual(stat.S_IMODE((self.d / 'exit' / name).stat().st_mode), 0o600, name)
         env = (self.d / 'exit' / 'env').read_text()
         self.assertRegex(env, r'^STORAGEFORGE_EDGE_CROWDSEC_KEY=[0-9a-f]{64}\n$')
+        key = self.d / 'exit' / 'crowdsec-key'
+        self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+        self.assertEqual(key.read_text(), env.split('=')[1].strip(), 'the same key, as a file for the read-only exit')
         compose = (self.d / 'exit' / 'compose.yml').read_text()
         self.assertEqual(compose, se.exit_compose(URL, IMG, 53311).replace('/etc/storageforge-edge-exit', '/etc/storageforge-edge-exit'))
         for text in (compose, out, self.calls()):

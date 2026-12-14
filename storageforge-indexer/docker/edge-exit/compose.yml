@@ -168,8 +168,8 @@ networks:
 secrets:
   edge-exit-token:
     file: ${STORAGEFORGE_EDGE_TOKEN_FILE:-./edge-exit.token}
-  crowdsec-bouncer-key:
-    environment: STORAGEFORGE_EDGE_CROWDSEC_KEY
+  crowdsec-bouncer-key:   # a file: Compose refuses an environment secret for a read-only service
+    file: ${STORAGEFORGE_EDGE_CROWDSEC_KEY_FILE:-./crowdsec-bouncer.key}
 
 volumes:
   edge-exit-state:

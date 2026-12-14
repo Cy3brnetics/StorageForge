@@ -441,7 +441,7 @@ class NftCheck(Pve):
 class TheQuestion(Pve):
     def test_asked_first_with_the_container_as_the_answer_already_chosen(self):
         steps = [(r'== Proxmox VE ==[\s\S]*1\) Into a new LXC container[\s\S]*Choose 1 to 2 \(Enter for 1\): ', ''),
-                 (r'== Branch ==[\s\S]*Choose 1 to 6', ''), (r'== Database ==[\s\S]*Choose 1 to 2', ''), (r'Answer \(Enter for 8443\)', ''),
+                 (r'== Branch ==[\s\S]*Choose 1 to 7', ''), (r'== Database ==[\s\S]*Choose 1 to 2', ''), (r'Answer \(Enter for 8443\)', ''),
                  (r'== Network ==[\s\S]*Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''),
@@ -458,7 +458,7 @@ class TheQuestion(Pve):
 
     def test_on_the_host_itself_it_goes_on_as_before(self):
         steps = [(r'== Proxmox VE ==[\s\S]*Choose 1 to 2 \(Enter for 1\): ', '2'),
-                 (r'== Install location ==[\s\S]*Answer', ''), (r'== Branch ==[\s\S]*Choose 1 to 6', ''), (r'== Database ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Install location ==[\s\S]*Answer', ''), (r'== Branch ==[\s\S]*Choose 1 to 7', ''), (r'== Database ==[\s\S]*Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'== Network ==[\s\S]*Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''), (r'== First admin ==[\s\S]*Answer', ''),
