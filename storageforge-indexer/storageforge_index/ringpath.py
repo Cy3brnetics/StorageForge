@@ -790,6 +790,16 @@ def learn_due(ent: int, step: int, backoff: list[int]) -> int:
     return t
 
 
+def learn_next(ent: int, step: int, now: int, backoff: list[int]) -> int:
+    """The step after a failed trial: one on, and past every due time already gone by (a trial held up, by a relay down or one of
+    the ends coming late, is not made up for by trials one after the other). Both ends count from their own ent, so both skip
+    alike."""
+    k = min(step + 1, LEARN_MAX_STEP)
+    while k < LEARN_MAX_STEP and learn_due(ent, k, backoff) <= now:
+        k += 1
+    return k
+
+
 def learn_hold(n: int, every: int, misses: int = DEFAULTS['misses']) -> int:
     """The seconds a path drill holds a learning pair on one of its paths: long enough for the roaming end to come round to it
     (n slots and a round each), and a slot and a WireGuard handshake more."""
@@ -825,30 +835,32 @@ def learn_decide(mode: str, cur: int, state: str, since: int, now: int, n: int, 
     return 'stay', cur, '-'
 
 
-def learn_trial(mode: str, state: str, since: int, now: int, seen: bool, direct: bool, ent: int, step: int, ts: int, hu: int,
+def learn_trial(mode: str, state: str, met: int, now: int, seen: bool, direct: bool, ent: int, step: int, ts: int, hu: int,
                 backoff: list[int], up_after: int, window: int, settle: int) -> tuple[str, str, int, int, int, int]:
     """One round's trial of a learning pair's direct path, on either end, as AGENT's learn_trial() gives it (both held to
     LEARN_TRIAL_VECTORS). mode direct, relay or trial (pointed at the other end's own endpoint for a trial); state what judge() says
     of the path in use, and since when; seen a probe of this round was answered while WireGuard had the other end at its own
-    endpoint; direct whether that endpoint is known (with none, no trial); ent when the pair left its direct path, step how many
+    endpoint; met when the pair first worked on the relay it is on (0: not yet), whichever ups and downs came after; direct whether that endpoint is known (with none, no trial); ent when the pair left its direct path, step how many
     trials since then failed, ts when the trial under way began, hu until when a direct path it went back to must hold (0: it held).
     Returns (action, cause, ent, step, ts, hu): stay, trial (point at the other end's endpoint now), direct, or relay (back to the
     relay it was on, or for a direct path down, to the primary).
 
     In a trial: seen, direct, and it must hold up_after; window seconds with nothing seen, back to the relay and a step further on.
-    Relayed: seen (WireGuard found the other end at its own endpoint by itself), direct; up for settle seconds (both ends see their
-    relay come up within a round of each other) and due (learn_due), a trial. Direct and down: to the relay, ent now, and a step
+    Relayed: seen (WireGuard found the other end at its own endpoint by itself), direct; up, met settle seconds ago (both ends see
+    their relay come up within a round of each other) and due (learn_due), a trial. The settle counts from the meeting, not from the
+    last up: a trial of the other end alone takes this end's relay down for a window, and a settle counted from the up after it would
+    put this end's trial off again and again, the two ends' trials never together. Direct and down: to the relay, ent now, and a step
     further on when it had not held; up and held, the steps start again."""
     if mode == 'trial':
         if seen:
             return 'direct', 'trial', ent, step, 0, now + up_after
         if now < ts or now - ts >= window:
-            return 'relay', 'trial-failed', ent, min(step + 1, LEARN_MAX_STEP), 0, 0
+            return 'relay', 'trial-failed', ent, learn_next(ent, step, now, backoff), 0, 0
         return 'stay', '-', ent, step, ts, hu
     if mode == 'relay':
         if seen and direct:
             return 'direct', 'roamed', ent, step, 0, now + up_after
-        if state == 'up' and direct and now - since >= settle and now >= learn_due(ent, step, backoff):
+        if state == 'up' and direct and met > 0 and now - met >= settle and now >= learn_due(ent, step, backoff):
             return 'trial', 'due', ent, step, now, hu
         return 'stay', '-', ent, step, ts, hu
     if state == 'down':
@@ -882,7 +894,7 @@ LEARN_VECTORS = (
     ('one relay, down: it stays there', ('relay', 0, 'down', 1008, 5000, 1, 1000, 0), ('stay', 0, '-')),
 )
 
-# (name, (mode, state, since, now, seen, direct, ent, step, ts, hu), what learn_trial() gives), with LEARN_BACKOFF, LEARN_UP, a window
+# (name, (mode, state, met, now, seen, direct, ent, step, ts, hu), what learn_trial() gives), with LEARN_BACKOFF, LEARN_UP, a window
 # of LEARN_WINDOW s and a settle of LEARN_SLOT s
 LEARN_BACKOFF, LEARN_UP = [60, 120, 300, 900], 180
 LEARN_TRIAL_VECTORS = (
@@ -890,8 +902,11 @@ LEARN_TRIAL_VECTORS = (
     ('direct and down: to the relay, counted from now', ('direct', 'down', 994, 1000, 0, 1, 0, 0, 0, 0), ('relay', 'down', 1000, 0, 0, 0)),
     ('relayed and up, before the first trial is due', ('relay', 'up', 1010, 1059, 0, 1, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
     ('relayed and up, the first trial due a minute on', ('relay', 'up', 1010, 1060, 0, 1, 1000, 0, 0, 0), ('trial', 'due', 1000, 0, 1060, 0)),
-    ('due, but up again only just: it waits until both ends have seen it up', ('relay', 'up', 1040, 1060, 0, 1, 1000, 0, 0, 0),
+    ('due, but met on the relay only just: it waits until both ends have seen it up', ('relay', 'up', 1040, 1060, 0, 1, 1000, 0, 0, 0),
      ('stay', '-', 1000, 0, 0, 0)),
+    ('due, not met on the relay yet: no trial', ('relay', 'up', 0, 5000, 0, 1, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
+    ('due, met long ago and up again after a trial of the other end alone: a trial', ('relay', 'up', 1010, 1300, 0, 1, 1000, 1, 0, 0),
+     ('trial', 'due', 1000, 1, 1300, 0)),
     ('relayed but down: no trial, whatever is due', ('relay', 'down', 1100, 1200, 0, 1, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
     ('relayed, no endpoint of the other end known: no trial', ('relay', 'up', 1010, 5000, 0, 0, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
     ('in a trial, nothing seen yet: it goes on', ('trial', 'unknown', 1060, 1070, 0, 1, 1000, 0, 1060, 0), ('stay', '-', 1000, 0, 1060, 0)),
@@ -907,6 +922,8 @@ LEARN_TRIAL_VECTORS = (
     ('direct, held long enough: the steps start again', ('direct', 'up', 1064, 1244, 0, 1, 1000, 3, 0, 1244), ('stay', 'held', 1000, 0, 0, 0)),
     ('direct, down before it held: to the relay, a step further on', ('direct', 'down', 1094, 1100, 0, 1, 1000, 1, 0, 1244),
      ('relay', 'down', 1100, 2, 0, 0)),
+    ('a trial held up past the next due time: its step skips that one, no trial after trial',
+     ('trial', 'down', 1300, 1312, 0, 1, 1000, 0, 1300, 0), ('relay', 'trial-failed', 1000, 2, 0, 0)),
     ('a trial whose clock went back: over', ('trial', 'unknown', 1060, 1000, 0, 1, 900, 0, 1060, 0), ('relay', 'trial-failed', 900, 1, 0, 0)),
 )
 
@@ -1105,20 +1122,29 @@ learn_due() { # ent step
   printf '%s\n' "$t"
 }
 
+# the step after a failed trial, as ringpath.learn_next: one on, and past every due time already gone by
+learn_next() { # ent step now
+  local t=$1 i last=$(( ${#BACKOFF[@]} - 1 )) k=$(( $2 + 1 ))
+  (( k > @MAXSTEP@ )) && k=@MAXSTEP@
+  for ((i = 0; i <= k; i++)); do t=$(( t + BACKOFF[i < last ? i : last] )); done
+  while (( k < @MAXSTEP@ && t <= $3 )); do k=$(( k + 1 )); t=$(( t + BACKOFF[k < last ? k : last] )); done
+  printf '%s\n' "$k"
+}
+
 # One round's trial of a learning pair's direct path, on either end: ringpath.learn_trial is the same, and both are held to
 # ringpath.LEARN_TRIAL_VECTORS. Prints "action cause ent step ts hu"; action is stay, trial, direct or relay.
-learn_trial() { # mode state since now seen direct ent step ts hu
-  local md=$1 st=$2 sn=$3 now=$4 seen=$5 dk=$6 ent=$7 k=$8 ts=$9 hu=${10} up
+learn_trial() { # mode state met now seen direct ent step ts hu
+  local md=$1 st=$2 met=$3 now=$4 seen=$5 dk=$6 ent=$7 k=$8 ts=$9 hu=${10} up
   up=$(( k + 1 ))
   (( up > @MAXSTEP@ )) && up=@MAXSTEP@
   if [[ $md == trial ]]; then
     if (( seen == 1 )); then printf 'direct trial %s %s 0 %s\n' "$ent" "$k" "$(( now + UPAFTER ))"; return; fi
-    if (( now < ts || now - ts >= LWIN )); then printf 'relay trial-failed %s %s 0 0\n' "$ent" "$up"; return; fi
+    if (( now < ts || now - ts >= LWIN )); then printf 'relay trial-failed %s %s 0 0\n' "$ent" "$(learn_next "$ent" "$k" "$now")"; return; fi
     printf 'stay - %s %s %s %s\n' "$ent" "$k" "$ts" "$hu"; return
   fi
   if [[ $md == relay ]]; then
     if (( seen == 1 && dk == 1 )); then printf 'direct roamed %s %s 0 %s\n' "$ent" "$k" "$(( now + UPAFTER ))"; return; fi
-    if [[ $st == up ]] && (( dk == 1 && now - sn >= LSLOT && now >= $(learn_due "$ent" "$k") )); then
+    if [[ $st == up ]] && (( dk == 1 && met > 0 && now - met >= LSLOT && now >= $(learn_due "$ent" "$k") )); then
       printf 'trial due %s %s %s %s\n' "$ent" "$k" "$now" "$hu"; return
     fi
     printf 'stay - %s %s %s %s\n' "$ent" "$k" "$ts" "$hu"; return
@@ -1301,10 +1327,10 @@ declare -A ST MS SN RXB RT TA HS EPN
 # steering, per peer: mode, relay in use and its endpoint, the direct endpoint, next trial, backoff step, held until, the first relay
 # of the paths last seen, the last switches; a drill under way (DRL), and what the force file asks this round (FRC)
 declare -A MD VI VE D0 NT BK HU FIRST SWL UOK DRL FRC
-# a learning pair, per peer: when it came to the path it is on (LAT), left the direct path (LENT), how many trials failed since
+# a learning pair, per peer: when it came to the path it is on (LAT), first worked on the relay it is on (LMET), left the direct path (LENT), how many trials failed since
 # (LBK), when the trial under way began (LTS), until when a direct path must hold (LHU); this round's probe answered (OK1); what a
 # probe before this one kept of LENT and LBK (KENT, KBK), from the file beside the state
-declare -A LAT LENT LBK LTS LHU OK1 KENT KBK
+declare -A LAT LMET LENT LBK LTS LHU OK1 KENT KBK
 WORK=
 
 # the force file, root's: "force PEERKEY INDEX UNTIL" holds that peer on relay INDEX (-1: the direct path) until UNTIL. A drill
@@ -1380,7 +1406,7 @@ learn_drill() { # index now key name direct relay-indexes...: 0 when it handled 
       if [[ ${DRL[$f]:-} != "$want" ]]; then
         if [[ -n $name ]]; then MD[$f]=relay VI[$f]=$name VE[$f]=$ep; switched "$f" "$from" "relay:$name" drill "$now"
         else MD[$f]=direct VI[$f]= VE[$f]=; switched "$f" "$from" direct drill "$now"; fi
-        DRL[$f]=$want LAT[$f]=$now
+        DRL[$f]=$want LAT[$f]=$now LMET[$f]=0
         restart_judge "$f" "$now"
       fi
     fi
@@ -1390,7 +1416,7 @@ learn_drill() { # index now key name direct relay-indexes...: 0 when it handled 
     # the drill is over: the pair stays on the path it was held on last, and the rules take it from there
     unset "DRL[$f]"
     switched "$f" "$from" "$from" drill-over "$now"
-    LAT[$f]=$now LTS[$f]=0 LHU[$f]=0
+    LAT[$f]=$now LMET[$f]=0 LTS[$f]=0 LHU[$f]=0
     [[ ${MD[$f]:-direct} == relay ]] && LENT[$f]=$now
     restart_judge "$f" "$now"
     return 0
@@ -1419,7 +1445,7 @@ learn_peer() { # index now
     # before it kept that it did
     for ((j = 0; j < n; j++)); do
       if [[ -n ${EPN[$key]:-} && ${EPN[$key]} == "${VEP[list[j]]}" ]]; then
-        MD[$f]=relay VI[$f]=${VNAME[list[j]]} VE[$f]=${VEP[list[j]]} cur=$j LAT[$f]=$now
+        MD[$f]=relay VI[$f]=${VNAME[list[j]]} VE[$f]=${VEP[list[j]]} cur=$j LAT[$f]=$now LMET[$f]=0
         LENT[$f]=${KENT[$f]:-$now} LBK[$f]=${KBK[$f]:-0}
         break
       fi
@@ -1432,7 +1458,10 @@ learn_peer() { # index now
   if [[ $md == relay ]] && (( cur < 0 )); then
     seen=0                       # its relay was taken out of the paths: back to one first
   fi
-  read -r act cause ent bk ts hu < <(learn_trial "$md" "${ST[$f]:-unknown}" "${SN[$f]:-$now}" "$now" "$seen" "$dk" "${LENT[$f]:-$now}" "${LBK[$f]:-0}" "${LTS[$f]:-0}" "${LHU[$f]:-0}")
+  # when the pair first worked on the relay it is on: a trial waits a slot after it, which a trial of the other end alone (its
+  # relay down for a window) does not put back, so two ends kept apart once come together again at the next due time
+  [[ $md == relay && ${ST[$f]:-} == up && ${LMET[$f]:-0} == 0 ]] && LMET[$f]=$now
+  read -r act cause ent bk ts hu < <(learn_trial "$md" "${ST[$f]:-unknown}" "${LMET[$f]:-0}" "$now" "$seen" "$dk" "${LENT[$f]:-$now}" "${LBK[$f]:-0}" "${LTS[$f]:-0}" "${LHU[$f]:-0}")
   LENT[$f]=$ent LBK[$f]=$bk LTS[$f]=$ts LHU[$f]=$hu
   case $act in
     trial)
@@ -1445,7 +1474,7 @@ learn_peer() { # index now
       return 0 ;;
     direct)
       [[ ${EPN[$key]:-} == "$dir" ]] || set_ep_learn "$key" "$dir"
-      MD[$f]=direct VI[$f]= VE[$f]= LAT[$f]=$now
+      MD[$f]=direct VI[$f]= VE[$f]= LAT[$f]=$now LMET[$f]=0
       switched "$f" "$from" direct "$cause" "$now"
       ST[$f]=up MS[$f]=0 SN[$f]=$now RXB[$f]=-1
       return 0 ;;
@@ -1467,7 +1496,7 @@ learn_peer() { # index now
   if [[ $act == relay ]]; then
     j=${list[idx]}
     if set_ep_learn "$key" "${VEP[j]}"; then
-      MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]} LAT[$f]=$now
+      MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]} LAT[$f]=$now LMET[$f]=0
       switched "$f" "$from" "relay:${VNAME[j]}" "$cause" "$now"
       restart_judge "$f" "$now"
     fi
@@ -1655,7 +1684,7 @@ round() {
   done
   for f in "${!ST[@]}"; do
     [[ -n ${KEEP[$f]:-} ]] || unset "ST[$f]" "MS[$f]" "SN[$f]" "RXB[$f]" "RT[$f]" "TA[$f]" "HS[$f]" "MD[$f]" "VI[$f]" "VE[$f]" "D0[$f]" \
-      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]" "DRL[$f]" "LAT[$f]" "LENT[$f]" "LBK[$f]" "LTS[$f]" "LHU[$f]" "OK1[$f]"
+      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]" "DRL[$f]" "LAT[$f]" "LMET[$f]" "LENT[$f]" "LBK[$f]" "LTS[$f]" "LHU[$f]" "OK1[$f]"
   done
   write_state "$now"
   (( ${#LVIA[@]} )) && keep_learn

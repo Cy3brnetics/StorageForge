@@ -116,7 +116,7 @@ class End:
         self.name, self.skew, self.phase, self.anchor = name, skew, phase, anchor
         self.md, self.cur, self.arrived, self.at = md, cur, 0, 0          # at: the true time it came to the path it points at
         self.st, self.misses, self.since = 'unknown', 0, 0
-        self.ent, self.step, self.ts, self.hu = 0, 0, 0, 0
+        self.ent, self.step, self.ts, self.hu, self.met = 0, 0, 0, 0, 0
         self.switches = []
 
     def points(self):
@@ -154,14 +154,16 @@ class Pair:
         e.st, e.misses, e.since = rp.judge(e.st, e.misses, e.since, -1, ok, -1, now, self.MISSES)
         seen = ok and e.points() == ('direct',)
         md = e.md
-        act, cause, e.ent, e.step, e.ts, e.hu = rp.learn_trial(md, e.st, e.since, now, seen, True, e.ent or now, e.step, e.ts, e.hu,
+        if md == 'relay' and e.st == 'up' and not e.met:
+            e.met = now
+        act, cause, e.ent, e.step, e.ts, e.hu = rp.learn_trial(md, e.st, e.met, now, seen, True, e.ent or now, e.step, e.ts, e.hu,
                                                                 self.POLICY['trial_backoff'], self.POLICY['up_after'], self.window, self.slot)
         if act == 'trial':
             e.md, e.at = 'trial', t
             e.switches.append((t, 'trial'))
             return
         if act == 'direct':
-            e.md, e.arrived, e.st, e.misses, e.since = 'direct', now, 'up', 0, now
+            e.md, e.arrived, e.st, e.misses, e.since, e.met = 'direct', now, 'up', 0, now, 0
             e.switches.append((t, cause))
             return
         if act == 'relay' and md == 'trial':
@@ -173,7 +175,7 @@ class Pair:
         act, j, cause = rp.learn_decide(e.md, e.cur if e.md == 'relay' else -1, e.st, e.since, now, len(self.relays), self.slot, e.arrived,
                                         e.anchor, self.EVERY, self.window)
         if act == 'relay':
-            e.md, e.cur, e.arrived, e.at, e.st, e.misses, e.since = 'relay', j, now, t, 'unknown', 0, now
+            e.md, e.cur, e.arrived, e.at, e.st, e.misses, e.since, e.met = 'relay', j, now, t, 'unknown', 0, now, 0
             e.switches.append((t, f'relay:{j}'))
 
     def run(self, start, until, events=None, stop=None):
@@ -290,6 +292,22 @@ class DirectRetries(unittest.TestCase):
             p.run(t, t + 400)
             self.assertEqual((p.a.step, p.b.step, p.a.hu, p.b.hu), (0, 0, 0, 0), 'it held: the steps start again')
 
+    def test_ends_whose_trials_came_apart_come_together_again(self):
+        # one end met its relay late (its probe judged it up later): the other end tries direct alone at the first due time, which
+        # takes this end's relay down for a window. The settle counts from the meeting, so that does not put this end off again:
+        # from the next due time on both ends try together, and a direct path that works takes the pair there
+        for skew_a, skew_b in SKEWS:
+            p = self.relayed(skew_a, skew_b)
+            ent = next(t for t, c in p.a.switches if c == 'relay:0')
+            p.run(200, ent + 50)
+            p.b.met = p.BASE + ent + 50 + p.b.skew
+            p.direct = True
+            t = p.run(ent + 50, ent + 1200, stop=lambda p, t: p.a.md == p.b.md == 'direct' and p.together(t))
+            self.assertEqual((p.a.md, p.b.md), ('direct', 'direct'), (skew_a, skew_b, p.a.switches, p.b.switches))
+            self.assertLessEqual(t, ent + 180 + 2 * Pair.EVERY + 1, (skew_a, skew_b, p.a.switches, p.b.switches))
+            self.assertIn((ent + 60) // 2 * 2, [x for x, c in p.a.switches if c == 'trial'] + [x - 1 for x, c in p.a.switches if c == 'trial'],
+                          'a tried alone first')
+
     def test_a_direct_path_that_fails_again_before_it_held_waits_longer_for_the_next_trial(self):
         for skew_a, skew_b in SKEWS:
             p = self.relayed(skew_a, skew_b)
@@ -373,7 +391,8 @@ class LearningEndInBash(unittest.TestCase):
 
     def test_the_relay_then_a_trial_that_fails_then_one_that_passes(self):
         t0 = NOW
-        got = self.rounds(t0, 200, until='never')
+        # trials from a slot after it met its relay, on the backoff's schedule (every 20 s): 190 rounds end between two
+        got = self.rounds(t0, 190, until='never')
         eps = [ep for _, ep in got]
         first_relay = next(t for t, ep in got if ep == R1)
         self.assertLessEqual(first_relay - t0, 4, 'the direct path down after three unanswered probes: to the primary')
@@ -398,8 +417,13 @@ class LearningEndInBash(unittest.TestCase):
         self.assertEqual([x['cause'] for x in st['switches']], ['trial'], 'a probe of its own (started again): one switch, the trial')
 
     def test_a_probe_started_again_keeps_the_count_of_its_trials(self):
-        got = self.rounds(NOW, 100)
+        got = self.rounds(NOW, 90)
         self.assertEqual(got[-1][1], R1, 'between two trials')
+        starts = [t for (t, ep), (_, before) in zip(got[1:], got) if ep == DIRECT and before == R1]
+        # the first waits for the settle, then each on the schedule (every 20 s), never one right after the other
+        gaps = [y - x for x, y in zip(starts, starts[1:])]
+        self.assertGreaterEqual(len(gaps), 2, starts)
+        self.assertTrue(all(19 <= g <= 21 for g in gaps), starts)
         kept = (self.d / 'state.json.learn').read_text().split(None, 2)
         self.assertEqual(kept[2].strip(), LINK)
         self.assertGreaterEqual(int(kept[1]), 1, 'a trial failed')
