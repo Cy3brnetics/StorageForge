@@ -256,6 +256,7 @@ MEDIUM = {
     'test_selfupdate.Installer',
     'test_release_channels.Workflow',          # release.yml's own shell in bash, against a clone whose origin has the four branches
     'test_release_channels.Installer',         # install.sh --auto-update against a local repository, with stand-in docker and systemctl
+    'test_install_lxc.NftCheck',               # install.sh's private-bridge table through nft -c, and its boot loader, in a namespace of the test's own
     'test_sfnetwork.InterfaceStep',
     'test_sfnet_paths.RealSsh',     # a real sshd on a loopback address, and real ssh to it
     'test_hostpaths.RealSsh',       # a real sshd on a second loopback address: the walk to it, and a host key there that is not the host's
