@@ -381,7 +381,7 @@ class StorageNetwork(unittest.TestCase):
                           {'h': host, 't': int(time.time()), 'd': json.dumps({'access': {'wireguard': []}, 'path': state})})
 
     def state(self, host, peers, conf='', written=None):
-        return {'format': 1, 'agent': 1, 'self': host, 'iface': 'sf0', 'mode': 'observe', 'conf': conf, 'every': 2, 'written': written or int(time.time()),
+        return {'format': 1, 'agent': rp.VERSION, 'self': host, 'iface': 'sf0', 'mode': 'observe', 'conf': conf, 'every': 2, 'written': written or int(time.time()),
                 'peers': peers}
 
     def test_the_ring_of_the_storage_network(self):
@@ -406,6 +406,11 @@ class StorageNetwork(unittest.TestCase):
         self.assertEqual(kinds(), [])
         self.read('pi', self.state('pi', {}, 'b' * 64))                     # an older configuration
         self.assertEqual(kinds(), [('pi', 'present')])
+        # the configuration wanted, run by a probe of an earlier release: the step puts this one in place of it
+        self.read('pi', {**self.state('pi', {}, rp.conf_id(sfnetwork.path_conf(network, 'pi'))), 'agent': rp.VERSION - 1})
+        self.assertEqual(kinds(), [('pi', 'present')])
+        self.read('pi', self.state('pi', {}, rp.conf_id(sfnetwork.path_conf(network, 'pi'))))
+        self.assertEqual(kinds(), [])
         sfnetwork.set_measure(self.conn, False, 'gabe')
         self.assertEqual(kinds(), [('nas', 'absent'), ('pi', 'absent'), ('relay1', 'absent')])
 

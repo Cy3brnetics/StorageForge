@@ -634,8 +634,10 @@ def path_conf(network: dict, host: str, conn: Conn | None = None, ring: dict | N
 
 
 def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list[dict]:
-    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, and absent
-    where it runs while the network does not measure. What runs is what the last reading's state says (its conf hash), or what
+    """sfnet-path for an active member while the network measures and its probe does not run the configuration wanted, or is a
+    program older than this release's (its state's agent version below ringpath.VERSION: the step puts the new one in place and
+    restarts it, so a probe installed before learn lines, or before their clock-free slots, is upgraded in place), and absent where
+    it runs while the network does not measure. What runs is what the last reading's state says (its conf hash and version), or what
     the last apply put in place (m['path_probe'], record_path) while no reading has been taken since. Nothing for a member whose reading
     says it has no systemd: its peers probe it."""
     if m['state'] != 'active' or not m.get('public_key'):
@@ -651,7 +653,8 @@ def _path_tasks(network: dict, m: dict, infra: tuple | None, ring: dict) -> list
         if not want:
             return []
         wid = ringpath.conf_id(want)
-        if (have and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
+        current = bool(have) and (have.get('agent') or 1) >= ringpath.VERSION
+        if (current and have.get('conf') == wid) or (put.get('conf') == wid and not since_put):
             return []
         return [{'type': 'sfnet-path', 'host': m['host'], 'params': {'state': 'present'}}]
     if (have is not None and not (put.get('conf') == '' and not since_put)) or put.get('conf'):
@@ -674,8 +677,9 @@ def steer_file_of(doc: dict, host: str) -> str:
     """The steer file a member holds by the signed paths of this directory payload: the pairs it is the caller of, by the keys the
     directory lists; with none, only the seq and expiry, which clears what an older one steered."""
     keys = {p['host']: p.get('public_key') for p in doc.get('peers') or [] if isinstance(p, dict) and isinstance(p.get('host'), str)}
+    eps = {p['host']: p.get('endpoint') for p in doc.get('peers') or [] if isinstance(p, dict) and isinstance(p.get('host'), str) and p.get('endpoint')}
     ring = {'nodes': {h: {'public_key': k} for h, k in keys.items()}}
-    return ringpath.steer_text(ringpath.steer_lines(ring, steer_of(doc['paths'], {}, host)), doc['seq'], int(doc.get('expires') or 0),
+    return ringpath.steer_text(ringpath.steer_lines(ring, steer_of(doc['paths'], {}, host, eps)), doc['seq'], int(doc.get('expires') or 0),
                                made_by='the sfnet-directory step')
 
 
@@ -980,7 +984,8 @@ def paths_section(network: dict, ring: dict, choice: dict) -> dict | None:
                   for x in xs[:sfnet.MAX_PATH_RELAYS] if (ep := sfnet.relay_endpoint(network, x['relay'], x['port']))]
         if relays:
             pairs.append({'pair': [c['a'], c['b']], 'caller': c['caller'], 'callee': c['callee'], 'mode': c['mode'], 'direct': direct,
-                          'underlay': None, 'relays': relays, **({'learn': True} if c.get('learn') else {})})
+                          'underlay': None, 'relays': relays,
+                          **({'learn': True, 'anchor': ringpath.learn_anchor(c['caller'], c['callee'], sfcontroller.NAME)} if c.get('learn') else {})})
     if not pairs:
         return None
     pol = relay_of(network)['policy']
@@ -994,26 +999,44 @@ def current_paths(conn: Conn, network: dict | None = None, now: int | None = Non
     return paths_section(network, ring, choice)
 
 
-def steer_of(section: dict | None, network: dict, host: str) -> dict:
+def steer_of(section: dict | None, network: dict, host: str, endpoints: dict | None = None) -> dict:
     """What a node steers by, from a paths section: the pairs it is the caller of, as agent_conf takes them, and on either end a pair
-    only a learning relay can carry ({'learn': True, 'via': ...})."""
+    only a learning relay can carry ({'learn': True, 'via': ..., and with the paths' anchor, 'anchor': whether this end is it and
+    'direct': the other end's own endpoint when both ends have one, else None}). endpoints: {member: its endpoint as the directory
+    gives it}; by default from the network."""
+    if endpoints is None:
+        endpoints = {m['host']: sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network.get('port'))
+                     for m in network.get('members') or [] if m.get('endpoint') and m.get('state') == 'active'}
     out = {}
     for e in (section or {}).get('pairs') or []:
         if e.get('learn') and host in e['pair']:
             other = e['callee'] if e['caller'] == host else e['caller']
             out[other] = {'learn': True, 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
+            if 'anchor' in e:
+                out[other].update(anchor=e['anchor'] == host, direct=endpoints.get(other) if endpoints.get(host) else None)
         elif e['caller'] == host:
             out[e['callee']] = {'direct': e['direct'], 'underlay': e.get('underlay'), 'via': [(r['relay'], r['endpoint']) for r in e['relays']]}
     return out
 
 
 def drill_lines(network: dict, host: str) -> list[str]:
-    """For the sfnet-path-drill step: a line per peer this member is the caller of with a relay staged (peer KEY ADDRESS NAME), and
-    each of those relays' failure domains (domain RELAY DOMAIN), so relays in one domain count as one path."""
-    out, relays = [], set()
+    """For the sfnet-path-drill step: a line per peer this member is the caller of with a relay staged (peer KEY ADDRESS NAME), a
+    line per pair only a learning relay can carry whose anchor this member is (learn KEY ADDRESS HOLD NAME: both ends steer such a
+    pair, and the other end comes round to the relay the drill holds this one on within HOLD seconds), and each of those relays'
+    failure domains (domain RELAY DOMAIN), so relays in one domain count as one path."""
+    out, relays, learning = [], set(), {}
     for x in network.get('allocations') or []:
-        # a learning pair has no direct path to hold it on, and both its ends steer it: the drill holds the pairs one end steers
-        if not isinstance(x, dict) or x.get('caller') != host or x.get('learn'):
+        if not isinstance(x, dict):
+            continue
+        if x.get('learn'):
+            if ringpath.learn_anchor(x.get('caller'), x.get('callee'), sfcontroller.NAME) != host or host not in (x.get('caller'), x.get('callee')):
+                continue
+            other = sfnet.member(network, x['caller'] if x.get('callee') == host else x.get('callee') or '')
+            if other and other.get('public_key') and other['state'] == 'active':
+                learning.setdefault(other['host'], (other, []))[1].append(x.get('relay'))
+                relays.add(x.get('relay'))
+            continue
+        if x.get('caller') != host:
             continue
         callee = sfnet.member(network, x.get('callee') or '')
         if callee and callee.get('public_key') and callee['state'] == 'active':
@@ -1021,6 +1044,11 @@ def drill_lines(network: dict, host: str) -> list[str]:
             if line not in out:
                 out.append(line)
         relays.add(x.get('relay'))
+    pol = relay_of(network)['policy']
+    for name in sorted(learning):
+        other, rs = learning[name]
+        hold = ringpath.learn_hold(min(len(set(rs)), sfnet.MAX_PATH_RELAYS), pol['probe_every'], pol['misses'])
+        out.append(f'learn {other["public_key"]} {other["address"]} {hold} {other["host"]}')
     for r in sorted(x for x in relays if x):
         d = (sfnet.member(network, r) or {}).get('domain')
         if d and ' ' not in str(r) and DOMAIN.fullmatch(str(d)) and ' ' not in str(d):

@@ -1699,16 +1699,32 @@ def problems(conn: Conn) -> dict:
 
 
 # ── the dependency guard ─────────────────────────────────────────────
+def direct_way(network: dict | None, host: str, relayed=frozenset()) -> bool:
+    """Whether the pair of this host and the controller has a direct path that counts as a way in: it is not relayed now (relayed
+    holds such pair keys), and at least one of its two ends can be called by the other, at a fixed endpoint or a forwarded port
+    (ringpath.callable_). Two ends that are both behind NAT (no endpoint, or only one STUN found) have no direct way: each can call
+    only the other's NAT, which lets nothing in that its own side did not send out first, so nothing holds such a path open but luck,
+    and a learning relay is the only way the network gives such a pair (ringpath.learns)."""
+    from . import ringpath, sfnet
+    ctl = (network or {}).get('controller')
+    m = sfnet.member(network, host) if network and ctl else None
+    me = sfnet.member(network, ctl) if network and ctl else None
+    if not m or not me or sfnet.pair_key(host, ctl) in relayed:
+        return False
+    return ringpath.callable_(m) or ringpath.callable_(me)
+
+
 def ways(network: dict | None, host: str, relayed=frozenset()) -> int:
-    """How many independent ways the controller has to a host over the storage network: the direct path (unless the pair is relayed
-    now: relayed holds such pair keys) and one per failure domain of the relays that may carry it while the network relays."""
+    """How many independent ways the controller has to a host over the storage network: the direct path (direct_way: unless the pair
+    is relayed now, or both its ends are behind NAT) and one per failure domain of the relays that may carry it while the network
+    relays. A pair with both ends behind NAT and no relay has none."""
     from . import sfcontroller, sfnet, sfnetwork
     ctl = (network or {}).get('controller')
     m = sfnet.member(network, host) if network and ctl else None
     me = sfnet.member(network, ctl) if network and ctl else None
     if not m or m.get('state') != 'active' or not me or me.get('state') != 'active':
         return 0                     # the controller off the network, or on none: no way in at all
-    n = 0 if sfnet.pair_key(host, ctl) in relayed else 1
+    n = 1 if direct_way(network, host, relayed) else 0
     if sfnetwork.relaying(network):
         n += len({x.get('domain') or x['host'] for x in network.get('members') or []
                   if x.get('relay') and x.get('state') == 'active' and x['host'] not in (host, ctl, sfcontroller.NAME)})
@@ -1733,12 +1749,13 @@ def _carriers(network: dict, host: str) -> set[str]:
 
 
 def proven(network: dict | None, host: str, relayed=frozenset()) -> int:
-    """The ways in that are in place, not only possible: the direct path (unless relayed now) and one per failure domain of the relays
-    that hold an allocation for the pair of this host and the controller (what the drill proves). 0 with no way in at all."""
+    """The ways in that are in place, not only possible: the direct path (direct_way: unless relayed now, or both ends are behind NAT)
+    and one per failure domain of the relays that hold an allocation for the pair of this host and the controller (what the drill
+    proves). 0 with no way in at all."""
     from . import sfnet
     if not ways(network, host, relayed):
         return 0
-    n = 0 if sfnet.pair_key(host, network['controller']) in relayed else 1
+    n = 1 if direct_way(network, host, relayed) else 0
     return n + len({(sfnet.member(network, r) or {}).get('domain') or r for r in _carriers(network, host)})
 
 

@@ -31,22 +31,36 @@ LINK = sfcontroller.NAME
 
 class Vectors(unittest.TestCase):
     def test_the_python_and_the_bash_learn_decisions_are_the_same(self):
-        for name, args, want in rp.LEARN_VECTORS:
-            self.assertEqual(rp.learn_decide(*args, rp.LEARN_SLOT), want, name)
+        for name, (mode, cur, state, since, now, n, arrived, anchor), want in rp.LEARN_VECTORS:
+            self.assertEqual(rp.learn_decide(mode, cur, state, since, now, n, rp.LEARN_SLOT, arrived, bool(anchor), rp.LEARN_EVERY, rp.LEARN_WINDOW),
+                             want, name)
         lines = ''.join(' '.join(str(a) for a in args) + '\n' for _, args, _ in rp.LEARN_VECTORS)
-        p = subprocess.run(['bash', '-c', rp.AGENT, 'storageforge-path', 'learn', str(rp.LEARN_SLOT)], input=lines, capture_output=True,
-                           text=True, timeout=30)
+        p = subprocess.run(['bash', '-c', rp.AGENT, 'storageforge-path', 'learn', str(rp.LEARN_SLOT), str(rp.LEARN_EVERY), str(rp.LEARN_WINDOW)], input=lines,
+                           capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         got = [tuple(int(x) if x.lstrip('-').isdigit() else x for x in line.split()) for line in p.stdout.splitlines()]
         self.assertEqual(got, [w for _, _, w in rp.LEARN_VECTORS])
+
+    def test_the_python_and_the_bash_trials_of_the_direct_path_are_the_same(self):
+        for name, (mode, state, since, now, seen, direct, ent, step, ts, hu), want in rp.LEARN_TRIAL_VECTORS:
+            self.assertEqual(rp.learn_trial(mode, state, since, now, bool(seen), bool(direct), ent, step, ts, hu, rp.LEARN_BACKOFF, rp.LEARN_UP,
+                                            rp.LEARN_WINDOW, rp.LEARN_SLOT), want, name)
+        lines = ''.join(' '.join(str(a) for a in args) + '\n' for _, args, _ in rp.LEARN_TRIAL_VECTORS)
+        p = subprocess.run(['bash', '-c', rp.AGENT, 'storageforge-path', 'learntrial', ' '.join(map(str, rp.LEARN_BACKOFF)), str(rp.LEARN_UP),
+                            str(rp.LEARN_WINDOW), str(rp.LEARN_SLOT)], input=lines, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = [tuple(int(x) if x.lstrip('-').isdigit() else x for x in line.split()) for line in p.stdout.splitlines()]
+        self.assertEqual(got, [w for _, _, w in rp.LEARN_TRIAL_VECTORS])
 
     def test_the_agent_carries_the_keepalive_and_the_slot(self):
         self.assertIn(f'LKEEP={sfnet.KEEPALIVE}', rp.AGENT)
         self.assertEqual(rp.LEARN_KEEPALIVE, sfnet.KEEPALIVE)
         self.assertIn(f'LSLOT=$(( EVERY * {rp.SLOT_ROUNDS} ))', rp.AGENT)
         self.assertIn(f'(( LSLOT < {rp.LEARN_MIN_SLOT} )) && LSLOT={rp.LEARN_MIN_SLOT}', rp.AGENT)
+        self.assertIn(f'(( LWIN < {rp.LEARN_TRIAL} )) && LWIN={rp.LEARN_TRIAL}', rp.AGENT)
         self.assertEqual([rp.learn_slot(e) for e in (1, 2, 3, 5)], [30, 30, 30, 50], 'never shorter than a WireGuard handshake after a move')
-        self.assertEqual(rp.VERSION, 4)
+        self.assertEqual(rp.learn_slot(10, 20), 260, 'and longer than it takes to call a path down and wait out a trial')
+        self.assertEqual(rp.VERSION, 5)
 
 
 class Ring(unittest.TestCase):
@@ -272,7 +286,7 @@ class AgentLearns(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p
 
-    def test_the_callee_points_its_peer_at_the_learning_relay_with_a_keepalive_and_walks_the_slots(self):
+    def test_the_callee_points_its_peer_at_the_learning_relay_with_a_keepalive_and_moves_on_after_its_stay(self):
         p = self.script('load_conf || exit 1\necho "$MODE ${#LVIA[@]} $LSLOT"')
         self.assertEqual(p.stdout.split(), ['steer', '1', str(rp.learn_slot(2))])
         find = 'for ((i = 0; i < NPEERS; i++)); do [[ ${PNAME[i]} == "' + LINK + '" ]] && break; done\n'
@@ -281,12 +295,14 @@ class AgentLearns(unittest.TestCase):
         self.assertIn(f'MD relay relay1', p.stdout)
         self.assertEqual((self.fake / 'set').read_text().split(), ['set', 'sf0', 'peer', key(1), 'endpoint', '192.0.2.10:44001',
                                                                   'persistent-keepalive', str(sfnet.KEEPALIVE)])
-        # on relay1 and down: the relay of the slot (relay2 in the next one), the same on the other end by its clock
-        body = ('load_conf || exit 1\n' + find + f'MD["{LINK}"]=relay VI["{LINK}"]=relay1 VE["{LINK}"]=192.0.2.10:44001 ST["{LINK}"]=down\n'
-                f'steer_peer "$i" {{t}}\necho "VI ${{VI["{LINK}"]}}"')
-        slot = rp.learn_slot(2)
-        self.assertIn('VI relay1', self.script(body.replace('{t}', str(34 * slot))).stdout, 'its own slot: it waits')
-        self.assertIn('VI relay2', self.script(body.replace('{t}', str(35 * slot))).stdout)
+        # on relay1 and down: relay2 once it has stayed its time on relay1 (pi anchors: the paths give no role, and the later name
+        # anchors, so n + 1 slots), whatever the time of day
+        body = ('load_conf || exit 1\n' + find + f'MD["{LINK}"]=relay VI["{LINK}"]=relay1 VE["{LINK}"]=192.0.2.10:44001 ST["{LINK}"]=down '
+                f'LAT["{LINK}"]=1000000 SN["{LINK}"]=1000000\nsteer_peer "$i" {{t}}\necho "VI ${{VI["{LINK}"]}}"')
+        stay = rp.learn_dwell(True, 2, rp.learn_slot(2), 2)
+        self.assertLess(LINK, 'pi')
+        self.assertIn('VI relay1', self.script(body.replace('{t}', str(1000000 + stay - 1))).stdout, 'within its stay: it waits')
+        self.assertIn('VI relay2', self.script(body.replace('{t}', str(1000000 + stay))).stdout)
         # started again with WireGuard already at relay2: it is there, and it stays while up
         (self.fake / 'ep').write_text(f'{key(1)}\t203.0.113.12:44000\n')
         (self.fake / 'set').unlink()
