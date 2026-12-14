@@ -111,6 +111,14 @@ class RemoteError(RuntimeError):
     pass
 
 
+NO_LAN = 'this host takes administration over the private network only'
+
+
+class NoManagementPath(RemoteError):
+    """A host under lockdown (hosts.require_sfnet, lockdown.py) is reached over the storage network alone, and that path is not
+    there now: no connection to its LAN address is ever made instead. hostpaths records it as a finding (lockdown.no_path)."""
+
+
 # ssh starts the hop to a ProxyJump or ProxyCommand host as a command of its own, which gets none of this command line's options: that
 # hop would negotiate OpenSSH's default key exchange, classical included, outside the policy and with no exception. So no operator
 # option may add one, and a connection that may read ~/.ssh/config turns off any hop the user's config adds.
@@ -168,6 +176,7 @@ class Transport:
     kex_extra: tuple = ()              # classical algorithms beyond pqpolicy.CLASSICAL_KEX this destination may use in prefer mode
     subject_type: str | None = None    # host or device: the machine this is, when the caller knows it, so its own exception decides
     subject: str | None = None         # (else pqpolicy matches host and port to the machines there)
+    require_sfnet: bool = False        # a host under lockdown: only over the storage network (via); never a LAN argv (NoManagementPath)
 
     def __post_init__(self):
         ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
@@ -196,9 +205,16 @@ class Transport:
             self.kex = pqpolicy.kex_args(None, self.host, self.port, subject_type=self.subject_type, subject=self.subject, extra=self.kex_extra)
         return list(self.kex)
 
+    def refuse_lan(self) -> None:
+        """NoManagementPath when this connection would go to the host's own (LAN) address while it takes administration over the
+        storage network only: with require_sfnet a Transport is made only with via, the storage network address."""
+        if self.require_sfnet and not self.local and not self.via:
+            raise NoManagementPath(f'{self.host}: {NO_LAN}, and no storage network address was given for this connection')
+
     def argv(self, script: str) -> list[str]:
         if self.local:
             return ['/bin/sh', '-c', script]
+        self.refuse_lan()
         refuse_hops(self.extra_opts)
         argv = self._base() + self.kex_opts() + ([] if self.isolated else NO_HOP) + [
             '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={self.connect_timeout}',

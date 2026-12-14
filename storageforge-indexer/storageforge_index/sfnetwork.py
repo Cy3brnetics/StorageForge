@@ -33,6 +33,7 @@ changes is a rotation a person asked for: then, and only then, the next key the 
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import ipaddress
 import re
@@ -158,9 +159,31 @@ def join(conn: Conn, host, actor: str, endpoint: str | None = None, hub: bool = 
     return member
 
 
+def _guard(conn: Conn, before: dict, after: dict, what: str) -> None:
+    """The lockdown's dependency guard (lockdown.guard): a change that takes a locked host below two ways in, or leaves locked hosts
+    with no operator device, hub or membership, is refused, as a NetworkError."""
+    from . import lockdown
+    try:
+        lockdown.guard(conn, before, after, what)
+    except lockdown.LockdownError as exc:
+        raise sfnet.NetworkError(str(exc)) from None
+
+
+def _no_move_while_locked(conn: Conn, what: str) -> None:
+    """The controller's key and addresses are written into every locked host's lockdown (its admin rule, its lifeline's
+    configuration, its negative test): moving the controller or changing its key is refused while any host is locked."""
+    from . import lockdown
+    locked = lockdown.locked_hosts(conn)
+    if locked:
+        raise sfnet.NetworkError(f'{what} is refused while {", ".join(locked[:5])}{" and others" if len(locked) > 5 else ""} '
+                                 f'{"is" if len(locked) == 1 else "are"} under lockdown: their lockdown names the controller\'s key and addresses. '
+                                 'Take the lockdown off first (Unlock all), then enforce again')
+
+
 def leave(conn: Conn, host, actor: str) -> dict:
     with conn.tx():
         network = _network(conn)
+        before = copy.deepcopy(network)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
         homed = sorted({d['name'] for d in sfnet.devices(network) for s in ('a', 'b') if d.get(f'hub_{s}') == name})
         if homed:
@@ -168,6 +191,7 @@ def leave(conn: Conn, host, actor: str) -> dict:
             raise sfnet.NetworkError(f'{name} is the access hub of operator device{"s" if len(homed) > 1 else ""} {", ".join(homed)}: revoke '
                                      f'{"them" if len(homed) > 1 else "it"} and enrol again through another hub first')
         member = dict(sfnet.revoke(network, name))
+        _guard(conn, before, network, f'taking {name} off the storage network')
         _save(conn, network, actor)
     return member
 
@@ -301,6 +325,7 @@ def controller_on(conn: Conn, host, actor: str) -> dict:
         mine = sfnet.member(network, sfcontroller.NAME)
         if network.get('controller') == sfcontroller.NAME and mine and mine['state'] != 'revoked':
             raise sfnet.NetworkError('the controller is on the network through its link: remove that member first')
+        _no_move_while_locked(conn, 'moving the controller')
         if host is None:
             network['controller'] = None
             _save(conn, network, actor)
@@ -323,6 +348,8 @@ def join_controller(conn: Conn, actor: str, endpoint: str | None = None, hub: bo
         raise sfnet.NetworkError('where to call it is a host name, IPv4 or IPv6 address, without a port')
     with conn.tx():
         network = _network(conn)
+        if network.get('controller') != sfcontroller.NAME:
+            _no_move_while_locked(conn, 'moving the controller onto its link')
         member = dict(sfnet.join(network, sfcontroller.NAME, where, hub))
         network['controller'] = sfcontroller.NAME
         _save(conn, network, actor)
@@ -371,6 +398,8 @@ def rotate(conn: Conn, host, actor: str, cancel: bool = False) -> dict:
     with conn.tx():
         network = _network(conn)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
+        if not cancel and name == network.get('controller'):
+            _no_move_while_locked(conn, 'rotating the controller\'s key')
         member = dict(sfnet.cancel_rotation(network, name) if cancel else sfnet.ask_rotation(network, name))
         _save(conn, network, actor)
         if not cancel:              # a member's key rotates: its pairs get new preshared keys at the next plan, both ends staged
@@ -693,8 +722,11 @@ def set_measure(conn: Conn, on: bool, actor: str) -> dict:
     The next plan installs or removes it."""
     with conn.tx():
         network = _network(conn)
+        before = copy.deepcopy(network)
         r = network.get('relay') if isinstance(network.get('relay'), dict) else {}
         network['relay'] = {**r, 'measure': bool(on)}
+        if not on:
+            _guard(conn, before, network, 'turning relaying off')
         _save(conn, network, actor)
     return relay_of(network)
 
@@ -708,6 +740,7 @@ def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: s
         m = sfnet.member(network, name)
         if m is None or m['state'] == 'revoked':
             raise sfnet.NetworkError(f'{name} is not a member of the storage network')
+        before = copy.deepcopy(network)
         if relay is not None:
             m['relay'] = bool(relay)
         if domain is not None:
@@ -718,6 +751,7 @@ def set_relay(conn: Conn, host, actor: str, relay: bool | None = None, domain: s
                 m['domain'] = d
             else:
                 m.pop('domain', None)
+        _guard(conn, before, network, f'taking the relay role from {name}' if relay is False else f'moving {name} to another failure domain')
         _save(conn, network, actor)
     return {'host': m['host'], 'relay': bool(m.get('relay')), 'domain': m.get('domain')}
 
@@ -1097,22 +1131,34 @@ def route(conn: Conn, host: str, port: int | None = None) -> str | None:
 
 _UNREACHED: dict = {}              # (address, port) -> when a connection over the network last failed
 RETRY = 60
+LOCKED_RETRY = 5                   # a host under lockdown (require_sfnet) has no other path: it is tried again after seconds, not a minute
+
+
+def _locked(conn: Conn, host: str, port: int | None) -> bool:
+    """Whether the host takes administration over the storage network only (hosts.require_sfnet, set by a confirmed lockdown)."""
+    if port is None:
+        got = conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': str(host)})
+    else:
+        got = conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE (ssh_host = :h OR lower(hostname) = lower(:h)) AND coalesce(ssh_port, 22) = :p',
+                          {'h': str(host), 'p': int(port)})
+    return bool(got)
 
 
 def via(conn: Conn, host: str, port: int | None = None, probe=None) -> str | None:
     """route(), and the address answers on the host's SSH port. A connection that fails is not tried again for a minute, so a
-    network that is down costs one short wait and not one per connection. The SSH host key is checked as it always is: the
-    address is only the path."""
+    network that is down costs one short wait and not one per connection; for a host under lockdown, which has no other path,
+    after LOCKED_RETRY seconds. The SSH host key is checked as it always is: the address is only the path."""
     try:
         address = route(conn, host, port)
         if address is None:
             return None
+        retry = LOCKED_RETRY if _locked(conn, host, port) else RETRY
         if port is None:
             port = (conn.all('SELECT ssh_port FROM hosts WHERE lower(hostname) = lower(:h)', {'h': str(host)}) or [[22]])[0][0]
     except Exception:
         return None                # the network is an extra path: nothing about it may stop a scan
     at = (address, int(port or 22))
-    if time.time() - _UNREACHED.get(at, 0) < RETRY:
+    if time.time() - _UNREACHED.get(at, 0) < retry:
         return None
     try:
         (probe or _answers)(*at)
@@ -1784,6 +1830,14 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
 
     rc, err_text = run_pass(f'{ifname} interface')
     if rc != 0 and ('is not a WireGuard interface' in err_text or 'StorageForge did not make it' in err_text):
+        from . import lockdown
+        locked = lockdown.locked_hosts(conn)
+        if locked:
+            # a new interface name resets every member: a locked host would take SSH only on an interface nothing has a key for yet
+            out.append(f'  conflict  the interface name {ifname} is in use on a host, and switching to another is refused while '
+                       f'{", ".join(locked[:5])} {"is" if len(locked) == 1 else "are"} under lockdown: '
+                       'free the name on that host, or take the lockdown off first\n')
+            return 1
         # Another StorageForge instance or bridge owns this interface name: tear down any host that just brought up the old
         # interface (otherwise its duplicate subnet route shadows the new one), switch to a fresh UUID-based sf-<hex> + port, and retry.
         old_iface, old_net = ifname, _network(conn)

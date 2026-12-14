@@ -8,6 +8,7 @@ environment, no `incus list --format json` (its config can hold cloud-init data)
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import time
@@ -63,6 +64,10 @@ for f in /etc/pve/corosync.conf /etc/corosync/corosync.conf; do
   awk '/^[ \t]*node[ \t]*\{/ { inn = 1; n = ""; a = "" } inn && /^[ \t]*name:/ { n = $2 } inn && /^[ \t]*ring0_addr:/ { a = $2 }
        inn && /^[ \t]*\}/ { if (a != "") printf "c\t%s\t%s\n", n, a; inn = 0 }' "$f" | head -n 64
   break
+done
+# the lifeline the host opened by itself (storageforge-lifeline), and the one it last closed: each a line of JSON it wrote
+for f in open:/var/lib/storageforge/lockdown-lifeline.json last:/var/lib/storageforge/lockdown-lifeline.last.json; do
+  [ -r "${f#*:}" ] && printf 'L\t%s\t%s\n' "${f%%:*}" "$(head -c 600 "${f#*:}" | tr -d '\n\t')"
 done
 if has nft && timeout 10 nft list table inet storageforge_lockdown >/dev/null 2>&1; then
   printf 't\tloaded\n'
@@ -483,6 +488,7 @@ def parse_lockdown(lines: list[str]) -> dict:
     interfaces, 'addresses': {interface: [address/prefix]}, 'cluster': [{'name', 'address'}], 'loaded': the lockdown table is there,
     'log': the lines of its log (lockdown.parse_log reads each)}. Anything out of shape is left out."""
     ifaces, cluster, log, loaded = [], [], [], False
+    lifeline: dict = {'open': None, 'last': None}
     kinds: dict = {}
     default: list = []
     addresses: dict = {}
@@ -503,9 +509,26 @@ def parse_lockdown(lines: list[str]) -> dict:
             cluster.append({'name': parts[1][:63] if re.fullmatch(r'[A-Za-z0-9._-]{0,63}', parts[1]) else '', 'address': parts[2]})
         elif parts[0] == 't' and len(parts) == 2 and parts[1] == 'loaded':
             loaded = True
+        elif parts[0] == 'L' and len(parts) == 3 and parts[1] in ('open', 'last'):
+            lifeline[parts[1]] = _lifeline(parts[2])
         elif parts[0] == 'j' and len(parts) >= 2 and len(log) < 400:
             log.append('\t'.join(parts[1:])[:600])
-    return {'interfaces': ifaces[:200], 'kinds': kinds, 'default': default[:16], 'addresses': addresses, 'cluster': cluster, 'loaded': loaded, 'log': log}
+    return {'interfaces': ifaces[:200], 'kinds': kinds, 'default': default[:16], 'addresses': addresses, 'cluster': cluster, 'loaded': loaded, 'log': log,
+            'lifeline': lifeline}
+
+
+def _lifeline(text: str) -> dict | None:
+    """One lifeline file as storageforge-lifeline writes it: {'opened_at', 'reason', 'fresh_since', 'closed_at'}, or None when it is
+    out of shape. An open file that cannot be read still says the lifeline is open: {'opened_at': None, 'reason': 'unreadable'}."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return {'opened_at': None, 'reason': 'unreadable', 'fresh_since': None, 'closed_at': None}
+    if not isinstance(d, dict):
+        return {'opened_at': None, 'reason': 'unreadable', 'fresh_since': None, 'closed_at': None}
+    num = lambda v: v if type(v) is int and 0 <= v < 1 << 40 else None     # noqa: E731
+    reason = d.get('reason') if isinstance(d.get('reason'), str) and re.fullmatch(r'[a-z-]{1,40}', d['reason']) else 'unknown'
+    return {'opened_at': num(d.get('opened_at')), 'reason': reason, 'fresh_since': num(d.get('fresh_since')), 'closed_at': num(d.get('closed_at'))}
 
 
 def parse_init(lines: list[str]) -> str | None:
@@ -578,6 +601,12 @@ def measure(db, conn: Conn, host, actor: str) -> dict:
     try:
         from . import accessrules                  # the StorageForge network rules' counters, for its Traffic tab
         accessrules.ingest(conn, name, data, now)
+    except Exception:                              # noqa: BLE001
+        from . import errlog
+        errlog.trace()
+    try:
+        from . import lockdown                     # the lifeline, a console unlock, the exposure check after an enforce: audited once each
+        lockdown.heard(db, conn, name, data, now)
     except Exception:                              # noqa: BLE001
         from . import errlog
         errlog.trace()
