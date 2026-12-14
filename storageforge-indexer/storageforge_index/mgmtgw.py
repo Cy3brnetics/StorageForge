@@ -10,6 +10,9 @@ LAN), the one that carries it now (`active`), the administration ports it is rea
                                recorded in the crypto inventory. No other member is given it, so a member's own LAN keeps its route.
                                WireGuard gives a range to one peer at a time, so of two gateways only the active one carries it;
                                failover() moves it to the other, and the next plan's wg-peer steps say so to the controller and hubs.
+                               Where the controller runs on its link, the link routes it on sf0 itself (link version 5), so the
+                               controller reaches what is behind the gateway (controller_route); the wg-peer step routes it on a
+                               member. A route no peer carries any longer goes, on both: a subnet taken away leaves none behind.
     what a gateway forwards    the sfnet table's forward chain on each gateway, active or standby (accessrules._gateway_forward): from
                                the controller's own addresses and the operator devices' /32s, arriving on the interface, to the
                                subnet's administration ports, and the replies; everything else between the interface and the subnet
@@ -29,6 +32,8 @@ default route, or a LAN the controller's member or an access hub is on (whose ro
                                              dependency guard when a locked host's BMC console is reached only through it
     failover(conn, actor, subnet, to)        the other gateway carries the subnet from the next plan
     set_bmc / remove_bmc / tick              the BMCs of a subnet and the checklist items a person vouches for
+    probe_bmc(conn, actor, subnet, address)  ask the BMC from the controller, through the gateway, what it answers (bmcprobe.py): plain
+                                             HTTP, its TLS, Redfish's service root, IPMI over LAN before a session; kept on its record
     listing(conn)                            each subnet, its gateways (with their LAN address and whether their rules are on), warnings,
                                              and each BMC's checklist, the forward path verified by exposure from the gateway's reading
     plan(conn, actor, rollback, open_vault)  sfnet-rules on every gateway and access hub, then the network's own steps
@@ -41,6 +46,11 @@ BMCs have no access list StorageForge writes. Each gets a checklist: what the re
 carried; exposure walks the active gateway's forward chain from the controller, from another member and to a port that is not an
 administration port), and what only a person can see at the BMC is ticked by a person, who and when recorded. A BMC that answers plain
 HTTP is a finding: an access hub and the gateway's LAN leg see what an operator sends it.
+
+A probe from the controller (bmcprobe.py) is evidence too: what it saw against an item (plain HTTP or TLS below 1.2 under https;
+cipher suite 0, an anonymous login, a null user name or IPMI 1.5 without authentication under ipmi) counts against the BMC whatever a
+person ticked, and the page says why. A probe that saw nothing wrong never ticks an item for a person: a BMC answers what it is asked,
+not what its own access list or its accounts are. Tested against DMTF's Redfish mockup server and OpenIPMI's ipmi_sim, not a real BMC.
 """
 from __future__ import annotations
 
@@ -68,7 +78,7 @@ CHECKS = (('acl', 'Its own access list, where it has one, lets in the gateways\'
           ('ipmi', 'IPMI over LAN is off, or on with cipher suite 0 and anonymous login refused'),
           ('dedicated', 'It is on its own management port, not shared with the host\'s data network'),
           ('firmware', 'Its firmware is current'))
-AUTO = ('carried', 'forward', 'https')
+AUTO = ('carried', 'forward', 'https', 'probe')
 # ros-service-from: the services of a RouterOS device it limits, and the ports they answer on
 SERVICES = ('winbox', 'api', 'api-ssl', 'www', 'www-ssl', 'ssh')
 SERVICE_PORTS = {'winbox': 8291, 'api': 8728, 'api-ssl': 8729, 'www': 80, 'www-ssl': 443, 'ssh': 22}
@@ -352,6 +362,30 @@ def remove_bmc(conn: Conn, actor: str, subnet, address) -> dict:
     return {'subnet': rec['subnet'], 'address': ip, 'removed': True}
 
 
+def probe_bmc(conn: Conn, actor: str, subnet, address, probe=None) -> dict:
+    """Ask the BMC what it answers, from the controller through the subnet's active gateway (bmcprobe.probe, on the ports the subnet
+    forwards), and keep that on its record with who asked and when. Refused while no gateway carries the subnet."""
+    from . import accessrules, bmcprobe
+    network = sfnetwork._network(conn)
+    rec = _record(network, subnet)
+    got = next((b for b in rec.get('bmcs') or [] if b['address'] == str(address or '').strip()), None)
+    if got is None:
+        raise LookupError(f'no BMC {str(address)[:60]} on {rec["subnet"]}')
+    if not next((r['carried'] for r in sfnet.mgmt_subnets(network) if r['subnet'] == rec['subnet']), False):
+        raise sfnet.NetworkError(f'no gateway carries {rec["subnet"]}: there is no way to the BMC to ask it')
+    tcp, udp = accessrules.gateway_ports(rec)
+    result = (probe or bmcprobe.probe)(got['address'], tcp=tcp, udp=udp)       # no transaction is held while the BMC answers
+    with conn.tx():
+        network = sfnetwork._network(conn)
+        rec = _record(network, subnet)
+        got = next((b for b in rec.get('bmcs') or [] if b['address'] == str(address or '').strip()), None)
+        if got is None:
+            raise LookupError(f'no BMC {str(address)[:60]} on {rec["subnet"]}')
+        got['probe'] = {**result, 'by': actor[:60], 'via': rec.get('active')}
+        sfnetwork._save(conn, network, actor)
+    return got
+
+
 def tick(conn: Conn, actor: str, subnet, address, item: str, done: bool) -> dict:
     """A person vouches for (or takes back) one item of a BMC's checklist that only they can see: who and when are kept with it."""
     if item not in dict(CHECKS):
@@ -453,13 +487,33 @@ def checklist(conn: Conn, network: dict, rec: dict, bmc: dict, readings: dict | 
     ctl = () if network.get('controller') else _controller_addresses(conn, network, rec['active'])
     got = forward_check(network, rec, bmc, fw, lan_if, ctl) if carried else {'ok': None, 'text': 'nothing to check until a gateway carries it'}
     out.append({'item': 'forward', 'auto': True, 'ok': got['ok'], 'text': got['text']})
+    from . import bmcprobe
+    pr = bmc.get('probe') if isinstance(bmc.get('probe'), dict) else None
+    found = bmcprobe.findings(pr)
+    against = [f['text'] for f in found if f['item'] == 'https']
     plain = 80 in (bmc.get('ports') or [])
-    out.append({'item': 'https', 'auto': True, 'ok': not plain,
-                'text': 'it answers plain HTTP on 80: an access hub and the gateway\'s LAN leg see what an operator sends it, its password too. '
-                        'Turn HTTP off on the BMC and use 443' if plain else 'its panel is reached over TLS only'})
+    if against:
+        out.append({'item': 'https', 'auto': True, 'ok': False, 'text': '; '.join(against)})
+    elif pr and pr.get('reached'):
+        tls = pr.get('tls') or {}
+        out.append({'item': 'https', 'auto': True, 'ok': True, 'text': 'the probe saw no plain HTTP' + (f', and {tls["version"]} on 443' if tls.get('version') else '')})
+    else:
+        out.append({'item': 'https', 'auto': True, 'ok': not plain,
+                    'text': 'it answers plain HTTP on 80: an access hub and the gateway\'s LAN leg see what an operator sends it, its password too. '
+                            'Turn HTTP off on the BMC and use 443' if plain else 'its panel is reached over TLS only, by the ports recorded for it'})
+    if pr is None:
+        out.append({'item': 'probe', 'auto': True, 'ok': None, 'text': 'not asked from the controller yet'})
+    else:
+        out.append({'item': 'probe', 'auto': True, 'ok': bool(pr.get('reached')), 'text': bmcprobe.summary(pr), 'by': pr.get('by'), 'at': pr.get('at')})
     for item, text in CHECKS:
         c = (bmc.get('checks') or {}).get(item)
-        out.append({'item': item, 'auto': False, 'ok': bool(c), 'text': text, 'by': (c or {}).get('by'), 'at': (c or {}).get('at')})
+        c = c if isinstance(c, dict) else None
+        seen = [f['text'] for f in found if f['item'] == item]
+        row = {'item': item, 'auto': False, 'ok': bool(c) and not seen, 'text': text, 'by': (c or {}).get('by'), 'at': (c or {}).get('at'), 'seen': '; '.join(seen) or None,
+               'contradicted': bool(c) and bool(seen)}
+        if item == 'ipmi' and not seen and pr and 'ipmi' in (pr.get('asked') or ()) and pr.get('reached') and not pr.get('ipmi'):
+            row['seen'] = 'IPMI over LAN did not answer the controller on 623'
+        out.append(row)
     return out
 
 
@@ -476,6 +530,33 @@ def warnings(network: dict, rec: dict) -> list[dict]:
     if not next((r['carried'] for r in sfnet.mgmt_subnets(network) if r['subnet'] == rec['subnet']), False):
         out.append({'level': 'crit', 'code': 'uncarried', 'text': f'no active gateway carries {rec["subnet"]}: fail over to the other, or add one'})
     return out
+
+
+def controller_route(network: dict, rec: dict, link: dict | None) -> dict | None:
+    """Whether the controller itself reaches the subnet, where it runs on its link (sfcontroller.report(): link version 5 routes each
+    range a peer carries on sf0): {'ok' (True, False, None: not known yet), 'text'}. None where the controller is a member host, whose
+    wg-peer step routes it, or the subnet is carried by nobody."""
+    if network.get('controller') != sfcontroller.NAME or not next((r['carried'] for r in sfnet.mgmt_subnets(network) if r['subnet'] == rec['subnet']), False):
+        return None
+    if not link or not link.get('running'):
+        return {'ok': None, 'text': 'the controller\'s link is not running: it routes the subnet once it is'}
+    if (link.get('version') or 1) < sfcontroller.LINK_ROUTES:
+        return {'ok': False, 'text': f'the controller\'s link is from an earlier release and routes no management subnet, so the controller itself does not reach '
+                                     f'{rec["subnet"]}: {sfcontroller.OLD_LINK}'}
+    if rec['subnet'] in (link.get('route_clash') or ()):
+        return {'ok': False, 'text': f'where the controller runs, {rec["subnet"]} is a LAN or a route of its own already, so the link leaves it there and does '
+                                     'not route it into the network: the controller reaches that LAN directly, not through the gateway'}
+    if rec['subnet'] in (link.get('routes') or ()):
+        return {'ok': True, 'text': f'the controller routes {rec["subnet"]} through the network to {rec.get("active")}'}
+    return {'ok': None, 'text': 'the controller\'s link has not routed the subnet yet: it does once the subnet is on the gateway\'s peer there, a few seconds '
+                                'after the network\'s next change is applied'}
+
+
+def _link(readings: dict) -> dict | None:
+    """What the controller's link last reported, read once per listing."""
+    if ' link' not in readings:
+        readings[' link'] = sfcontroller.report() if sfcontroller.configured() else None
+    return readings[' link']
 
 
 def _rules_on(reading: dict | None) -> bool | None:
@@ -502,9 +583,12 @@ def describe(conn: Conn, subnet: str, network: dict | None = None, readings: dic
         gws.append({'host': g, 'active': g == rec['active'], 'lan': lan[0] if lan else (rec.get('lan') or {}).get(g), 'lan_iface': lan[1] if lan else None,
                     'lan_seen': bool(lan), 'member': m.get('state'), 'rules': _rules_on(readings[g])})
     tcp, udp = _ports_of(rec)
+    route = controller_route(network, rec, _link(readings))
+    said = warnings(network, rec) + ([{'level': 'warn', 'code': 'ctlroute', 'text': route['text']}] if route and route['ok'] is False else [])
     return {'subnet': rec['subnet'], 'name': rec.get('name') or '', 'active': rec['active'], 'carried': carried, 'gateways': gws, 'tcp': tcp, 'udp': udp,
-            'warnings': warnings(network, rec), 'created': rec.get('created'), 'created_by': rec.get('created_by'),
-            'bmcs': [{**{k: b.get(k) for k in ('address', 'name', 'ports', 'added', 'added_by')}, 'checklist': checklist(conn, network, rec, b, readings)}
+            'controller_route': route, 'warnings': said, 'created': rec.get('created'), 'created_by': rec.get('created_by'),
+            'bmcs': [{**{k: b.get(k) for k in ('address', 'name', 'ports', 'added', 'added_by')}, 'probed': (b.get('probe') or {}).get('at') if isinstance(b.get('probe'), dict) else None,
+                      'checklist': checklist(conn, network, rec, b, readings)}
                      for b in rec.get('bmcs') or []]}
 
 
@@ -655,6 +739,9 @@ def problems(conn: Conn) -> dict:
             for c in b['checklist']:
                 if c['item'] == 'https' and c['ok'] is False:
                     out[f'mgmtgw-http:{b["address"]}'] = ('mgmtgw', b['address'], f'The BMC {b["name"] or b["address"]} answers plain HTTP', c['text'], 'warn')
+                if c['item'] == 'ipmi' and c.get('seen') and c['ok'] is False and not c['seen'].startswith('IPMI over LAN did not answer'):
+                    out[f'mgmtgw-ipmi:{b["address"]}'] = ('mgmtgw', b['address'], f'The BMC {b["name"] or b["address"]} takes a login it should not', c['seen'],
+                                                         'crit' if 'cipher suite 0' in c['seen'] or 'anonymous' in c['seen'] else 'warn')
                 if c['item'] == 'forward' and c['ok'] is False:
                     out[f'mgmtgw-forward:{b["address"]}'] = ('mgmtgw', b['address'], f'The BMC {b["name"] or b["address"]} is reached by more than it should',
                                                             c['text'], 'crit')

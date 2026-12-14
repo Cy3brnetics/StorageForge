@@ -446,7 +446,7 @@ class Kept(unittest.TestCase):
         mgmtgw.tick(self.conn, 'gabe', SUBNET, '192.168.88.20', 'accounts', True)
         listed = mgmtgw.listing(self.conn)
         checks = {c['item']: c for c in listed['subnets'][0]['bmcs'][0]['checklist']}
-        self.assertEqual(list(checks), ['carried', 'forward', 'https', 'acl', 'accounts', 'ipmi', 'dedicated', 'firmware'])
+        self.assertEqual(list(checks), ['carried', 'forward', 'https', 'probe', 'acl', 'accounts', 'ipmi', 'dedicated', 'firmware'])
         self.assertEqual((checks['carried']['ok'], checks['forward']['ok'], checks['https']['ok'], checks['accounts']['ok'], checks['accounts']['by']),
                          (True, None, False, True, 'gabe'))
         alerts = mgmtgw.problems(self.conn)
@@ -456,6 +456,51 @@ class Kept(unittest.TestCase):
         self.assertNotIn('accounts', sfnetwork.load(self.conn)['mgmt'][0]['bmcs'][0]['checks'])
         mgmtgw.remove_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20')
         self.assertEqual(sfnetwork.load(self.conn)['mgmt'][0]['bmcs'], [])
+
+    def test_a_probe_is_kept_and_counts_against_a_tick(self):
+        mgmtgw.add(self.conn, 'gabe', SUBNET, 'pve')
+        mgmtgw.set_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', 'idrac')
+        mgmtgw.tick(self.conn, 'gabe', SUBNET, '192.168.88.20', 'ipmi', True)
+        asked = []
+
+        def fake(address, tcp, udp):
+            asked.append((address, tuple(tcp), tuple(udp)))
+            return {'at': 7, 'reached': True, 'asked': ['http', 'tls', 'ipmi'], 'http': 'redirect', 'tls': {'version': 'TLSv1.3', 'cipher': 'x'},
+                    'redfish': None, 'ipmi': {'answers': True, 'anonymous': True, 'cipher0': False}, 'findings': []}
+        got = mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', probe=fake)
+        self.assertEqual(asked, [('192.168.88.20', tuple(sfnet.GATEWAY_TCP), tuple(sfnet.GATEWAY_UDP))], 'the ports the subnet forwards')
+        self.assertEqual((got['probe']['by'], got['probe']['via']), ('gabe', 'pve'))
+        checks = {c['item']: c for c in mgmtgw.listing(self.conn)['subnets'][0]['bmcs'][0]['checklist']}
+        self.assertEqual((checks['https']['ok'], checks['probe']['ok'], checks['ipmi']['ok'], checks['ipmi']['contradicted']), (True, True, False, True))
+        self.assertIn('anonymous login', checks['ipmi']['seen'])
+        alerts = mgmtgw.problems(self.conn)
+        self.assertEqual(alerts['mgmtgw-ipmi:192.168.88.20'][4], 'crit')
+        with self.assertRaises(LookupError):
+            mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.21', probe=fake)
+        net = sfnetwork._network(self.conn)
+        net['mgmt'][0]['active'] = None
+        sfnetwork._save(self.conn, net, 'gabe')
+        with self.assertRaisesRegex(sfnet.NetworkError, 'no gateway carries'):
+            mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', probe=fake)
+        self.assertEqual(len(asked), 1, 'nothing is asked of a BMC there is no way to')
+
+    def test_whether_the_controller_routes_a_subnet_on_its_link(self):
+        from storageforge_index import sfcontroller
+        n = network()
+        rec = n['mgmt'][0]
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {'running': True}), 'the controller is a member host: its wg-peer step routes it')
+        n['controller'] = sfcontroller.NAME
+        link = {'running': True, 'version': sfcontroller.LINK_VERSION, 'routes': {SUBNET}, 'route_clash': set()}
+        self.assertTrue(mgmtgw.controller_route(n, rec, link)['ok'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {**link, 'routes': set()})['ok'], 'not routed yet')
+        self.assertFalse(mgmtgw.controller_route(n, rec, {**link, 'routes': set(), 'route_clash': {SUBNET}})['ok'])
+        old = mgmtgw.controller_route(n, rec, {**link, 'version': 4})
+        self.assertFalse(old['ok'])
+        self.assertIn('earlier release', old['text'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {'running': False})['ok'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, None)['ok'])
+        rec['active'] = None
+        self.assertIsNone(mgmtgw.controller_route(n, rec, link), 'carried by nobody: nothing to route')
 
     def test_the_plan_loads_the_rules_on_the_gateways_and_hubs(self):
         mgmtgw.add(self.conn, 'gabe', SUBNET, 'pve')
@@ -540,6 +585,11 @@ class Kept(unittest.TestCase):
         self.assertEqual(admin.post('/api/sfnet/gateways', json={'subnet': SUBNET, 'gateway': 'nas'}).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'name': 'idrac'}).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'item': 'firmware', 'done': True}).status_code, 200)
+        seen = {'at': 1, 'reached': False, 'asked': ['http', 'tls', 'ipmi'], 'http': None, 'tls': None, 'redfish': None, 'ipmi': None, 'findings': []}
+        with mock.patch('storageforge_index.bmcprobe.probe', return_value=seen) as probe:
+            got = admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'probe': True})
+        self.assertEqual((got.status_code, got.get_json()['probe']['reached'], probe.call_args[0][0]), (200, False, '192.168.88.20'))
+        self.assertEqual(viewer.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'probe': True}).status_code, 403)
         self.assertEqual(admin.post('/api/sfnet/gateways/failover', json={'subnet': SUBNET}).get_json()['active'], 'nas')
         self.assertEqual(admin.post('/api/sfnet/gateways/plan', json={}).status_code, 400, 'no rollback timer')
         self.assertEqual(admin.post('/api/sfnet/gateways/plan', json={'rollback': 10}).status_code, 200)
@@ -551,7 +601,7 @@ class Kept(unittest.TestCase):
         self.assertEqual([g['host'] for g in listed['subnets'][0]['gateways']], ['pve', 'nas'])
         actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'sfnet.gateway.%' OR action LIKE 'sfnet.bmc.%' "
                                                "OR action = 'device.service-from' ORDER BY audit_id")]
-        self.assertEqual(actions, ['sfnet.gateway.add', 'sfnet.gateway.add', 'sfnet.bmc.set', 'sfnet.bmc.check', 'sfnet.gateway.failover', 'sfnet.gateway.plan',
+        self.assertEqual(actions, ['sfnet.gateway.add', 'sfnet.gateway.add', 'sfnet.bmc.set', 'sfnet.bmc.check', 'sfnet.bmc.probe', 'sfnet.gateway.failover', 'sfnet.gateway.plan',
                                    'device.service-from'])
 
 

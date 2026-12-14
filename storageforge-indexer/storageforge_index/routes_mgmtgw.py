@@ -62,10 +62,16 @@ def register(web, ctx):
     @step_up
     def api_sfnet_gateway_bmc():
         """{subnet, address, name?, ports?} to record a BMC; {subnet, address, remove: true} to take it off; {subnet, address, item,
-        done} to tick a checklist item (or take the tick back)."""
+        done} to tick a checklist item (or take the tick back); {subnet, address, probe: true} to ask it from the controller, through the
+        gateway, what it answers (bmcprobe.py), kept on its record."""
         body = json_body()
         subnet, address = body.get('subnet'), body.get('address')
-        if body.get('remove') is True:
+        if body.get('probe') is True:
+            out = mgmtgw.probe_bmc(conn(), actor(), subnet, address)
+            pr = out.get('probe') or {}
+            core.audit(conn(), actor(), 'sfnet.bmc.probe', 'ok', out['address'], {'subnet': subnet, 'reached': pr.get('reached'),
+                                                                                     'findings': [f['code'] for f in pr.get('findings') or []]})
+        elif body.get('remove') is True:
             out = mgmtgw.remove_bmc(conn(), actor(), subnet, address)
             core.audit(conn(), actor(), 'sfnet.bmc.remove', 'ok', str(address or '')[:60], {'subnet': out['subnet']})
         elif body.get('item'):
