@@ -23,6 +23,15 @@ nobody asked for is never taken: confirm() reports it.
 A peer is trusted for its own address and nothing more (`/32`), so one host that is taken over cannot answer for another's address.
 In the hub topology a hub is trusted for the whole range, because traffic between two spokes goes through it.
 
+Relays (the ring design, section 3) change none of that: a pair one end of which cannot reach the other directly is carried by a
+third member that copies its sealed datagrams, one hop, and AllowedIPs never change. What changes is a peer's endpoint, and it has
+one writer on each end: the caller of the pair steers it (the path probe, ringpath.AGENT), and the callee's WireGuard follows the
+authenticated packets to the relay by itself. So an endpoint seen at a relay allocated to the pair (network['allocations']: the
+relay address and port on the caller, the relay address with any port on the callee) is the network as it should be, not drift:
+steps() writes no peer for it, and the pull script (mirror_pull_script) leaves the endpoint of a pair the signed paths say is
+relayed, or that is at one of its relays now, as it is. The signed paths are a section of the directory (directory_payload), and a
+directory with one is taken only with both signatures, Ed25519 and ML-DSA-87.
+
 Operator devices (sfnetdevices.py) are people's laptops and phones. They are not members: each has two /32s from the operator slice
 (the top /26 of a range of /24 or larger, which join() never hands to a member), one homed to access hub A and one to hub B, and a
 peer entry on its two hubs only. Every other member trusts hub A's peer for the /32s homed to A as well, and hub B's for B's: the one
@@ -405,18 +414,103 @@ def pairs(network: dict) -> set[str]:
     return out
 
 
+def split_endpoint(text) -> tuple[str, int | None] | None:
+    """(address, port) of 'a.b.c.d:port' or '[v6]:port', the address as ipaddress writes it; None when it is no IP endpoint."""
+    t = str(text or '').strip()
+    if not t or t == '(none)':
+        return None
+    host, port = t, None
+    if t.startswith('['):
+        host, _, rest = t[1:].partition(']')
+        port = int(rest[1:]) if rest.startswith(':') and rest[1:].isdigit() else None
+    elif t.count(':') == 1:
+        host, _, p = t.partition(':')
+        port = int(p) if p.isdigit() else None
+    try:
+        return str(ipaddress.ip_address(host)), port
+    except ValueError:
+        return None
+
+
+def relay_endpoint(network: dict, relay: str, port: int) -> str | None:
+    """Where a caller sends to reach this relay's port: the relay member's own endpoint address with the port."""
+    m = member(network, relay)
+    got = split_endpoint(format_endpoint((m or {}).get('endpoint'), port)) if m and m.get('endpoint') else None
+    if not got:
+        return None
+    return f'[{got[0]}]:{port}' if ':' in got[0] else f'{got[0]}:{port}'
+
+
+def relay_tolerated(network: dict, host: str, peer: str, seen_endpoint) -> bool:
+    """Whether the endpoint this host shows for this peer is one a relay allocated to the pair (network['allocations']) puts there:
+    on the caller, the relay's address and its port for the pair, which the path probe set; on the callee, the relay's address with
+    any port, where WireGuard followed the caller's packets, or any address the internet does not route when the relay shares the callee's
+    failure domain (near): it reaches the callee across their LAN, from its LAN address, which the network does not record. Such an
+    endpoint is the network as it should be, not drift."""
+    seen = split_endpoint(seen_endpoint)
+    if seen is None:
+        return False
+    key = pair_key(host, peer)
+    for x in network.get('allocations') or []:
+        if not isinstance(x, dict) or x.get('pair') != key or type(x.get('port')) is not int:
+            continue
+        if x.get('callee') == host and relay_near(network, str(x.get('relay') or ''), host) and not ipaddress.ip_address(seen[0]).is_global:
+            return True
+        at = split_endpoint(relay_endpoint(network, str(x.get('relay') or ''), x['port']))
+        if at is None or at[0] != seen[0]:
+            continue
+        if x.get('caller') == host and seen[1] == at[1]:
+            return True
+        if x.get('callee') == host:
+            return True
+    return False
+
+
+def relay_near(network: dict, relay: str, callee: str) -> bool:
+    """Whether the relay shares the callee's failure domain (both tagged, the same tag): the same site or LAN, so it may forward to
+    the callee's LAN address, and the callee then sees the caller's packets come from the relay's LAN address."""
+    r, c = member(network, relay) or {}, member(network, callee) or {}
+    return bool(r.get('domain')) and r.get('domain') == c.get('domain')
+
+
+# how recent a handshake shows a tunnel working where it is: WireGuard renews one every two minutes while packets flow
+WORKING_HANDSHAKE = 180
+
+
+def _drifted(network: dict, host: str, want: dict, seen: dict, taken_at=None) -> bool:
+    """Whether a peer's endpoint as seen is not the one it should have: only for a peer called at a fixed IP address (none behind a
+    NAT, which roams, nor one called by name, which a reading shows resolved), never for an endpoint a relay of the pair put there,
+    and never for a peer the reading (taken at taken_at) shows a handshake with in the last WORKING_HANDSHAKE seconds: a peer with
+    two uplinks, routed by policy or behind a port forward answers from another address than the one it is called at, and its
+    tunnel works there; setting the endpoint back would only move it again."""
+    m = member(network, want['host'])
+    if not m or m.get('nat') or not want.get('endpoint') or not seen.get('endpoint'):
+        return False
+    wanted, have = split_endpoint(want['endpoint']), split_endpoint(seen['endpoint'])
+    if wanted is None or have is None or wanted == have:
+        return False
+    shook = seen.get('handshake')
+    if taken_at and type(shook) is int and shook and float(taken_at) - shook <= WORKING_HANDSHAKE:
+        return False
+    return not relay_tolerated(network, host, want['host'], seen['endpoint'])
+
+
 def _seen(interfaces, iface: str = INTERFACE) -> dict | None:
     """The StorageForge WireGuard interface record of a scan's WireGuard read (inframeasure.parse_wireguard), or None."""
     return next((i for i in interfaces or [] if isinstance(i, dict) and i.get('name') == iface), None)
 
 
-def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=()) -> list[dict]:
+def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=(), taken_at=None) -> list[dict]:
     """Plan steps that take this host's sfnet interface from what the scan saw to what it should be: peers to add or change, then peers to
     revoke. Anything on it that is not wanted is revoked, whoever put it there: the interface is StorageForge's.
 
     psk: {peer host: the vault secret holding the pair's preshared key}. A peer with one is set again when the reading shows no
     preshared key on it (or a reading too old to say), and when it is in restage: a key this host has not been given yet, as
-    after a new pair key is made. The reading cannot tell an old key from a new one, so restage is how a rotation reaches it."""
+    after a new pair key is made. The reading cannot tell an old key from a new one, so restage is how a rotation reaches it.
+
+    A peer called at a fixed address whose endpoint is seen somewhere else is set again, unless a relay allocated to the pair put it
+    there, on either end (relay_tolerated): that is the path probe's or WireGuard's doing, and the network as it should be; nor one
+    the reading, taken at taken_at, shows a recent handshake with (_drifted)."""
     ifname = iface_of(network)
     want = {p['public_key']: p for p in desired_peers(network, host)}
     iface = _seen(interfaces, ifname)
@@ -424,7 +518,8 @@ def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage
     psk, out = psk or {}, []
     for key, p in want.items():
         seen, secret = have.get(key), psk.get(p['host']) or ''
-        if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)):
+        if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)) \
+                or _drifted(network, host, p, seen, taken_at):
             out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
                                                       'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
                         'why': f'{p["host"]} is on the storage network'})
@@ -469,8 +564,9 @@ def confirm(network: dict, seen: dict) -> dict:
     return out
 
 
-def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None, ttl: int = 86400) -> dict:
-    """Signed-head directory payload so roaming peers can verify current controller/hub/peer endpoints from any mirror."""
+def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None, ttl: int = 86400, paths: dict | None = None) -> dict:
+    """Signed-head directory payload so roaming peers can verify current controller/hub/peer endpoints from any mirror. paths: the
+    relay paths (sfnetwork.paths_section), signed with the rest; a directory that has them is taken only with both signatures."""
     import time
     now = int(issued if issued is not None else time.time())
     port = int(network['port'])
@@ -502,7 +598,36 @@ def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None,
         'expires': now + max(60, int(ttl)),
         'head': head,
         'peers': peers,
+        **({'paths': check_paths(paths)} if paths is not None else {}),
     }
+
+
+MAX_PATH_PAIRS = 2000
+MAX_PATH_RELAYS = 5
+
+
+def check_paths(paths) -> dict:
+    """The paths section of a directory, checked: {'policy': {...}, 'pairs': [{'pair': [a, b], 'caller', 'callee', 'mode',
+    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}]}]}; near: the relay shares the callee's failure domain. NetworkError when it is not one: names, endpoints
+    and ports of the storage network's relay range only, at most five relays a pair, a relay never an end of its own pair."""
+    from . import ringpath
+    lo, hi = ringpath.RELAY_PORTS['sfnet']
+    if not isinstance(paths, dict) or not isinstance(paths.get('pairs'), list) or len(paths['pairs']) > MAX_PATH_PAIRS \
+            or not isinstance(paths.get('policy'), dict):
+        raise NetworkError('the paths section is not one')
+    for e in paths['pairs']:
+        pair = e.get('pair') if isinstance(e, dict) else None
+        if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and 0 < len(x) <= 120 and '\n' not in x for x in pair)
+                and pair[0] < pair[1] and e.get('caller') in pair and e.get('callee') in pair and e['caller'] != e['callee']
+                and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and ringpath.endpoint_ok(e.get('direct'))
+                and isinstance(e.get('relays'), list) and 1 <= len(e['relays']) <= MAX_PATH_RELAYS):
+            raise NetworkError('a pair of the paths section is not right')
+        for r in e['relays']:
+            if not (isinstance(r, dict) and isinstance(r.get('relay'), str) and ringpath.NAME.fullmatch(r['relay']) and r['relay'] not in pair
+                    and type(r.get('port')) is int and lo <= r['port'] <= hi and ringpath.endpoint_ok(r.get('endpoint'))
+                    and str(r['endpoint']).endswith(f':{r["port"]}') and type(r.get('gen', 1)) is int and type(r.get('near', False)) is bool):
+                raise NetworkError('a relay of the paths section is not right: its endpoint is its address and a port of the relay range')
+    return paths
 
 
 def directory_signers(signers: list[str], mldsa_signers=()) -> str:
@@ -513,9 +638,12 @@ def directory_signers(signers: list[str], mldsa_signers=()) -> str:
             + ''.join(pqsign.signer_line('sfnet', DIRECTORY_NS, k) + '\n' for k in mldsa_signers if str(k).strip()))
 
 
-def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: int = 0, now: float | None = None, mldsa_signers=()) -> dict:
+def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: int = 0, now: float | None = None, mldsa_signers=(),
+                     require_pq: bool = False) -> dict:
     """Verify a signed management directory against pinned signer public keys, rejecting expired or stale seqs. mldsa_signers: the
-    pinned ML-DSA-87 keys ('mldsa87 ...' lines); with one, the ML-DSA block of the signature is required as well (pqsign.py)."""
+    pinned ML-DSA-87 keys ('mldsa87 ...' lines); with one, the ML-DSA block of the signature is required as well (pqsign.py).
+    require_pq: refuse it unless the ML-DSA-87 half is there and verifies. A directory with a paths section (relay paths, which
+    steer endpoints) is held to that whether asked or not: signed with Ed25519 alone it is refused."""
     import json
     import time
     from . import pqsign
@@ -535,6 +663,13 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
     for entry in ([doc['head']] if doc.get('head') else []) + list(doc.get('peers') or []):
         if not isinstance(entry, dict) or not WGKEY.fullmatch(str(entry.get('public_key') or '')):
             raise NetworkError('directory entry carries an invalid WireGuard public key')
+    if 'paths' in doc:
+        check_paths(doc['paths'])
+        require_pq = True
+    if require_pq and not [k for k in mldsa_signers if str(k).strip()]:
+        raise NetworkError('the post-quantum (ML-DSA-87) signature is required here'
+                           + (' for a directory with relay paths' if 'paths' in doc else '') + ', and no ML-DSA-87 key is pinned')
+    # with an ML-DSA-87 key pinned, pqsign.verify requires its block: a signature without one is refused there
     try:
         pqsign.verify(text.encode(), signature or '', directory_signers(signers, mldsa_signers), DIRECTORY_NS, principal='sfnet')
     except pqsign.PQSignError as exc:
@@ -549,13 +684,14 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
 # marker in its state folder) or from the start when the script was downloaded so: then a directory it cannot check is refused.
 _PULL_MLDSA = r'''
 def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
+    # True when the ML-DSA-87 half was checked and verifies, False when it was left unchecked (and that is allowed here)
     import base64, hashlib, struct
     marker = state / "pq_required" if state is not None else None
     required = required or (marker is not None and marker.exists())
     if not pinned:
         if required:
             sys.exit("this peer requires the post-quantum (ML-DSA-87) signature, and this script pins no ML-DSA-87 key: download it again")
-        return True
+        return False
     try:
         have = subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True)
         why = None if have.returncode == 0 and "ML-DSA-87" in have.stdout else "openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can)"
@@ -565,7 +701,7 @@ def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
         if required:
             sys.exit(why + ", and this peer requires the post-quantum signature (it checked one before, or its script was made so)")
         print(why + ": the post-quantum signature is not checked", file=sys.stderr)
-        return True
+        return False
     if pq is None:
         sys.exit("the directory has no post-quantum (ML-DSA-87) signature, and one is required")
     raw = base64.b64decode(pq)
@@ -590,13 +726,108 @@ def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
 '''
 
 
+# The relay paths of a directory, on the peer that pulled it (mirror_pull_script). The peer finds itself by the public key of its own
+# interface. For a pair it is an end of, the endpoint of the other end is left as it is while the paths say the pair is relayed, or
+# while it is at one of the pair's relays (the caller's probe put it there, or on the callee WireGuard followed the caller to it):
+# the callee's pull then never sends the pair back to the direct address that is down. For the pairs it is the caller of, it writes
+# the path and via lines its path probe steers by (ringpath.steer_text, which this matches line for line) to the steer file, in
+# place whole: only from paths whose ML-DSA-87 half it checked, so a host that cannot check it keeps the last file it could.
+_PULL_PATHS = r'''
+import ipaddress, re
+STEER = pathlib.Path(os.environ.get("SFNET_STEER") or "@STEER@")
+def split_ep(t):
+    t = str(t or "").strip()
+    if t.startswith("["):
+        host, _, rest = t[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif t.count(":") == 1:
+        host, _, port = t.partition(":")
+    else:
+        return None
+    try:
+        return str(ipaddress.ip_address(host)), int(port) if port.isdigit() else None
+    except ValueError:
+        return None
+def wg_lines(*what):
+    try:
+        return subprocess.run(["wg", "show", iface, *what], capture_output=True, text=True).stdout
+    except OSError:
+        return ""
+# only paths whose ML-DSA-87 half was checked are read at all: without them the interface is not asked anything
+taken = pq_checked and isinstance(doc.get("paths"), dict)
+own = wg_lines("public-key").strip() if taken else ""
+keys = {p.get("host"): p.get("public_key") for p in doc.get("peers") or [] if isinstance(p, dict)}
+me = next((h for h, k in keys.items() if k and k == own), None)
+now_at = {}
+for line in (wg_lines("endpoints") if taken else "").splitlines():
+    k, _, v = line.partition("\t")
+    now_at[k.strip()] = v.strip()
+mine = {}
+for e in (doc.get("paths") or {}).get("pairs") or []:
+    if isinstance(e, dict) and me is not None and me in (e.get("pair") or []):
+        mine[e["callee"] if e.get("caller") == me else e.get("caller")] = e
+def relayed(p):
+    e = mine.get(p.get("host"))
+    if e is None or not pq_checked:
+        return False
+    if e.get("mode") == "relay":
+        return True
+    at = split_ep(now_at.get(p.get("public_key")))
+    if at is None:
+        return False
+    for r in e.get("relays") or []:
+        if r.get("near") is True and e.get("caller") != me and not ipaddress.ip_address(at[0]).is_global:
+            return True
+        ep = split_ep(r.get("endpoint"))
+        if ep and ep[0] == at[0] and (e.get("caller") != me or ep[1] == at[1]):
+            return True
+    return False
+KEY = re.compile(r"[A-Za-z0-9+/]{43}=")
+EP = re.compile(r"(?:\[[0-9a-fA-F:.]{2,45}\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}")
+def write_steer():
+    if "paths" not in doc:
+        return
+    if not pq_checked:
+        print("the relay paths are not taken: their post-quantum (ML-DSA-87) signature cannot be checked here", file=sys.stderr)
+        return
+    if me is None:
+        return
+    lines = []
+    for other in sorted(o for o, e in mine.items() if e.get("caller") == me):
+        e, key = mine[other], keys.get(other) or ""
+        if not (KEY.fullmatch(key) and EP.fullmatch(str(e.get("direct") or ""))):
+            continue
+        vias = [(r["relay"], r["endpoint"]) for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") != other
+                and NAME.fullmatch(str(r.get("relay"))) and EP.fullmatch(str(r.get("endpoint") or ""))]
+        if vias:
+            lines.append(f"path {key} {e['direct']} {'icmp' if e.get('underlay') == 'icmp' else 'none'}")
+            lines += [f"via {key} {ep} {r}" for r, ep in vias]
+    text = ("# storageforge-path steer file, written by storageforge-sfnet-pull from signed paths it verified. Read by the path probe each round\n"
+            f"seq {int(doc['seq'])}\nexpires {int(doc['expires'])}\n" + "".join(f"{x}\n" for x in lines))
+    STEER.parent.mkdir(parents=True, exist_ok=True)
+    part = STEER.with_name("." + STEER.name + ".part")
+    part.write_text(text)
+    os.chmod(part, 0o644)
+    os.replace(part, STEER)
+    print("the path probe steers", len([x for x in lines if x.startswith("path ")]), "pair(s) by the signed paths, seq", doc["seq"])
+'''
+
+
+def _steer_file() -> str:
+    from . import ringpath
+    return ringpath.STEER_FILE
+
+
 def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTERFACE, mldsa_signers=(), require_pq: bool = False) -> str:
     """A shell script for a roaming peer, run by hand or from a timer: it fetches the signed directory from the first mirror that
     answers (the controller's public /sfnet/directory.json, a member that serves its copy, then the copy this peer holds), checks the
     sshsig signature against the signer keys pinned in it, and the ML-DSA-87 signature against the ML-DSA keys pinned in it where
     there are any (mldsa_signers, and an openssl that can), refuses an expired directory or one older than the last it took, sets the
     WireGuard endpoint of each peer it lists, and keeps the directory as the copy a later run, or a mirror, reads. Once it has checked
-    an ML-DSA-87 signature it requires one (a marker in its state folder); require_pq makes it require one from its first run."""
+    an ML-DSA-87 signature it requires one (a marker in its state folder); require_pq makes it require one from its first run.
+    With relay paths in the directory, it leaves the endpoint of a relayed pair as it is on both ends, and writes the path probe's
+    steer file for the pairs it is the caller of (_PULL_PATHS), from paths whose ML-DSA-87 half it checked."""
     import shlex
     from . import pqsign
     clean_mirrors = [str(m).strip() for m in mirrors if str(m).strip()]
@@ -647,10 +878,15 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
         '(tmp / "dir.ssh.sig").write_text("-----BEGIN SSH SIGNATURE-----\\n" + ssh_b64 + "\\n-----END SSH SIGNATURE-----\\n")\n'
         f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.ssh.sig")], input=payload.encode(), check=True, stdout=subprocess.DEVNULL)\n'
         + _PULL_MLDSA.lstrip('\n')
-        + f'mldsa_ok(pq_b64, payload, {pinned_pq!r}, {DIRECTORY_NS!r}, tmp, state, {bool(require_pq)!r})\n'
+        + f'pq_checked = mldsa_ok(pq_b64, payload, {pinned_pq!r}, {DIRECTORY_NS!r}, tmp, state, {bool(require_pq)!r})\n'
+        + _PULL_PATHS.lstrip('\n').replace('@STEER@', _steer_file()) +
         'for p in doc.get("peers") or []:\n'
         '    if p.get("public_key") and p.get("endpoint"):\n'
+        '        if relayed(p):\n'
+        '            print("left the endpoint of", p.get("host"), "as it is: the signed paths relay the pair, and it is at one of its relays or is to be")\n'
+        '            continue\n'
         '        subprocess.run(["wg", "set", iface, "peer", p["public_key"], "endpoint", p["endpoint"]], check=False)\n'
+        'write_steer()\n'
         'part = state / ".directory.json.part"\n'
         'part.write_text(json.dumps({"directory_json": payload, "signature": sig, "namespace": resp.get("namespace")}))\n'
         'os.replace(part, state / "directory.json")\n'

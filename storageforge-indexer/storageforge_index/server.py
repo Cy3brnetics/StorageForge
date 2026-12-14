@@ -2003,7 +2003,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_datacenter.register(web, ctx)   # the Datacenter page: overview, locations and notes
     routes_hostpaths.register(web, ctx)    # a host's paths: the addresses it is reached at, in order
     routes_access.register(web, ctx)       # access rules and lists, and the StorageForge network's default deny and Traffic tab
-    routes_ring.register(web, ctx)         # relay paths of the storage network, measured only (ringpath.py)
+    routes_ring.register(web, ctx)         # relay paths of the storage network (ringpath.py)
     routes_sfnetdevices.register(web, ctx)  # operator devices on the StorageForge network: enrol, revoke, profiles, their plan
     routes_workloads.register(web, ctx)    # placement, captures and drift, exports (0.5.11)
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)

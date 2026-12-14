@@ -1196,6 +1196,11 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                     return                                 # the timer undoes the change: this plan did not finish
             if 'destructive, skipped' in res['output'] or ' not accepted: rerun with --accept ' in res['output'] or res.get('status') == 'incomplete':
                 return                                     # steps were left undone: the plan has not run
+            if script:                                     # what stays only once confirmed: no timer will take it back now
+                mine = [t for t in plan['tasks'] if t['type'] not in CONTROLLER and (EXTRA.get(t['type']) or {}).get('on_confirmed')
+                        and ((find_host(hs, t['host']) or {}).get('name') or t['host']) == host]
+                for kind in dict.fromkeys(t['type'] for t in mine):
+                    EXTRA[kind]['on_confirmed'](db, host, [t for t in mine if t['type'] == kind], res.get('output') or '')
             c = db.connect()
             try:
                 deploy.mark_deployed(c, host, 'changes', str(plan_id), digest, {'name': plan['name'], 'hosts': order}, actor)
@@ -2320,7 +2325,7 @@ from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, Ze
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)
 from . import steps_netconsole  # noqa: E402,F401  (kernel messages over UDP to the controller)
 from . import steps_sfnetrules  # noqa: E402,F401  (sfnet-rules: default deny on the StorageForge network, after steps_infra, whose firewall tool it uses)
-from . import steps_sfnetpath  # noqa: E402,F401  (sfnet-path: the storage network's path probe, observe only)
+from . import steps_sfnetpath  # noqa: E402,F401  (sfnet-path, sfnet-relay, sfnet-path-drill: the storage network's path probe, relays and drill)
 from . import steps_runtime  # noqa: E402,F401  (runtime-install: Docker, Podman, Incus, LXC, libvirt)
 from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a file a service reads)
 from . import steps_workloads  # noqa: E402,F401  (compose stacks, LXC containers and Incus instances, after steps_infra, whose firewall tool they use)

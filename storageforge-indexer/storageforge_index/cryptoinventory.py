@@ -236,7 +236,8 @@ def _signatures(conn) -> list[dict]:
     elif rec.get('signer_mldsa87') and pqsign.BEGIN in str(rec.get('signature') or ''):
         seq = (rec.get('directory') or {}).get('seq')
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid',
-                       f'The directory last signed (sequence {seq}) carries both signatures. A member without OpenSSL 3.5+ checks Ed25519 alone until it verifies an ML-DSA-87 signature (sticky pq_required) or is pinned required.'))
+                       f'The directory last signed (sequence {seq}) carries both signatures. A member without OpenSSL 3.5+ checks Ed25519 alone until it verifies an ML-DSA-87 signature (sticky pq_required) or is pinned required.'
+                       + (' It carries relay paths: a member steers by them only once it has checked their ML-DSA-87 signature, and a directory with paths and no ML-DSA-87 signature is refused.' if (rec.get('directory') or {}).get('paths') else '')))
     else:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
                        'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
@@ -694,6 +695,14 @@ def _wireguard(conn) -> list[dict]:
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
                            (RELINK if relink else 'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.'), peer=f'{a} ↔ {b}', hosts=[a, b]))
+    try:
+        relaying = bool(network and sfnetwork.relaying(network))
+    except Exception:
+        relaying = False
+    if relaying:
+        out.append(row('sfnet-relays', 'WireGuard', 'SFNet relays', 'none of their own: a pair\'s WireGuard datagrams passed on as they are', 'hybrid',
+                       'A relay member runs socat for each pair it carries: it holds no key, cannot read or change what it passes on, and the pair\'s '
+                       'own handshake (X25519 with the pair\'s preshared key) is what protects it. Which relay a pair takes comes from the signed paths.'))
     try:
         out += sfnetdevices.inventory_rows(conn, every)
     except Exception:

@@ -524,7 +524,9 @@ class StorageNetwork(unittest.TestCase):
 
 STANDINS = {
     'ping': '#!/bin/bash\naddr=${@: -1}\ngrep -qxF "$addr" "$FAKE/answers" 2>/dev/null || exit 1\necho "64 bytes from $addr: icmp_seq=1 ttl=64 time=4.71 ms"\n',
-    'wg': '#!/bin/bash\nprintf "priv\\tpub\\t51903\\toff\\n"\ncat "$FAKE/dump" 2>/dev/null\n',
+    # wg show IFACE latest-handshakes, transfer and endpoints, cut from the lines of a dump (key psk endpoint allowed hs rx tx keepalive)
+    'wg': ('#!/bin/bash\ncase ${3:-} in\n  latest-handshakes) cut -f1,5 "$FAKE/dump" 2>/dev/null ;;\n  transfer) cut -f1,6,7 "$FAKE/dump" 2>/dev/null ;;\n'
+           '  endpoints) cut -f1,3 "$FAKE/dump" 2>/dev/null ;;\n  *) printf "priv\\tpub\\t51903\\toff\\n"; cat "$FAKE/dump" 2>/dev/null ;;\nesac\n'),
     'systemctl': '#!/bin/bash\necho "systemctl $*" >>"$FAKE/log"\ncase $1 in is-active) [[ -e $FAKE/active ]] ;; restart) touch "$FAKE/active" ;; esac\nexit 0\n',
 }
 
