@@ -170,12 +170,22 @@ def get(conn: Conn, device_id) -> dict:
     return row
 
 
-def revoke(conn: Conn, device_id, actor: str) -> dict:
+def revoke(conn: Conn, device_id, actor: str, guard: bool = True) -> dict:
     """The device is off: the next plan takes it off its hubs, and its /32s out of every member's table. A key made here goes from
-    the vault now. Its addresses and key stay on record, so neither is handed to another device."""
+    the vault now. Its addresses and key stay on record, so neither is handed to another device. guard: refused (the lockdown's
+    dependency guard) when it is the last operator device in use while hosts are locked; an account that goes takes its devices
+    with it regardless, and the lockdown alerts that no device is left."""
     d = get(conn, device_id)
     if d['revoked']:
         return d
+    network = sfnetwork.load(conn) if guard else None
+    if network is not None:
+        from . import lockdown
+        after = {**network, 'devices': [x for x in network.get('devices') or [] if x.get('id') != d['id']]}
+        try:
+            lockdown.guard(conn, network, after, f'revoking {d["name"]}')
+        except lockdown.LockdownError as exc:
+            raise sfnet.NetworkError(str(exc)) from None
     with conn.tx():
         conn.execute('UPDATE sfnet_operators SET revoked = :t WHERE id = :i', {'t': int(time.time()), 'i': d['id']})
         if d['key_made_here']:
@@ -188,7 +198,7 @@ def revoke_of(conn: Conn, username: str, actor: str) -> list[int]:
     out = []
     for d in sfnetwork.device_rows(conn):
         if d['username'].lower() == str(username or '').lower() and not d['revoked']:
-            revoke(conn, d['id'], actor)
+            revoke(conn, d['id'], actor, guard=False)      # a person who goes keeps no device, lockdown or not
             out.append(d['id'])
     return out
 

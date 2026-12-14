@@ -366,7 +366,8 @@ def published_item(container: dict, port: dict, net: dict, fw: dict | None, host
         return {**item, **{k: flow_item[k] for k in ('level', 'rule', 'why', 'reached_on')}}
     oif = _bridge_for(n.get('gateway'), net)
     fam = 'ip6' if ':' in bind else 'ip'
-    paths = [(kernel_path(fw, 'forward', {'proto': port['proto'], 'port': port['port'], 'orig_port': port['host_port'], 'iif': i['name'], 'oif': oif, 'daddr': n['ip'] if fam == 'ip' else n.get('ip6'), 'family': fam}), c, i['name']) for i, c in ifaces]
+    # a published port is DNATed by definition: a rule for port forwards only (ct status dnat) is on its path
+    paths = [(kernel_path(fw, 'forward', {'proto': port['proto'], 'port': port['port'], 'orig_port': port['host_port'], 'iif': i['name'], 'oif': oif, 'daddr': n['ip'] if fam == 'ip' else n.get('ip6'), 'family': fam, 'dnat': True}), c, i['name']) for i, c in ifaces]
     level, rule, why, reached = _level_for(paths)
     out = {**item, 'level': level, 'rule': rule, 'why': why, 'reached_on': reached}
     if 'ufw' in fw['backends'] or 'firewalld' in fw['backends']:

@@ -1,23 +1,35 @@
 """Lockdown: SSH and the administration panels of a host answer only over the storage network (the ring design, section 2).
 
-This version builds the first stage, observe, and the way back, absent. Enforce, its confirm sequence over the storage network, the
-lifeline, verify() and the controller's own machine come with a later version: plan() refuses enforce with that reason.
+Three stages, each a plan of its own (review, a fresh second factor, the audit log): observe (who would be cut is logged and
+counted, nothing dropped), enforce (dropped, canary first, confirmed over the storage network alone), and the controller's flag
+(hosts.require_sfnet, set only once an enforce is confirmed: no connection to such a host ever goes to its LAN address). absent
+takes it all back, over the storage network, under the same rollback timer. The controller's own UI (uilock) is a later part.
 
     PANELS            which scanned listener is an administration panel, and its port
     ports_of()        the ports a host's last reading shows such a panel on, and the ones the operator added
-    nft_text()        the table inet storageforge_lockdown a host loads: observe counts and logs who would be cut, and drops nothing
+    nft_text()        the table inet storageforge_lockdown a host loads: observe counts and logs, enforce drops too (input, and
+                      Docker-published panels in forward), with the lifeline's one rule ahead of the drop
     preflight()       every precondition for a host, each a refusal or a warning with its reason (each refusal is also enforced by
                       the plan check and, where the host can tell, by the step's script: steps_lockdown.py)
-    dependents()      what reaches the host's admin ports from outside the storage network today, with a fix to review for each:
-                      Proxmox cluster peers, a tailnet interface, move jobs on LAN SSH, API connections, sources seen in observe
+    dependents()      what reaches the host's admin ports from outside the storage network today, with a fix to review for each
     would_cut()       the observe table's counters and its log, as "would have been cut" per source and port
-    plan()            a change plan with one mgmt-lockdown step per host (observe or absent), refused while a precondition fails
-    off_plan()        absent on every host given, in reverse order
+    plan()            a change plan with one mgmt-lockdown step per host (observe, enforce or absent), refused while a precondition
+                      or an order rule (the canary, batches of at most 3, hypervisors after their guests) fails
+    off_plan()        absent on every host given, in reverse canary order, over the storage network
+    confirm_sequence() what changes.py runs instead of the generic confirm for an enforce (or the absent of a locked host): the
+                      unit's state over the storage network alone, a new connection to every locked port there, the negative test
+                      from the controller's LAN address, and only then the confirm; lock-back when the negative test connects
+    verify()          that exposure rates every locked listener vpn or loopback after a confirmed enforce, else a finding
+    lifeline_conf()   the host-local lifeline's configuration (storageforge-lifeline, steps_lockdown.py)
+    heard()           what a new reading says: the lifeline opened or closed, a lockdown taken off at a console, the verify due
+    guard()           the dependency guard: a relay, an allocation, relaying, an operator device or an access hub is not taken
+                      away while a locked host would drop below two paths or lose its last way in
+    problems()        the findings, as alerts
     state()           each host's row, with what its last reading shows of the table
-    verify()          a stub: the exposure check after an enforce comes with enforce
 
 Nothing here reaches a host except preflight's probes of the admin ports over the storage network (a TCP connect, and a TLS handshake
-for an HTTPS panel). The step loads the table through storageforge-fwrules under its own rollback unit, sf-lock-rollback.
+for an HTTPS panel) and the confirm sequence. The step loads the table through storageforge-fwrules under its own rollback unit,
+sf-lock-rollback.
 """
 from __future__ import annotations
 
@@ -33,15 +45,23 @@ from .db import Conn
 
 TABLE = 'storageforge_lockdown'
 PRIORITY = -145                     # after storageforge-fwrules' own (-150), before the storage network's default deny (-140)
+FORWARD_PRIORITY = -5               # enforce's forward chain: ahead of Docker's (filter, 0), so a published panel is fenced too
 LOG_PREFIX = 'sf-lockdown '
 LOG_RATE = '10/minute'             # every source together: what the log can grow by
 LOG_PER_SOURCE = '2/minute'        # one source: a flood from a few sources cannot fill the log's share alone
 LOG_SOURCES = 4096                 # sources remembered for that, each for 10 minutes; one more is not logged, and is still counted
 MODES = ('observe', 'enforce', 'absent')
-PLANNED = ('observe', 'absent')     # what this version plans
-ENFORCE_LATER = 'enforce comes with a later version: this version plans observe and absent only'
+PLANNED = MODES
 DRILL_FRESH = 24 * 3600             # a path drill counts for a day
-OBSERVE_MIN = 24 * 3600             # what an enforce will wait for (recorded now: observe_since)
+OBSERVE_MIN = 24 * 3600             # what an enforce waits for (observe_since), unless skip_observe was typed
+CANARY_MIN = 24 * 3600              # the canary's time enforced, without findings, before a batch
+BATCH_MAX = 3                       # hosts in one enforce batch, whatever the setting says
+LIFELINE_SET = 'lifeline'           # the lockdown table's set the lifeline writes into: inet_proto, so it can only open its own rule
+LIFELINE_FILE = '/var/lib/storageforge/lockdown-lifeline.json'
+LAN_TIMEOUT = 5.0                   # the negative test: a new connection from the controller's LAN address must fail within this
+CONSOLE_OFF = 'storageforge-fwrules lock-off'
+NOT_REACHED = 'reverted: the controller could not reach {host} over the private network'
+FINDING_FRESH = 24 * 3600           # how long a refused connection, or a confirm that failed, stays a finding
 SETTINGS_KEY = 'lockdown'
 ORIGIN = 'lockdown'                # changes.save_plan: only plan() saves a mgmt-lockdown step, or an sfnet-rules step with lockports
 DEFAULTS = {'default_rollback': 10, 'batch_size': 3, 'lifeline': True, 'lifeline_minutes': 30, 'controller_machine': None}
@@ -241,39 +261,85 @@ def exempted(exempt: list[dict], source: str | None, port: int, iface: str | Non
 
 
 # ── the table ────────────────────────────────────────────────────────
-def nft_text(iface: str, ports: list[int], exempt: list[dict], mode: str = 'observe') -> str:
+def lifeline_sources(v) -> list[str]:
+    """The addresses the lifeline may open SSH to: each one address (the controller's LAN addresses, the break-glass /32s), never a
+    network. Given as a list or as text separated by commas or spaces."""
+    if isinstance(v, str):
+        v = [x for x in re.split(r'[,\s]+', v) if x]
+    out = []
+    for x in v or []:
+        try:
+            a = ipaddress.ip_interface(str(x).strip())
+        except ValueError:
+            raise LockdownError(f'{x!r} is not an address the lifeline may open to') from None
+        if a.network.num_addresses != 1 or a.ip.is_unspecified or a.ip.is_loopback or a.ip.is_multicast:
+            raise LockdownError(f'the lifeline opens to single addresses only, never to {x}')
+        if a.ip.compressed not in out:
+            out.append(a.ip.compressed)
+    return out
+
+
+def nft_text(iface: str, ports: list[int], exempt: list[dict], mode: str = 'observe', *, ssh_port: int | None = None,
+             lifeline_from=None) -> str:
     """The table, whole. Observe: who is not on the storage network interface and not exempted is logged (at most LOG_RATE) and
-    counted per port, and let through. There is no drop in it; the drop of enforce comes with a later version."""
-    if mode != 'observe':
-        raise LockdownError(ENFORCE_LATER if mode == 'enforce' else 'absent loads no table')
+    counted per port, and let through: no drop. Enforce: the same, then dropped, and in a forward chain a connection DNATed to a
+    Docker-published port that was one of the locked ports before (ct original proto-dst) is dropped too, unless it came over the
+    interface or from an exemption. lifeline_from (enforce only): the one rule the host's lifeline opens, ahead of the drop:
+    those single addresses to ssh_port, and only while the set `lifeline` holds tcp; the set is all the lifeline ever writes, so it
+    can open nothing wider (a set of protocols, matched after `tcp dport`: any other element matches nothing)."""
+    if mode not in ('observe', 'enforce'):
+        raise LockdownError('absent loads no table')
     if not IFACE.fullmatch(iface or ''):
         raise LockdownError(f'{iface!r} is not an interface name')
     ports = _ports(ports)
     if not ports:
         raise LockdownError('no port to fence')
     exempt = [exempt_entry(e, ports) for e in exempt]
+    life = lifeline_sources(lifeline_from) if mode == 'enforce' and lifeline_from else []
+    if life and (ssh_port is None or int(ssh_port) not in ports):
+        raise LockdownError('the lifeline opens SSH only: name the SSH port, one of the locked ports')
     pset = lambda p: '{ ' + ', '.join(str(x) for x in (p or ports)) + ' }'      # noqa: E731
     body = ['iifname "lo" accept',
             'ct state established,related accept',
             f'iifname "{iface}" return comment "lock-sfnet"']
+    fwd = ['ct state established,related accept', f'iifname "{iface}" return comment "lock-sfnet"']
     for i, e in enumerate(exempt, 1):
         if e.get('iface'):
             body.append(f'iifname "{e["iface"]}" return comment "lock-exempt-{i}"' if not e['ports']
                         else f'iifname "{e["iface"]}" tcp dport {pset(e["ports"])} accept comment "lock-exempt-{i}"')
+            fwd.append(f'iifname "{e["iface"]}" meta l4proto tcp ct status dnat ct original proto-dst {pset(e["ports"])} accept comment "lock-exempt-{i}"')
         else:
             fam = 'ip6' if ':' in e['cidr'] else 'ip'
             body.append(f'{fam} saddr {e["cidr"]} tcp dport {pset(e["ports"])} accept comment "lock-exempt-{i}"')
+            fwd.append(f'{fam} saddr {e["cidr"]} meta l4proto tcp ct status dnat ct original proto-dst {pset(e["ports"])} accept comment "lock-exempt-{i}"')
+    for fam, key in (('ip', 4), ('ip6', 6)):
+        mine = [a for a in life if ipaddress.ip_address(a).version == key]
+        if mine:
+            body.append(f'{fam} saddr {{ {", ".join(mine)} }} tcp dport {int(ssh_port)} meta l4proto @{LIFELINE_SET} accept comment "lock-lifeline"')
     # the log: at most LOG_PER_SOURCE from one source (remembered in a set of its own), then at most LOG_RATE from all of them
     for fam, key in (('4', 'ip saddr'), ('6', 'ip6 saddr')):
         body.append(f'tcp dport {pset(None)} update @lock_src{fam} {{ {key} limit rate {LOG_PER_SOURCE} burst 3 packets }} '
                     f'limit rate {LOG_RATE} burst 20 packets counter log prefix "{LOG_PREFIX}" level info comment "lock-log{fam}"')
     body += [f'tcp dport {p} counter comment "lock-port-{p}"' for p in ports]
-    head = ['# Lockdown in observe mode, written by the controller (lockdown.py): who reaches an administration port other than over',
-            f'# {iface} is logged and counted, and let through. Nothing is dropped. Change it with a plan: a change made here is undone.',
-            f'table inet {TABLE} {{']
+    if mode == 'enforce':
+        body.append(f'tcp dport {pset(None)} counter drop comment "mgmt-lockdown"')
+        fwd.append(f'meta l4proto tcp ct status dnat ct original proto-dst {pset(None)} counter drop comment "mgmt-lockdown-fwd"')
+    if mode == 'observe':
+        head = ['# Lockdown in observe mode, written by the controller (lockdown.py): who reaches an administration port other than over',
+                f'# {iface} is logged and counted, and let through. Nothing is dropped. Change it with a plan: a change made here is undone.']
+    else:
+        head = ['# Lockdown, enforced, written by the controller (lockdown.py): an administration port answers over',
+                f'# {iface} and to the exemptions only; anyone else is logged (rate-limited), counted and dropped. Change it with a plan:',
+                '# a change made here is undone. At the console, storageforge-fwrules lock-off takes it away.']
+    head.append(f'table inet {TABLE} {{')
     sets = [f'  set lock_src{fam} {{ type {t}; size {LOG_SOURCES}; flags dynamic,timeout; timeout 10m; }}' for fam, t in (('4', 'ipv4_addr'), ('6', 'ipv6_addr'))]
+    if life:
+        sets.append(f'  set {LIFELINE_SET} {{ type inet_proto; size 1; }}')
     chain = ['  chain input {', f'    type filter hook input priority {PRIORITY}; policy accept;']
-    return '\n'.join(head + sets + chain + [f'    {x}' for x in body] + ['  }', '}']) + '\n'
+    out = head + sets + chain + [f'    {x}' for x in body] + ['  }']
+    if mode == 'enforce':
+        out += ['  chain forward {', f'    type filter hook forward priority {FORWARD_PRIORITY}; policy accept;'] + [f'    {x}' for x in fwd] + ['  }']
+    return '\n'.join(out + ['}']) + '\n'
 
 
 # ── what readings say ────────────────────────────────────────────────
@@ -440,10 +506,13 @@ def _row(d: dict) -> dict:
     out['breakglass'] = json.loads(d.get('breakglass_json') or '[]')
     out['acks'] = json.loads(d.get('acks_json') or '{}')
     out['lifeline'] = bool(d.get('lifeline'))
+    out['enforced_at'] = d.get('enforced_at')
+    out['events'] = json.loads(d.get('events_json') or '{}')
     return out
 
 
-COLS = 'host, mode, ports_json, exempt_json, breakglass_json, acks_json, lifeline, since, observe_since, plan_id, confirmed_at, lifeline_at, updated_by, updated_at'
+COLS = ('host, mode, ports_json, exempt_json, breakglass_json, acks_json, lifeline, since, observe_since, plan_id, confirmed_at, lifeline_at, '
+        'updated_by, updated_at, enforced_at, events_json')
 
 
 def get(conn: Conn, host: str) -> dict | None:
@@ -540,7 +609,11 @@ def acknowledge(conn: Conn, host, what: str, typed: str, actor: str) -> dict:
 
 
 def confirmed(conn: Conn, host: str, mode: str, now: int | None = None) -> dict:
-    """After a plan's lockdown step was confirmed on the host (changes' on_confirmed): its mode since now, and the first observe."""
+    """After a plan's lockdown step was confirmed on the host (changes' on_confirmed): its mode since now, and the first observe.
+    Enforce, confirmed by the sequence over the storage network: stage C, hosts.require_sfnet, and the exposure check is due on the
+    next reading. Absent, confirmed over the storage network: require_sfnet is cleared, which only this does (a lockdown taken off
+    at a console leaves it set, and says so as a finding)."""
+    from . import hostpaths
     now = int(time.time() if now is None else now)
     row = get(conn, host) or {}
     cols: dict = {'confirmed_at': now}
@@ -549,9 +622,48 @@ def confirmed(conn: Conn, host: str, mode: str, now: int | None = None) -> dict:
     cols['mode'] = mode
     if mode == 'observe' and not row.get('observe_since'):
         cols['observe_since'] = now
+    events = dict(row.get('events') or {})
+    if mode == 'enforce':
+        if not row.get('enforced_at') or row.get('mode') != 'enforce':
+            cols['enforced_at'] = now
+        events['verify'] = {'due': now, 'ok': None}
+        hostpaths.set_require_sfnet(conn, host, True)
     if mode == 'absent':
         cols['observe_since'] = None
+        cols['enforced_at'] = None
+        events.pop('verify', None)
+        hostpaths.set_require_sfnet(conn, host, False)
+    cols['events_json'] = json.dumps(events)
     return _put(conn, host, 'plan', **cols)
+
+
+def note_event(conn: Conn, host: str, kind: str, value: dict | None) -> None:
+    """One event of a host's lockdown (events_json[kind]), the last of its kind; None takes it away. A host with no row gets one."""
+    row = get(conn, host)
+    if row is None:
+        if value is None:
+            return
+        _put(conn, host, 'system')
+        row = get(conn, host)
+    events = dict(row.get('events') or {})
+    if value is None:
+        if kind not in events:
+            return
+        events.pop(kind)
+    else:
+        events[kind] = value
+    with conn.tx():
+        conn.execute('UPDATE lockdown SET events_json = :e WHERE host = :h', {'e': json.dumps(events), 'h': row['host']})
+
+
+def no_path(conn: Conn, host: str, what: str, now: float | None = None) -> None:
+    """A connection to a host under lockdown was refused for want of the storage network (remote.NoManagementPath): a finding."""
+    now = int(time.time() if now is None else now)
+    name = conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h)', {'h': str(host)})
+    if not name:
+        return
+    was = (get(conn, name) or {}).get('events', {}).get('no_path') or {}
+    note_event(conn, name, 'no_path', {'at': now, 'what': str(what)[:40], 'count': int(was.get('count') or 0) + 1, 'first': was.get('first') or now})
 
 
 # ── who depends on the host's admin ports from outside the storage network ──
@@ -583,6 +695,22 @@ def _move_runs(conn: Conn) -> list[dict]:
                 out.append({'plan_id': pid, 'plan': name, 'step': s.get('id'), 'runner': runner, 'target': target,
                             'peer_via': o.get('peer_via') or '', 'routes': bool(o.get('routes'))})
     return out
+
+
+def _sfnet_allows(conn: Conn, network: dict | None, runner: str, host: str, port: int) -> bool:
+    """Whether the storage network's rules on host (its own rules first, then the stored ones, then the default deny) let a new SSH
+    connection in from the runner's address there."""
+    from . import accessrules, sfnet
+    m = sfnet.member(network, runner) if network else None
+    if not m or m.get('state') != 'active' or not m.get('address'):
+        return False
+    try:
+        got = accessrules.sfnet_evaluate(network, host, accessrules.rules_of(conn, 'sfnet'),
+                                         {'source': str(ipaddress.ip_interface(m['address']).ip), 'protocol': 'tcp', 'port': int(port)},
+                                         accessrules.entries_of(conn), ssh_port=int(port))
+    except Exception:                 # noqa: BLE001  a rule out of shape proves nothing
+        return False
+    return got['action'] == 'allow'
 
 
 def dependents(conn: Conn, host: str, reading: dict | None = None, row: dict | None = None, network: dict | None = None) -> list[dict]:
@@ -622,8 +750,13 @@ def dependents(conn: Conn, host: str, reading: dict | None = None, row: dict | N
         if j['target'].lower() != host.lower():
             continue
         if j['peer_via'] == 'sfnet':
-            out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} reaches {host} over the storage network',
-                        'fix': None, 'resolved': True})
+            if _sfnet_allows(conn, network, _canonical(conn, j['runner']) or j['runner'], host, ssh):
+                out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} reaches {host} over the storage network',
+                            'fix': None, 'resolved': True})
+            else:
+                out.append({'kind': 'moves', 'text': f'move plan "{j["plan"]}" step {j["step"]}: {j["runner"]} is pointed at the storage network, and its '
+                                                     f'rules do not let {j["runner"]} in on SSH ({ssh}) at {host}: add an access rule for it',
+                            'fix': None, 'resolved': False})
             continue
         runner = _member(network, _canonical(conn, j['runner']) or j['runner'])
         if me and runner:
@@ -764,13 +897,14 @@ def _admins(conn: Conn) -> int:
 
 def preflight(conn: Conn, host, *, exempt: list[dict] | None = None, ports: list[int] | None = None, probe=None, now: float | None = None,
               reading: dict | None = None, network: dict | None = None, mode: str = 'observe') -> dict:
-    """Every precondition of observe for one host: {'host', 'ok', 'checks': [{'code', 'level' (ok, refuse, warn), 'text'}], 'refusals',
+    """Every precondition of observe (or enforce) for one host: {'host', 'ok', 'checks': [{'code', 'level' (ok, refuse, warn), 'text'}], 'refusals',
     'warnings', 'ports', 'address', 'dependents'}. exempt and ports: what a plan would load, instead of the stored ones. probe(address,
     port, tls) raises OSError when the port does not answer over the storage network.
 
     mode observe: the storage network rules let the controller in on SSH only until the lockdown plan's own sfnet-rules step loads
     them with the admin rule (sfnet-self-admin) for the locked ports, so SSH must answer now and another port that does not is a
-    warning: that step opens it, and the host's lockdown step refuses unless the rule is loaded. Enforce will need every one to answer."""
+    warning: that step opens it, and the host's lockdown step refuses unless the rule is loaded. mode enforce: every port answers,
+    two admin accounts, every dependant resolved, the lifeline can run, and 24 hours of observe or the typed acknowledgement."""
     from . import accessrules, console, inframeasure, sfnetdevices, sfnetwork
     now = time.time() if now is None else now
     host = _host(conn, host)
@@ -881,14 +1015,35 @@ def preflight(conn: Conn, host, *, exempt: list[dict] | None = None, ports: list
         if e.get('iface'):
             why = iface_problem(reading, e['iface'], lan)
             say('exempt-iface', not why, why or f'{e["iface"]} is a tunnel interface, apart from the LAN')
-    # 13. two admin-capable accounts (the vault is checked by the plans that stage keys, not by observe)
+    # 13. two admin-capable accounts (the vault is checked by the plans that stage keys, not by the lockdown)
     n = _admins(conn)
-    say('accounts', n >= 2, f'{n} accounts may administer security' if n >= 2 else f'only {n} account may administer security: make a second before enforce', level='warn')
-    # 10. dependants: shown for review; observe is where the rest show up
+    enforce = mode == 'enforce'
+    say('accounts', n >= 2, f'{n} accounts may administer security' if n >= 2 else f'only {n} account may administer security: make a second before enforce',
+        level='refuse' if enforce else 'warn')
+    # 10. dependants: shown for review in observe; before enforce each is resolved, but for sources observe saw, which enforce cuts
+    # unless exempted (a warning: cutting them may be the point), and the serial-console note
     deps = dependents(conn, host, reading, row, network)
     open_ = [d for d in deps if not d['resolved']]
-    say('dependents', not open_, 'nothing outside the storage network depends on the admin ports' if not open_
-        else f'{len(open_)} dependant(s) to review: observe shows what else reaches the ports', level='warn')
+    must = [d for d in open_ if enforce and d['kind'] != 'seen' and not d.get('warn')]
+    say('dependents', not must if enforce else not open_,
+        'nothing outside the storage network depends on the admin ports' if not open_ else
+        f'{len(must)} dependant(s) not resolved: {"; ".join(d["text"] for d in must[:3])}' if must else
+        f'{len(open_)} dependant(s) to review: ' + ('enforce cuts what observe saw unless it is exempted' if enforce else 'observe shows what else reaches the ports'),
+        level='refuse' if must else 'warn')
+    if enforce:
+        # the lifeline is a systemd timer on the host; a host that opted out has none
+        if row.get('lifeline', True) and (reading or {}).get('init') == 'other':
+            say('lifeline', False, 'the lifeline runs as a systemd timer, and this host does not run systemd: turn the lifeline off for it, knowing '
+                                   'that only its break-glass method gets in when the private network is down')
+        # 24 hours of observe first, or a typed acknowledgement (decision 12)
+        obs, skip = row.get('observe_since'), (row.get('acks') or {}).get('skip_observe')
+        if obs and now - obs >= OBSERVE_MIN:
+            say('observe', True, f'it has observed since {time.strftime("%Y-%m-%d %H:%M", time.gmtime(obs))} UTC')
+        elif skip:
+            say('observe', False, f'observe skipped, acknowledged by {skip["by"]}: "{skip["typed"]}"', level='warn')
+        else:
+            say('observe', False, (f'it has observed for {round((now - obs) / 3600, 1)} hours of the 24 an enforce waits for' if obs else 'it has not observed yet')
+                + f': observe first, or type the acknowledgement "{ACKS["skip_observe"].format(host=host)}"')
     refusals = [c for c in checks if c['level'] == 'refuse']
     return {'host': host, 'ok': not refusals, 'checks': checks, 'refusals': refusals, 'warnings': [c for c in checks if c['level'] == 'warn'],
             'ports': locked, 'address': address, 'dependents': deps}
@@ -950,49 +1105,138 @@ def _order(conn: Conn, hosts: list[str]) -> list[str]:
     return sorted(hosts, key=lambda h: (any((hv.get(g) or '').lower() == h.lower() for g in hosts if g != h), hosts.index(h)))
 
 
-def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, include_controller: bool = False, probe=None) -> dict:
-    """Save a change plan with one mgmt-lockdown step per host: {'plan_id', 'tasks', 'name', 'hosts'}. mode observe or absent
-    (enforce: refused, it comes with a later version). exempt: {host: [entries]} to store with the plan (else each host's own).
-    Refused (LockdownError, with each refusal) while a precondition fails for any host, or the batch breaks an order rule."""
-    from . import changes, sfnet, sfnetwork
-    from .when import now_text
-    if mode == 'enforce':
-        raise LockdownError(ENFORCE_LATER, [{'code': 'enforce', 'text': ENFORCE_LATER}])
-    if mode not in PLANNED:
-        raise LockdownError('the mode is observe or absent')
-    minutes = str(rollback if rollback not in (None, '') else settings(conn)['default_rollback']).strip()
-    if not re.fullmatch(r'[1-9]\d{0,3}', minutes):
-        raise LockdownError('a lockdown needs a rollback timer of 1 to 9999 minutes')
+def _rows(conn: Conn) -> list[dict]:
+    return [_row(d) for d in conn.dicts(f'SELECT {COLS} FROM lockdown')]
+
+
+def enforced(conn: Conn) -> list[dict]:
+    """The rows of the hosts whose enforce was confirmed, the canary (the first) first."""
+    return sorted((r for r in _rows(conn) if r['mode'] == 'enforce'), key=lambda r: (r.get('enforced_at') or 0, r['host']))
+
+
+def locked_hosts(conn: Conn) -> list[str]:
+    """The hosts under lockdown for the controller: enforce confirmed, or require_sfnet still set (a console unlock leaves it)."""
+    out = {r['host'] for r in enforced(conn)}
+    out |= {r[0] for r in conn.all('SELECT hostname FROM hosts WHERE require_sfnet = 1')}
+    return sorted(out)
+
+
+def _batch_size(conn: Conn) -> int:
+    try:
+        n = int(settings(conn).get('batch_size') or BATCH_MAX)
+    except (TypeError, ValueError):
+        n = BATCH_MAX
+    return max(1, min(n, BATCH_MAX))
+
+
+def canary_refusals(conn: Conn, names: list[str], now: float | None = None) -> list[dict]:
+    """The order of enforce: the first is one host alone (the canary); after it, batches of at most BATCH_MAX (the setting's
+    batch_size, never more), and only once the canary has been enforced CANARY_MIN without a finding and its exposure check passed;
+    a hypervisor after the guests whose console goes through it, when they are planned for a lockdown too."""
+    from . import console
+    now = time.time() if now is None else now
+    lower = {n.lower() for n in names}
+    before = [r for r in enforced(conn) if r['host'].lower() not in lower]
+    out = []
+    if not before:
+        if len(names) > 1:
+            out.append({'code': 'canary', 'text': f'the first enforce is one host alone, the canary: plan {names[0]} by itself, and the others once it has '
+                                                  'been enforced for 24 hours without a finding'})
+    else:
+        canary = before[0]
+        size = _batch_size(conn)
+        if len(names) > size:
+            out.append({'code': 'batch', 'text': f'an enforce batch holds at most {size} hosts: this one holds {len(names)}'})
+        age = now - (canary.get('enforced_at') or now)
+        if age < CANARY_MIN:
+            out.append({'code': 'canary-young', 'text': f'the canary, {canary["host"]}, has been enforced for {round(age / 3600, 1)} hours of the 24 a batch waits for'})
+        found = host_findings(conn, canary['host'], now)
+        if found:
+            out.append({'code': 'canary-findings', 'text': f'the canary, {canary["host"]}, has a finding: {found[0]["title"]}. A batch waits until it has none'})
+        v = (canary.get('events') or {}).get('verify') or {}
+        if v.get('ok') is not True:
+            out.append({'code': 'canary-verify', 'text': f'the canary, {canary["host"]}, has not passed its exposure check yet (every locked port private-network only on its next reading)'})
+    planned = {r['host'].lower() for r in _rows(conn) if r['mode'] == 'observe'}
+    hosts = [r[0] for r in conn.all('SELECT hostname FROM hosts')]
+    for n in names:
+        guests = sorted(g for g in hosts if g.lower() != n.lower() and g.lower() in planned and g.lower() not in lower
+                        and ((console.serial_via(conn, g) or {}).get('host') or '').lower() == n.lower())
+        if guests:
+            out.append({'code': 'guests-first', 'text': f'{n} is the hypervisor of {", ".join(guests[:6])}, which observe a lockdown too: enforce them first'})
+    return out
+
+
+def _lifeline_from(conn: Conn, host: str, exempt: list[dict]) -> list[str]:
+    """The addresses the host's lifeline may open SSH to: the controller's LAN addresses towards it, and the break-glass /32s (the
+    exempted single addresses that cover SSH)."""
+    ssh = _ssh_port(conn, host)
+    out = list(_controller_lan(conn, host))
+    for e in exempt:
+        if e.get('cidr') and ipaddress.ip_network(e['cidr']).num_addresses == 1 and _covers(e, ssh):
+            a = ipaddress.ip_network(e['cidr']).network_address.compressed
+            if a not in out:
+                out.append(a)
+    return out
+
+
+def _names(conn: Conn, hosts) -> list[str]:
     names = []
     for h in hosts or []:
         n = _host(conn, h)
         if n not in names:
             names.append(n)
+    return names
+
+
+def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, include_controller: bool = False, probe=None,
+         now: float | None = None, over_lan=()) -> dict:
+    """Save a change plan with one mgmt-lockdown step per host: {'plan_id', 'tasks', 'name', 'hosts'}. mode observe, enforce or
+    absent (absent in the order given: off_plan orders it). exempt: {host: [entries]} to store with the plan (else each host's own).
+    Refused (LockdownError, with each refusal) while a precondition fails for any host, or the batch breaks an order rule. Enforce
+    never takes the controller's own machine (a later part: the UI lock); its rollback timer is the setting's default, 10 minutes."""
+    from . import changes, sfnet, sfnetwork
+    from .when import now_text
+    if mode not in PLANNED:
+        raise LockdownError('the mode is observe, enforce or absent')
+    minutes = str(rollback if rollback not in (None, '') else settings(conn)['default_rollback']).strip()
+    if not re.fullmatch(r'[1-9]\d{0,3}', minutes):
+        raise LockdownError('a lockdown needs a rollback timer of 1 to 9999 minutes')
+    names = _names(conn, hosts)
     if not names:
         raise LockdownError('name at least one host')
     network = sfnetwork.load(conn)
     if not network:
         raise LockdownError('there is no storage network yet', [{'code': 'controller', 'text': 'there is no storage network yet'}])
     cm = controller_machine(conn, network)
-    if mode == 'observe' and cm and not include_controller and any(n.lower() == cm.lower() for n in names):
+    mine_cm = bool(cm and any(n.lower() == cm.lower() for n in names))
+    if mode == 'enforce' and mine_cm:
+        raise LockdownError(f'{cm} runs the controller: it is never enforced with this plan (its own lockdown is a later stage)',
+                            [{'code': 'controller-machine', 'text': f'{cm} runs the controller'}])
+    if mode == 'observe' and mine_cm and not include_controller:
         raise LockdownError(f'{cm} runs the controller: it is left out unless named alone, last', [{'code': 'controller-machine', 'text': f'{cm} runs the controller'}])
-    refusals = batch_refusals(conn, names, network) if mode == 'observe' else []
+    refusals = batch_refusals(conn, names, network) if mode in ('observe', 'enforce') else []
+    if mode == 'enforce':
+        refusals += canary_refusals(conn, names, now)
     iface = sfnet.iface_of(network)
     tasks = []
-    if mode == 'absent':
-        names = list(reversed(names))
-    for n in (_order(conn, names) if mode == 'observe' else names):
+    for n in (_order(conn, names) if mode != 'absent' else names):
         row = get(conn, n) or {}
         locked = ports_of(conn, n, row=row)
         ex = [exempt_entry(e, locked) for e in (exempt or {}).get(n, row.get('exempt') or [])]
-        if mode == 'observe':
-            pf = preflight(conn, n, exempt=ex, ports=locked, probe=probe, network=network)
+        params = {'mode': mode, 'iface': iface, 'ports': ','.join(str(p) for p in locked), 'exempt': exempt_lines(ex), 'rollback': minutes,
+                  'lifeline': bool(row.get('lifeline', True))}
+        if mode in ('observe', 'enforce'):
+            pf = preflight(conn, n, exempt=ex, ports=locked, probe=probe, network=network, mode=mode, now=now)
             refusals += [{**r, 'host': n, 'text': f'{n}: {r["text"]}'} for r in pf['refusals']]
             # first the storage network rules again, with the admin rule for these ports: the controller and the operator devices
             # reach them over the network from then on (the host's lockdown step refuses without it)
             tasks.append({'host': n, 'type': 'sfnet-rules', 'params': {'state': 'present', 'rollback': minutes, 'lockports': ','.join(str(p) for p in locked)}})
-        tasks.append({'host': n, 'type': 'mgmt-lockdown', 'params': {'mode': mode, 'iface': iface, 'ports': ','.join(str(p) for p in locked),
-                                                                     'exempt': exempt_lines(ex), 'rollback': minutes, 'lifeline': bool(row.get('lifeline', True))}})
+        if mode == 'absent' and n in over_lan:
+            params['over'] = 'lan'             # off_plan(lan=True): its confirm goes over the LAN address that answered
+        if mode == 'enforce':
+            params['sshport'] = str(_ssh_port(conn, n))
+            params['lifeline_from'] = ','.join(_lifeline_from(conn, n, ex)) if params['lifeline'] else ''
+        tasks.append({'host': n, 'type': 'mgmt-lockdown', 'params': params})
     if refusals:
         raise LockdownError('; '.join(r['text'] for r in refusals), refusals)
     name = f'Lockdown {mode} {now_text(seconds=True)}'
@@ -1000,33 +1244,529 @@ def plan(conn: Conn, hosts, mode: str, rollback, exempt=None, *, actor: str, inc
     mine = [t for t in tasks if t['type'] == 'mgmt-lockdown']
     for t in mine:              # the mode changes only when the host confirms the step (confirmed): a plan never deployed changes nothing
         _put(conn, t['host'], actor, plan_id=pid, exempt_json=json.dumps(parse_exempt_lines(t['params']['exempt'])))
-    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in mine]}
+    return {'plan_id': pid, 'tasks': len(tasks), 'name': name, 'hosts': [t['host'] for t in mine], 'over_lan': list(over_lan)}
 
 
-def off_plan(conn: Conn, hosts, rollback, *, actor: str) -> dict:
-    """The lockdown taken off the hosts given (absent), in reverse order, each under its own rollback timer."""
-    return plan(conn, hosts, 'absent', rollback, actor=actor)
+def deploy_refusals(conn: Conn, plan: dict, probe=None) -> list[dict]:
+    """What refuses an enforce plan at deploy time, checked again on the server: the canary order (other plans may have been saved
+    or deployed since this one), and each host's enforce preconditions now."""
+    names = []
+    for t in plan.get('tasks') or []:
+        if t.get('type') == 'mgmt-lockdown' and (t.get('params') or {}).get('mode') == 'enforce':
+            n = _host(conn, t['host'])
+            if n not in names:
+                names.append(n)
+    if not names:
+        return []
+    out = [{**r, 'host': ', '.join(names)} for r in canary_refusals(conn, names)]
+    cm = controller_machine(conn)
+    for n in names:
+        if cm and n.lower() == cm.lower():
+            out.append({'code': 'controller-machine', 'host': n, 'text': f'{n} runs the controller'})
+        pf = preflight(conn, n, probe=probe, mode='enforce')
+        out += [{**r, 'host': n, 'text': f'{n}: {r["text"]}'} for r in pf['refusals']]
+    return out
 
 
-def verify(conn: Conn, host: str) -> dict:
-    """Stub until enforce: that exposure rates every locked listener vpn or loopback once enforce is confirmed."""
-    return {'host': host, 'checked': False, 'why': ENFORCE_LATER}
+def off_order(conn: Conn, names: list[str]) -> list[str]:
+    """Reverse canary order: the host enforced last goes first, the canary last; hosts never enforced after them, the
+    order they were given in reversed (the mirror of the plan that put them on)."""
+    at = {r['host']: r.get('enforced_at') or 0 for r in enforced(conn)}
+    return sorted(names, key=lambda n: (n not in at, -at.get(n, 0), -names.index(n)))
 
 
-def lifeline_findings(conn: Conn, host: str) -> list[dict]:
-    """Stub until enforce: the lifeline only opens under an enforced table."""
-    return []
+def off_plan(conn: Conn, hosts, rollback, *, actor: str, reach=None, lan: bool = False, lan_probe=None) -> dict:
+    """The lockdown taken off the hosts given (absent; '*' or 'all': every host with one), in reverse canary order, each under its
+    own rollback timer whose undo locks it again. A host under lockdown is reached over the storage network alone, so the plan is
+    refused for one the network does not reach now, with the console command to use instead. Its confirm goes over the storage
+    network too, and only then is require_sfnet cleared (confirmed). reach(conn, host): the address that answers, or None.
+
+    lan: for a locked host the storage network does not reach, after "lock-off" at its console (or with its lifeline open): the plan
+    goes over its LAN address and takes the plain confirm there, refused unless SSH answers at that address now (lan_probe(address,
+    port), one bounded connection). The route asks for the second factor again and audits it."""
+    from . import sfnetwork
+    if hosts in ('*', 'all') or hosts == ['*'] or hosts == ['all']:
+        names = [r['host'] for r in _rows(conn) if r['mode'] != 'absent'] + [h for h in locked_hosts(conn)]
+        names = list(dict.fromkeys(names))
+        if not names:
+            raise LockdownError('no host has a lockdown')
+    else:
+        names = _names(conn, hosts)
+    locked = set(locked_hosts(conn))
+    reach = reach or (lambda c, h: sfnetwork.via(c, h))
+    cut = [n for n in names if n in locked and not reach(conn, n)]
+    over_lan = []
+    if lan and cut:
+        probe = lan_probe or lan_answers
+        over_lan = [n for n in cut if probe(_address_of(conn, n), _ssh_port(conn, n))]
+        cut = [n for n in cut if n not in over_lan]
+    if cut:
+        raise LockdownError('; '.join(f'{n}: the private network does not reach it now, and it takes administration over it only. At its console '
+                                      f'(local, BMC or hypervisor), run "{CONSOLE_OFF}"' for n in cut),
+                            [{'code': 'no-path', 'host': n, 'text': f'{n}: the private network does not reach it now: at its console, run "{CONSOLE_OFF}"'} for n in cut])
+    return plan(conn, off_order(conn, names), 'absent', rollback, actor=actor, over_lan=over_lan)
+
+
+# ── the confirm of an enforce, over the storage network alone ────────
+FW = '/usr/local/sbin/storageforge-fwrules'
+CHECK_SCRIPT = ('#!/usr/bin/env bash\n# Written by StorageForge: the lockdown unit, its table and counters, read over the private network before '
+                'anything is confirmed.\nset -u\n' + FW + ' confirm-check sf-lock-rollback\n')
+BACK_SCRIPT = ('#!/usr/bin/env bash\n# Written by StorageForge: the lockdown did not hold (the negative test connected), so it is taken back '
+               'now, over the private network; its timer is the backstop.\nset -u\n' + FW + ' revert sf-lock-rollback\n')
+
+
+def confirm_script(fw_too: bool) -> str:
+    """The confirm itself, run only over the storage network once every check passed: the lockdown unit, and the storage network
+    rules unit when the same plan armed it (the generic confirm is not run for such a plan)."""
+    return ('#!/usr/bin/env bash\n# Written by StorageForge, over the private network, once the controller reached every locked port there '
+            'and not the LAN. Each unit says its own result.\nset -u\necho "UNIT sf-lock-rollback"\n' + FW + ' confirm sf-lock-rollback\n'
+            + ('echo "UNIT sf-fw-rollback"\n' + FW + ' confirm sf-fw-rollback\n' if fw_too else ''))
+
+
+def unit_results(output: str) -> dict:
+    """{unit: 'confirmed' | 'nothing-pending' | None} from the confirm script's output: what each unit said after its UNIT line."""
+    out: dict = {}
+    unit = None
+    for line in (output or '').splitlines():
+        if line.startswith('UNIT '):
+            unit = line.split()[1]
+            out.setdefault(unit, None)
+        elif unit and 'FW-ROLLBACK confirmed' in line:
+            out[unit] = 'confirmed'
+        elif unit and 'FW-ROLLBACK nothing-pending' in line:
+            out[unit] = 'nothing-pending'
+    return out
+
+
+def _lan_connects(address: str, port: int, source: str | None, timeout: float = LAN_TIMEOUT) -> str:
+    """A new TCP connection to address:port from the controller's LAN address (source) when this process has it; in a container
+    whose address is translated on the way out, from the address it has, which the host sees as the controller's LAN address.
+    'connected', 'timeout' (what the table's drop does), or 'inconclusive: <why>' for anything else (refused, no route, unreachable
+    network), which proves nothing about the table."""
+    s = socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        if source:
+            try:
+                s.bind((source, 0))
+            except OSError:
+                pass
+        s.connect((address, int(port)))
+        return 'connected'
+    except (TimeoutError, socket.timeout):
+        return 'timeout'
+    except OSError as exc:
+        return f'inconclusive: {exc.strerror or exc}'
+    finally:
+        s.close()
+
+
+def lan_answers(address: str | None, port: int, timeout: float = 2.0) -> bool:
+    """One bounded TCP connection to the host's own (LAN) address: whether its SSH answers there now. For a host under lockdown that
+    is its lifeline open (or its table taken off at a console), since the table drops every other connection to that port."""
+    if not address:
+        return False
+    try:
+        with socket.create_connection((str(address).strip('[]'), int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def confirm_sequence(db, host: str, mode: str, ports, *, name: str, actor: str, fw_too: bool = False, run=None, probe=None,
+                     lan_connect=None, record=None) -> dict:
+    """What changes.py runs on a host instead of the generic confirm when its lockdown unit was armed by an enforce (or the absent
+    of a locked host): {'confirmed', 'failed', 'text', 'lines'}.
+
+    1. `storageforge-fwrules confirm-check sf-lock-rollback`, over the storage network alone (deploy.run(require_sfnet=True): no
+       LAN fallback). The unit must be pending, and the table there (enforce: with its drop; absent: gone).
+    2. enforce: a new TCP connection over the storage network to every locked port, with a TLS handshake for an HTTPS panel.
+    3. enforce, the negative test: a new TCP connection to ssh_port at the host's LAN address, from the controller's LAN address,
+       must be refused or time out within LAN_TIMEOUT.
+    4. only then the confirm, over the storage network.
+    If 1, 2 or 4 fails nothing is confirmed and the timer reverts: "reverted: the controller could not reach HOST over the private
+    network". If 3 connects the plan fails, lock-back runs over the storage network (revert sf-lock-rollback), and the timer is the
+    backstop. Each outcome is recorded (a run of the plan, and the host's confirm event).
+
+    run(script, ref) -> {'status', 'output'}, probe(address, port, tls) raising OSError, lan_connect(address, port, source, timeout)
+    -> bool and record(lines, ok) are for the tests."""
+    from . import deploy, sfnetwork
+    conn = db.connect()
+    lines: list[str] = []
+    try:
+        host = _host(conn, host)
+        ports = _ports(ports)
+        ssh = _ssh_port(conn, host)
+        run = run or (lambda script, ref: deploy.run(db, host, script, [], kind='changes', ref=f'{name}: {ref}', mode='apply', actor=actor,
+                                                     timeout=60, require_sfnet=True))
+        probe = probe or _answers
+        lan_connect = lan_connect or _lan_connects
+
+        def done(ok: bool, failed: bool, text: str) -> dict:
+            lines.append(text)
+            note_event(conn, host, 'confirm', {'at': int(time.time()), 'ok': ok, 'failed': failed, 'mode': mode, 'text': text[:300]})
+            (record or _record(db, host, name, actor))(lines, ok)
+            return {'confirmed': ok, 'failed': failed, 'text': text, 'lines': lines}
+        reverted = NOT_REACHED.format(host=host)
+        # 1. the unit's state, over the storage network only
+        got = run(CHECK_SCRIPT, 'the lockdown, read over the private network')
+        out = got.get('output') or ''
+        want = 'TABLE storageforge_lockdown loaded' if mode == 'enforce' else 'TABLE storageforge_lockdown absent'
+        if got.get('status') != 'ok' or 'UNIT sf-lock-rollback pending' not in out or want not in out \
+                or (mode == 'enforce' and 'comment "mgmt-lockdown"' not in out):
+            lines.append('1. the lockdown unit and its table could not be read over the private network as the plan left them'
+                         + (f': {out.strip().splitlines()[-1][:200]}' if out.strip() else ''))
+            return done(False, False, reverted)
+        lines.append('1. read over the private network: the lockdown unit is pending, and the table is ' + ('loaded with its drop' if mode == 'enforce' else 'gone'))
+        if mode == 'enforce':
+            # 2. a new connection to every locked port over the storage network
+            address = sfnetwork.route(conn, host)
+            if not address:
+                lines.append('2. the controller has no route to it over the private network now')
+                return done(False, False, reverted)
+            for p in ports:
+                try:
+                    probe(address, p, p in TLS_PORTS)
+                except OSError as exc:
+                    lines.append(f'2. port {p} at {address} did not answer a new connection over the private network: {exc}')
+                    return done(False, False, reverted)
+            lines.append(f'2. every locked port answered a new connection at {address}: {", ".join(str(p) for p in ports)}')
+            # 3. the negative test: the LAN must not answer SSH from the controller's LAN address
+            lan, src = _address_of(conn, host), (_controller_lan(conn, host) or [None])[0]
+            if not lan or not src:
+                lines.append('3. the host\'s LAN address or the controller\'s LAN address is not known: the lockdown cannot be shown to work')
+                return done(False, False, reverted)
+            neg = lan_connect(lan, ssh, src, LAN_TIMEOUT)
+            if neg is True:
+                neg = 'connected'
+            elif neg is False:
+                neg = 'timeout'
+            if neg != 'timeout' and neg != 'connected':
+                lines.append(f'3. a new connection from {src} to {lan}:{ssh} ended {neg}: only a time-out shows the table drops, so nothing is confirmed')
+                return done(False, False, f'reverted: the negative test on {host} was inconclusive ({neg.split(": ", 1)[-1]}): nothing was confirmed, '
+                                          'and its timer takes the lockdown back')
+            if neg == 'connected':
+                back = run(BACK_SCRIPT, 'take the lockdown back: the LAN still answered')
+                said = 'it was taken back over the private network' if 'FW-ROLLBACK reverted' in (back.get('output') or '') else \
+                    'taking it back over the private network did not succeed: its timer takes it back'
+                lines.append(f'3. a new connection from {src} to {lan}:{ssh} was answered: the table does not drop')
+                return done(False, True, f'failed: {host} still answers SSH at its LAN address {lan} from the controller\'s LAN address {src}: '
+                                         f'the lockdown does not hold. {said[0].upper()}{said[1:]}, and its timer is the backstop')
+            lines.append(f'3. a new connection from {src} to {lan}:{ssh} timed out within {int(LAN_TIMEOUT)} s, as it should')
+        # 4. the confirm, over the storage network
+        fin = run(confirm_script(fw_too), 'confirm the lockdown over the private network')
+        units = unit_results(fin.get('output') or '')
+        lock_ok = units.get('sf-lock-rollback') == 'confirmed'
+        fw_ok = not fw_too or units.get('sf-fw-rollback') == 'confirmed'
+        if lock_ok and not fw_ok:
+            # the lockdown unit is confirmed: the host IS in this mode now, whatever the plan's other unit did. Say so, and set it.
+            confirmed(conn, host, mode)
+            lines.append('4. the lockdown was confirmed over the private network, and the storage network rules were not '
+                         f'({units.get("sf-fw-rollback") or "no answer"}): their timer takes those back')
+            return done(False, False, f'{host}: the lockdown is confirmed ({"administration only over the private network" if mode == "enforce" else "off"}), '
+                                      'and the storage network rules of the same plan were not: their own timer takes them back. Deploy the plan again')
+        if not lock_ok:
+            lines.append('4. the confirm did not get through over the private network' + (f' ({units.get("sf-lock-rollback")})' if units.get('sf-lock-rollback') else ''))
+            return done(False, False, reverted)
+        lines.append('4. confirmed over the private network')
+        return done(True, False, f'{host}: ' + ('administration only over the private network, confirmed' if mode == 'enforce'
+                                               else 'the lockdown is off, confirmed over the private network'))
+    finally:
+        conn.close()
+
+
+def _record(db, host: str, name: str, actor: str):
+    """A run of the plan in the controller, for its page: what each check of the confirm sequence said."""
+    def record(lines: list[str], ok: bool):
+        from . import deploy
+
+        def work(conn, out):
+            out.extend(line + '\n' for line in lines)
+            return 0 if ok else 1
+        deploy.run_in_controller(db, host, work, kind='changes', ref=f'{name}: the lockdown confirm over the private network', mode='apply', actor=actor)
+    return record
+
+
+def confirm_kind(conn: Conn, host: str, tasks: list[dict]) -> str | None:
+    """Which confirm a host's run takes when its lockdown unit was armed: 'enforce' for an enforce step, 'absent' for the absent of a
+    host under lockdown (both over the storage network alone, confirm_sequence), else None (the plain confirm)."""
+    mine = [t for t in tasks if t.get('type') == 'mgmt-lockdown']
+    if not mine:
+        return None
+    m = (mine[-1].get('params') or {}).get('mode')
+    if m == 'enforce':
+        return 'enforce'
+    if m == 'absent' and (mine[-1].get('params') or {}).get('over') != 'lan' \
+            and conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host}):
+        return 'absent'
+    return None
+
+
+# ── after the confirm: the exposure check, the lifeline, a console unlock ──
+def _exempt_rule(item: dict, exempt: list[dict]) -> bool:
+    """A listener rated lan only because an exemption lets its source in (the rule that let it in names that source)."""
+    rule = str(item.get('rule') or '')
+    for e in exempt:
+        if e.get('cidr') and _covers(e, item['port']):
+            net = ipaddress.ip_network(e['cidr'])
+            if f'from {e["cidr"]}' in rule or (net.num_addresses == 1 and f'from {net.network_address}' in rule):
+                return True
+    return False
+
+
+def verify(conn: Conn, host: str, reading: dict | None = None, report: dict | None = None, now: float | None = None) -> dict:
+    """After a confirmed enforce: exposure rates every locked TCP listener vpn (only over a private network) or loopback; one an
+    exemption lets in is lan, and passes. Anything else is a finding. {'host', 'checked', 'ok', 'bad': [{'port', 'level', 'rule'}]},
+    recorded as the host's verify event."""
+    from . import exposure, inframeasure, netfacts, workloads
+    host = _host(conn, host)
+    reading = inframeasure.reading(conn, host) if reading is None else reading
+    row = get(conn, host) or {}
+    if report is None:
+        report = exposure.host_report(netfacts.reading(conn, host), reading, workloads.containers_of(conn, host), host)
+    locked = set(ports_of(conn, host, reading, row))
+    if not report.get('read'):
+        return {'host': host, 'checked': False, 'ok': None, 'bad': [], 'why': 'no network reading yet'}
+    bad = []
+    for i in report.get('items') or []:
+        if i.get('proto') != 'tcp' or i.get('port') not in locked:
+            continue
+        if i['level'] in ('vpn', 'loopback') or (i['level'] == 'lan' and _exempt_rule(i, row.get('exempt') or [])):
+            continue
+        bad.append({'port': i['port'], 'level': i['level'], 'rule': i.get('rule'), 'kind': i.get('kind')})
+    ok = not bad
+    note_event(conn, host, 'verify', {'due': ((row.get('events') or {}).get('verify') or {}).get('due'), 'ok': ok, 'at': int(time.time() if now is None else now),
+                                      'bad': bad[:20]})
+    return {'host': host, 'checked': True, 'ok': ok, 'bad': bad}
+
+
+def lifeline_of(reading: dict | None) -> dict:
+    """{'open': {...} | None, 'last': {...} | None}: the lifeline file the host's last reading found, and the one it last closed."""
+    got = ((reading or {}).get('lockdown') or {}).get('lifeline') or {}
+    return {'open': got.get('open'), 'last': got.get('last')}
+
+
+def lifeline_open(conn: Conn, host: str) -> bool:
+    """Whether the host's last reading shows its lifeline open: the controller may then use its LAN address, for that host alone."""
+    from . import security
+    return bool(lifeline_of(security.measurement(conn, host, 'infra'))['open'])
+
+
+def lifeline_conf(conn: Conn, host: str, network: dict | None = None, minutes: int | None = None) -> str:
+    """storageforge-lifeline's configuration on one host: the interface, the controller's key and storage network address (it pings
+    that, so a pair that works keeps a fresh handshake), the next key of a rotation, and the minutes. Only the controller's keys decide.
+    No address it opens to is here: those are in the table, which the controller wrote and the plan reviewed. A rotation of the
+    controller's key, or a move of the controller, is refused while hosts are locked (sfnetwork), so this never goes stale."""
+    from . import sfnet, sfnetwork
+    network = sfnetwork.load(conn) if network is None else network
+    if not network or not network.get('controller'):
+        raise LockdownError('there is no storage network with the controller on it')
+    del host
+    ctl = sfnet.member(network, network['controller'])
+    if not ctl or not sfnet.WGKEY.fullmatch(ctl.get('public_key') or ''):
+        raise LockdownError('the controller has no key on the storage network')
+    minutes = int(minutes or settings(conn).get('lifeline_minutes') or 30)
+    lines = ['# storageforge-lifeline: written by the controller (lockdown.py). It opens the lockdown table\'s lifeline rule when the',
+             '# controller has had no handshake under its keys below for the minutes below, or the interface has been gone that long;',
+             '# it closes it 10 minutes after one of those keys handshakes again.',
+             f'iface {sfnet.iface_of(network)}', f'controller {ctl["public_key"]} {ipaddress.ip_address(ctl["address"])}']
+    if ctl.get('next_public_key') and sfnet.WGKEY.fullmatch(ctl['next_public_key']):
+        lines.append(f'next {ctl["next_public_key"]}')
+    # no relay's own key: traffic the controller sends through a relay still handshakes with the controller's key, so a relay's own
+    # handshake (its keepalive) proves nothing about the controller and would keep the lifeline shut for good
+    lines += [f'minutes {max(1, min(minutes, 1440))}', 'close 10', 'fresh 180']
+    return '\n'.join(lines) + '\n'
+
+
+def _audit(db, conn: Conn, action: str, outcome: str, host: str, detail: dict) -> None:
+    from .vault import AuditLog, Vault
+    try:
+        with Vault(db, conn).unlock() as v:
+            AuditLog(db, conn, v.audit_key).append('reading', action, outcome, host, None, detail)
+    except Exception:                         # noqa: BLE001  a locked vault still gets the entry, hash-chained without its MAC
+        AuditLog(db, conn, None).append('reading', action, outcome, host, None, detail)
+
+
+def heard(db, conn: Conn, host: str, reading: dict | None, now: float | None = None) -> list[str]:
+    """What a new reading of a host says about its lockdown, each once, into the audit log and its events: the lifeline opened (a crit
+    finding until it closes) or closed, the lockdown taken off at a console, and the exposure check when one is due. The actions."""
+    now = int(time.time() if now is None else now)
+    row = get(conn, host)
+    if row is None or reading is None:
+        return []
+    ev, said = row.get('events') or {}, []
+    life = lifeline_of(reading)
+    was = ev.get('lifeline') or {}
+    if life['open'] and (not was or was.get('closed_at') is not None or life['open'].get('opened_at') != was.get('opened_at')):
+        note_event(conn, host, 'lifeline', {'opened_at': life['open'].get('opened_at'), 'reason': life['open'].get('reason'), 'seen_at': now, 'closed_at': None})
+        _audit(db, conn, 'lockdown.lifeline.open', 'info', host, {'opened_at': life['open'].get('opened_at'), 'reason': life['open'].get('reason')})
+        said.append('lifeline-opened')
+    elif not life['open'] and life['last'] and was.get('opened_at') == life['last'].get('opened_at') and not was.get('closed_at'):
+        note_event(conn, host, 'lifeline', {**was, 'closed_at': life['last'].get('closed_at'), 'seen_at': now})
+        _audit(db, conn, 'lockdown.lifeline.close', 'info', host, {'opened_at': was.get('opened_at'), 'closed_at': life['last'].get('closed_at')})
+        said.append('lifeline-closed')
+    off = ((reading or {}).get('fwrules') or {}).get('local_off')
+    if off and (ev.get('local_off') or {}).get('at') != off:
+        note_event(conn, host, 'local_off', {'at': off, 'seen_at': now})
+        _audit(db, conn, 'lockdown.local_off', 'info', host, {'at': off})
+        said.append('local-off')
+    v = ev.get('verify') or {}
+    if row['mode'] == 'enforce' and v.get('due') and v.get('ok') is None:
+        got = verify(conn, host, reading)
+        if got['checked']:
+            _audit(db, conn, 'lockdown.verify', 'ok' if got['ok'] else 'failed', host, {'bad': got['bad'][:10]})
+            said.append('verified' if got['ok'] else 'verify-failed')
+    return said
+
+
+def host_findings(conn: Conn, host: str, now: float | None = None, row: dict | None = None, reading: dict | None = None) -> list[dict]:
+    """The findings of one host's lockdown: [{'key', 'level', 'title', 'message'}]."""
+    from . import security
+    now = time.time() if now is None else now
+    row = get(conn, host) if row is None else row
+    if row is None:
+        return []
+    reading = security.measurement(conn, host, 'infra') if reading is None else reading
+    h, ev, out = row['host'], row.get('events') or {}, []
+    locked = bool(conn.scalar('SELECT max(require_sfnet) FROM hosts WHERE lower(hostname) = lower(:h)', {'h': h}))
+    life = lifeline_of(reading)['open']
+    if life:
+        out.append({'key': f'lockdown-lifeline:{h}', 'level': 'crit', 'title': f'{h} opened its lifeline: SSH answers the controller\'s LAN address',
+                    'message': f'For {settings(conn).get("lifeline_minutes", 30)} minutes it had no handshake with the controller nor through a relay '
+                               f'({life.get("reason") or "no handshake"}), so it let SSH in from the controller\'s LAN addresses and its break-glass addresses '
+                               'only. The controller may use its LAN address for this host alone until it closes, 10 minutes after handshakes return. '
+                               'Find out why the private network is down'})
+    off = ((reading or {}).get('fwrules') or {}).get('local_off')
+    if off and (row['mode'] in ('enforce', 'observe') or locked):
+        out.append({'key': f'lockdown-local-off:{h}', 'level': 'crit' if locked or row['mode'] == 'enforce' else 'warn',
+                    'title': f'{h} was locally unlocked at its console',
+                    'message': f'"{CONSOLE_OFF}" took its lockdown table away at {time.strftime("%Y-%m-%d %H:%M", time.gmtime(off))} UTC: its administration ports '
+                               'answer on every interface again. ' + ('The controller still reaches it over the private network only, until an off plan '
+                                                                     'clears that or an enforce plan locks it again' if locked else 'Plan it again, or take it off with a plan')})
+    v = ev.get('verify') or {}
+    if row['mode'] == 'enforce' and v.get('ok') is False:
+        out.append({'key': f'lockdown-verify:{h}', 'level': 'crit', 'title': f'{h}: a locked port is not private-network only',
+                    'message': 'After the enforce was confirmed, the exposure of ' + ', '.join(f'{b["port"]} ({b["level"]})' for b in v.get('bad') or [])
+                               + ' is wider than the private network. Look at its firewall rules and exemptions'})
+    np = ev.get('no_path') or {}
+    if np.get('at') and now - np['at'] < FINDING_FRESH and locked:
+        out.append({'key': f'lockdown-no-path:{h}', 'level': 'warn', 'title': f'{h} could not be reached over the private network',
+                    'message': f'{np.get("count", 1)} connection(s) were refused since {time.strftime("%Y-%m-%d %H:%M", time.gmtime(np.get("first") or np["at"]))} UTC: '
+                               'it takes administration over the private network only, and that did not answer'})
+    lan = ev.get('lan_used') or {}
+    if lan.get('at') and now - lan['at'] < 3600 and locked:
+        out.append({'key': f'lockdown-lan:{h}', 'level': 'crit', 'title': f'{h} was reached at its LAN address',
+                    'message': f'The private network did not answer, and SSH answered at {lan.get("address")}, which the lockdown lets through only while '
+                               'its lifeline is open or after it was taken off at its console: the controller used that address for this host alone. '
+                               'Find out why the private network is down'})
+    c = ev.get('confirm') or {}
+    if c.get('at') and not c.get('ok') and now - c['at'] < FINDING_FRESH:
+        out.append({'key': f'lockdown-confirm:{h}', 'level': 'warn', 'title': f'{h}: a lockdown change was not confirmed', 'message': c.get('text') or ''})
+    return out
+
+
+def problems(conn: Conn) -> dict:
+    """The lockdown's findings, as alerts (alerts._sources): {key: (kind, ref, title, message, level)}. With hosts locked, no operator
+    device in use is one too."""
+    out = {}
+    rows = _rows(conn)
+    for r in rows:
+        for f in host_findings(conn, r['host'], row=r):
+            out[f['key']] = ('lockdown', r['host'], f['title'], f['message'], f['level'])
+    if any(r['mode'] == 'enforce' for r in rows):
+        from . import sfnet, sfnetwork
+        network = sfnetwork.load(conn)
+        if network is not None and not sfnet.devices(network):
+            out['lockdown-no-device'] = ('lockdown', 'storageforge', 'Hosts are locked and no operator device is in use',
+                                         'A person gets into a locked host over the private network from an operator device, or at its console. '
+                                         'Enrol a device', 'crit')
+    return out
+
+
+# ── the dependency guard ─────────────────────────────────────────────
+def ways(network: dict | None, host: str, relayed=frozenset()) -> int:
+    """How many independent ways the controller has to a host over the storage network: the direct path (unless the pair is relayed
+    now: relayed holds such pair keys) and one per failure domain of the relays that may carry it while the network relays."""
+    from . import sfcontroller, sfnet, sfnetwork
+    ctl = (network or {}).get('controller')
+    m = sfnet.member(network, host) if network and ctl else None
+    me = sfnet.member(network, ctl) if network and ctl else None
+    if not m or m.get('state') != 'active' or not me or me.get('state') != 'active':
+        return 0                     # the controller off the network, or on none: no way in at all
+    n = 0 if sfnet.pair_key(host, ctl) in relayed else 1
+    if sfnetwork.relaying(network):
+        n += len({x.get('domain') or x['host'] for x in network.get('members') or []
+                  if x.get('relay') and x.get('state') == 'active' and x['host'] not in (host, ctl, sfcontroller.NAME)})
+    return n
+
+
+def _relayed(conn: Conn) -> set:
+    from . import alerts as _alerts
+    from .sfnetwork import RING_KEY
+    kept = _alerts.get_setting(conn, RING_KEY) or {}
+    choice = kept.get('choice') if isinstance(kept, dict) else None
+    return {k for k, c in (choice or {}).items() if isinstance(c, dict) and c.get('mode') == 'relay'}
+
+
+def guard(conn: Conn, before: dict | None, after: dict | None, what: str) -> None:
+    """The dependency guard: LockdownError when the change from before to after (two states of the network) takes a locked host
+    below two ways in (or, with a single path acknowledged, below one), or leaves locked hosts with no operator device or no hub.
+    what: the change, for the message."""
+    from . import sfnet
+    locked = locked_hosts(conn)
+    if not locked or before is None:
+        return
+    relayed, bad = _relayed(conn), []
+    for h in locked:
+        was, now = ways(before, h, relayed), ways(after, h, relayed)
+        one = bool(((get(conn, h) or {}).get('acks') or {}).get('single_path'))
+        if now < was and (now < (1 if one else 2) or now == 0):
+            bad.append(f'{h} would have {now} way{"s" if now != 1 else ""} in over the private network (it has {was})')
+    if sfnet.devices(before) and not sfnet.devices(after or {}):
+        bad.append(f'no operator device would be in use, and {", ".join(locked[:5])} take{"s" if len(locked) == 1 else ""} administration over the private network only')
+    if (before or {}).get('topology') == 'hub':
+        hubs = lambda n: {m['host'] for m in (n or {}).get('members') or [] if m.get('hub') and m.get('state') == 'active'}     # noqa: E731
+        if hubs(before) and not hubs(after):
+            bad.append('the last hub of the network would go, and locked hosts are reached through it')
+    for h in locked:
+        m = sfnet.member(after, h) if after else None
+        if not m or m.get('state') != 'active':
+            bad.append(f'{h} is under lockdown: it cannot leave the private network until an off plan unlocks it')
+    if bad:
+        text = f'{what} is refused while hosts are under lockdown: ' + '; '.join(dict.fromkeys(bad))
+        raise LockdownError(text, [{'code': 'guard', 'text': b} for b in dict.fromkeys(bad)])
+
+
+# ── what the Lockdown tab shows ──────────────────────────────────────
+def runbook(conn: Conn, host: str, row: dict | None = None) -> list[str]:
+    """What a person does when the private network is down, for the host's card: the console command, and its break-glass method."""
+    row = get(conn, host) if row is None else row
+    out = [f'At a console of {host} (local, BMC or hypervisor), as root: {CONSOLE_OFF}. It takes the lockdown table away and says so; the next '
+           'reading reports it as a finding, and the controller still reaches the host over the private network only until an off plan clears that.']
+    for b in (row or {}).get('breakglass') or []:
+        out.append({'hypervisor': f'Its console through the hypervisor {b.get("host")}' + ('' if not b.get('note') else f': {b["note"]}'),
+                    'bmc': f'Its BMC console at {b.get("address")}' + (' (reachable without the private network)' if b.get('reachable') else '')
+                           + ('' if not b.get('note') else f': {b["note"]}'),
+                    'physical': f'At the machine: {b.get("note")}'}.get(b['kind'], b['kind']))
+    for e in (row or {}).get('exempt') or []:
+        if e.get('cidr') and ipaddress.ip_network(e['cidr']).num_addresses == 1 and _covers(e, _ssh_port(conn, host)):
+            out.append(f'SSH from the exempted address {ipaddress.ip_network(e["cidr"]).network_address}: {e["why"]}')
+    if (row or {}).get('lifeline', True):
+        out.append(f'The lifeline: after {settings(conn).get("lifeline_minutes", 30)} minutes without the private network the host opens SSH to the '
+                   'controller\'s LAN addresses and the exempted break-glass addresses, and nothing else.')
+    return out
 
 
 def state(conn: Conn, host: str | None = None) -> dict:
     """Every member's lockdown, or one host's: {'hosts': [{host, member, mode (as its host last confirmed it), on_host (what its last reading shows),
-    observe_since, observe_hours, observe_ready (24 h), pending, local_off, ports, panels, exempt, breakglass, acks, lifeline,
-    would_cut: {'loaded', 'counters', 'sources'}}], 'settings', 'enforce': False}."""
+    observe_since, observe_hours, observe_ready (24 h), pending, local_off, ports, panels, exempt, breakglass, acks, lifeline, lifeline_state,
+    require_sfnet, enforced_at, canary, findings, runbook, would_cut: {'loaded', 'counters', 'sources'}}], 'settings', 'enforce': True}."""
     from . import inframeasure, sfcontroller, sfnetwork
     network = sfnetwork.load(conn)
     now = time.time()
     names = [host] if host else sorted({*(m['host'] for m in (network or {}).get('members') or [] if m.get('state') == 'active' and m['host'] != sfcontroller.NAME),
                                         *(r[0] for r in conn.all('SELECT host FROM lockdown'))})
+    first = (enforced(conn) or [{}])[0].get('host')
     out = []
     for n in names:
         try:
@@ -1035,7 +1775,7 @@ def state(conn: Conn, host: str | None = None) -> dict:
             continue
         reading = inframeasure.reading(conn, n)
         row = get(conn, n) or {'mode': 'absent', 'ports': [], 'exempt': [], 'breakglass': [], 'acks': {}, 'lifeline': True, 'observe_since': None, 'since': None,
-                               'plan_id': None, 'confirmed_at': None}
+                               'plan_id': None, 'confirmed_at': None, 'enforced_at': None, 'events': {}, 'host': n}
         fw = (reading or {}).get('fwrules') or {}
         obs = row.get('observe_since')
         out.append({'host': n, 'member': bool(_member(network, n)), 'mode': row['mode'], 'on_host': table_on_host(reading), 'since': row.get('since'),
@@ -1043,5 +1783,10 @@ def state(conn: Conn, host: str | None = None) -> dict:
                     'pending': 'sf-lock-rollback' in (fw.get('pending') or {}), 'local_off': fw.get('local_off'), 'fwrules': fw.get('version'),
                     'ports': ports_of(conn, n, reading, row), 'panels': panels_of(reading, _ssh_port(conn, n)), 'added_ports': row['ports'],
                     'exempt': row['exempt'], 'breakglass': row['breakglass'], 'acks': row['acks'], 'lifeline': row['lifeline'], 'plan_id': row.get('plan_id'),
-                    'tailnet': tailnet_ifaces(reading), 'would_cut': would_cut(conn, n, reading)})
-    return {'hosts': out, 'settings': settings(conn), 'controller_machine': controller_machine(conn, network), 'enforce': False, 'acks': ACKS}
+                    'lifeline_state': lifeline_of(reading), 'enforced_at': row.get('enforced_at'), 'canary': n == first,
+                    'require_sfnet': bool(conn.scalar('SELECT require_sfnet FROM hosts WHERE hostname = :h', {'h': n})),
+                    'verify': (row.get('events') or {}).get('verify'), 'confirm': (row.get('events') or {}).get('confirm'),
+                    'findings': host_findings(conn, n, now, row if row.get('host') else None, reading) if row.get('host') else [],
+                    'runbook': runbook(conn, n, row), 'tailnet': tailnet_ifaces(reading), 'would_cut': would_cut(conn, n, reading)})
+    return {'hosts': out, 'settings': settings(conn), 'controller_machine': controller_machine(conn, network), 'enforce': True, 'acks': ACKS,
+            'batch_size': _batch_size(conn), 'canary': first}

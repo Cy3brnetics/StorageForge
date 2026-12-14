@@ -67,6 +67,17 @@ def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: in
             t.close()
 
 
+def refuse_locked(conn, host: str, port: int) -> None:
+    """A host under lockdown (hosts.require_sfnet) takes administration over the storage network only: a key is installed there with
+    the password at its storage network address, never at an address it is known by on the LAN (ValueError)."""
+    from . import hostpaths
+    from .remote import NO_LAN
+    exact, loose = hostpaths._hosts(conn, host, port)
+    locked = sorted({r['hostname'] for r in [*exact, *loose] if r['require_sfnet']})
+    if locked:
+        raise ValueError(f'{host} is {", ".join(locked)}: {NO_LAN}. Install the key at its private network address')
+
+
 def validate(host: str, user: str, port: int) -> None:
     if not HOST.fullmatch(host) or host.startswith('-'):
         raise ValueError('host must be a hostname or IP address')

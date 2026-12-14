@@ -430,6 +430,11 @@
       - lockdown
         - observe and who would be cut
         - preconditions and dependants
+        - enforce, confirmed over the storage network alone
+        - canary order and batches
+        - lifeline
+        - console unlock and the off plan
+        - dependency guard
     - wireguard
       - peer
       - interface

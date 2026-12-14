@@ -11,8 +11,11 @@ logged in there. Addresses the host's last network reading lists are offered as 
 
 Order: the storage network when it answers now, then the operator's order (the host's own address may take a place in it), else
 LAN, Tailscale, other; within a kind the one that worked last first, the own address only breaking a tie. A path that just failed
-sinks to the end for COOL seconds. A host with require_sfnet takes the storage network alone, and an address that may be such a
-host but cannot be told apart from another is refused. open_transport tries them in order with a master connection that runs no
+sinks to the end for COOL seconds. A host with require_sfnet (a confirmed lockdown, lockdown.py) takes the storage network alone, its
+Transport made with require_sfnet so it can never build an argv to another address, and an address that may be such a host but cannot
+be told apart from another is refused: NoManagementPath, which lockdown.no_path records as a finding. The one exception is a lifeline
+the host opened by itself (its reading shows lockdown-lifeline.json): then its own LAN address is allowed for that host alone, and
+each use is logged, audited and alerted on. open_transport tries them in order with a master connection that runs no
 command (Transport.open), and moves on only when the connection itself failed (refused, no route, timed out before logging in). A
 host key mismatch, a refused login or a refused key exchange stops it there; nothing that ran a command is ever tried again. Each
 move to another path is logged and audited.
@@ -44,8 +47,37 @@ CONNECT = ('ssh: connect to host', 'Could not resolve hostname', 'banner exchang
            'Connection timed out', 'No route to host', 'Network is unreachable', 'Connection refused')
 
 
-class NoPath(RemoteError):
+class NoPath(remote.NoManagementPath):
     """No path to the host may be used now (require_sfnet and the storage network does not answer)."""
+
+
+def _refused(conn, name: str, what: str, text: str) -> NoPath:
+    """The refusal, recorded for the lockdown's findings (a failure to record it never hides the refusal)."""
+    try:
+        from . import lockdown
+        lockdown.no_path(conn, name, what)
+    except Exception:                    # noqa: BLE001
+        pass
+    return NoPath(text)
+
+
+LAN_PROBE = None          # (address, port) -> bool, for the tests; else lockdown.lan_answers, one connection bounded to 2 s
+
+
+def _lifeline(conn, name: str, address: str | None = None, port: int = 22) -> bool:
+    """Whether the host opened its lifeline by itself: its last reading shows it, or, since a new reading needs SSH and the storage
+    network does not answer, its SSH answers at its own (LAN) address now, which the lockdown table lets through only then (or after a
+    lock-off at its console). One bounded connection; then its LAN address may be used, for it alone, audited and alerted on."""
+    try:
+        from . import lockdown
+        if lockdown.lifeline_open(conn, name):
+            return True
+        if address and (LAN_PROBE or lockdown.lan_answers)(address, port):
+            lockdown.note_event(conn, name, 'lan_used', {'at': int(time.time()), 'address': str(address)})
+            return True
+    except Exception:                    # noqa: BLE001
+        return False
+    return False
 
 
 def failure_kind(exc) -> str:
@@ -149,15 +181,20 @@ def _sfnet(conn, h: dict, port: int, probe: bool) -> str | None:
         return None            # the network is an extra path: nothing about it may stop a connection
 
 
-def plan(conn, address: str, port: int, known_hosts: str | None = None, now: float | None = None) -> tuple[dict | None, list[Path]]:
+def plan(conn, address: str, port: int, known_hosts: str | None = None, now: float | None = None,
+         require_sfnet: bool = False) -> tuple[dict | None, list[Path]]:
     """(the host, the paths to try in order). An address and port no single host is known by gets itself alone, and Transport asks
-    PATH_OF as before; unless any host it may be (its own address, or a stored path, on any port) requires the storage network."""
+    PATH_OF as before; unless any host it may be (its own address, or a stored path, on any port) requires the storage network.
+    require_sfnet: this connection takes the storage network alone whatever the host's flag says (the lockdown's confirm), and the
+    lifeline does not open the LAN for it either."""
     now = time.time() if now is None else now
     exact, loose = _hosts(conn, address, port) if conn is not None else ([], [])
     if len(exact) != 1:
         if locked := [r['hostname'] for r in loose if r['require_sfnet']]:
-            raise NoPath(f'{address}:{port} may be {", ".join(sorted(locked))}, reached over the storage network only: '
-                         'connect to it by the address and port it is known by')
+            raise _refused(conn, locked[0], 'address', f'{address}:{port} may be {", ".join(sorted(locked))}: {remote.NO_LAN}. '
+                           'Connect to it by the address and port it is known by')
+        if require_sfnet:
+            raise NoPath(f'{address}:{port}: {remote.NO_LAN}, and no single host is known by it')
         return None, [Path(*classify(address), address=address, port=port, canonical=True)]
     h = exact[0]
     own = h['ssh_host'] or address
@@ -167,10 +204,14 @@ def plan(conn, address: str, port: int, known_hosts: str | None = None, now: flo
     if (own, port) in state:
         me = _row(state[(own, port)], canonical=True)
     sf = _sfnet(conn, h, port, probe=True)
-    if h['require_sfnet']:
-        if not sf:
-            raise NoPath(f'{h["hostname"]} is reached over the storage network only, and that does not answer now')
-        return h, [_sfnet_path(state, sf, port)]
+    if h['require_sfnet'] or require_sfnet:
+        if sf:
+            return h, [_sfnet_path(state, sf, port)]
+        if not require_sfnet and _lifeline(conn, h['hostname'], own, port):
+            me.source = 'lifeline'           # the host opened SSH to the controller's LAN address by itself: that host alone
+            return h, [me]
+        raise _refused(conn, h['hostname'], 'connect', f'{h["hostname"]}: {remote.NO_LAN}, and that does not answer now. At its console, '
+                       '"storageforge-fwrules lock-off" takes the lockdown off; the host card shows its break-glass method')
     others = [_row(r) for r in rows if r['kind'] != 'sfnet' and r['verified'] and (r['address'], int(r['port'])) != (own, port)]
     if sf:
         others.append(_sfnet_path(state, sf, port))
@@ -188,10 +229,12 @@ def _sfnet_path(state: dict, address: str, port: int) -> Path:
     return p
 
 
-def _kwargs(p: Path, port: int) -> dict:
+def _kwargs(p: Path, port: int, locked: bool = False) -> dict:
+    """locked: the host takes the storage network alone, so its Transport refuses any other address (require_sfnet); a path the
+    lifeline opened is the one exception."""
     if p.canonical:
-        return {'direct': True} if remote.PATH_OF is not None else {}
-    return {'via': p.address, 'direct': True} | ({'via_port': p.port} if p.port != port else {})
+        return ({'direct': True} if remote.PATH_OF is not None or p.source == 'lifeline' else {})
+    return {'via': p.address, 'direct': True} | ({'via_port': p.port} if p.port != port else {}) | ({'require_sfnet': True} if locked and p.kind == 'sfnet' else {})
 
 
 def _note(conn, host_id: int, p: Path, **cols) -> None:
@@ -209,26 +252,41 @@ def _say(p: Path) -> str:
     return f'{p.label} {p.address}' + (f':{p.port}' if p.port != 22 else '')
 
 
-def open_transport(conn, cls=Transport, *, host: str, port: int = 22, what: str = 'ssh', log=None, audit=None, actor: str = 'system', **kw):
+def open_transport(conn, cls=Transport, *, host: str, port: int = 22, what: str = 'ssh', log=None, audit=None, actor: str = 'system',
+                   require_sfnet: bool = False, **kw):
     """A Transport to host (its own address, as connect_address gives it) over the first path that answers. With one path it is
     made as before and nothing is tried here: its first command connects. With more, each is opened in turn (no command runs)
     and the next is tried only when the connection itself failed. Where the walk stops on any other failure, the Transport is
     still returned on that path, so the caller's command fails there as it always did and says why. The path used is t.path.
-    audit: an AuditLog for the moves; log: the scan's or job's log."""
-    h, paths = plan(conn, host, port, kw.get('known_hosts'))
+    audit: an AuditLog for the moves; log: the scan's or job's log. require_sfnet: over the storage network alone, whatever the
+    host's flag (the lockdown's confirm sequence): NoManagementPath when it does not answer."""
+    h, paths = plan(conn, host, port, kw.get('known_hosts'), require_sfnet=require_sfnet)
+    if require_sfnet and h is None:
+        raise NoPath(f'{host}: {remote.NO_LAN}')
+    locked = bool(h and (h['require_sfnet'] or require_sfnet))
+    if locked and paths[0].source == 'lifeline':
+        if log:
+            log(f'  {h["hostname"]}: its lifeline is open, so its LAN address {paths[0].address} is used: the storage network does not answer')
+        if audit is None:
+            from .vault import AuditLog
+            audit = AuditLog(conn, conn, None)           # chained without the vault's key: the use is audited whoever asked
+        try:
+            audit.append(actor, 'lockdown.lifeline.lan', 'ok', h['hostname'], None, {'what': what, 'address': paths[0].address})
+        except Exception:                # noqa: BLE001  the connection goes on; the event below still makes the alert
+            pass
     if h is None:                # no single host: PATH_OF decides, as it always did
         t = cls(host=host, port=port, **kw)
         t.path = paths[0]
         return t
     if len(paths) == 1:
         p = paths[0]
-        t = cls(host=host, port=port, **_kwargs(p, port), **kw)
+        t = cls(host=host, port=port, **_kwargs(p, port, locked), **kw)
         t.path = p
         _note(conn, h['host_id'], p, last_used_at=int(time.time()), last_used_for=what)
         return t
     tried = []
     for i, p in enumerate(paths):
-        t = cls(host=host, port=port, **_kwargs(p, port), **kw)
+        t = cls(host=host, port=port, **_kwargs(p, port, locked), **kw)
         t.path = p
         now = int(time.time())
         try:
@@ -242,7 +300,7 @@ def open_transport(conn, cls=Transport, *, host: str, port: int = 22, what: str 
                 if audit is not None and len(tried) > 1:
                     audit.append(actor, 'ssh.path.fallback', 'failed', h['hostname'], None, {'what': what, 'tried': tried})
                 # stopped here: a new Transport on the path the walk stopped at, so the caller's own command reports it
-                t = cls(host=host, port=port, **_kwargs(paths[0] if kind == 'connect' else p, port), **kw)
+                t = cls(host=host, port=port, **_kwargs(paths[0] if kind == 'connect' else p, port, locked), **kw)
                 t.path = paths[0] if kind == 'connect' else p
                 return t
             if log:
