@@ -1,0 +1,22 @@
+-- StorageForge schema v108 · postgres: account_invites (invites.py; the table 'invites' is the web UI's own old one). One row per link made for a person: only the SHA-256 of the token is kept, never the
+-- token. used_at: the person registered their second factor (the link is spent); password_set_at: they set their password through it;
+-- revoked_at: an admin made a new link or took this one back. The account itself is in the sign-in service's users file, locked until the
+-- password is set.
+CREATE TABLE account_invites (
+    id              BIGSERIAL PRIMARY KEY,
+    username        TEXT    NOT NULL,
+    token_sha256    TEXT    NOT NULL UNIQUE,
+    role            TEXT    NOT NULL,
+    email           TEXT    NOT NULL DEFAULT '',
+    created_by      TEXT    NOT NULL,
+    created_at      BIGINT  NOT NULL,
+    expires_at      BIGINT  NOT NULL,
+    used_at         BIGINT,
+    revoked_at      BIGINT,
+    offer_device    INTEGER NOT NULL DEFAULT 0,
+    password_set_at BIGINT
+);
+CREATE INDEX account_invites_username ON account_invites (username);
+
+INSERT INTO schema_version (version, name, applied_at)
+VALUES (108, 'invites', EXTRACT(EPOCH FROM now())::BIGINT);

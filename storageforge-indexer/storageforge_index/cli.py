@@ -2655,6 +2655,30 @@ def cmd_user(args) -> int:
     return 0
 
 
+def cmd_setup(args) -> int:
+    """`setup invite NAME --role R [--email E] [--days N]`: a locked account and a one-time link for a new person (invites.py)."""
+    from . import authelia, invites
+    from .vault import actor_name
+    db, conn = open_db(args)
+    try:
+        got = invites.create(conn, authelia.folder(), [{'username': args.name, 'email': args.email or '', 'role': args.role}], actor_name(),
+                             args.days, audit=lambda action, detail: _audit_any(db, conn, action, **detail))[0]
+    except invites.InviteError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    if not got['ok']:
+        print(f'error: {got["reason"]}', file=sys.stderr)
+        return 2
+    print(f'invited {args.name} ({args.role}); the link works once, for {args.days:g} day(s), and is shown only now')
+    print(got['url_path'])
+    full = invites.full_url(got['token'])
+    if full:
+        print(full)
+    return 0
+
+
 def _pg_of(url: str) -> dict:
     from urllib.parse import urlsplit
     u = urlsplit(url)
@@ -4064,6 +4088,15 @@ def build_parser() -> argparse.ArgumentParser:
                        ('clear-keys', 'remove every security key of a person, for a lost token')):
         us.add_parser(name, help=text).add_argument('name')
     u.set_defaults(fn=cmd_user)
+
+    st = sub.add_parser('setup', help='the setup wizard from the shell: invite people')
+    sts = st.add_subparsers(dest='setup_cmd', required=True)
+    si = sts.add_parser('invite', help='a one-time link for a new person (their account stays locked until they set a password)')
+    si.add_argument('name')
+    si.add_argument('--role', required=True)
+    si.add_argument('--email', help='where the sign-in service sends their confirmation codes (default NAME@invite.invalid)')
+    si.add_argument('--days', type=float, default=7, help='how long the link works: 1 hour to 30 days (default 7)')
+    st.set_defaults(fn=cmd_setup)
 
     au = sub.add_parser('authelia', help='the sign-in service: its configuration, users, the groups that give each role, and moving the old accounts in')
     aus = au.add_subparsers(dest='authelia_cmd', required=True)
