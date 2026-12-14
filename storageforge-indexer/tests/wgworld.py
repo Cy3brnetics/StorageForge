@@ -112,6 +112,8 @@ class Machines:
         t = changes.normalize({'name': 'p', 'tasks': [task]})['tasks'][0]
         fn = 't_' + t['type'].replace('-', '_')
         body = re.search(rf'^{fn}\(\) \{{.*?^\}}$', steps_infra.BASH, re.M | re.S)[0]
+        if fn in ('t_wg_peer', 't_wg_interface'):     # the helpers these steps call, as the plan script has them
+            body = changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep') + body
         call = ' '.join(shlex.quote(str(t['params'].get(a) or '')) for a in changes.ARGS[t['type']])
         ran = self.run(t['host'], f'set -euo pipefail\nAPPLY={int(apply)}\n{PRELUDE}{body}\n{fn} {call}\n')
         self.case.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

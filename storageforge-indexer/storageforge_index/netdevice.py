@@ -10,6 +10,7 @@ unless StorageForge confirms it afterwards, so a change that cuts StorageForge o
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import re
 import shlex
@@ -393,6 +394,12 @@ def compile_for(conn: Conn, name: str, text: str, value_of=None, **options) -> d
 def cuts_off(conn: Conn, d: dict, stmts: list) -> dict | None:
     """Would this block SSH from where StorageForge comes in? Worked out from the rules already read, with the new ones appended, as RouterOS and fw4 would add them."""
     from . import inframeasure, netfacts
+    service = services_cut(conn, d, stmts)
+    if service is not None and (service['cuts'] is not False or all(s.path == SERVICE for s in stmts)):
+        return service
+    stmts = [s for s in stmts if s.path != SERVICE]
+    if not stmts:
+        return {'cuts': False, 'why': 'it changes no service StorageForge comes in on'}
     m, net = inframeasure.reading(conn, d['name']), netfacts.reading(conn, d['name'])
     fw = (m or {}).get('firewall')
     if not fw or not fw.get('readable') or not net:
@@ -408,6 +415,69 @@ def cuts_off(conn: Conn, d: dict, stmts: list) -> dict | None:
     flow = {'proto': 'tcp', 'port': d['port'], 'iif': iif, 'daddr': d['address'], 'saddr': src, 'family': 'ip'}
     before, after = exposure.kernel_path(fw, 'input', flow), exposure.kernel_path(combined, 'input', flow)
     return {'cuts': before['verdict'] == 'accept' and after['verdict'] != 'accept', 'rule': after.get('rule')}
+
+
+SERVICE = ('ip', 'service')
+
+
+def _session_source(conn: Conn, d: dict) -> tuple[str | None, str]:
+    """(the address StorageForge's own session comes from as the device sees it, how that is known): the LAN address of the gateway
+    that carries the device's management subnet, when it is on one (the gateway masquerades what it forwards), else the controller's own."""
+    from . import mgmtgw, sfnet, sfnetwork
+    network = sfnetwork.load(conn)
+    try:
+        ip = ipaddress.ip_address(str(d['address']))
+    except ValueError:
+        ip = None
+    for rec in sfnet.mgmt_subnets(network or {'members': []}) if network else []:
+        if ip is not None and rec['carried'] and ip in ipaddress.ip_network(rec['subnet']):
+            lan = mgmtgw.lan_address(conn, network, rec['active'], rec['subnet'])
+            got = lan[0] if lan else (rec.get('lan') or {}).get(rec['active'])
+            return got, f'through the gateway {rec["active"]}'
+    return next(iter(_controller_ips(conn, d['name'])), None), 'the controller'
+
+
+def services_cut(conn: Conn, d: dict, stmts: list) -> dict | None:
+    """Would a change to /ip service shut StorageForge's own session out? None when the change sets no service StorageForge comes in
+    on (SSH, or telnet for a device read over telnet). A service set with address= lets in those addresses alone, so the session's
+    source must be one of them."""
+    mine = 'telnet' if d.get('transport') == 'telnet' else 'ssh'
+    sets = [s for s in stmts if s.path == SERVICE and s.get('numbers') == mine]
+    if not sets:
+        return None
+    last = sets[-1]
+    if last.get('disabled') in ('yes', 'true'):
+        return {'cuts': True, 'why': f'it turns {mine} off, which StorageForge reaches the device on'}
+    if 'address' not in last.attrs or last['address'] == '':
+        return {'cuts': False, 'why': f'{mine} stays open to every address'}
+    src, how = _session_source(conn, d)
+    if src is None:
+        return {'cuts': None, 'why': f'where StorageForge comes from ({how}) is not known'}
+    nets = [ipaddress.ip_network(a, strict=False) for a in last['address'].split(',') if a]
+    inside = any(ipaddress.ip_address(src) in n for n in nets if n.version == ipaddress.ip_address(src).version)
+    return {'cuts': not inside, 'why': f'StorageForge comes in {how}, from {src}: ' + ('let in' if inside else f'not one of {last["address"]}')}
+
+
+def service_from(db, conn: Conn, name: str, actor: str, breakglass=(), services=None) -> dict:
+    """ros-service-from: a report (as report() makes one) of the change that lets each administration service of a RouterOS device
+    (winbox, api, api-ssl, www, www-ssl, ssh) in from its management subnet's gateways alone, and the break-glass addresses given.
+    Applied as any change is: the backup and the router's own timer first, and a device that does not answer a new connection
+    afterwards goes back when the timer runs out (apply())."""
+    from . import mgmtgw, sfnet
+    d = get(conn, name)
+    if d['platform'] != 'routeros':
+        raise DeviceError('ros-service-from is for a RouterOS device: other platforms have no /ip service')
+    if isinstance(breakglass, str):
+        breakglass = [x for x in re.split(r'[\s,]+', breakglass) if x]
+    if not isinstance(breakglass, (list, tuple)) or len(breakglass) > mgmtgw.MAX_BREAKGLASS:
+        raise DeviceError(f'break-glass is a list of at most {mgmtgw.MAX_BREAKGLASS} addresses')
+    try:
+        got = mgmtgw.service_addresses(conn, d['address'], breakglass)
+        text = mgmtgw.service_text(got['addresses'], tuple(services) if services else mgmtgw.SERVICES)
+    except (sfnet.NetworkError, LookupError) as exc:
+        raise DeviceError(str(exc)) from None
+    out = report(db, conn, d['name'], text, actor)
+    return {**out, 'source': text, 'subnet': got['subnet'], 'gateways': got['gateways'], 'addresses': got['addresses']}
 
 
 def report(db, conn: Conn, name: str, text: str, actor: str) -> dict:

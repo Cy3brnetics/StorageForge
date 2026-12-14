@@ -204,7 +204,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
-               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_ring, routes_copies, routes_datacenter, routes_edge, routes_sfnetdevices, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads, routes_lockdown)
+               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_ring, routes_copies, routes_datacenter, routes_edge, routes_sfnetdevices, routes_mgmtgw, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads, routes_lockdown)
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
@@ -829,6 +829,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     if trusted is None:
         trusted = identity.Trusted('') if breakglass_mode else identity.from_env(proxy_host, auth_trusted)
     trusted.named = bool(proxy_hops and proxy_host)
+    web.extensions['storageforge.trusted'] = trusted    # who identity headers are believed from: lockdown.request_source asks it too
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
         web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers, loopback_ok=trusted.secret is not None)
     # outside everything else: the proxy's secret leaves the request here, before any route, log or error page could see it
@@ -1245,7 +1246,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "sfnetdevicesview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
+    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "sfnetdevicesview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js", "mgmtgwview.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -2016,6 +2017,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_ring.register(web, ctx)         # relay paths of the storage network (ringpath.py)
     routes_lockdown.register(web, ctx)     # administration only over the storage network, observe first (lockdown.py)
     routes_sfnetdevices.register(web, ctx)  # operator devices on the StorageForge network: enrol, revoke, profiles, their plan
+    routes_mgmtgw.register(web, ctx)  # management gateways, their BMCs' checklists, their plan; ros-service-from on a RouterOS device
     routes_workloads.register(web, ctx)    # placement, captures and drift, exports (0.5.11)
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
