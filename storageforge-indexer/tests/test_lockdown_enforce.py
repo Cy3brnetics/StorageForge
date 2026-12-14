@@ -532,6 +532,11 @@ class Guard(unittest.TestCase):
             with self.assertRaises(sfnet.NetworkError):
                 sfnetdevices.revoke(self.conn, 1, 'gabe')
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM sfnet_operators WHERE revoked IS NOT NULL'), 0)
+        # an account that goes takes its devices with it regardless: the lockdown alerts instead
+        with mock.patch.object(sfnetwork, 'load', lambda conn: before), \
+                mock.patch.object(sfnetdevices, 'get', lambda conn, i: {'id': 1, 'name': 'phone', 'revoked': None, 'key_made_here': 0}), \
+                mock.patch.object(lockdown, 'guard', mock.Mock(side_effect=AssertionError('not guarded'))):
+            sfnetdevices.revoke(self.conn, 1, 'account gabe removed', guard=False)
 
     def test_nothing_is_guarded_with_no_host_locked(self):
         hostpaths.set_require_sfnet(self.conn, 'nas', False)
