@@ -38,6 +38,11 @@ peer entry on its two hubs only. Every other member trusts hub A's peer for the 
 exception to the /32 rule, and a hub never carries the other hub's. The network dict carries them as `devices` while it is worked out
 (sfnetwork.load), never stored with it.
 
+Management gateways (mgmtgw.py) are members on a management LAN of switches, routers and BMCs that are no members. The network dict
+keeps them as `mgmt`: per subnet its one or two gateways and the one that carries it now. The member the controller is and every access
+hub trust that gateway's peer for the whole subnet beside its /32 (desired_peers): the other exception to the /32 rule, and no other
+member is given a subnet.
+
 Every pair of peers also shares a WireGuard preshared key, mixed into the X25519 handshake: WireGuard's own answer to traffic
 recorded now and decrypted by a quantum computer later. It is the one secret the controller makes for this network, one per pair
 (pairs), kept in the vault by sfnetwork.py; here a pair's key is only a vault secret's name, which steps() hands to the wg-peer step
@@ -164,6 +169,42 @@ def homed(network: dict, hub: str) -> list[str]:
 
 def access_hubs(network: dict) -> list[str]:
     return sorted({d[f'hub_{side}'] for d in devices(network) for side in ('a', 'b') if d.get(f'hub_{side}')})
+
+
+# Management gateways (mgmtgw.py): a member on a management LAN carries that subnet for the controller and the access hubs, and
+# forwards to its administration ports only. The administration ports of what sits there: SSH, a web panel, RouterOS's winbox and API
+# (8291, 8728, 8729), and a BMC's IPMI over LAN (623, UDP).
+GATEWAY_TCP = (22, 80, 443, 8291, 8728, 8729)
+GATEWAY_UDP = (623,)
+
+
+def mgmt_subnets(network: dict) -> list[dict]:
+    """The management subnets on record (network['mgmt']), each with the gateway that carries it now (`active`), when that gateway is an
+    active member; one whose gateway is not is carried by nobody until it is, or until a failover names the other."""
+    out = []
+    for rec in network.get('mgmt') or []:
+        if not isinstance(rec, dict) or not rec.get('subnet'):
+            continue
+        m = member(network, rec.get('active') or '')
+        out.append({**rec, 'carried': bool(m and m.get('state') == 'active' and rec.get('active') in (rec.get('gateways') or []))})
+    return out
+
+
+def gateway_of(network: dict, host: str) -> list[dict]:
+    """The management subnets this member carries now: it is their active gateway."""
+    return [r for r in mgmt_subnets(network) if r['carried'] and r['active'] == host]
+
+
+def gateway_records(network: dict, host: str) -> list[dict]:
+    """Every management subnet this member is a gateway of, active or standby: a standby has the forward rules loaded too, so a
+    failover moves only the subnet on the controller's and the hubs' peers."""
+    return [r for r in mgmt_subnets(network) if host in (r.get('gateways') or [])]
+
+
+def route_takers(network: dict) -> set:
+    """Who routes the management subnets into the network: the member the controller is, and the access hubs, which forward the
+    operator devices' traffic. No other member is given a subnet: its own LAN keeps its route, and it has no business there."""
+    return {h for h in (network.get('controller'), *access_hubs(network)) if h}
 
 
 def device_addresses(network: dict, taken=()) -> tuple[str, str]:
@@ -367,6 +408,7 @@ def desired_peers(network: dict, host: str) -> list[dict]:
     if me is None or me['state'] != 'active':
         return []
     out = []
+    takers = route_takers(network)
     for m in network['members']:
         if m is me or m['state'] != 'active':
             continue
@@ -382,6 +424,12 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         for extra in homed(network, m['host']):
             if extra not in allowed:
                 allowed.append(extra)
+        # a management gateway carries its subnets for the controller and the access hubs only, and only the active one of a pair:
+        # WireGuard keeps a range on one peer, so a failover moves it (mgmtgw.failover)
+        if host in takers:
+            for rec in gateway_of(network, m['host']):
+                if rec['subnet'] not in allowed:
+                    allowed.append(rec['subnet'])
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')
         endpoint = format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])
@@ -608,8 +656,11 @@ MAX_PATH_RELAYS = 5
 
 def check_paths(paths) -> dict:
     """The paths section of a directory, checked: {'policy': {...}, 'pairs': [{'pair': [a, b], 'caller', 'callee', 'mode',
-    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}]}]}; near: the relay shares the callee's failure domain. NetworkError when it is not one: names, endpoints
-    and ports of the storage network's relay range only, at most five relays a pair, a relay never an end of its own pair."""
+    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}], 'learn'?, 'anchor'?}]}; near: the relay shares the callee's
+    failure domain; learn: only a learning relay carries the pair (both ends behind NAT): both ends steer it, and its direct may be None;
+    anchor: the end of a learning pair that stays longer on a relay that is down, and runs its path drill (an end of the pair). NetworkError
+    when it is not one: names, endpoints and ports of the storage network's relay range only, at most five relays a pair, a relay never
+    an end of its own pair."""
     from . import ringpath
     lo, hi = ringpath.RELAY_PORTS['sfnet']
     if not isinstance(paths, dict) or not isinstance(paths.get('pairs'), list) or len(paths['pairs']) > MAX_PATH_PAIRS \
@@ -619,7 +670,9 @@ def check_paths(paths) -> dict:
         pair = e.get('pair') if isinstance(e, dict) else None
         if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and 0 < len(x) <= 120 and '\n' not in x for x in pair)
                 and pair[0] < pair[1] and e.get('caller') in pair and e.get('callee') in pair and e['caller'] != e['callee']
-                and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and ringpath.endpoint_ok(e.get('direct'))
+                and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and type(e.get('learn', False)) is bool
+                and (ringpath.endpoint_ok(e.get('direct')) or (e.get('learn') is True and e.get('direct') is None))
+                and ('anchor' not in e or (e.get('learn') is True and e['anchor'] in pair))
                 and isinstance(e.get('relays'), list) and 1 <= len(e['relays']) <= MAX_PATH_RELAYS):
             raise NetworkError('a pair of the paths section is not right')
         for r in e['relays']:
@@ -731,7 +784,9 @@ def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
 # while it is at one of the pair's relays (the caller's probe put it there, or on the callee WireGuard followed the caller to it):
 # the callee's pull then never sends the pair back to the direct address that is down. For the pairs it is the caller of, it writes
 # the path and via lines its path probe steers by (ringpath.steer_text, which this matches line for line) to the steer file, in
-# place whole: only from paths whose ML-DSA-87 half it checked, so a host that cannot check it keeps the last file it could.
+# place whole, and for a pair only a learning relay can carry, on either end, its learn lines and its learnhow line (this end's role,
+# and the other end's own endpoint from the directory to try the direct path at, when both ends have one): only from paths whose
+# ML-DSA-87 half it checked, so a host that cannot check it keeps the last file it could.
 _PULL_PATHS = r'''
 import ipaddress, re
 STEER = pathlib.Path(os.environ.get("SFNET_STEER") or "@STEER@")
@@ -757,6 +812,7 @@ def wg_lines(*what):
 taken = pq_checked and isinstance(doc.get("paths"), dict)
 own = wg_lines("public-key").strip() if taken else ""
 keys = {p.get("host"): p.get("public_key") for p in doc.get("peers") or [] if isinstance(p, dict)}
+eps = {p.get("host"): p.get("endpoint") for p in doc.get("peers") or [] if isinstance(p, dict) and p.get("endpoint")}
 me = next((h for h, k in keys.items() if k and k == own), None)
 now_at = {}
 for line in (wg_lines("endpoints") if taken else "").splitlines():
@@ -794,8 +850,17 @@ def write_steer():
     if me is None:
         return
     lines = []
-    for other in sorted(o for o, e in mine.items() if e.get("caller") == me):
+    for other in sorted(o for o, e in mine.items() if e.get("caller") == me or e.get("learn") is True):
         e, key = mine[other], keys.get(other) or ""
+        if KEY.fullmatch(key) and e.get("learn") is True:
+            got = [f"learn {key} {r['endpoint']} {r['relay']}" for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") not in (other, me)
+                   and NAME.fullmatch(str(r.get("relay"))) and EP.fullmatch(str(r.get("endpoint") or ""))]
+            if got and "anchor" in e:
+                d = eps.get(other) if eps.get(me) else None
+                ok = bool(d) and EP.fullmatch(str(d)) and not any(lo <= int(str(d).rsplit(":", 1)[1]) <= hi for lo, hi in ((41000, 41999), (44000, 44999)))
+                got.append(f"learnhow {key} {'anchor' if e['anchor'] == me else 'roam'} {d if ok else '-'}")
+            lines += got
+            continue
         if not (KEY.fullmatch(key) and EP.fullmatch(str(e.get("direct") or ""))):
             continue
         vias = [(r["relay"], r["endpoint"]) for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") != other
@@ -810,7 +875,8 @@ def write_steer():
     part.write_text(text)
     os.chmod(part, 0o644)
     os.replace(part, STEER)
-    print("the path probe steers", len([x for x in lines if x.startswith("path ")]), "pair(s) by the signed paths, seq", doc["seq"])
+    print("the path probe steers", len([x for x in lines if x.startswith("path ")]) + len({x.split()[1] for x in lines if x.startswith("learn ")}),
+          "pair(s) by the signed paths, seq", doc["seq"])
 '''
 
 

@@ -508,6 +508,18 @@ def _deploy_check(conn, plan, mode):
 
 
 changes.DEPLOY_CHECKS.append(_deploy_check)
+
+
+def _relay_deploy_check(conn, plan, mode):
+    """At deploy time: a plan that stops a relay a host under lockdown rests on for its second path is refused (lockdown.relay_refusals)."""
+    if mode != 'apply':
+        return
+    bad = lockdown.relay_refusals(conn, plan)
+    if bad:
+        raise ValueError('this plan cannot be deployed now: ' + '; '.join(bad))
+
+
+changes.DEPLOY_CHECKS.append(_relay_deploy_check)
 _FROM_LOCKDOWN = ('a lockdown step is planned from the Lockdown tab of the storage network, where its preconditions, a fresh second factor '
                   'and the audit log apply: it cannot be saved here')
 changes.ORIGIN_ONLY['mgmt-lockdown'] = (lockdown.ORIGIN, _FROM_LOCKDOWN)
