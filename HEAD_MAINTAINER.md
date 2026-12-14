@@ -152,6 +152,7 @@ These are the owner's, in force for both editions. A worker's brief carries the 
 8. **Universal, not tied to one system.** Prefer stock, distro-packaged, swappable tools. A profile for a new technology is preferred over special-casing it in code.
 9. **The contact address is `contact@gabemurk.com`** for anything that needs an email: commit authorship, package metadata, SECURITY.md, ACME registration defaults.
 10. **Every change is audited and every permission named.** A new action gets a permission with a risk level, and it writes to the hash-chained audit log.
+11. **No homegrown languages.** Whatever an admin writes or reads (profile templates, documents, parsers, variable files, policies) uses an established language with its own documentation and users: today YAML, Jinja, JSON paths and regular expressions. Extending one through its own mechanism (a Jinja filter, a YAML schema) is fine. A new syntax of StorageForge's own is not, in either edition; propose an existing language to the owner instead.
 
 ## 9. Checkpoints: stop and tell the owner
 

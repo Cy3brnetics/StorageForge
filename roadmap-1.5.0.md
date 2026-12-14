@@ -72,7 +72,7 @@ Each field of the schema is marked by the schema, never by the profile's author,
 
 ### 2.3 Templates people already know
 
-Profiles use languages admins already know, not one of StorageForge's own (the owner, 2026-12-13: "so users don't have to relearn what they already know"; Ansible and Terraform named as good starts).
+Profiles use languages admins already know, never one of StorageForge's own (the owner, 2026-12-13: "so users don't have to relearn what they already know", and later: "it doesn't have to be Ansible, it can be any of them, just not a 100% custom one"). The rule is the requirement, and the choice below follows from it: any established, documented language with its own users qualifies, and Jinja is picked over the others for one reason, that both editions can render it byte for byte with maintained engines. If that stops being true, another established language replaces it (decision A-D1), never a homegrown one.
 
 **The documents are YAML**, as Ansible playbooks and the Toolbox catalog are. **The file templates are Jinja**, the template language of Ansible (and of Salt and many others): `{{ value }}`, `{% if %}`, `{% for %}`, filters with `|`. An admin who has written an Ansible template can read and edit a profile's templates on sight.
 
@@ -83,7 +83,7 @@ What StorageForge adds to Jinja, and what it takes away:
 1. **A defined subset** (XP-04), listed in the contract: the statements (`if`, `elif`, `else`, `for`, `set`, comments, whitespace control), the tests, and a short list of filters, with every case in it covered by a golden test that both engines must pass. Templates are checked when saved, and one that uses anything outside the subset is refused with the line and the reason.
 2. **No reach outside the profile.** Neither engine gets a loader, so `include`, `import` and `extends` have nothing to load. The values given to a template are plain data (text, numbers, booleans, lists, maps) built from typed, checked inputs, never program objects. That leaves Jinja's sandbox nothing to guard, as well as running inside it (Jinja2's `SandboxedEnvironment` in Python, MiniJinja's empty environment in Rust).
 3. **Escaping by the file's syntax, always.** Each file template declares its syntax (`shell-word`, `ini`, `exports`, `smb`, `nft`, `yaml`, `systemd`, `xml`). Every `{{ }}` output passes through that syntax's escaper on the way out (Jinja2's `finalize` and MiniJinja's formatter do this in each engine), so a template author can't forget it. A raw output exists only in shipped profiles, and only in a boundary field. Every value has also passed the identifier rules of [concepts rule 6](docs/concepts.md#the-rules) before it gets there.
-4. **Filters for the work:** `shell_quote`, `ini_value`, `nft_set`, `cidr`, `octal`, `bool_word` (`yes`/`no`, `true`/`false`, `1`/`0`), and the escapers by name, implemented once per engine and tested together.
+4. **Filters for the work,** added through Jinja's own filter mechanism, as Ansible adds its own, so the language stays Jinja: `shell_quote`, `ini_value`, `nft_set`, `cidr`, `octal`, `bool_word` (`yes`/`no`, `true`/`false`, `1`/`0`), and the escapers by name, implemented once per engine and tested together.
 
 Parsers are written the way Ansible users already know them too: JSON paths where the tool has JSON output, named capture groups otherwise.
 
@@ -257,7 +257,7 @@ Two lines part A doesn't cross:
 
 | # | Question | Recommendation |
 | :--- | :--- | :--- |
-| **A-D1** | The template language | Decided by the owner, 2026-12-13: an existing one people know. Jinja (Ansible's), in a defined subset, with YAML documents (2.3). Terraform's HCL templates looked at and not chosen: no Python evaluator |
+| **A-D1** | The template language | Decided by the owner, 2026-12-13: any existing language people know, never a custom one. Jinja (Ansible's, Salt's), in a defined subset, with YAML documents (2.3), chosen because both editions have a maintained engine for it. Terraform's HCL templates looked at and not chosen: no Python evaluator. Reopen only if Jinja loses that property, and replace it with another established language |
 | **A-D2** | May an operator change boundary fields at all | Yes, above the shipped floors freely; below them only with `integrations.boundary`, step-up, a reason, and a visible recorded exception |
 | **A-D3** | A host whose tool version no profile covers | Refuse for boundary profiles; for plain ones, offer the nearest, labelled *not lab-tested for this version* |
 | **A-D4** | Profile packs between releases | Offered to the admin as an update with its diff; applied automatically only for plain profiles, and only when the admin turns that on |
