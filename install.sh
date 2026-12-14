@@ -1554,6 +1554,7 @@ lxc_bootstrap() {
     cat > "$b" <<'BOOT'
 set -eu
 export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C.UTF-8     # the locale of the shell pct exec came from is seldom in a new container: perl and apt would warn of it at length
 i=0
 until getent hosts deb.debian.org >/dev/null 2>&1 && getent hosts download.docker.com >/dev/null 2>&1; do
     i=$((i + 1))
