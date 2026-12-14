@@ -173,6 +173,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_WRITE, r'/api/traffic(/.*)?', 'netscan.run'),
     (('POST',), r'/api/devices/changes/\d+/(apply|confirm)', 'devices.apply'),
     (('POST',), r'/api/devices/[^/]+/report', 'devices.apply'),
+    (('POST',), r'/api/devices/[^/]+/service-from', 'devices.apply'),    # ros-service-from: a report, applied as any change is
     (READ, r'/api/devices/changes/\d+', 'security.view'),       # a change holds the rule and its device commands, which /api/devices/<name> cuts out for a role without this (SF-63)
     (READ, r'/api/devices(/.*)?', 'devices.view'),
     (READ, r'/api/fleet', 'devices.view'),
@@ -218,6 +219,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/lockdown(/[^/]+/preflight)?', 'security.view'),    # each host's lockdown and who it would cut; a preflight tries the ports, changes nothing
     (('POST',), r'/api/lockdown/(plan|settings|[^/]+(/ack|/fix)?)', 'security.manage'),   # each also takes a fresh second factor, and is audited
     (('POST',), r'/api/sfnet/rules/plan', 'plans.edit'),           # saves a plan that loads the default deny on each member; runs nothing
+    (READ, r'/api/sfnet/gateways', 'security.view'),                 # management gateways: subnets, gateways, each BMC's checklist
+    (('POST',), r'/api/sfnet/gateways(/remove|/failover|/bmc|/plan)?', 'security.manage'),   # each also takes a fresh second factor, and is audited
     (READ, r'/api/sfnet/devices', 'security.view'),                  # operator devices: who has one, their addresses and hubs, never a key
     (('POST',), r'/api/sfnet/devices(/plan|/\d+/(revoke|profile))?', 'sfnet.devices'),   # owner and admin only: each also takes a fresh second factor
     (READ, r'/api/sfnet(/directory)?', 'hosts.view'),

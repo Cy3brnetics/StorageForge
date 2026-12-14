@@ -54,6 +54,7 @@ HEAVY = {
     'test_fwrules_v2.InDocker',          # storageforge-fwrules in a container Docker restarts: boot undoes what was not confirmed
     'test_sfnetdevices.InDocker',        # a stock wg-quick laptop through two access hubs in containers, one killed: WireGuard and nft for real
     'test_sfnetdevices.InDockerHubTopology',   # the same through the two hubs of the hub topology, to both spokes on each path
+    'test_chr_servicefrom.ServiceFromOnAChr',   # ros-service-from on a RouterOS CHR in QEMU, and its rollback by the router's own timer
     'test_security.RealNftables',
     'test_security.RealSentinel',
     'test_sfnet_rotation.RealWireGuard',
@@ -194,6 +195,8 @@ MEDIUM = {
     'test_sfnet_ring_docker.RingInDocker',   # relays for real in Docker: WireGuard, socat, nft, tcpdump (STORAGEFORGE_TEST_RING_DOCKER=1)
     'test_sfnetdevices.NftCheck',    # nft reading every member's table with an access hub's forward rules, in a network namespace of its own
     'test_sfnetdevices.GuardOnAHost',    # an access hub's sfnet-rules step and its way back, in the real nft and sysctl of a network namespace
+    'test_mgmtgw.NftCheck',    # nft reading a management gateway's table, and exposure walking it, in a network namespace of its own
+    'test_mgmtgw.GuardOnAGateway',    # a management gateway's sfnet-rules step and its way back, in the real nft of a network namespace
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
     'test_overlay_steps.NetBird',    # bash running the join and leave steps against stand-ins, on a PATH of their own
     'test_overlay_steps.ZeroTier',

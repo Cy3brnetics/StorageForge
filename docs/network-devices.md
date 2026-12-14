@@ -154,6 +154,16 @@ Tick **I will confirm it myself** to look around first. The timer is 60 seconds 
 
 `fw-nat`, `fw-set` and `fw-list` keep one file per rule or entry under `/etc/storageforge/firewall/net`. A program the script installs, `storageforge-netrules`, builds them whole into nftables `table inet storageforge_net` (an IPv4 and an IPv6 set per list, overlapping entries merged, the drops ahead of `fw-rule`'s) or, without nftables, into iptables chains `SF-NAT-PRE`, `SF-NAT-POST`, `SF-LIST-IN` and `SF-LIST-FWD` with ipset sets. A forward drop matches the port a container was published on. Taking a rule away takes away that file and loads again, so the others stay; the rollback timer only puts a file back or takes one away; and `storageforge-fwrules boot` loads them again after a reboot. nftables NAT in an `inet` table needs Linux 5.2 or later.
 
+### Limiting a RouterOS device's services to its gateways (ros-service-from)
+
+A RouterOS device on a [management subnet](infrastructure-map.md#management-gateways-what-is-no-member) gets **Limit services to the gateways** on its card (`POST /api/devices/<name>/service-from`, `devices.apply`, the password and the second factor again, audited). It makes the report of one change in the language:
+
+```
+/ip service set numbers=winbox address=<gateway A>/32,<gateway B>/32,<break-glass>/32
+```
+
+and the same for `api`, `api-ssl`, `www`, `www-ssl` and `ssh`: each service then answers the LAN addresses of the subnet's gateways (both of a pair, so a failover keeps working) and the break-glass addresses you give, one address each, at most 8. The gateways masquerade what they forward, so that is where the controller and the operator devices come from. The report works out whether the SSH StorageForge comes in on is still let in: through the gateway that carries the subnet, from its LAN address, when the device's address is on one, else from the controller's own. It is applied as any change is, under the device's own rollback timer: when StorageForge cannot connect afterwards from a new session, the router loads its backup when the time is up. Refused for a device that is not RouterOS, whose address is on no management subnet, or whose gateways have no LAN address in their last reading. Tested on a CHR 7.25.1 (`tests/test_chr_servicefrom.py`, with `SF_CHR_IMAGE`): after the change winbox, the API and SSH answer the gateway's address and refuse another, and with no confirm the router goes back by itself. RouterOS 7.25 calls the property `available-from`; it still takes `address`.
+
 ### The network workbench
 
 `/manage#/winbox/firewall?host=<name>` shows a machine's interfaces, addresses, routes and firewall as tables, and stages what you add as lines of the language. **Stage in Changes** (a Linux host, needs `plans.edit`) and **Check & Apply** (a device, needs `devices.apply`) send the draft once, when clicked, and the drawer shows that answer; moving between tabs or refreshing sends nothing, and another machine closes it. The **Network Map** entry needs `map.view`, as the map's own requests do.
