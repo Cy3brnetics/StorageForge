@@ -34,14 +34,23 @@ A row older than stale_after says nothing: choose() neither switches on it nor t
 **Both ends behind NAT (phase 9).** A static relay sends to the callee's own endpoint, so a pair neither of whose ends a relay can
 reach cannot use one. On the storage network such a pair is carried by a learning relay instead (learnfwd.py, storageforge-learn): both
 ends point the other's endpoint at the relay's port, with a keepalive, and the relay learns which source is which end from their
-handshakes. choose() marks such a pair `learn`; both its ends probe it, and both steer it (learn lines): to the primary when the direct
-path is down, and while relayed and down to the relay of the current slot of SLOT_ROUNDS probe rounds (at least LEARN_MIN_SLOT
-seconds), the same on both ends by their clocks, so two ends that lost each other meet again within a slot. The slot is that long
+handshakes. choose() marks such a pair `learn`; both its ends probe it, and both steer it (learn lines, and a learnhow line with the
+end's role and the other end's own endpoint): to the primary when the direct path is down, and while relayed and down on to the next
+relay, the two ends at different paces so that they meet again with no clock in common (learn_decide): the roaming end moves on
+after a slot of SLOT_ROUNDS probe rounds (at least LEARN_MIN_SLOT seconds, and longer than it takes to call a path down), the anchor
+only after n + 1 of them, so in any stay of the anchor the roaming end spends a whole slot on every relay. The slot is that long
 because WireGuard keeps its session when its endpoint moves and makes a new handshake only after about 15 seconds of hearing nothing,
-and a relay the pair is new to passes nothing before that handshake. A learning pair does not try its direct path again by
-itself: it goes back when its paths no longer carry it. The edge network has no learning relay: there such a pair has none.
+and a relay the pair is new to passes nothing before that handshake. The controller makes the end that is a member the anchor (the
+path drill runs there), and the callee when both are. While relayed and up, a learning pair tries its direct path again
+(learn_trial) on the backoff, counted on each end from when it left the direct path: both ends left it within a probe round of each
+other, so both try within a round of each other, again with no clock in common, and point at each other's own endpoint for a window
+(LEARN_TRIAL seconds at least), which is what two NATs need to let each other in. An answer from the other end's own endpoint takes
+the pair direct, and so does WireGuard finding the other end there by itself; a window with none takes it back to its relay, one
+step further on. A direct path that does not hold for up_after counts as a failed trial, so a pair never flaps faster than the
+backoff. The edge network has no learning relay: there such a pair has none.
 
-**Clocks.** A probe stamps its times with its own clock. matrix() takes each state's times as ages from its `written` and counts them
+**Clocks.** No rule of a probe needs its clock to agree with another's: every time it compares is one of its own (how long it
+has been on a relay, since it left the direct path, since a trial began). A probe stamps its times with its own clock. matrix() takes each state's times as ages from its `written` and counts them
 back from when the controller got the state (`at`), so a node's clock that is off moves nothing, and a time after `written` is refused.
 """
 from __future__ import annotations
@@ -72,10 +81,14 @@ STEER_FILE = '/var/lib/storageforge/sfnet-steer.conf'   # the path and via lines
 FORCE_FILE = '/run/storageforge/path.force'             # a drill's: one pair held on one path for a while (it expires by itself)
 PROGRAM = '/usr/local/sbin/storageforge-path'
 UNIT = 'storageforge-path.service'
-VERSION = 4                        # 4: learn lines, for a pair with both ends behind NAT (a learning relay)
+VERSION = 5                        # 4: learn lines, for a pair with both ends behind NAT (a learning relay); 5: learnhow lines, the
+                                   # slots of a learning pair counted without a clock, its direct path tried again, its drill
 MAX_STEER = 256 * 1024
-SLOT_ROUNDS = 10                   # a learning pair down on its relay moves to the relay of the slot of this many probe rounds
+SLOT_ROUNDS = 10                   # a learning pair down on its relay: the roaming end moves on after a slot of this many probe rounds
 LEARN_MIN_SLOT = 30                # seconds, the shortest slot: a new relay carries the pair after WireGuard's next handshake (~15 s)
+LEARN_TRIAL = 12                   # seconds, the shortest trial of a learning pair's direct path: both ends point at each other this long
+LEARN_MAX_STEP = 64                # the most backoff steps a learning pair counts (each past the last is the last again)
+LEARN_ROLES = ('anchor', 'roam')
 LEARN_KEEPALIVE = 25               # seconds: the keepalive an end of a learning pair keeps towards its relay (sfnet.KEEPALIVE)
 LEARN_NETWORKS = ('sfnet',)        # the networks with a learning relay
 
@@ -522,7 +535,8 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
     steer: {peer: {'direct': 'address:port', 'underlay': 'icmp' | None, 'via': [(relay, 'address:port'), ...]}}, from a signed
     paths file, for the pairs this node is the caller of: with it the mode is steer, and per peer a path line (its direct endpoint,
     whether its underlay address answers a ping) and one via line per relay, primary first. Without it, observe: nothing switches.
-    A pair only a learning relay can carry is {'learn': True, 'via': [...]}, for either end: one learn line per relay, primary first.
+    A pair only a learning relay can carry is {'learn': True, 'via': [...]}, for either end: one learn line per relay, primary first;
+    with 'anchor' (this end's role) and 'direct' (the other end's own endpoint, None when either end has none), a learnhow line too.
 
     steer_file: where the node itself keeps those lines (steer_text()), written by whatever took the signed paths on the node and
     verified them (the storage network's pull script), read again each round. With it the mode is steer too, and the probe steers
@@ -573,10 +587,20 @@ def agent_conf(ring: dict, name: str, iface: str, state: str = STATE_FILE, polic
     return text + f'conf {conf_sha(text)}\n'
 
 
+def learn_direct_ok(ep) -> bool:
+    """Whether an endpoint may be tried as a learning pair's direct path: an endpoint_ok() on no relay port of either network."""
+    return endpoint_ok(ep) and not any(lo <= int(str(ep).rsplit(':', 1)[1]) <= hi for lo, hi in RELAY_PORTS.values())
+
+
 def _learn_lines(key: str, peer: str, me: str | None, want: dict) -> list[str]:
-    """The learn lines of a pair only a learning relay can carry: one per relay, primary first."""
-    return [f'learn {key} {ep} {r}' for r, ep in want.get('via') or []
-            if r != peer and r != me and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
+    """The learn lines of a pair only a learning relay can carry: one per relay, primary first; then, when the paths give this end
+    its role, its learnhow line: the role, and the other end's own endpoint to try the direct path at (- for none)."""
+    out = [f'learn {key} {ep} {r}' for r, ep in want.get('via') or []
+           if r != peer and r != me and NAME.fullmatch(str(r)) and endpoint_ok(ep)]
+    if out and 'anchor' in want:
+        d = want.get('direct')
+        out.append(f'learnhow {key} {"anchor" if want["anchor"] else "roam"} {d if learn_direct_ok(d) else "-"}')
+    return out
 
 
 def steer_lines(ring: dict, steer: dict | None) -> list[str]:
@@ -736,45 +760,154 @@ def steer(mode: str, via: int, state: str, now: int, next_trial: int, backoff_i:
     return 'stay', via, '-', next_trial, backoff_i, hold_until
 
 
-def learn_slot(every: int) -> int:
-    """The seconds of a learning pair's slot for a probe that measures every `every` seconds, as AGENT's LSLOT."""
-    return max(every * SLOT_ROUNDS, LEARN_MIN_SLOT)
+def learn_slot(every: int, misses: int = DEFAULTS['misses']) -> int:
+    """The seconds of a learning pair's slot for a probe that measures every `every` seconds and calls a path down after `misses`
+    unanswered probes, as AGENT's LSLOT: SLOT_ROUNDS rounds, never less than LEARN_MIN_SLOT, and longer than it takes to call a path
+    down after a move and wait out a trial of the other end's (learn_decide), so the roaming end moves on at the end of each slot."""
+    return max(every * SLOT_ROUNDS, every * (misses + 2) + learn_window(every), LEARN_MIN_SLOT)
 
 
-def learn_decide(mode: str, cur: int, state: str, now: int, n: int, slot: int) -> tuple[str, int, str]:
-    """One round's decision for a pair only a learning relay can carry, on either end, as AGENT's learn_decide() gives it (both held
-    to LEARN_VECTORS). mode direct or relay; cur the index of its relay among the pair's relays (-1 when direct, or when its relay
-    was taken out); state what judge() says of the path in use; n how many relays; slot the seconds of a slot (SLOT_ROUNDS rounds).
-    Returns (action, relay index, cause): stay, or relay (to that index). Direct and down: the primary, on both ends at once. On a
-    relay and down: the relay of the slot now ((now // slot) % n), which both ends work out alike, so ends that lost each other meet
-    within a slot; when that is the relay in use, it waits for the next slot."""
+def learn_dwell(anchor: bool, n: int, slot: int, every: int) -> int:
+    """How long an end of a learning pair stays on a relay that is down before it moves on: a slot for the roaming end, n + 1 of
+    them (each a round longer, for the rounds the roaming end may take to see its slot end) for the anchor. Any stay of the anchor
+    then holds n whole stays of the roaming end, one on each relay, so the two meet on the anchor's relay if it works, whatever the
+    time on either end."""
+    return (n + 1) * (slot + every) if anchor else slot
+
+
+def learn_window(every: int) -> int:
+    """The seconds a trial of a learning pair's direct path lasts on each end: at least LEARN_TRIAL, and four probe rounds."""
+    return max(LEARN_TRIAL, 4 * every)
+
+
+def learn_due(ent: int, step: int, backoff: list[int]) -> int:
+    """When a learning pair that left its direct path at ent (its own clock) tries it again for the step-th time (0 first): the
+    backoff's steps summed, the last one again for every step past it. Both ends left the path within a probe round of each other,
+    so both reach this within a round of each other."""
+    t, last = ent, len(backoff) - 1
+    for i in range(min(step, LEARN_MAX_STEP) + 1):
+        t += backoff[min(i, last)]
+    return t
+
+
+def learn_hold(n: int, every: int, misses: int = DEFAULTS['misses']) -> int:
+    """The seconds a path drill holds a learning pair on one of its paths: long enough for the roaming end to come round to it
+    (n slots and a round each), and a slot and a WireGuard handshake more."""
+    slot = learn_slot(every, misses)
+    return n * (slot + every) + slot + 15
+
+
+def learn_anchor(caller: str, callee: str, link: str | None = None) -> str:
+    """The anchor of a learning pair: the callee, unless that is the controller's link (which runs no path drill), then the caller."""
+    return caller if callee == link else callee
+
+
+def learn_decide(mode: str, cur: int, state: str, since: int, now: int, n: int, slot: int, arrived: int, anchor: bool, every: int,
+                 window: int) -> tuple[str, int, str]:
+    """One round's choice of relay for a pair only a learning relay can carry, on either end, as AGENT's learn_decide() gives it (both
+    held to LEARN_VECTORS). mode direct or relay; cur the index of its relay among the pair's relays (-1 when direct, or when its relay
+    was taken out); state what judge() says of the path in use, and since when; n how many relays; arrived when it came to the path it
+    is on (its own clock); anchor its role. Returns (action, relay index, cause): stay, or relay (to that index). Direct and down: the
+    primary, on both ends at once. On a relay and down for a trial's window (the other end may be trying the direct path alone, and
+    is back within it): the next relay once it has stayed learn_dwell() there, the roaming end after a slot and the anchor after
+    n + 1, so two ends that lost each other meet again with no clock in common. A time before arrived or since (the clock was set
+    back) counts as a wait over."""
     if n <= 0:
         return 'stay', -1, 'no-candidate'
     if mode != 'relay':
         return ('relay', 0, 'down') if state == 'down' else ('stay', -1, '-')
-    j = (now // slot) % n
     if cur < 0:
-        return 'relay', j, 'withdrawn'
-    if state == 'down' and j != cur:
-        return 'relay', j, 'relay-down'
+        return 'relay', 0, 'withdrawn'
+    if state == 'down':
+        stayed, gone = now - arrived, now - since
+        if (stayed < 0 or stayed >= learn_dwell(anchor, n, slot, every)) and (gone < 0 or gone >= window) and (cur + 1) % n != cur:
+            return 'relay', (cur + 1) % n, 'relay-down'
     return 'stay', cur, '-'
 
 
-# (name, (mode, cur, state, now, n), what learn_decide() gives) with a slot of 20 s
-LEARN_SLOT = 20
+def learn_trial(mode: str, state: str, since: int, now: int, seen: bool, direct: bool, ent: int, step: int, ts: int, hu: int,
+                backoff: list[int], up_after: int, window: int, settle: int) -> tuple[str, str, int, int, int, int]:
+    """One round's trial of a learning pair's direct path, on either end, as AGENT's learn_trial() gives it (both held to
+    LEARN_TRIAL_VECTORS). mode direct, relay or trial (pointed at the other end's own endpoint for a trial); state what judge() says
+    of the path in use, and since when; seen a probe of this round was answered while WireGuard had the other end at its own
+    endpoint; direct whether that endpoint is known (with none, no trial); ent when the pair left its direct path, step how many
+    trials since then failed, ts when the trial under way began, hu until when a direct path it went back to must hold (0: it held).
+    Returns (action, cause, ent, step, ts, hu): stay, trial (point at the other end's endpoint now), direct, or relay (back to the
+    relay it was on, or for a direct path down, to the primary).
+
+    In a trial: seen, direct, and it must hold up_after; window seconds with nothing seen, back to the relay and a step further on.
+    Relayed: seen (WireGuard found the other end at its own endpoint by itself), direct; up for settle seconds (both ends see their
+    relay come up within a round of each other) and due (learn_due), a trial. Direct and down: to the relay, ent now, and a step
+    further on when it had not held; up and held, the steps start again."""
+    if mode == 'trial':
+        if seen:
+            return 'direct', 'trial', ent, step, 0, now + up_after
+        if now < ts or now - ts >= window:
+            return 'relay', 'trial-failed', ent, min(step + 1, LEARN_MAX_STEP), 0, 0
+        return 'stay', '-', ent, step, ts, hu
+    if mode == 'relay':
+        if seen and direct:
+            return 'direct', 'roamed', ent, step, 0, now + up_after
+        if state == 'up' and direct and now - since >= settle and now >= learn_due(ent, step, backoff):
+            return 'trial', 'due', ent, step, now, hu
+        return 'stay', '-', ent, step, ts, hu
+    if state == 'down':
+        return 'relay', 'down', now, min(step + 1, LEARN_MAX_STEP) if hu > 0 else step, 0, 0
+    if hu > 0 and now >= hu and state == 'up':
+        return 'stay', 'held', ent, 0, 0, 0
+    return 'stay', '-', ent, step, ts, hu
+
+
+# (name, (mode, cur, state, since, now, n, arrived, anchor), what learn_decide() gives) with a slot of LEARN_SLOT s, a round of
+# LEARN_EVERY s and a trial window of LEARN_WINDOW s
+LEARN_SLOT, LEARN_EVERY, LEARN_WINDOW = 30, 2, 12
 LEARN_VECTORS = (
-    ('direct and up: nothing', ('direct', -1, 'up', 1000, 2), ('stay', -1, '-')),
-    ('direct, not measured yet: nothing', ('direct', -1, 'unknown', 1000, 2), ('stay', -1, '-')),
-    ('direct and down: the primary', ('direct', -1, 'down', 1010, 2), ('relay', 0, 'down')),
-    ('direct and down, no relay: it stays', ('direct', -1, 'down', 1010, 0), ('stay', -1, 'no-candidate')),
-    ('on the primary and up: it stays', ('relay', 0, 'up', 1030, 2), ('stay', 0, '-')),
-    ('on the primary and down in its own slot: it waits', ('relay', 0, 'down', 1000, 2), ('stay', 0, '-')),
-    ('on the primary and down in the next slot: the backup', ('relay', 0, 'down', 1020, 2), ('relay', 1, 'relay-down')),
-    ('on the backup and down: back to the primary in its slot', ('relay', 1, 'down', 1040, 2), ('relay', 0, 'relay-down')),
-    ('two ends on two relays, both down: the same relay for both', ('relay', 2, 'down', 1080, 3), ('relay', 0, 'relay-down')),
-    ('the other end of that, a few seconds off', ('relay', 1, 'down', 1085, 3), ('relay', 0, 'relay-down')),
-    ('its relay taken out of the paths: the relay of the slot', ('relay', -1, 'up', 1020, 2), ('relay', 1, 'withdrawn')),
-    ('one relay, down: it stays there', ('relay', 0, 'down', 1020, 1), ('stay', 0, '-')),
+    ('direct and up: nothing', ('direct', -1, 'up', 900, 1000, 2, 0, 0), ('stay', -1, '-')),
+    ('direct, not measured yet: nothing', ('direct', -1, 'unknown', 1000, 1000, 2, 0, 1), ('stay', -1, '-')),
+    ('direct and down: the primary', ('direct', -1, 'down', 1010, 1010, 2, 0, 0), ('relay', 0, 'down')),
+    ('direct and down, the anchor too: the primary at once', ('direct', -1, 'down', 1010, 1010, 2, 1005, 1), ('relay', 0, 'down')),
+    ('direct and down, no relay: it stays', ('direct', -1, 'down', 1010, 1010, 0, 0, 0), ('stay', -1, 'no-candidate')),
+    ('on the primary and up: it stays', ('relay', 0, 'up', 1010, 1030, 2, 0, 0), ('stay', 0, '-')),
+    ('the roaming end, down within its slot: it waits', ('relay', 0, 'down', 1008, 1029, 2, 1000, 0), ('stay', 0, '-')),
+    ('the roaming end, down at the end of its slot: the next relay', ('relay', 0, 'down', 1008, 1030, 2, 1000, 0), ('relay', 1, 'relay-down')),
+    ('the roaming end on the last relay: round to the first', ('relay', 2, 'down', 1008, 1030, 3, 1000, 0), ('relay', 0, 'relay-down')),
+    ('the anchor, down a slot on: it stays', ('relay', 0, 'down', 1008, 1030, 2, 1000, 1), ('stay', 0, '-')),
+    ('the anchor, down just short of n + 1 slots: it stays', ('relay', 0, 'down', 1008, 1095, 2, 1000, 1), ('stay', 0, '-')),
+    ('the anchor, down n + 1 slots on: the next relay', ('relay', 0, 'down', 1008, 1096, 2, 1000, 1), ('relay', 1, 'relay-down')),
+    ('a relay it has long been on, just down: it waits out a trial of the other end', ('relay', 1, 'down', 8995, 9000, 2, 1000, 1),
+     ('stay', 1, '-')),
+    ('down for a trial window: the next relay, either end', ('relay', 1, 'down', 8988, 9000, 2, 1000, 1), ('relay', 0, 'relay-down')),
+    ('the clock set back past its arrival: a wait over', ('relay', 0, 'down', 1008, 900, 2, 1000, 1), ('relay', 1, 'relay-down')),
+    ('its relay taken out of the paths: the primary', ('relay', -1, 'up', 1010, 1020, 2, 1000, 0), ('relay', 0, 'withdrawn')),
+    ('one relay, down: it stays there', ('relay', 0, 'down', 1008, 5000, 1, 1000, 0), ('stay', 0, '-')),
+)
+
+# (name, (mode, state, since, now, seen, direct, ent, step, ts, hu), what learn_trial() gives), with LEARN_BACKOFF, LEARN_UP, a window
+# of LEARN_WINDOW s and a settle of LEARN_SLOT s
+LEARN_BACKOFF, LEARN_UP = [60, 120, 300, 900], 180
+LEARN_TRIAL_VECTORS = (
+    ('direct and up: nothing', ('direct', 'up', 900, 1000, 0, 1, 0, 0, 0, 0), ('stay', '-', 0, 0, 0, 0)),
+    ('direct and down: to the relay, counted from now', ('direct', 'down', 994, 1000, 0, 1, 0, 0, 0, 0), ('relay', 'down', 1000, 0, 0, 0)),
+    ('relayed and up, before the first trial is due', ('relay', 'up', 1010, 1059, 0, 1, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
+    ('relayed and up, the first trial due a minute on', ('relay', 'up', 1010, 1060, 0, 1, 1000, 0, 0, 0), ('trial', 'due', 1000, 0, 1060, 0)),
+    ('due, but up again only just: it waits until both ends have seen it up', ('relay', 'up', 1040, 1060, 0, 1, 1000, 0, 0, 0),
+     ('stay', '-', 1000, 0, 0, 0)),
+    ('relayed but down: no trial, whatever is due', ('relay', 'down', 1100, 1200, 0, 1, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
+    ('relayed, no endpoint of the other end known: no trial', ('relay', 'up', 1010, 5000, 0, 0, 1000, 0, 0, 0), ('stay', '-', 1000, 0, 0, 0)),
+    ('in a trial, nothing seen yet: it goes on', ('trial', 'unknown', 1060, 1070, 0, 1, 1000, 0, 1060, 0), ('stay', '-', 1000, 0, 1060, 0)),
+    ('in a trial, an answer from the other end itself: direct, to hold', ('trial', 'unknown', 1060, 1064, 1, 1, 1000, 0, 1060, 0),
+     ('direct', 'trial', 1000, 0, 0, 1244)),
+    ('in a trial, the window over with nothing: back, a step on', ('trial', 'down', 1066, 1072, 0, 1, 1000, 0, 1060, 0),
+     ('relay', 'trial-failed', 1000, 1, 0, 0)),
+    ('the second trial: two minutes after the first was due', ('relay', 'up', 1100, 1180, 0, 1, 1000, 1, 0, 0), ('trial', 'due', 1000, 1, 1180, 0)),
+    ('the fifth and every one after: 15 minutes apart', ('relay', 'up', 1100, 3280, 0, 1, 1000, 4, 0, 0), ('trial', 'due', 1000, 4, 3280, 0)),
+    ('not before then', ('relay', 'up', 1100, 3279, 0, 1, 1000, 4, 0, 0), ('stay', '-', 1000, 4, 0, 0)),
+    ('relayed, WireGuard found the other end at its own endpoint: direct', ('relay', 'up', 1010, 1030, 1, 1, 1000, 2, 0, 0),
+     ('direct', 'roamed', 1000, 2, 0, 1210)),
+    ('direct, held long enough: the steps start again', ('direct', 'up', 1064, 1244, 0, 1, 1000, 3, 0, 1244), ('stay', 'held', 1000, 0, 0, 0)),
+    ('direct, down before it held: to the relay, a step further on', ('direct', 'down', 1094, 1100, 0, 1, 1000, 1, 0, 1244),
+     ('relay', 'down', 1100, 2, 0, 0)),
+    ('a trial whose clock went back: over', ('trial', 'unknown', 1060, 1000, 0, 1, 900, 0, 1060, 0), ('relay', 'trial-failed', 900, 1, 0, 0)),
 )
 
 
@@ -825,14 +958,19 @@ AGENT = r"""#!/usr/bin/env bash
 # or naming a steer file that whatever verified the signed paths on this node wrote) it also steers the peers it is the caller of:
 # when the direct path is down it points the peer's endpoint at a relay (wg set ... endpoint), walks the relays primary first,
 # skipping one whose own leg it knows is dead, and tries the direct path again on a backoff. A pair with both ends behind NAT (learn
-# lines) is steered from both ends to a learning relay, with a keepalive towards it. A drill (the force file, root's, which expires
-# by itself) holds one pair on one path for a while. It never changes a peer's allowed addresses, a route or a rule.
+# lines) is steered from both ends to a learning relay, with a keepalive towards it; the two ends find each other again on its
+# relays at two paces (its learnhow line gives its role) and try their direct path again on the backoff, with no clock in common.
+# A drill (the force file, root's, which expires by itself) holds one pair on one path for a while. It never changes a peer's
+# allowed addresses, a route or a rule.
 #   storageforge-path [run]       probe for ever (STORAGEFORGE_PATH_ONCE=1: one round)
 #   storageforge-path judge [N]   read "answered rx now" lines and print "state misses since" after each (the test vectors)
 #   storageforge-path decide "BACKOFF" UPAFTER
 #                                 read steering inputs and print the decisions (the test vectors): "mode via state now next_trial
 #                                 backoff_i hold_until alive rerank", or "trial passed now backoff_i"
-#   storageforge-path learn SLOT  read "mode cur state now n" lines and print the learning pair's decisions (the test vectors)
+#   storageforge-path learn SLOT EVERY WINDOW
+#                                 read "mode cur state since now n arrived anchor" lines and print a learning pair's relays (vectors)
+#   storageforge-path learntrial "BACKOFF" UPAFTER WINDOW SETTLE
+#                                 read "mode state since now seen direct ent step ts hu" lines and print its trials (the vectors)
 #   storageforge-path state       print the state file
 #   storageforge-path version
 set -u
@@ -930,26 +1068,76 @@ decide_lines() { # the steering vectors
   done
 }
 
-# One round's decision for a pair only a learning relay can carry, on either end: ringpath.learn_decide is the same, and both are
-# held to ringpath.LEARN_VECTORS. Prints "action relay-index cause"; action is stay or relay.
-learn_decide() { # mode cur state now n slot
-  local md=$1 cur=$2 st=$3 now=$4 n=$5 slot=$6 j
+# One round's choice of relay for a pair only a learning relay can carry, on either end: ringpath.learn_decide is the same, and both
+# are held to ringpath.LEARN_VECTORS. Prints "action relay-index cause"; action is stay or relay. Every time it compares is its own.
+learn_decide() { # mode cur state since now n slot arrived anchor every window
+  local md=$1 cur=$2 st=$3 sn=$4 now=$5 n=$6 slot=$7 at=$8 anc=$9 ev=${10} win=${11} dwell stayed gone
   if (( n <= 0 )); then printf 'stay -1 no-candidate\n'; return; fi
   if [[ $md != relay ]]; then
     if [[ $st == down ]]; then printf 'relay 0 down\n'; else printf 'stay -1 -\n'; fi
     return
   fi
-  j=$(( (now / slot) % n ))
-  if (( cur < 0 )); then printf 'relay %s withdrawn\n' "$j"; return; fi
-  if [[ $st == down ]] && (( j != cur )); then printf 'relay %s relay-down\n' "$j"; return; fi
+  if (( cur < 0 )); then printf 'relay 0 withdrawn\n'; return; fi
+  if [[ $st == down ]]; then
+    dwell=$slot; (( anc == 1 )) && dwell=$(( (n + 1) * (slot + ev) ))
+    stayed=$(( now - at )) gone=$(( now - sn ))
+    if (( (stayed < 0 || stayed >= dwell) && (gone < 0 || gone >= win) && (cur + 1) % n != cur )); then
+      printf 'relay %s relay-down\n' "$(( (cur + 1) % n ))"; return
+    fi
+  fi
   printf 'stay %s -\n' "$cur"
 }
 
 learn_lines() { # the learning vectors
-  local a b c d e
-  while read -r a b c d e; do
-    [[ $a =~ ^(direct|relay)$ && $b =~ ^-?[0-9]+$ && $c =~ ^(up|down|unknown)$ && $d =~ ^[0-9]+$ && $e =~ ^[0-9]+$ ]] || { say "not a learn line"; return 1; }
-    learn_decide "$a" "$b" "$c" "$d" "$e" "${1:-20}"
+  local a b c d e f g h
+  while read -r a b c d e f g h; do
+    [[ $a =~ ^(direct|relay)$ && $b =~ ^-?[0-9]+$ && $c =~ ^(up|down|unknown)$ && $d =~ ^[0-9]+$ && $e =~ ^[0-9]+$ && $f =~ ^[0-9]+$
+       && $g =~ ^[0-9]+$ && $h =~ ^[01]$ ]] || { say "not a learn line"; return 1; }
+    learn_decide "$a" "$b" "$c" "$d" "$e" "$f" "${1:-30}" "$g" "$h" "${2:-2}" "${3:-12}"
+  done
+}
+
+# When a learning pair that left its direct path at ENT tries it again for the STEP-th time: ringpath.learn_due
+learn_due() { # ent step
+  local t=$1 i last=$(( ${#BACKOFF[@]} - 1 )) k=$2
+  (( k > @MAXSTEP@ )) && k=@MAXSTEP@
+  for ((i = 0; i <= k; i++)); do t=$(( t + BACKOFF[i < last ? i : last] )); done
+  printf '%s\n' "$t"
+}
+
+# One round's trial of a learning pair's direct path, on either end: ringpath.learn_trial is the same, and both are held to
+# ringpath.LEARN_TRIAL_VECTORS. Prints "action cause ent step ts hu"; action is stay, trial, direct or relay.
+learn_trial() { # mode state since now seen direct ent step ts hu
+  local md=$1 st=$2 sn=$3 now=$4 seen=$5 dk=$6 ent=$7 k=$8 ts=$9 hu=${10} up
+  up=$(( k + 1 ))
+  (( up > @MAXSTEP@ )) && up=@MAXSTEP@
+  if [[ $md == trial ]]; then
+    if (( seen == 1 )); then printf 'direct trial %s %s 0 %s\n' "$ent" "$k" "$(( now + UPAFTER ))"; return; fi
+    if (( now < ts || now - ts >= LWIN )); then printf 'relay trial-failed %s %s 0 0\n' "$ent" "$up"; return; fi
+    printf 'stay - %s %s %s %s\n' "$ent" "$k" "$ts" "$hu"; return
+  fi
+  if [[ $md == relay ]]; then
+    if (( seen == 1 && dk == 1 )); then printf 'direct roamed %s %s 0 %s\n' "$ent" "$k" "$(( now + UPAFTER ))"; return; fi
+    if [[ $st == up ]] && (( dk == 1 && now - sn >= LSLOT && now >= $(learn_due "$ent" "$k") )); then
+      printf 'trial due %s %s %s %s\n' "$ent" "$k" "$now" "$hu"; return
+    fi
+    printf 'stay - %s %s %s %s\n' "$ent" "$k" "$ts" "$hu"; return
+  fi
+  if [[ $st == down ]]; then
+    (( hu > 0 )) && k=$up
+    printf 'relay down %s %s 0 0\n' "$now" "$k"; return
+  fi
+  if (( hu > 0 && now >= hu )) && [[ $st == up ]]; then printf 'stay held %s 0 0 0\n' "$ent"; return; fi
+  printf 'stay - %s %s %s %s\n' "$ent" "$k" "$ts" "$hu"
+}
+
+learntrial_lines() { # the trial vectors
+  local a b c d e f g h i j
+  BACKOFF=(${1:-60 120 300 900}) UPAFTER=${2:-180} LWIN=${3:-12} LSLOT=${4:-30}
+  while read -r a b c d e f g h i j; do
+    [[ $a =~ ^(direct|relay|trial)$ && $b =~ ^(up|down|unknown)$ && $c =~ ^[0-9]+$ && $d =~ ^[0-9]+$ && $e =~ ^[01]$ && $f =~ ^[01]$
+       && $g =~ ^[0-9]+$ && $h =~ ^[0-9]+$ && $i =~ ^[0-9]+$ && $j =~ ^[0-9]+$ ]] || { say "not a trial line"; return 1; }
+    learn_trial "$a" "$b" "$c" "$d" "$e" "$f" "$g" "$h" "$i" "$j"
   done
 }
 
@@ -960,6 +1148,21 @@ learn_line() { # key endpoint name...
     VEP+=("$b"); VNAME+=("$rname"); LVIA[$a]="${LVIA[$a]:-}${LVIA[$a]:+ }$(( ${#VEP[@]} - 1 ))"
   else
     say "a learn line is not right and is left out: $a $b"
+  fi
+}
+
+# a learnhow line: this end's role in the pair with this peer (anchor or roam), and the peer's own endpoint to try the direct path
+# at, or - for none. An endpoint on a relay port of either network is none: a trial never goes to a relay.
+learn_how() { # key role endpoint
+  local a=$1 b=$2 c=$3 port
+  if [[ $a =~ $KEY_RE && ( $b == anchor || $b == roam ) && ( $c == - || $c =~ $EP_RE ) && -z ${4:-} ]]; then
+    port=${c##*:}
+    if [[ $c != - ]] && (( 10#$port < 1 || 10#$port > 65535 || (10#$port >= 41000 && 10#$port <= 41999) || (10#$port >= 44000 && 10#$port <= 44999) )); then
+      say "a learnhow line names a relay port as the direct path, which is none"; c=-
+    fi
+    LROLE[$a]=$b LDIR[$a]=${c#-}
+  else
+    say "a learnhow line is not right and is left out: $a $b"
   fi
 }
 
@@ -996,19 +1199,20 @@ load_steer() {
       expires) [[ $a =~ ^[0-9]{1,15}$ ]] && PEXP=$a ;;
       path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
       learn) learn_line "$a" "$b" "$c" "${d:-}" ;;
+      learnhow) learn_how "$a" "$b" "$c" "${d:-}" ;;
       *) say "the steer file has a line this version does not know: $k" ;;
     esac
   done < "$PATHSF"
 }
 
 # the configuration, read again each round, so a new one is taken without a restart. A line that is not right is left out and said.
-declare -A SDIR SUND SVIA LVIA
+declare -A SDIR SUND SVIA LVIA LROLE LDIR
 load_conf() {
   local k a b c d i ok
   local -a bo
   SELF= IFACE= MODE=observe EVERY=2 MAXMISS=3 STATE= CONFSHA= NPEERS=0 UPAFTER=180 PATHSF= PSEQ=0 PEXP=0
   PKEY=() PADDR=() PHOW=() PNAME=() BACKOFF=(60 120 300 900) VEP=() VNAME=()
-  SDIR=() SUND=() SVIA=() LVIA=()
+  SDIR=() SUND=() SVIA=() LVIA=() LROLE=() LDIR=()
   [[ -r $CONF ]] || { say "no configuration at $CONF"; return 1; }
   while read -r k a b c d; do
     case $k in
@@ -1037,6 +1241,7 @@ load_conf() {
         fi ;;
       path|via) steer_line "$k" "$a" "$b" "$c" "${d:-}" ;;
       learn) learn_line "$a" "$b" "$c" "${d:-}" ;;
+      learnhow) learn_how "$a" "$b" "$c" "${d:-}" ;;
       paths) [[ $a == /* && $a != *..* && -z $b ]] && PATHSF=$a ;;
       *) say "unknown line: $k" ;;
     esac
@@ -1057,9 +1262,12 @@ load_conf() {
       [[ $ok == 1 ]] || { say "a learning relay for a peer it does not probe is left out"; unset "LVIA[$k]"; }
     done
   else
-    SDIR=() SVIA=() LVIA=()
+    SDIR=() SVIA=() LVIA=() LROLE=() LDIR=()
   fi
+  LWIN=$(( EVERY * 4 ))
+  (( LWIN < @LEARN_TRIAL@ )) && LWIN=@LEARN_TRIAL@
   LSLOT=$(( EVERY * @SLOT_ROUNDS@ ))
+  (( LSLOT < EVERY * (MAXMISS + 2) + LWIN )) && LSLOT=$(( EVERY * (MAXMISS + 2) + LWIN ))
   (( LSLOT < @LEARN_MIN_SLOT@ )) && LSLOT=@LEARN_MIN_SLOT@
   return 0
 }
@@ -1093,6 +1301,10 @@ declare -A ST MS SN RXB RT TA HS EPN
 # steering, per peer: mode, relay in use and its endpoint, the direct endpoint, next trial, backoff step, held until, the first relay
 # of the paths last seen, the last switches; a drill under way (DRL), and what the force file asks this round (FRC)
 declare -A MD VI VE D0 NT BK HU FIRST SWL UOK DRL FRC
+# a learning pair, per peer: when it came to the path it is on (LAT), left the direct path (LENT), how many trials failed since
+# (LBK), when the trial under way began (LTS), until when a direct path must hold (LHU); this round's probe answered (OK1); what a
+# probe before this one kept of LENT and LBK (KENT, KBK), from the file beside the state
+declare -A LAT LENT LBK LTS LHU OK1 KENT KBK
 WORK=
 
 # the force file, root's: "force PEERKEY INDEX UNTIL" holds that peer on relay INDEX (-1: the direct path) until UNTIL. A drill
@@ -1152,29 +1364,110 @@ set_ep_learn() { # key endpoint: a learning pair's end points the peer at its re
   EPN[$1]=$2
 }
 
-# a pair only a learning relay can carry: both ends steer it alike (learn_decide), with no trial of the direct path
+# a drill on a learning pair: as drill_peer, with the keepalive, the direct path its learnhow line gives, and the judge started again
+# only when the drill moves it to another path (the other end may draw it back meanwhile, until it comes round to the same one)
+learn_drill() { # index now key name direct relay-indexes...: 0 when it handled the peer this round
+  local i=$1 now=$2 key=$3 f=$4 dir=$5 want j ep name from
+  shift 5
+  from=direct; [[ ${MD[$f]:-direct} != direct ]] && from="relay:${VI[$f]}"
+  if [[ -n ${FRC[$key]:-} ]]; then
+    want=${FRC[$key]}
+    if (( want < 0 )); then [[ -n $dir ]] || return 1; ep=$dir name=
+    elif (( want < $# )); then j=${@:want+1:1}; ep=${VEP[j]} name=${VNAME[j]}
+    else return 1; fi
+    if [[ ${DRL[$f]:-} != "$want" || ${EPN[$key]:-} != "$ep" ]]; then
+      set_ep_learn "$key" "$ep" || return 0
+      if [[ ${DRL[$f]:-} != "$want" ]]; then
+        if [[ -n $name ]]; then MD[$f]=relay VI[$f]=$name VE[$f]=$ep; switched "$f" "$from" "relay:$name" drill "$now"
+        else MD[$f]=direct VI[$f]= VE[$f]=; switched "$f" "$from" direct drill "$now"; fi
+        DRL[$f]=$want LAT[$f]=$now
+        restart_judge "$f" "$now"
+      fi
+    fi
+    return 0
+  fi
+  if [[ -n ${DRL[$f]:-} ]]; then
+    # the drill is over: the pair stays on the path it was held on last, and the rules take it from there
+    unset "DRL[$f]"
+    switched "$f" "$from" "$from" drill-over "$now"
+    LAT[$f]=$now LTS[$f]=0 LHU[$f]=0
+    [[ ${MD[$f]:-direct} == relay ]] && LENT[$f]=$now
+    restart_judge "$f" "$now"
+    return 0
+  fi
+  return 1
+}
+
+# a pair only a learning relay can carry: both ends steer it alike, the relay by learn_decide and the direct path by learn_trial
 learn_peer() { # index now
-  local i=$1 now=$2 f key j n cur act idx cause from
+  local i=$1 now=$2 f key j n cur act idx cause from dir anc seen dk ent bk ts hu md
   local -a list
   f=${PNAME[i]} key=${PKEY[i]}
   read -ra list <<<"${LVIA[$key]}"
   n=${#list[@]}
+  dir=${LDIR[$key]:-}
+  [[ -n $dir ]] && dk=1 || dk=0
+  anc=0
+  if [[ -n ${LROLE[$key]:-} ]]; then [[ ${LROLE[$key]} == anchor ]] && anc=1
+  elif [[ $SELF > $f ]]; then anc=1; fi      # paths that give no role: the later name anchors, on both ends alike
+  learn_drill "$i" "$now" "$key" "$f" "$dir" "${list[@]}" && return 0
   cur=-1
-  if [[ ${MD[$f]:-direct} == relay ]]; then
+  if [[ ${MD[$f]:-direct} != direct ]]; then
     for ((j = 0; j < n; j++)); do [[ ${VNAME[list[j]]} == "${VI[$f]}" ]] && cur=$j; done
   else
-    # a probe started again finds the peer on one of its learning relays: it is there
+    # a probe started again finds the peer on one of its learning relays: it is there, and left the direct path when the probe
+    # before it kept that it did
     for ((j = 0; j < n; j++)); do
-      if [[ -n ${EPN[$key]:-} && ${EPN[$key]} == "${VEP[list[j]]}" ]]; then MD[$f]=relay VI[$f]=${VNAME[list[j]]} VE[$f]=${VEP[list[j]]} cur=$j; break; fi
+      if [[ -n ${EPN[$key]:-} && ${EPN[$key]} == "${VEP[list[j]]}" ]]; then
+        MD[$f]=relay VI[$f]=${VNAME[list[j]]} VE[$f]=${VEP[list[j]]} cur=$j LAT[$f]=$now
+        LENT[$f]=${KENT[$f]:-$now} LBK[$f]=${KBK[$f]:-0}
+        break
+      fi
     done
   fi
-  read -r act idx cause < <(learn_decide "${MD[$f]:-direct}" "$cur" "${ST[$f]:-unknown}" "$now" "$n" "$LSLOT")
-  from=direct
-  [[ ${MD[$f]:-direct} == relay ]] && from="relay:${VI[$f]}"
+  md=${MD[$f]:-direct}
+  from=direct; [[ $md != direct ]] && from="relay:${VI[$f]}"
+  seen=0
+  [[ ${OK1[$f]:-0} == 1 && -n $dir && ${EPN[$key]:-} == "$dir" ]] && seen=1
+  if [[ $md == relay ]] && (( cur < 0 )); then
+    seen=0                       # its relay was taken out of the paths: back to one first
+  fi
+  read -r act cause ent bk ts hu < <(learn_trial "$md" "${ST[$f]:-unknown}" "${SN[$f]:-$now}" "$now" "$seen" "$dk" "${LENT[$f]:-$now}" "${LBK[$f]:-0}" "${LTS[$f]:-0}" "${LHU[$f]:-0}")
+  LENT[$f]=$ent LBK[$f]=$bk LTS[$f]=$ts LHU[$f]=$hu
+  case $act in
+    trial)
+      if set_ep_learn "$key" "$dir"; then
+        MD[$f]=trial
+        say "$f: trying the direct path to $dir with the other end (trial $(( bk + 1 )))"
+      else
+        LTS[$f]=0
+      fi
+      return 0 ;;
+    direct)
+      [[ ${EPN[$key]:-} == "$dir" ]] || set_ep_learn "$key" "$dir"
+      MD[$f]=direct VI[$f]= VE[$f]= LAT[$f]=$now
+      switched "$f" "$from" direct "$cause" "$now"
+      ST[$f]=up MS[$f]=0 SN[$f]=$now RXB[$f]=-1
+      return 0 ;;
+    relay)
+      if [[ $md == trial ]]; then
+        # the window is over: back to the relay it was on, judged from nothing
+        if [[ -n ${VE[$f]:-} ]] && set_ep_learn "$key" "${VE[$f]}"; then
+          MD[$f]=relay LAT[$f]=$now
+          say "$f: the direct path did not answer: back to learning relay ${VI[$f]}"
+          restart_judge "$f" "$now"
+        else
+          MD[$f]=direct
+        fi
+        return 0
+      fi ;;
+  esac
+  [[ $md == trial ]] && { [[ ${EPN[$key]:-} == "$dir" ]] || set_ep_learn "$key" "$dir"; return 0; }
+  read -r act idx cause < <(learn_decide "$md" "$cur" "${ST[$f]:-unknown}" "${SN[$f]:-$now}" "$now" "$n" "$LSLOT" "${LAT[$f]:-$now}" "$anc" "$EVERY" "$LWIN")
   if [[ $act == relay ]]; then
     j=${list[idx]}
     if set_ep_learn "$key" "${VEP[j]}"; then
-      MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]}
+      MD[$f]=relay VI[$f]=${VNAME[j]} VE[$f]=${VEP[j]} LAT[$f]=$now
       switched "$f" "$from" "relay:${VNAME[j]}" "$cause" "$now"
       restart_judge "$f" "$now"
     fi
@@ -1182,6 +1475,27 @@ learn_peer() { # index now
     set_ep_learn "$key" "${VE[$f]}" && say "$f: pointed at learning relay ${VI[$f]} again"
   fi
   return 0
+}
+
+# what a probe keeps of each learning pair across a restart, beside its state: when it left the direct path and how many trials of
+# it failed since, by its own clock, so it tries the direct path again when the other end does
+keep_learn() {
+  local f
+  {
+    for f in "${!LENT[@]}"; do
+      [[ ${MD[$f]:-direct} != direct && ${LENT[$f]} =~ ^[0-9]+$ && ${LBK[$f]:-0} =~ ^[0-9]+$ ]] && printf '%s %s %s\n' "${LENT[$f]}" "${LBK[$f]:-0}" "$f"
+    done
+  } >"$STATE.learn.part" 2>/dev/null && mv -f -- "$STATE.learn.part" "$STATE.learn" 2>/dev/null
+}
+
+load_learn() {
+  local e k f
+  KENT=() KBK=()
+  [[ -f $STATE.learn && ! -L $STATE.learn ]] || return 0
+  (( $(stat -c %s -- "$STATE.learn" 2>/dev/null || echo 0) <= 65536 )) || return 0
+  while read -r e k f; do
+    [[ $e =~ ^[0-9]{1,15}$ && $k =~ ^[0-9]{1,3}$ && $f =~ $NAME_RE ]] && KENT[$f]=$e KBK[$f]=$k
+  done <"$STATE.learn"
 }
 
 restart_judge() { # peer now: a new path is judged from nothing
@@ -1205,7 +1519,7 @@ steer_peer() { # index now
   dir=${SDIR[$key]:-}
   if [[ -z $dir ]]; then
     # no signed path for it (any more): a relayed peer goes back to its direct endpoint
-    if [[ ${MD[$f]:-direct} == relay ]]; then
+    if [[ ${MD[$f]:-direct} != direct ]]; then
       [[ -n ${D0[$f]:-} ]] && set_ep "$key" "${D0[$f]}"
       switched "$f" "relay:${VI[$f]}" direct withdrawn "$now"
       MD[$f]=direct VI[$f]= VE[$f]= NT[$f]=0 HU[$f]=0
@@ -1332,7 +1646,7 @@ round() {
     read -r ok rtt <"$WORK/$i" || { ok=0 rtt=-; }
     rx=${DRX[$key]:--1} hs=${DHS[$key]:-0}
     read -r "ST[$f]" "MS[$f]" "SN[$f]" < <(judge "${ST[$f]:-unknown}" "${MS[$f]:-0}" "${SN[$f]:-$now}" "${RXB[$f]:--1}" "$ok" "$rx" "$now" "$MAXMISS")
-    RXB[$f]=$rx HS[$f]=$hs TA[$f]=$now
+    RXB[$f]=$rx HS[$f]=$hs TA[$f]=$now OK1[$f]=$ok
     [[ $ok == 1 ]] && RT[$f]=$rtt || RT[$f]=null
     KEEP[$f]=1
   done
@@ -1341,13 +1655,14 @@ round() {
   done
   for f in "${!ST[@]}"; do
     [[ -n ${KEEP[$f]:-} ]] || unset "ST[$f]" "MS[$f]" "SN[$f]" "RXB[$f]" "RT[$f]" "TA[$f]" "HS[$f]" "MD[$f]" "VI[$f]" "VE[$f]" "D0[$f]" \
-      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]" "DRL[$f]"
+      "NT[$f]" "BK[$f]" "HU[$f]" "FIRST[$f]" "SWL[$f]" "DRL[$f]" "LAT[$f]" "LENT[$f]" "LBK[$f]" "LTS[$f]" "LHU[$f]" "OK1[$f]"
   done
   write_state "$now"
+  (( ${#LVIA[@]} )) && keep_learn
 }
 
 write_state() { # now: the state, as one JSON object, put in place whole
-  local now=$1 f first=1 rx via
+  local now=$1 f first=1 rx via md
   {
     printf '{"format":1,"agent":%s,"self":"%s","iface":"%s","mode":"%s","conf":"%s","every":%s,"written":%s,"peers":{' \
       "$PATH_VERSION" "$SELF" "$IFACE" "$MODE" "$CONFSHA" "$EVERY" "$now"
@@ -1356,10 +1671,11 @@ write_state() { # now: the state, as one JSON object, put in place whole
       first=0
       rx=${RXB[$f]}
       [[ $rx == -1 ]] && rx=null
-      via=null
+      via=null md=${MD[$f]:-direct}
+      [[ $md == trial ]] && md=relay        # a trial of the direct path: still relayed, until it answers
       [[ -n ${VI[$f]:-} ]] && via="\"${VI[$f]}\""
       printf '"%s":{"state":"%s","since":%s,"misses":%s,"rtt_ms":%s,"tested_at":%s,"handshake":%s,"rx":%s,"mode":"%s","via":%s,"switches":[%s]}' \
-        "$f" "${ST[$f]}" "${SN[$f]}" "${MS[$f]}" "${RT[$f]}" "${TA[$f]}" "${HS[$f]}" "$rx" "${MD[$f]:-direct}" "$via" "${SWL[$f]:-}"
+        "$f" "${ST[$f]}" "${SN[$f]}" "${MS[$f]}" "${RT[$f]}" "${TA[$f]}" "${HS[$f]}" "$rx" "$md" "$via" "${SWL[$f]:-}"
     done
     printf '}'
     [[ -n $PATHSF ]] && printf ',"paths":{"seq":%s,"expires":%s}' "$PSEQ" "$PEXP"
@@ -1378,6 +1694,7 @@ run() {
   WORK=$(mktemp -d) || { say "could not make a temporary folder"; exit 1; }
   trap 'rm -rf -- "$WORK"' EXIT
   trap 'exit 0' TERM INT
+  if load_conf 2>/dev/null; then load_learn; fi
   while :; do
     t0=$EPOCHSECONDS
     if load_conf; then
@@ -1393,11 +1710,13 @@ case ${1:-run} in
   run) run ;;
   judge) judge_lines "${2:-3}" ;;
   decide) decide_lines "${2:-60 120 300 900}" "${3:-180}" ;;
-  learn) learn_lines "${2:-20}" ;;
+  learn) learn_lines "${2:-30}" "${3:-2}" "${4:-12}" ;;
+  learntrial) learntrial_lines "${2:-60 120 300 900}" "${3:-180}" "${4:-12}" "${5:-30}" ;;
   state) load_conf >/dev/null 2>&1; cat -- "${STATE:-@STATE@}" ;;
   version) echo "PATH-VERSION $PATH_VERSION" ;;
-  *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|learn SLOT|state|version]"; exit 2 ;;
+  *) say "usage: storageforge-path [run|judge [misses]|decide BACKOFF UPAFTER|learn SLOT EVERY WINDOW|learntrial BACKOFF UPAFTER WINDOW SETTLE|state|version]"; exit 2 ;;
 esac
 """.replace('@VERSION@', str(VERSION)).replace('@CONF@', CONF_FILE).replace('@STATE@', STATE_FILE) \
     .replace('@FORCE@', FORCE_FILE).replace('@MAXSTEER@', str(MAX_STEER)) \
-    .replace('@KEEPALIVE@', str(LEARN_KEEPALIVE)).replace('@SLOT_ROUNDS@', str(SLOT_ROUNDS)).replace('@LEARN_MIN_SLOT@', str(LEARN_MIN_SLOT))
+    .replace('@KEEPALIVE@', str(LEARN_KEEPALIVE)).replace('@SLOT_ROUNDS@', str(SLOT_ROUNDS)).replace('@LEARN_MIN_SLOT@', str(LEARN_MIN_SLOT)) \
+    .replace('@LEARN_TRIAL@', str(LEARN_TRIAL)).replace('@MAXSTEP@', str(LEARN_MAX_STEP))

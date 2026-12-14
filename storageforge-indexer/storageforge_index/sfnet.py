@@ -656,8 +656,9 @@ MAX_PATH_RELAYS = 5
 
 def check_paths(paths) -> dict:
     """The paths section of a directory, checked: {'policy': {...}, 'pairs': [{'pair': [a, b], 'caller', 'callee', 'mode',
-    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}], 'learn'?}]}; near: the relay shares the callee's failure domain;
-    learn: only a learning relay carries the pair (both ends behind NAT): both ends steer it, and its direct may be None. NetworkError
+    'direct', 'underlay', 'relays': [{'relay', 'endpoint', 'port', 'gen', 'near'?}], 'learn'?, 'anchor'?}]}; near: the relay shares the callee's
+    failure domain; learn: only a learning relay carries the pair (both ends behind NAT): both ends steer it, and its direct may be None;
+    anchor: the end of a learning pair that stays longer on a relay that is down, and runs its path drill (an end of the pair). NetworkError
     when it is not one: names, endpoints and ports of the storage network's relay range only, at most five relays a pair, a relay never
     an end of its own pair."""
     from . import ringpath
@@ -671,6 +672,7 @@ def check_paths(paths) -> dict:
                 and pair[0] < pair[1] and e.get('caller') in pair and e.get('callee') in pair and e['caller'] != e['callee']
                 and e.get('mode') in ('direct', 'relay') and e.get('underlay') in ('icmp', None) and type(e.get('learn', False)) is bool
                 and (ringpath.endpoint_ok(e.get('direct')) or (e.get('learn') is True and e.get('direct') is None))
+                and ('anchor' not in e or (e.get('learn') is True and e['anchor'] in pair))
                 and isinstance(e.get('relays'), list) and 1 <= len(e['relays']) <= MAX_PATH_RELAYS):
             raise NetworkError('a pair of the paths section is not right')
         for r in e['relays']:
@@ -782,8 +784,9 @@ def mldsa_ok(pq, payload, pinned, ns, tmp, state=None, required=False):
 # while it is at one of the pair's relays (the caller's probe put it there, or on the callee WireGuard followed the caller to it):
 # the callee's pull then never sends the pair back to the direct address that is down. For the pairs it is the caller of, it writes
 # the path and via lines its path probe steers by (ringpath.steer_text, which this matches line for line) to the steer file, in
-# place whole, and for a pair only a learning relay can carry, on either end, its learn lines: only from paths whose ML-DSA-87 half
-# it checked, so a host that cannot check it keeps the last file it could.
+# place whole, and for a pair only a learning relay can carry, on either end, its learn lines and its learnhow line (this end's role,
+# and the other end's own endpoint from the directory to try the direct path at, when both ends have one): only from paths whose
+# ML-DSA-87 half it checked, so a host that cannot check it keeps the last file it could.
 _PULL_PATHS = r'''
 import ipaddress, re
 STEER = pathlib.Path(os.environ.get("SFNET_STEER") or "@STEER@")
@@ -809,6 +812,7 @@ def wg_lines(*what):
 taken = pq_checked and isinstance(doc.get("paths"), dict)
 own = wg_lines("public-key").strip() if taken else ""
 keys = {p.get("host"): p.get("public_key") for p in doc.get("peers") or [] if isinstance(p, dict)}
+eps = {p.get("host"): p.get("endpoint") for p in doc.get("peers") or [] if isinstance(p, dict) and p.get("endpoint")}
 me = next((h for h, k in keys.items() if k and k == own), None)
 now_at = {}
 for line in (wg_lines("endpoints") if taken else "").splitlines():
@@ -849,8 +853,13 @@ def write_steer():
     for other in sorted(o for o, e in mine.items() if e.get("caller") == me or e.get("learn") is True):
         e, key = mine[other], keys.get(other) or ""
         if KEY.fullmatch(key) and e.get("learn") is True:
-            lines += [f"learn {key} {r['endpoint']} {r['relay']}" for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") not in (other, me)
-                      and NAME.fullmatch(str(r.get("relay"))) and EP.fullmatch(str(r.get("endpoint") or ""))]
+            got = [f"learn {key} {r['endpoint']} {r['relay']}" for r in e.get("relays") or [] if isinstance(r, dict) and r.get("relay") not in (other, me)
+                   and NAME.fullmatch(str(r.get("relay"))) and EP.fullmatch(str(r.get("endpoint") or ""))]
+            if got and "anchor" in e:
+                d = eps.get(other) if eps.get(me) else None
+                ok = bool(d) and EP.fullmatch(str(d)) and not any(lo <= int(str(d).rsplit(":", 1)[1]) <= hi for lo, hi in ((41000, 41999), (44000, 44999)))
+                got.append(f"learnhow {key} {'anchor' if e['anchor'] == me else 'roam'} {d if ok else '-'}")
+            lines += got
             continue
         if not (KEY.fullmatch(key) and EP.fullmatch(str(e.get("direct") or ""))):
             continue

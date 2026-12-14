@@ -600,18 +600,23 @@ changes.EXTRA['sfnet-relay']['on_confirmed'] = _relay_heard
 # For each pair this member steers (its steer file, from the signed paths), the drill holds the pair on its direct path, then on each
 # of its relays, for up to DRILL_HOLD seconds each, through the path probe's force file (it expires by itself, so a drill that dies
 # ends on its own), pings the peer over the tunnel on each, and lets the probe have the pair back. Two paths that work, of which
-# relays in one failure domain count once, are two independent paths. It changes no rule, route or allowed address.
+# relays in one failure domain count once, are two independent paths. A ping counts for a path only when WireGuard still has the peer
+# there after it: an answer that came another way (WireGuard follows the other end) is no answer of that path. A pair with both ends
+# behind NAT (a learning pair) is drilled from its anchor: it is held on its direct path (when both ends have an endpoint) and on
+# each learning relay for as long as the other end takes to come round to it (learn_hold), and only its relays count, since such a
+# pair has no direct way in (lockdown.direct_way). It changes no rule, route or allowed address.
 DRILL_HOLD = 30
 
 DRILL_BASH = r"""
 t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/var/lib/storageforge/sfnet-steer.conf} force=${SF_PATH_FORCE:-/run/storageforge/path.force}
-  local k a b c d key addr name idx t ok good total=0 two=0 line dom want iface
-  local -A ADDR=() NAMEOF=() DOM=() DIRECT=()
+  local k a b c d key addr name idx t ok good total=0 two=0 line dom want iface lh learn kind
+  local -A ADDR=() NAMEOF=() DOM=() DIRECT=() LHOLD=()
   [[ $hold =~ ^[1-9][0-9]?$ ]] || hold=30
   if [[ -z $peers ]]; then conflict "this plan brings no pair for this host to drill: it steers none, or is no member"; return 0; fi
   while read -r k a b c d; do
     case $k in
       peer) [[ $a =~ ^[A-Za-z0-9+/]{43}=$ && $b =~ ^[0-9a-fA-F.:]{2,45}$ ]] && ADDR[$a]=$b NAMEOF[$a]="$c${d:+ $d}" ;;
+      learn) [[ $a =~ ^[A-Za-z0-9+/]{43}=$ && $b =~ ^[0-9a-fA-F.:]{2,45}$ && $c =~ ^[1-9][0-9]{0,3}$ && -n $d ]] && ADDR[$a]=$b LHOLD[$a]=$c NAMEOF[$a]=$d ;;
       domain) [[ -n $a ]] && DOM[$a]=$b ;;
     esac
   done < <(printf "%s" "$peers" | base64 -d 2>/dev/null)
@@ -624,40 +629,56 @@ t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/
   iface=$(awk "\$1 == \"iface\" { print \$2; exit }" "${SF_PATH_CONF:-/etc/storageforge/path.conf}" 2>/dev/null)
   [[ $iface =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || iface=sf0
   local -a keys=() vias=() veps=()
-  while read -r k a b c d; do [[ $k == path && -n ${ADDR[$a]:-} ]] && keys+=("$a") DIRECT[$a]=$b; done <"$steer"
+  while read -r k a b c d; do
+    if [[ $k == path && -n ${ADDR[$a]:-} && -z ${LHOLD[$a]:-} ]]; then keys+=("$a"); DIRECT[$a]=$b
+    elif [[ $k == learn && -n ${LHOLD[$a]:-} && -z ${DIRECT[$a]+x} ]]; then keys+=("$a"); DIRECT[$a]=
+    elif [[ $k == learnhow && -n ${LHOLD[$a]:-} && $c != - ]]; then DIRECT[$a]=$c; fi
+  done <"$steer"
   ((${#keys[@]})) || { conflict "the signed paths name no pair this host steers to drill"; return 0; }
   for key in "${keys[@]}"; do
-    vias=() veps=()
-    while read -r k a b c d; do [[ $k == via && $a == "$key" ]] && vias+=("$c${d:+ $d}") veps+=("$b"); done <"$steer"
+    vias=() veps=() learn=0 lh=$hold kind=
+    if [[ -n ${LHOLD[$key]:-} ]]; then learn=1 lh=${LHOLD[$key]} kind=" (learning relay)"; fi
+    while read -r k a b c d; do
+      [[ ( $k == via && $learn == 0 ) || ( $k == learn && $learn == 1 ) ]] && [[ $a == "$key" ]] && vias+=("$c${d:+ $d}") veps+=("$b")
+    done <"$steer"
     name=${NAMEOF[$key]} addr=${ADDR[$key]} good=0
     local -A seen_dom=()
     for ((idx = -1; idx < ${#vias[@]}; idx++)); do
-      printf "force %s %s %s\n" "$key" "$idx" "$(( $(date +%s) + hold ))" >"$force.part" && mv -f -- "$force.part" "$force"
+      if ((idx < 0)) && [[ -z ${DIRECT[$key]:-} ]]; then
+        info "$name: no direct path to try: neither end can call the other$kind"; echo "PATH-DRILL-LEG $key -1 0"; continue
+      fi
+      printf "force %s %s %s\n" "$key" "$idx" "$(( $(date +%s) + lh ))" >"$force.part" && mv -f -- "$force.part" "$force"
       ok=0
       # only once the probe has pointed the peer at this path (it reads the force file each round): a ping before would go the old way
       if ((idx < 0)); then want=${DIRECT[$key]}; else want=${veps[idx]}; fi
-      for ((t = 0; t < hold; t++)); do
+      for ((t = 0; t < lh; t++)); do
         [[ $(wg show "$iface" endpoints 2>/dev/null | awk -v k="$key" "\$1 == k { print \$2 }") == "$want" ]] && break
         sleep 1
       done
-      if ((t < hold)); then
-        for ((; t < hold; t++)); do
-          if ping -n -c 1 -W 1 "$addr" >/dev/null 2>&1; then ok=1; break; fi
+      if ((t < lh)); then
+        for ((; t < lh; t++)); do
+          # an answer counts only while WireGuard still has the peer on this path: one that came another way says nothing of it
+          if ping -n -c 1 -W 1 "$addr" >/dev/null 2>&1 \
+             && [[ $(wg show "$iface" endpoints 2>/dev/null | awk -v k="$key" "\$1 == k { print \$2 }") == "$want" ]]; then ok=1; break; fi
         done
       fi
       if ((idx < 0)); then line="direct"; dom="direct"; else line="relay ${vias[idx]}"; dom=${DOM[${vias[idx]}]:-relay:${vias[idx]}}; fi
       if ((ok)); then
-        info "$name: $line works"
-        [[ -z ${seen_dom[$dom]:-} ]] && good=$((good + 1))
-        seen_dom[$dom]=1
-      else info "$name: $line does not answer"; fi
+        if ((idx < 0 && learn)); then
+          info "$name: direct works, and is not counted: both ends are behind NAT, so nothing keeps it open"
+        else
+          info "$name: $line works$kind"
+          [[ -z ${seen_dom[$dom]:-} ]] && good=$((good + 1))
+          seen_dom[$dom]=1
+        fi
+      else info "$name: $line does not answer$kind"; fi
       echo "PATH-DRILL-LEG $key $idx $ok"
     done
     unset seen_dom
     rm -f -- "$force"
     total=$((total + 1))
-    if ((good >= 2)); then two=$((two + 1)); echo "PATH-DRILL $key two"; ok "$name: two independent paths ($good)"
-    else echo "PATH-DRILL $key one"; conflict "$name: fewer than two independent paths work ($good)"; fi
+    if ((good >= 2)); then two=$((two + 1)); echo "PATH-DRILL $key two"; ok "$name: two independent paths ($good)$kind"
+    else echo "PATH-DRILL $key one"; conflict "$name: fewer than two independent paths work ($good)$kind"; fi
   done
   rm -f -- "$force"
   info "$two of $total pair(s) have two independent paths"
@@ -666,8 +687,8 @@ t_sfnet_path_drill() { local peers=${1:-} hold=${2:-30} steer=${SF_PATH_STEER:-/
 
 
 def _drill_args(conn, t) -> list[str]:
-    """The pairs this member steers with relays (peer KEY ADDRESS NAME lines) and each relay's failure domain (domain RELAY DOMAIN),
-    base64, and how long it holds a path."""
+    """The pairs this member steers with relays (peer KEY ADDRESS NAME lines), the learning pairs it anchors (learn KEY ADDRESS HOLD
+    NAME) and each relay's failure domain (domain RELAY DOMAIN), base64, and how long it holds a path."""
     from . import sfnetwork
     host = str(t.get('host') or '')
     hold = str((t.get('params') or {}).get('hold') or DRILL_HOLD)
@@ -683,11 +704,16 @@ def _drill_check(conn, c, h, p, say):
     network = sfnetwork.load(conn)
     lines = sfnetwork.drill_lines(network, h['name']) if network else []
     pairs = [x.split(' ', 3)[3] for x in lines if x.startswith('peer ')]
-    if not pairs:
+    learning = [(x.split(' ', 4)[4], x.split(' ', 4)[3]) for x in lines if x.startswith('learn ')]
+    if not pairs and not learning:
         say('crit', f'{h["name"]} steers no relayed pair of the storage network: nothing to drill')
         return
-    say('note', f'holds {", ".join(pairs)} on the direct path and then on each relay for up to {p.get("hold") or DRILL_HOLD} s, pings over '
-                'each, and gives the pair back to the path probe. Traffic of the pair may stall for a few seconds; nothing else changes')
+    if pairs:
+        say('note', f'holds {", ".join(pairs)} on the direct path and then on each relay for up to {p.get("hold") or DRILL_HOLD} s, pings over '
+                    'each, and gives the pair back to the path probe. Traffic of the pair may stall for a few seconds; nothing else changes')
+    for name, hold in learning:
+        say('note', f'holds {name} (both ends behind NAT: a learning relay) on its direct path and then on each learning relay for up to {hold} s, '
+                    f'while {name} comes round to it, pings over each, and counts only the relays. Traffic of the pair may stall for up to that long')
 
 
 def _drill_ansible(t, conn=None):
