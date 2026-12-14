@@ -5,6 +5,7 @@ pseudo-terminal as a person would; the install location checks; and the command 
 
 Nothing here reaches the real home, Docker or systemd: every run has a temporary HOME, a stand-in docker, df, hostname and systemctl
 on its PATH, and clones a repository made in a temporary folder."""
+import atexit
 import json
 import os
 import pty
@@ -101,9 +102,14 @@ def git(cwd, *args):
 
 
 def functions() -> str:
-    """install.sh without its last line (main "$@"): its functions, to call one at a time."""
+    """install.sh without its last line (main "$@"): its functions, to call one at a time. Given as a line that reads them from a file,
+    as the script is longer than one argument of sh -c may be (128 KiB)."""
     text = INSTALL.read_text()
-    return text[:text.rindex('main "$@"')]
+    fd, path = tempfile.mkstemp(prefix='install-functions-', suffix='.sh')
+    with os.fdopen(fd, 'w') as f:
+        f.write(text[:text.rindex('main "$@"')])
+    atexit.register(os.unlink, path)
+    return f'. {shlex.quote(path)}\n'
 
 
 def drive(argv, env, steps, timeout=60):
