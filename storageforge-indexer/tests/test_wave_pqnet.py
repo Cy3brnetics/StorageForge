@@ -594,7 +594,7 @@ def wg_quick_up(conf: str, iface: str, env: dict) -> subprocess.CompletedProcess
 
 def wg_psk_bash() -> str:
     """t_wg_peer and the functions it calls for the PostUp line, as the plan script carries them."""
-    return changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 't_wg_peer')
+    return changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep', 't_wg_peer')
 
 
 class PskStepBase(PskBase):

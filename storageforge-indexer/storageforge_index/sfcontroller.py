@@ -42,10 +42,14 @@ want or state file, in a log or on a command line.
                         which ports a DNAT rule forwards where it runs and which Docker's userland proxy holds (report()'s
                         forwarded and userland), so the lock is offered only where a connection to the UI keeps its source
     with_ui(text, ui)   the want file it was, with that section put in place (or taken away): nothing else in it changes
+    routes (link 5)     the link routes on sf0 each range a peer carries beyond the network's (a management subnet, mgmtgw.py), so the
+                        controller itself reaches what is behind a gateway, and takes a route away once no peer carries it. report()
+                        gives the routes it holds and the ranges it would not route for a route here on another interface
 """
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import re
 import time
@@ -67,6 +71,7 @@ LINK_PROBE = 3                            # the first link version that runs the
 LINK_UILOCK = 4                           # the first that takes the uilock section and loads the UI's table
 LINK_UI_SAFE = 5                          # the first whose table's deadline is in the kernel, and that says which ports a DNAT rule
                                           # forwards and which Docker's userland proxy holds: the lock is offered from it on
+LINK_ROUTES = 5                           # the first that routes what a peer carries beyond the network's range (a management subnet)
 UI_TABLE = 'storageforge_ui'
 UI_STATES = ('off', 'window', 'locked', 'expired', 'failed', 'down')
 MAX_UI_OPERATORS, MAX_UI_BREAKGLASS = 512, 64
@@ -101,7 +106,7 @@ def report() -> dict:
     proxy holds there (link version 5)."""
     path = _file(STATE_ENV, 'state')
     out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set(),
-           'ui': None, 'listening': set(), 'forwarded': set(), 'userland': set()}
+           'ui': None, 'listening': set(), 'forwarded': set(), 'userland': set(), 'routes': set(), 'route_clash': set()}
     if path is None:
         return out
     try:
@@ -130,10 +135,24 @@ def report() -> dict:
         for key, tag in (('listening', 'ul'), ('forwarded', 'uf'), ('userland', 'uu')):
             out[key] = {int(f[1]) for f in (line.split('\t') for line in lines if line.startswith(tag + '\t'))
                         if len(f) == 2 and f[1].isdigit() and len(f[1]) <= 5 and 0 < int(f[1]) < 65536}
+        for tag, key in (('ro', 'routes'), ('rc', 'route_clash')):
+            out[key] = {f[2] for f in (line.split('\t') for line in lines[:5000] if line.startswith(tag + '\t'))
+                        if len(f) == 3 and f[1] == sfnet.INTERFACE and _cidr(f[2])}
     return out
 
 
 UI_SEEN = re.compile(r'\d{1,3}(\.\d{1,3}){3}')
+
+
+def _cidr(text: str) -> bool:
+    """Whether a route the link reported is an IPv4 network as it writes one (a.b.c.d/n, no host bits)."""
+    if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}/\d{1,2}', text or ''):
+        return False
+    try:
+        ipaddress.ip_network(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _ui_report(lines: list[str]) -> dict | None:
@@ -353,6 +372,10 @@ LINK = r'''#!/usr/bin/env bash
 # Version 5 gives an unconfirmed table its deadline in the kernel as well (the element of its set armed times out then), so it stops
 # acting at the deadline even when this link is killed outright, and reports the ports a DNAT rule here forwards and those the userland
 # proxy of Docker holds, so that the controller offers the lock only where connections to the UI keep their source address.
+# Version 5 routes on $IFACE, in the network it runs in (where the traffic of the controller leaves), each range a peer carries beyond the
+# range of the network (a management subnet its gateway carries), and takes away a route on $IFACE that no peer carries any longer (a
+# subnet taken away, or moved to another gateway). A range that overlaps a route here on another interface is not routed, and the report
+# says so (rc lines); the routes held are ro lines.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
 VERSION=5
@@ -375,6 +398,7 @@ RE_TIME="^[0-9]{1,12}\$"
 RE_IP4="^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$"
 RE_IP6="^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\$"
 declare -A REF_OF=()
+declare -a CLASH=()
 DIRTY=0
 LASTX=""
 
@@ -425,6 +449,8 @@ state() { local tmp=$STATE.tmp ours=0
         if [[ $v == "(none)" ]]; then printf "k\t%s\t%s\t0\n" "$IFACE" "$k"; else printf "k\t%s\t%s\t1%s\n" "$IFACE" "$k" "${REF_OF[$k]:+$TAB${REF_OF[$k]}}"; fi
       done
       [[ -s $NEXT ]] && printf "n\t%s\t%s\n" "$IFACE" "$(wg pubkey <"$NEXT")"
+      ip -4 route show dev "$IFACE" 2>/dev/null | grep -v " proto kernel " | while read -r k v; do [[ $k =~ $RE_ADDR ]] && printf "ro\t%s\t%s\n" "$IFACE" "$k"; done
+      for k in "${CLASH[@]}"; do printf "rc\t%s\t%s\n" "$IFACE" "$k"; done
     fi
     ui_report
   } >"$tmp" 2>/dev/null
@@ -438,6 +464,35 @@ readpsk() { local f=$PSKS/$1; psk=""
   [[ -f $f && ! -L $f ]] && (( $(stat -c %s "$f") <= 128 )) || return 1
   IFS= read -r psk <"$f" || :
   [[ $psk =~ $RE_PSK ]] || { psk=""; return 1; }
+}
+
+# The routes (version 5). ip2n: a dotted address as a number; inside: whether a range lies within another.
+ip2n() { local IFS=. a b c d; read -r a b c d <<<"$1"; echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d )); }
+inside() { local a=${1%/*} p=${1#*/} n=${2%/*} q=${2#*/} m
+  ((10#$p >= 10#$q)) || return 1
+  m=$(( 10#$q == 0 ? 0 : (0xFFFFFFFF << (32 - 10#$q)) & 0xFFFFFFFF ))
+  (( ($(ip2n "$a") & m) == ($(ip2n "$n") & m) ))
+}
+routes_sync() { local own c dst rest; local -A keep=()
+  CLASH=()
+  own=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | while read -r _ _ _ v _; do printf "%s" "$v"; break; done)
+  [[ $own =~ $RE_ADDR ]] || return 0
+  for c in $(wg show "$IFACE" allowed-ips | cut -f2- | tr "\t\n" "  "); do
+    [[ $c =~ $RE_ADDR ]] || continue
+    inside "$c" "$own" && continue
+    # a LAN this end is on, or a route it has elsewhere, keeps its own: the range is not taken into the tunnel
+    if { ip -4 route show to match "$c"; ip -4 route show to root "$c"; } 2>/dev/null | grep -v "^default" | grep -vq " dev $IFACE\( \|$\)"; then
+      CLASH+=("$c"); continue
+    fi
+    keep[$c]=1
+    [[ -n $(ip -4 route show exact "$c" dev "$IFACE" 2>/dev/null) ]] || ip -4 route replace "$c" dev "$IFACE" 2>/dev/null || CLASH+=("$c")
+  done
+  while read -r dst rest; do
+    [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || continue
+    [[ $dst == */* ]] || dst=$dst/32
+    [[ -n ${keep[$dst]+x} ]] || ip -4 route del "$dst" dev "$IFACE" 2>/dev/null
+  done < <(ip -4 route show dev "$IFACE" 2>/dev/null | grep -v " proto kernel ")
+  return 0
 }
 
 once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key ref psk nowpsk tmpd
@@ -531,6 +586,7 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     ((d == 0)) || { setref "$key" ""; stop "a peer could not be set"; return 1; }
     if [[ $ref != - ]]; then setref "$key" "$ref" set; elif ((have == 0)); then setref "$key" ""; fi
   done
+  routes_sync
   state
 }
 

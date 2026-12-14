@@ -34,8 +34,10 @@ function mgwGateway(s, g, mayEdit) {
 
 function mgwBmc(s, b, mayEdit) {
   const list = sfNode('ul', { class: 'list small' }, b.checklist.map((c) => {
-    const li = sfNode('li', {}, mgwMark(c.ok), ' ', c.auto ? sfNode('span', {}, c.text) : sfNode('span', {}, c.text));
-    if (!c.auto && c.ok) li.append(' ', sfNode('span', { class: 'muted' }, t('mgw.check.by', { who: c.by || '' }), ' ', timeEl(c.at)));
+    const li = sfNode('li', {}, mgwMark(c.ok), ' ', sfNode('span', {}, c.text));
+    if (c.item === 'probe' && c.at) li.append(' ', sfNode('span', { class: 'muted' }, t('mgw.check.probed', { who: c.by || '' }), ' ', timeEl(c.at)));
+    else if (!c.auto && (c.ok || c.contradicted)) li.append(' ', sfNode('span', { class: 'muted' }, t('mgw.check.by', { who: c.by || '' }), ' ', timeEl(c.at)));
+    if (c.seen) li.append(' ', sfNode('span', { class: c.ok === false ? 'st-warn' : 'muted' }, t(c.contradicted ? 'mgw.check.contradicted' : 'mgw.check.seen', { text: c.seen })));
     if (!c.auto && mayEdit) {
       li.append(' ', sfnAct(c.ok ? t('mgw.check.untick') : t('mgw.check.tick'), c.text, async () => {
         await postJSON('/api/sfnet/gateways/bmc', { subnet: s.subnet, address: b.address, item: c.item, done: !c.ok });
@@ -43,11 +45,16 @@ function mgwBmc(s, b, mayEdit) {
     }
     return li;
   }));
-  const acts = mayEdit ? sfnAct(t('mgw.bmc.remove'), t('mgw.bmc.remove.title', { address: b.address }), async () => {
-    const yes = await confirmDialog({ title: t('mgw.bmc.remove.confirm', { address: b.address }), confirm: t('mgw.bmc.remove'), danger: true });
-    if (!yes) return false;
-    await postJSON('/api/sfnet/gateways/bmc', { subnet: s.subnet, address: b.address, remove: true });
-  }) : '';
+  const acts = mayEdit ? sfNode('span', { class: 'row wrap' },
+    sfnAct(t('mgw.bmc.probe'), t('mgw.bmc.probe.title', { address: b.address }), async () => {
+      await postJSON('/api/sfnet/gateways/bmc', { subnet: s.subnet, address: b.address, probe: true });
+      notify(t('mgw.bmc.probe.done', { address: b.address }));
+    }),
+    sfnAct(t('mgw.bmc.remove'), t('mgw.bmc.remove.title', { address: b.address }), async () => {
+      const yes = await confirmDialog({ title: t('mgw.bmc.remove.confirm', { address: b.address }), confirm: t('mgw.bmc.remove'), danger: true });
+      if (!yes) return false;
+      await postJSON('/api/sfnet/gateways/bmc', { subnet: s.subnet, address: b.address, remove: true });
+    })) : '';
   return [b.name || b.address, b.address, (b.ports || []).join(', '), list, acts];
 }
 
@@ -68,7 +75,8 @@ function mgwSubnet(s, mayEdit, members) {
   const warn = s.warnings.length ? sfNode('ul', { class: 'list' }, s.warnings.map((w) => sfNode('li', { 'data-level': w.level },
     sfNode('span', { class: w.level === 'crit' ? 'st-failed' : 'st-warn' }, w.text)))) : null;
   const ports = sfNode('p', { class: 'muted small' }, t('mgw.ports', { tcp: s.tcp.join(', ') || '-', udp: s.udp.join(', ') || '-' }));
-  const box = sfNode('div', { class: 'stack' }, head, warn, ports,
+  const route = s.controller_route ? sfNode('p', { class: 'small' }, mgwMark(s.controller_route.ok), ' ', t('mgw.route'), ' ', s.controller_route.text) : null;
+  const box = sfNode('div', { class: 'stack' }, head, warn, ports, route,
     infTable([t('mgw.col.gateway'), t('mgw.col.role'), t('mgw.col.lan'), t('mgw.col.rules'), t('mgw.col.actions')], s.gateways.map((g) => mgwGateway(s, g, mayEdit))));
   if (s.bmcs.length) box.append(sfNode('h5', {}, t('mgw.bmcs')), infTable([t('mgw.col.bmc'), t('mgw.col.address'), t('mgw.col.ports'), t('mgw.col.checklist'), t('mgw.col.actions')], s.bmcs.map((b) => mgwBmc(s, b, mayEdit))));
   if (mayEdit) {
@@ -107,7 +115,7 @@ async function mgwSection() {
   let d;
   try { d = await getJSON('/api/sfnet/gateways'); } catch (err) { box.append(sfNode('p', { class: 'st-failed' }, sfnErr(err))); return box; }
   const mayEdit = can('security.manage');
-  if (d.controller_link) box.append(sfNode('p', { class: 'st-warn' }, t('mgw.link_note')));
+  if (d.controller_link) box.append(sfNode('p', { class: 'muted' }, t('mgw.link_note')));
   box.append(...(d.subnets.length ? d.subnets.map((s) => mgwSubnet(s, mayEdit, d.members)) : [sfNode('p', { class: 'muted' }, t('mgw.none'))]));
   if (mayEdit) {
     const out = sfNode('span', { id: 'mgw-plan-out', role: 'status' });

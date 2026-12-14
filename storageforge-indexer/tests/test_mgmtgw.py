@@ -227,7 +227,13 @@ class GuardOnAGateway(unittest.TestCase):
                     'SF_SYSCTL_DIR': str(self.d / 'sysctl.d')}
         self.ns = Namespace()
         self.addCleanup(lambda: self.ns.close())
-        self.sh('sysctl -q -w net.ipv4.ip_forward=0')
+        self.sh(self.LINKS)
+
+    LINKS = 'sysctl -q -w net.ipv4.ip_forward=0 && for i in sf0 eth1 eth0; do ip link add $i type dummy; done'
+
+    def forwarding(self):
+        """net.ipv4.ip_forward, then each interface's forwarding, and the opfwd table's rule when there is one."""
+        return self.sh('sysctl -n net.ipv4.ip_forward net.ipv4.conf.sf0.forwarding net.ipv4.conf.eth1.forwarding net.ipv4.conf.eth0.forwarding').split()
 
     def sh(self, script, ok=True):
         r = self.ns.run(script, self.env)
@@ -235,9 +241,9 @@ class GuardOnAGateway(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f'{script}\n{r.stdout}{r.stderr}')
         return r.stdout + r.stderr
 
-    def step(self, text, gw=SUBNET, state='present', scope=''):
+    def step(self, text, gw=SUBNET, state='present', scope='', fwifs='sf0,eth1', fwd='1'):
         body = changes.bash_fn(steps_infra.BASH, 'fw_need_nft', 'fw_arm', 'fw_note') + steps_sfnetrules.BASH
-        words = [state, '10', base64.b64encode(text.encode()).decode(), hashlib.sha256(text.encode()).hexdigest(), '0', '', '1', 'sf0', scope, gw]
+        words = [state, '10', base64.b64encode(text.encode()).decode(), hashlib.sha256(text.encode()).hexdigest(), '0', '', fwd, 'sf0', scope, gw, fwifs]
         out = self.sh(self.HARNESS + body + '\nt_sfnet_rules ' + ' '.join(f"'{w}'" for w in words) + '\nexit $((PROBLEMS > 0))\n')
         self.assertNotIn('conflict', out)
         return out
@@ -247,27 +253,84 @@ class GuardOnAGateway(unittest.TestCase):
 
     def test_a_rollback_shuts_the_subnets_off_and_a_reboot_keeps_it(self):
         out = self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
-        self.assertIn(f'into the management subnets {SUBNET}', out)
-        self.assertEqual(self.tables(), {'storageforge_sfnet'})
+        self.assertIn(f'into the management subnets {SUBNET} on sf0,eth1 alone', out)
+        self.assertEqual(self.tables(), {'storageforge_sfnet', 'storageforge_opfwd'})
+        self.assertEqual(self.forwarding(), ['0', '1', '1', '0'], 'forwarding on the interface and the LAN leg, never the whole host')
+        self.assertIn('iifname { "eth1", "sf0" } oifname != { "eth1", "sf0" }', self.sh('nft list table inet storageforge_opfwd'))
         self.assertIn(f'gwguard-set sf0 {SUBNET}', (self.dir / 'journal').read_text())
         self.assertIn('FW-ROLLBACK reverted', self.sh('"$FW" revert'))
         self.assertEqual(self.tables(), {'storageforge_sfnet_gwguard'})
+        self.assertEqual(self.forwarding(), ['0', '0', '0', '0'], 'the way back puts each interface as it was')
         guard = self.sh('nft list table inet storageforge_sfnet_gwguard')
         for line in (f'iifname "sf0" ip daddr {SUBNET}', f'oifname "sf0" ip saddr {SUBNET}'):      # nft lists a set of one as its element
             self.assertIn(line, guard)
         self.assertEqual(self.sh('"$FW" gwguard-has; echo rc=$?', ok=False).strip().splitlines()[-1], 'rc=0')
         self.ns.close()
         self.ns = Namespace()
-        self.sh('"$FW" boot')
+        self.sh(self.LINKS + ' && "$FW" boot')
         self.assertIn('storageforge_sfnet_gwguard', self.tables())
         self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
-        self.assertEqual(self.tables(), {'storageforge_sfnet'}, 'the next load that knows the subnets takes the guard away')
+        self.assertEqual(self.tables(), {'storageforge_sfnet', 'storageforge_opfwd'}, 'the next load that knows the subnets takes the guard away')
+        self.sh('"$FW" confirm')
+        # a reboot after the confirm: the drop-in and the table come back, still for those interfaces alone
+        self.ns.close()
+        self.ns = Namespace()
+        self.sh(self.LINKS + ' && "$FW" boot')
+        self.assertEqual(self.forwarding(), ['0', '1', '1', '0'])
+        self.assertIn('storageforge_opfwd', self.tables())
+
+    def test_a_host_that_forwarded_already_is_left_forwarding(self):
+        """A host that forwards as a whole already (Docker turns ip_forward on) gets no table of ours, and keeps forwarding after the way back."""
+        self.sh('sysctl -q -w net.ipv4.ip_forward=1')
+        self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
+        self.assertEqual(self.tables(), {'storageforge_sfnet'})
+        self.sh('"$FW" revert')
+        self.assertEqual(self.forwarding(), ['1', '1', '1', '1'])
+
+    def test_a_drop_in_from_before_version_7_moves_to_the_interfaces_and_back(self):
+        """A gateway that the release before turned forwarding on for as a whole: the next load narrows it, and its way back puts the whole
+        host back as that release left it."""
+        self.sh('"$FW" opfwd-on')
+        self.assertEqual(self.sh('"$FW" opfwd-ifs').strip(), 'all')
+        self.assertEqual(self.forwarding(), ['1', '1', '1', '1'])
+        self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
+        self.assertEqual(self.forwarding(), ['0', '1', '1', '0'])
+        self.assertIn('opfwd-on\n', (self.dir / 'journal').read_text() + '\n')
+        self.sh('"$FW" revert')
+        self.assertEqual(self.forwarding(), ['1', '1', '1', '1'])
+        self.assertEqual(self.sh('"$FW" opfwd-ifs').strip(), 'all')
+        self.sh('"$FW" opfwd-off')
+        self.assertEqual(self.forwarding(), ['0', '0', '0', '0'])
+
+    def test_a_second_subnet_on_another_leg_widens_the_interfaces_and_the_way_back_narrows_them(self):
+        self.sh('ip link add eth2 type dummy')
+        self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
+        self.sh('"$FW" confirm')
+        self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22), fwifs='sf0,eth1,eth2')
+        self.assertEqual(self.sh('sysctl -n net.ipv4.conf.eth2.forwarding').strip(), '1')
+        self.assertIn('opfwd-on sf0,eth1', (self.dir / 'journal').read_text())
+        self.sh('"$FW" revert')
+        self.assertEqual(self.sh('sysctl -n net.ipv4.conf.eth2.forwarding').strip(), '0')
+        self.assertEqual(self.forwarding(), ['0', '1', '1', '0'])
+        # no longer a gateway, nor a hub: forwarding goes back, under the timer too
+        self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22), fwd='0', fwifs='')
+        self.assertEqual(self.forwarding(), ['0', '0', '0', '0'])
+        self.assertNotIn('storageforge_opfwd', self.tables())
+        self.assertIn('opfwd-on sf0,eth1', (self.dir / 'journal').read_text())
+
+    def test_the_forwarding_verbs_refuse_what_the_controller_never_writes(self):
+        for args in ('"sf0;reboot"', '"sf0,"', '"nosuch0"', '"sf 0"'):
+            self.assertNotEqual(self.sh(f'"$FW" opfwd-on {args}; echo rc=$?', ok=False).strip().splitlines()[-1], 'rc=0', args)
+        self.assertEqual(self.forwarding(), ['0', '0', '0', '0'])
+        body = changes.bash_fn(steps_infra.BASH, 'fw_need_nft', 'fw_arm', 'fw_note') + steps_sfnetrules.BASH
+        out = self.sh(self.HARNESS + body + "\nt_sfnet_rules present 10 '' '' 0 '' 1 sf0 '' '' 'sf0;id'\n", ok=False)
+        self.assertIn('conflict: the interfaces to forward on', out)
 
     def test_taking_the_rules_off_a_gateway_shuts_the_subnets_off(self):
         self.step(ar.sfnet_ruleset(network(), 'pve', [], {}, 'sf0', 22))
         self.sh('"$FW" confirm')
         self.step('', state='absent')
-        self.assertEqual(self.tables(), {'storageforge_sfnet_gwguard'})
+        self.assertEqual(self.tables(), {'storageforge_sfnet_gwguard', 'storageforge_opfwd'})
 
     def test_the_verbs_refuse_what_the_controller_never_writes(self):
         for args in ('"sf0" "192.168.88.0/24;reboot"', '"sf 0" "192.168.88.0/24"', '"sf0" ""', '"sf0" "fd00::/64"'):
@@ -383,7 +446,7 @@ class Kept(unittest.TestCase):
         mgmtgw.tick(self.conn, 'gabe', SUBNET, '192.168.88.20', 'accounts', True)
         listed = mgmtgw.listing(self.conn)
         checks = {c['item']: c for c in listed['subnets'][0]['bmcs'][0]['checklist']}
-        self.assertEqual(list(checks), ['carried', 'forward', 'https', 'acl', 'accounts', 'ipmi', 'dedicated', 'firmware'])
+        self.assertEqual(list(checks), ['carried', 'forward', 'https', 'probe', 'acl', 'accounts', 'ipmi', 'dedicated', 'firmware'])
         self.assertEqual((checks['carried']['ok'], checks['forward']['ok'], checks['https']['ok'], checks['accounts']['ok'], checks['accounts']['by']),
                          (True, None, False, True, 'gabe'))
         alerts = mgmtgw.problems(self.conn)
@@ -393,6 +456,51 @@ class Kept(unittest.TestCase):
         self.assertNotIn('accounts', sfnetwork.load(self.conn)['mgmt'][0]['bmcs'][0]['checks'])
         mgmtgw.remove_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20')
         self.assertEqual(sfnetwork.load(self.conn)['mgmt'][0]['bmcs'], [])
+
+    def test_a_probe_is_kept_and_counts_against_a_tick(self):
+        mgmtgw.add(self.conn, 'gabe', SUBNET, 'pve')
+        mgmtgw.set_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', 'idrac')
+        mgmtgw.tick(self.conn, 'gabe', SUBNET, '192.168.88.20', 'ipmi', True)
+        asked = []
+
+        def fake(address, tcp, udp):
+            asked.append((address, tuple(tcp), tuple(udp)))
+            return {'at': 7, 'reached': True, 'asked': ['http', 'tls', 'ipmi'], 'http': 'redirect', 'tls': {'version': 'TLSv1.3', 'cipher': 'x'},
+                    'redfish': None, 'ipmi': {'answers': True, 'anonymous': True, 'cipher0': False}, 'findings': []}
+        got = mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', probe=fake)
+        self.assertEqual(asked, [('192.168.88.20', tuple(sfnet.GATEWAY_TCP), tuple(sfnet.GATEWAY_UDP))], 'the ports the subnet forwards')
+        self.assertEqual((got['probe']['by'], got['probe']['via']), ('gabe', 'pve'))
+        checks = {c['item']: c for c in mgmtgw.listing(self.conn)['subnets'][0]['bmcs'][0]['checklist']}
+        self.assertEqual((checks['https']['ok'], checks['probe']['ok'], checks['ipmi']['ok'], checks['ipmi']['contradicted']), (True, True, False, True))
+        self.assertIn('anonymous login', checks['ipmi']['seen'])
+        alerts = mgmtgw.problems(self.conn)
+        self.assertEqual(alerts['mgmtgw-ipmi:192.168.88.20'][4], 'crit')
+        with self.assertRaises(LookupError):
+            mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.21', probe=fake)
+        net = sfnetwork._network(self.conn)
+        net['mgmt'][0]['active'] = None
+        sfnetwork._save(self.conn, net, 'gabe')
+        with self.assertRaisesRegex(sfnet.NetworkError, 'no gateway carries'):
+            mgmtgw.probe_bmc(self.conn, 'gabe', SUBNET, '192.168.88.20', probe=fake)
+        self.assertEqual(len(asked), 1, 'nothing is asked of a BMC there is no way to')
+
+    def test_whether_the_controller_routes_a_subnet_on_its_link(self):
+        from storageforge_index import sfcontroller
+        n = network()
+        rec = n['mgmt'][0]
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {'running': True}), 'the controller is a member host: its wg-peer step routes it')
+        n['controller'] = sfcontroller.NAME
+        link = {'running': True, 'version': sfcontroller.LINK_VERSION, 'routes': {SUBNET}, 'route_clash': set()}
+        self.assertTrue(mgmtgw.controller_route(n, rec, link)['ok'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {**link, 'routes': set()})['ok'], 'not routed yet')
+        self.assertFalse(mgmtgw.controller_route(n, rec, {**link, 'routes': set(), 'route_clash': {SUBNET}})['ok'])
+        old = mgmtgw.controller_route(n, rec, {**link, 'version': 4})
+        self.assertFalse(old['ok'])
+        self.assertIn('earlier release', old['text'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, {'running': False})['ok'])
+        self.assertIsNone(mgmtgw.controller_route(n, rec, None)['ok'])
+        rec['active'] = None
+        self.assertIsNone(mgmtgw.controller_route(n, rec, link), 'carried by nobody: nothing to route')
 
     def test_the_plan_loads_the_rules_on_the_gateways_and_hubs(self):
         mgmtgw.add(self.conn, 'gabe', SUBNET, 'pve')
@@ -407,8 +515,9 @@ class Kept(unittest.TestCase):
         hosts = dict(mgmtgw.rule_hosts(self.conn, sfnetwork.load(self.conn)))
         self.assertEqual(hosts, {'pve': 'operators', 'nas': 'operators'}, 'no hub here has a device; each gateway gets its forward rules')
         args = steps_sfnetrules._args(self.conn, {'host': 'pve', 'params': {'state': 'present', 'rollback': '10', 'scope': 'operators'}})
-        self.assertEqual(args[-2:], ['operators', SUBNET])
+        self.assertEqual(args[-3:], ['operators', SUBNET, 'sf0,eth1'], 'forwarding on the interface and the LAN leg alone')
         self.assertEqual(args[3:6], ['', '1', 'sf0'])
+        self.assertEqual(steps_sfnetrules._args(self.conn, {'host': 'db', 'params': {'state': 'present', 'rollback': '10'}})[-1], '', 'no gateway, no hub: no forwarding')
         self.assertIn('sfnet-fwd-gw', base64.b64decode(args[0]).decode())
 
     def test_the_inventory_rows(self):
@@ -476,6 +585,11 @@ class Kept(unittest.TestCase):
         self.assertEqual(admin.post('/api/sfnet/gateways', json={'subnet': SUBNET, 'gateway': 'nas'}).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'name': 'idrac'}).status_code, 200)
         self.assertEqual(admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'item': 'firmware', 'done': True}).status_code, 200)
+        seen = {'at': 1, 'reached': False, 'asked': ['http', 'tls', 'ipmi'], 'http': None, 'tls': None, 'redfish': None, 'ipmi': None, 'findings': []}
+        with mock.patch('storageforge_index.bmcprobe.probe', return_value=seen) as probe:
+            got = admin.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'probe': True})
+        self.assertEqual((got.status_code, got.get_json()['probe']['reached'], probe.call_args[0][0]), (200, False, '192.168.88.20'))
+        self.assertEqual(viewer.post('/api/sfnet/gateways/bmc', json={'subnet': SUBNET, 'address': '192.168.88.20', 'probe': True}).status_code, 403)
         self.assertEqual(admin.post('/api/sfnet/gateways/failover', json={'subnet': SUBNET}).get_json()['active'], 'nas')
         self.assertEqual(admin.post('/api/sfnet/gateways/plan', json={}).status_code, 400, 'no rollback timer')
         self.assertEqual(admin.post('/api/sfnet/gateways/plan', json={'rollback': 10}).status_code, 200)
@@ -487,7 +601,7 @@ class Kept(unittest.TestCase):
         self.assertEqual([g['host'] for g in listed['subnets'][0]['gateways']], ['pve', 'nas'])
         actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'sfnet.gateway.%' OR action LIKE 'sfnet.bmc.%' "
                                                "OR action = 'device.service-from' ORDER BY audit_id")]
-        self.assertEqual(actions, ['sfnet.gateway.add', 'sfnet.gateway.add', 'sfnet.bmc.set', 'sfnet.bmc.check', 'sfnet.gateway.failover', 'sfnet.gateway.plan',
+        self.assertEqual(actions, ['sfnet.gateway.add', 'sfnet.gateway.add', 'sfnet.bmc.set', 'sfnet.bmc.check', 'sfnet.bmc.probe', 'sfnet.gateway.failover', 'sfnet.gateway.plan',
                                    'device.service-from'])
 
 

@@ -55,13 +55,15 @@ ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unles
 # 4: the relay-* verbs of a relay member of the storage network (its meters, steps_sfnetpath.py).
 # 5: lock-has, lock-same and lock-del, for the mgmt-lockdown step (steps_lockdown.py): a second run that changes nothing, and absent.
 # 6: the gwguard-* verbs of a management gateway (mgmtgw.py): its subnets shut off from the interface while no table that knows them is loaded.
+# 7: opfwd-on takes the interfaces to forward on (net.ipv4.conf.<if>.forwarding, each value before kept), never the whole host, and a
+#    table of its own drops what would leave one it turned on through any other interface; opfwd-ifs says which.
 # A v1 program has no `version` verb: the reading reports it as 1 (inframeasure.py).
-FWRULES_VERSION = 6
+FWRULES_VERSION = 7
 FWRULES = r"""#!/usr/bin/env bash
 # storageforge-fwrules: written by StorageForge. Writes firewall rules a plan asked for, in whichever firewall this host runs.
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-FWRULES_VERSION=6
+FWRULES_VERSION=7
 DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
 SHARES=storageforge_shares
 RULES=storageforge_rules
@@ -365,16 +367,94 @@ gwguard_set() { # iface cidr[,cidr...]
 }
 gwguard_del() { rm -f "$DIR/gwguard.nft"; nft delete table inet "$GWGUARD" 2>/dev/null || true; }
 gwguard_has() { [[ -r $DIR/gwguard.nft ]] || nft list table inet "$GWGUARD" >/dev/null 2>&1; }
-opfwd_on() { # the value before goes into the drop-in, for opfwd-off
-  local cur; cur=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || :)
-  mkdir -p "${OPFWD%/*}"
-  { [[ $cur == [01] ]] && printf "# before: %s\n" "$cur"; printf "net.ipv4.ip_forward = 1\n"; } >"$OPFWD.new" && mv -f "$OPFWD.new" "$OPFWD" || return 1
-  sysctl -q -w net.ipv4.ip_forward=1 >/dev/null
+# Forwarding is turned on per interface (net.ipv4.conf.<if>.forwarding: what arrives on it may be forwarded), on the interfaces the
+# controller names alone: the storage network interface, and on a management gateway its LAN legs. The drop-in keeps each key's value
+# from before (# before KEY: V) and the interfaces (# ifs: a,b); systemd-sysctl applies it at boot and, through udev, to an interface
+# made later, as wg-quick makes sf0. What arrives on an interface this turned on and would leave through one it did not name is dropped
+# by table inet storageforge_opfwd, so the host forwards between those interfaces and nowhere else for it; a connection the host itself
+# DNATs (a port Docker publishes) passes, as that is a port its owner published on purpose. An interface that forwarded already before
+# gets no such rule: its forwarding was the host's own. A drop-in from before version 7
+# turned on net.ipv4.ip_forward, the whole host (# before: V): opfwd-on with no interface writes that one still, only as the way back to it.
+OPTBL=storageforge_opfwd
+RE_IFS="^[A-Za-z0-9_.@-]{1,15}(,[A-Za-z0-9_.@-]{1,15}){0,15}$"
+opfwd_key() { local i=${1//./\/}; printf "net.ipv4.conf.%s.forwarding" "$i"; }    # a dot in a name is a slash to sysctl
+opfwd_ifs() { # the interfaces the drop-in forwards on, comma-separated; all: the whole host (a drop-in from before version 7)
+  [[ -s $OPFWD ]] || return 0
+  if grep -qs "^net.ipv4.ip_forward = 1$" "$OPFWD"; then echo all; return 0; fi
+  sed -n "s/^# ifs: //p" "$OPFWD" | head -n 1
 }
-opfwd_off() { # back to the value before, unless another drop-in of ours (a hub of the hub topology) still forwards
-  local before; before=$(sed -n "s/^# before: \([01]\)$/\1/p" "$OPFWD" 2>/dev/null | head -n 1)
-  rm -f "$OPFWD"
-  if [[ -n $before ]] && ! grep -qs "ip_forward = 1$" "${OPFWD%/*}"/90-storageforge-*.conf; then sysctl -q -w "net.ipv4.ip_forward=$before" >/dev/null; fi
+opfwd_befores() { # into the array B: each key the drop-in keeps a value from before for
+  local line; B=()
+  [[ -s $OPFWD ]] || return 0
+  while IFS= read -r line; do
+    if [[ $line =~ ^#\ before\ (net\.ipv4\.[A-Za-z0-9_./@-]+):\ ([01])$ ]]; then B[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+    elif [[ $line =~ ^#\ before:\ ([01])$ ]]; then B[net.ipv4.ip_forward]=${BASH_REMATCH[1]}; fi
+  done <"$OPFWD"
+}
+opfwd_restore() { # key value: the key back to its value from before, unless another drop-in of ours forwards the whole host, or (for an
+  # interface) the whole host forwards now, which something else turned on since: that is left as it is
+  local f; [[ $2 == [01] ]] || return 0
+  for f in "${OPFWD%/*}"/90-storageforge-*.conf; do
+    [[ -e $f && $f != "$OPFWD" ]] || continue
+    grep -qs "ip_forward = 1$" "$f" && return 0
+  done
+  if [[ $1 != net.ipv4.ip_forward && $(sysctl -n net.ipv4.ip_forward 2>/dev/null) == 1 ]]; then return 0; fi
+  sysctl -q -w "$1=$2" >/dev/null 2>&1 || true
+}
+opfwd_on() { # [iface[,iface...]]: forwarding on those interfaces alone; with none, the whole host (the way back to a drop-in from before 7)
+  local want=${1:-} i k v; local -a ifs=() keys=() mine=(); local -A B=()
+  if [[ -n $want && ! $want =~ $RE_IFS ]]; then echo "usage: opfwd-on [IFACE[,IFACE...]]" >&2; return 2; fi
+  opfwd_befores
+  if [[ -n $want ]]; then IFS=, read -ra ifs <<<"$want"; for i in "${ifs[@]}"; do keys+=("$(opfwd_key "$i")"); done
+  else keys=(net.ipv4.ip_forward); fi
+  for k in "${keys[@]}"; do sysctl -n "$k" >/dev/null 2>&1 || { echo "no such interface here: $k" >&2; return 1; }; done
+  # what it no longer forwards on goes back first, the whole host before an interface: writing ip_forward sets every interface
+  if [[ -n ${B[net.ipv4.ip_forward]+x} && $want ]]; then opfwd_restore net.ipv4.ip_forward "${B[net.ipv4.ip_forward]}"; unset "B[net.ipv4.ip_forward]"; fi
+  for k in "${!B[@]}"; do
+    [[ " ${keys[*]} " == *" $k "* ]] || { opfwd_restore "$k" "${B[$k]}"; unset "B[$k]"; }
+  done
+  for k in "${keys[@]}"; do
+    if [[ -z ${B[$k]+x} ]]; then
+      v=$(sysctl -n "$k" 2>/dev/null) || v=
+      [[ $v == [01] ]] || { echo "no such interface here: $k" >&2; return 1; }
+      B[$k]=$v
+    fi
+  done
+  mkdir -p "${OPFWD%/*}"
+  { printf "# storageforge-fwrules opfwd-on: forwarding for the storage network, on these interfaces alone\n"
+    [[ -n $want ]] && printf "# ifs: %s\n" "$want"
+    for k in "${keys[@]}"; do
+      if [[ $k == net.ipv4.ip_forward ]]; then printf "# before: %s\n" "${B[$k]}"; else printf "# before %s: %s\n" "$k" "${B[$k]}"; fi
+      printf "%s = 1\n" "$k"
+    done; } >"$OPFWD.new" && mv -f "$OPFWD.new" "$OPFWD" || return 1
+  for k in "${keys[@]}"; do sysctl -q -w "$k=1" >/dev/null || return 1; done
+  # what arrives on an interface this turned on leaves through the named ones alone
+  if [[ -n $want ]]; then
+    for i in "${ifs[@]}"; do [[ ${B[$(opfwd_key "$i")]} == 0 ]] && mine+=("\"$i\""); done
+  fi
+  if ((${#mine[@]})); then
+    mkdir -p "$DIR"
+    { echo "table inet $OPTBL {"
+      echo "  chain forward {"
+      echo "    type filter hook forward priority -150; policy accept;"
+      echo "    iifname { $(IFS=,; echo "${mine[*]}") } oifname != { $(printf "\"%s\"," "${ifs[@]}" | sed "s/,$//") } ct status dnat accept comment \"sfnet-opfwd-dnat\""
+      echo "    iifname { $(IFS=,; echo "${mine[*]}") } oifname != { $(printf "\"%s\"," "${ifs[@]}" | sed "s/,$//") } counter drop comment \"sfnet-opfwd\""
+      echo "  }"
+      echo "}"; } >"$DIR/opfwd.nft.new"
+    tbl_load "$OPTBL" "$DIR/opfwd.nft.new" check || { rm -f "$DIR/opfwd.nft.new"; return 1; }
+    mv -f "$DIR/opfwd.nft.new" "$DIR/opfwd.nft"
+    tbl_load "$OPTBL" "$DIR/opfwd.nft" || return 1
+  else
+    rm -f "$DIR/opfwd.nft"; nft delete table inet "$OPTBL" 2>/dev/null || true
+  fi
+}
+opfwd_off() { # each key back to its value from before, unless another drop-in of ours (a hub of the hub topology) still forwards
+  local k; local -A B=()
+  opfwd_befores
+  rm -f "$OPFWD" "$DIR/opfwd.nft"
+  nft delete table inet "$OPTBL" 2>/dev/null || true
+  if [[ -n ${B[net.ipv4.ip_forward]+x} ]]; then opfwd_restore net.ipv4.ip_forward "${B[net.ipv4.ip_forward]}"; unset "B[net.ipv4.ip_forward]"; fi
+  for k in "${!B[@]}"; do opfwd_restore "$k" "${B[$k]}"; done
   return 0
 }
 
@@ -528,6 +608,9 @@ case $cmd in
     if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
     if [[ -r $DIR/guard.nft ]]; then tbl_load "$GUARD" "$DIR/guard.nft"; fi
     if [[ -r $DIR/gwguard.nft ]]; then tbl_load "$GWGUARD" "$DIR/gwguard.nft"; fi
+    # forwarding as the drop-in says, again after any later sysctl file, and what keeps it to its interfaces
+    if [[ -s $OPFWD ]]; then sysctl -q -p "$OPFWD" >/dev/null 2>&1 || true; fi
+    if [[ -r $DIR/opfwd.nft ]]; then tbl_load "$OPTBL" "$DIR/opfwd.nft"; fi
     if [[ -r $DIR/lockdown.nft ]]; then tbl_load "$LOCK" "$DIR/lockdown.nft"; fi
     if [[ -r $DIR/relay.nft ]]; then tbl_load "$RELAY" "$DIR/relay.nft"; fi ;;
   boot-late) undo_pending late ;;   # once the network managers are up: what a network step's lines need
@@ -547,7 +630,8 @@ case $cmd in
   gwguard-del) gwguard_del ;;
   gwguard-has) gwguard_has ;;
   opfwd-has) [[ -s $OPFWD ]] ;;
-  opfwd-on) opfwd_on ;;
+  opfwd-ifs) opfwd_ifs ;;
+  opfwd-on) opfwd_on "$@" ;;
   opfwd-off) opfwd_off ;;
   lock-check) tbl_load "$LOCK" "$1" check ;;
   lock-set) tbl_set "$LOCK" lockdown.nft "$@" ;;
@@ -569,7 +653,7 @@ case $cmd in
   confirm-check) confirm_check "$@" ;;
   pending) pending ;;
   state) state ;;
-  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|gwguard-set|gwguard-del|gwguard-has|opfwd-has|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|lock-has|lock-same|lock-del|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules version|backend|has|ensure|remove|boot|boot-late|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|guard-set|guard-del|guard-has|gwguard-set|gwguard-del|gwguard-has|opfwd-has|opfwd-ifs|opfwd-on|opfwd-off|lock-check|lock-set|lock-back|lock-off|lock-has|lock-same|lock-del|relay-has|relay-same|relay-check|relay-set|relay-back|relay-del|arm|note|confirm|revert|confirm-check|pending|state" >&2; exit 2 ;;
 esac
 """
 
@@ -934,6 +1018,21 @@ wg_psk_program() { cat <<'SF_WGPSK'
 @WGPSK@SF_WGPSK
 }
 
+# A route on the interface that no peer on it carries any longer goes: a management subnet taken away, or moved off this peer by a
+# failover to a gateway this host does not reach it through, or an operator device revoked, is not left routed into the tunnel until a
+# reboot. Only on an interface StorageForge made, never its own network (proto kernel), and only an apply changes anything.
+wg_route_sweep() { local iface=$1 dir=${SF_WG_DIR:-/etc/wireguard} carried dst rest
+  ((${APPLY:-0})) && [[ -e $dir/$iface.storageforge ]] && command -v ip >/dev/null || return 0
+  carried=" $(wg show "$iface" allowed-ips 2>/dev/null | cut -f2- | tr "\t\n" "  ") "
+  while read -r dst rest; do
+    [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || continue
+    [[ $dst == */* ]] || dst=$dst/32
+    [[ $carried == *" $dst "* ]] && continue
+    if ip -4 route del "$dst" dev "$iface" 2>/dev/null; then info "no peer on $iface carries $dst any longer: its route there is gone"; fi
+  done < <(ip -4 route show dev "$iface" 2>/dev/null | grep -v " proto kernel ")
+  return 0
+}
+
 # psk: the vault secret holding the pair's preshared key, which the apply of a plan run from StorageForge wrote to
 # /run/storageforge/secrets. wg reads it from a file in a private folder of its own, removed straight after, so the key is on no
 # command line. On an interface StorageForge made, the key is kept for restarts as the private key is: in a file of its own
@@ -947,10 +1046,11 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
   [[ $now == "(none)" ]] && now=
   kept=${key//\//_}; kept=$dir/$iface.psk/${kept//+/-}
   if [[ $state == absent ]]; then
-    if ((have == 0)); then ok "that peer is not on $iface"; if ((${APPLY:-0})); then rm -f -- "$kept"; fi; return 0; fi
+    if ((have == 0)); then ok "that peer is not on $iface"; if ((${APPLY:-0})); then rm -f -- "$kept"; wg_route_sweep "$iface"; fi; return 0; fi
     act "revoke the peer on $iface" || return 0
     try wg set "$iface" peer "$key" remove
     rm -f -- "$kept"
+    wg_route_sweep "$iface"
   else
     local want_psk="" have_psk="" sd=/run/storageforge/secrets tmpd="" rc=0
     if [[ -n $psk ]]; then
@@ -970,6 +1070,7 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
       have_psk=; want_psk=
       ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"
       if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
+      wg_route_sweep "$iface"
       return 0
     fi
     have_psk=
@@ -992,6 +1093,7 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
         elif [[ $_c =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ && -z $(ip -4 route show exact "$_c" 2>/dev/null) ]]; then ip route add "$_c" dev "$iface" 2>/dev/null || true; fi
       done
     fi
+    ((rc == 0)) && wg_route_sweep "$iface"
     [[ -n $tmpd ]] && rm -rf -- "$tmpd"
     # the proof the controller takes that this end holds the pair's key: a release alone is not, as this step can fail after it
     if ((rc == 0)) && [[ -n $psk ]]; then echo "storageforge-psk-set $psk"; fi
@@ -1732,7 +1834,7 @@ def _ansible_bash(fn: str, args: tuple):
         # the network steps lean on these helpers, and a missing one would only look like "command not found, return 0"
         helpers = changes.bash_fn(BASH, 'net_manager', 'net_is_ssh_path', 'net_guard')
         if fn in ('t_wg_peer', 't_wg_interface'):     # the PostUp line that hands wg the kept preshared keys, and its program
-            helpers += changes.bash_fn(BASH, 'wg_psk_hook', 'wg_psk_program')
+            helpers += changes.bash_fn(BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep')
         # A rollback timer needs the storageforge-fwrules program: a playbook run refuses one instead of dropping it.
         fw = 'fw_arm() { [[ -n $1 ]] || return 0; conflict "a rollback timer is not available from an Ansible export: leave the rollback empty"; }; fw_tool() { :; }'
         fwprog = '/usr/local/sbin/storageforge-fwrules' if fn == 't_wg_forward' else '/bin/true'

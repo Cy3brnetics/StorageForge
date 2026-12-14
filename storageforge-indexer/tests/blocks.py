@@ -55,6 +55,7 @@ HEAVY = {
     'test_sfnetdevices.InDocker',        # a stock wg-quick laptop through two access hubs in containers, one killed: WireGuard and nft for real
     'test_sfnetdevices.InDockerHubTopology',   # the same through the two hubs of the hub topology, to both spokes on each path
     'test_chr_servicefrom.ServiceFromOnAChr',   # ros-service-from on a RouterOS CHR in QEMU, and its rollback by the router's own timer
+    'test_bmcprobe.SimulatedBmc',    # the BMC probe against DMTF's Redfish mockup server and OpenIPMI's ipmi_sim in containers (SF_BMC_SIM)
     'test_security.RealNftables',
     'test_security.RealSentinel',
     'test_sfnet_rotation.RealWireGuard',
@@ -203,6 +204,8 @@ MEDIUM = {
     'test_sfnetdevices.GuardOnAHost',    # an access hub's sfnet-rules step and its way back, in the real nft and sysctl of a network namespace
     'test_mgmtgw.NftCheck',    # nft reading a management gateway's table, and exposure walking it, in a network namespace of its own
     'test_mgmtgw.GuardOnAGateway',    # a management gateway's sfnet-rules step and its way back, in the real nft of a network namespace
+    'test_mgmtgw_lab.ThroughAGateway',    # the controller's link, two gateways, a hub and a device on a LAN in namespaces: WireGuard, forwarding, nft, routes
+    'test_bmcprobe.Probe',    # the BMC probe against a fake BMC on loopback: IPMI over UDP, plain HTTP, TLS made by the real openssl, Redfish
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
     'test_overlay_steps.NetBird',    # bash running the join and leave steps against stand-ins, on a PATH of their own
     'test_overlay_steps.ZeroTier',
