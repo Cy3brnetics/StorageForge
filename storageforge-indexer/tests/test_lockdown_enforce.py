@@ -313,6 +313,16 @@ class StageC(Enforced):
             with self.assertRaises(remote.NoManagementPath):
                 hostpaths.open_transport(self.conn, remote.Transport, host='192.168.1.11', port=22, user='scan', kex=[], require_sfnet=True)
 
+    def test_a_key_is_installed_at_the_private_network_address_only(self):
+        from storageforge_index import keyinstall
+        keyinstall.refuse_locked(self.conn, '192.168.1.13', 22)
+        hostpaths.set_require_sfnet(self.conn, 'pve', True)
+        for addr in ('192.168.1.13', 'pve'):
+            with self.assertRaises(ValueError) as e:
+                keyinstall.refuse_locked(self.conn, addr, 22)
+            self.assertIn(remote.NO_LAN, str(e.exception))
+        keyinstall.refuse_locked(self.conn, '10.203.0.3', 22)
+
     def test_a_locked_host_is_tried_again_over_the_network_after_seconds(self):
         self.route['pve2'] = '10.203.0.4'
         sfnetwork._UNREACHED.clear()

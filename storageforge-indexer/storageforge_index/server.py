@@ -1743,6 +1743,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         password = str(body.get('password', ''))
         port = int(body.get('port') or 22)
         keyinstall.validate(host, user, port)
+        keyinstall.refuse_locked(conn(), host, port)        # under lockdown: its private network address only (lockdown.py)
         public = Vault(db, conn()).public_key(name)
         detail = {'key': name, 'user': user, 'port': port}
         try:

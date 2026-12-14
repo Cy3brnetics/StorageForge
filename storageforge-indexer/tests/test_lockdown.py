@@ -730,11 +730,28 @@ class InTheBrowser(Base):
         self.assertEqual(errors, [])
         listed, details, sections = text
         self.assertIn('pve', listed)
-        self.assertIn('later version', listed)
-        self.assertEqual(sections, 6)
+        self.assertIn('the canary', listed)
+        self.assertEqual(sections, 7)
         self.assertIn('100.100.1.2 (tailscale0)', details)
         self.assertIn('tailnet (tailscale0)', details, 'the would-cut list names a tailnet source as one')
         self.assertIn('rack 2', details)
+        self.assertNotRegex(details, r'\block\.[a-z_]+', 'no key left untranslated')
+        # a host under lockdown whose lifeline opened: its findings, the lifeline, its exposure check and its runbook
+        lockdown.confirmed(self.conn, 'nas', 'enforce', now=int(time.time()) - 3600)
+        self.readings['nas']['lockdown']['lifeline'] = {'open': {'opened_at': int(time.time()) - 60, 'reason': 'no-handshake', 'fresh_since': None, 'closed_at': None},
+                                                        'last': None}
+        listed, details = page.evaluate("""async () => {
+            const box = document.createElement('div'); document.body.append(box);
+            LKD.host = 'nas';
+            await lockdownTab(box);
+            return [box.querySelector('table').innerText, box.querySelector('#lkd-details').innerText];
+        }""")
+        self.assertEqual(errors, [])
+        self.assertIn('1 finding(s)', listed)
+        self.assertIn('(the canary)', listed)
+        for want in ('over the private network only', 'opened its lifeline', 'Lifeline open', 'Exposure check due', 'storageforge-fwrules lock-off',
+                     'When the private network is down', 'Unlock all'):
+            self.assertIn(want, details + page.evaluate("document.body.innerText"), want)
         self.assertNotRegex(details, r'\block\.[a-z_]+', 'no key left untranslated')
 
 

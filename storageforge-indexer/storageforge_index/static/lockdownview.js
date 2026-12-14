@@ -4,8 +4,10 @@
    since when it observes, and how many sources it would cut. A host's details list every precondition (its preflight), who would
    have been cut per source and port with a button to exempt one, the fixes the controller proposes for what depends on the ports
    (cluster peers, a tailnet interface, move jobs, API connections), its exemptions and its break-glass record, and the typed
-   acknowledgements. Every change asks for the second factor again and is audited; a plan goes to Changes. Enforce comes with a
-   later version. Every string goes through t() (locales/en.json); names and addresses reach the page as text only. Loaded after
+   acknowledgements; for a host under lockdown, its findings, its lifeline, its exposure check and what a person does when the
+   private network is down (its runbook and break-glass method). Enforce goes the canary first, then small batches; Unlock all
+   takes every lockdown off, the last enforced first. Every change asks for the second factor again and is audited; a plan goes
+   to Changes. Every string goes through t() (locales/en.json); names and addresses reach the page as text only. Loaded after
    sfnetview.js, whose helpers it uses. */
 
 const LKD = { host: null, pf: {}, sel: new Set() };
@@ -14,9 +16,11 @@ function lkdWhen(ts) { return ts ? timeEl(ts) : sfNode('span', { class: 'muted' 
 
 function lkdMode(h) {
   const on = h.on_host == null ? t('lock.on.unknown') : t(`lock.on.${h.on_host}`);
-  const cls = h.on_host === 'observe' ? 'st-ok' : h.on_host == null ? 'muted' : '';
+  const cls = h.on_host === 'observe' || h.on_host === 'enforce' ? 'st-ok' : h.on_host == null ? 'muted' : '';
+  const crit = h.findings.filter((f) => f.level === 'crit').length;
   return sfNode('span', {}, t(`lock.mode.${h.mode}`), ' · ', sfNode('span', { class: cls }, on), h.pending ? sfNode('span', { class: 'st-warn' }, ' ', t('lock.pending')) : '',
-    h.local_off ? sfNode('span', { class: 'st-failed' }, ' ', t('lock.local_off')) : '');
+    h.local_off ? sfNode('span', { class: 'st-failed' }, ' ', t('lock.local_off')) : '', h.canary ? sfNode('span', { class: 'muted' }, ' ', t('lock.canary')) : '',
+    h.findings.length ? sfNode('span', { class: crit ? 'st-failed' : 'st-warn' }, ' ', t('lock.findings.n', { n: h.findings.length })) : '');
 }
 
 function lkdObserving(h) {
@@ -35,8 +39,9 @@ async function lkdRollback(title, body) {
   return f && f.rollback;
 }
 
+// mode observe, enforce or off (off: lockdown.off_plan, reverse canary order, confirmed over the private network; hosts ['*']: all)
 async function lkdPlan(hosts, mode) {
-  const rollback = await lkdRollback(t(`lock.plan.${mode}.title`, { hosts: hosts.join(', ') }), t(`lock.plan.${mode}.body`));
+  const rollback = await lkdRollback(hosts[0] === '*' ? t('lock.unlock_all.title') : t(`lock.plan.${mode}.title`, { hosts: hosts.join(', ') }), t(`lock.plan.${mode}.body`));
   if (!rollback) return false;
   try {
     const made = await postJSON('/api/lockdown/plan', { hosts, mode, rollback });
@@ -89,7 +94,10 @@ function lkdMayFix(fix) { return fix.type === 'moves' ? can('plans.edit') : fix.
 async function lkdDetails(h, d, may) {
   const host = h.host, sec = (id, kids) => sfNode('section', { id: `lkd-${id}`, class: 'stack', 'aria-labelledby': `lkd-${id}-h` }, sfNode('h4', { id: `lkd-${id}-h` }, t(`lock.${id}.h`)), ...kids);
   const pf = LKD.pf[host];
-  const check = sfnAct(t('lock.check'), t('lock.check.title'), async () => { LKD.pf[host] = await getJSON(`/api/lockdown/${encodeURIComponent(host)}/preflight`); }, 'btn sm');
+  const forEnforce = h.mode === 'observe' || h.mode === 'enforce';
+  const check = sfnAct(t(forEnforce ? 'lock.check.enforce' : 'lock.check'), t('lock.check.title'), async () => {
+    LKD.pf[host] = await getJSON(`/api/lockdown/${encodeURIComponent(host)}/preflight${forEnforce ? '?mode=enforce' : ''}`);
+  }, 'btn sm');
   const checks = pf ? sfNode('ul', { class: 'list' }, pf.checks.map((c) => sfNode('li', { 'data-level': c.level },
     sfNode('span', { class: c.level === 'ok' ? 'st-ok' : c.level === 'warn' ? 'st-warn' : 'st-failed' }, t(`lock.level.${c.level}`)), ' ', c.text)))
     : sfNode('p', { class: 'muted' }, t('lock.check.none'));
@@ -121,17 +129,32 @@ async function lkdDetails(h, d, may) {
   const acks = Object.keys(d.acks).map((what) => sfNode('p', {}, h.acks[what]
     ? sfNode('span', { class: 'muted' }, t('lock.ack.given', { text: h.acks[what].typed, by: h.acks[what].by }))
     : may ? sfnAct(t(`lock.ack.${what}`), t(`lock.ack.${what}.title`), () => lkdAck(host, what, d.acks)) : ''));
+  const life = h.lifeline_state || {}, v = h.verify || {};
+  const lifeline = !h.lifeline ? sfNode('p', { class: 'muted' }, t('lock.lifeline.off'))
+    : life.open ? sfNode('p', { class: 'st-failed' }, t('lock.lifeline.open'), ' ', lkdWhen(life.open.opened_at))
+      : sfNode('p', { class: 'muted' }, t('lock.lifeline.closed'), life.last ? sfNode('span', {}, ' ', t('lock.lifeline.last'), ' ', lkdWhen(life.last.opened_at)) : '');
+  const now = sec('now', [
+    h.require_sfnet ? sfNode('p', { class: 'st-ok' }, t('lock.require_sfnet')) : '',
+    h.mode === 'enforce' ? sfNode('p', { class: v.ok === true ? 'st-ok' : v.ok === false ? 'st-failed' : 'muted' }, t(v.ok === true ? 'lock.verify.ok' : v.ok === false ? 'lock.verify.failed' : 'lock.verify.due')) : '',
+    h.findings.length ? sfNode('ul', { class: 'list' }, h.findings.map((f) => sfNode('li', {}, sfNode('span', { class: f.level === 'crit' ? 'st-failed' : 'st-warn' }, f.title), ' · ', f.message)))
+      : sfNode('p', { class: 'muted' }, t('lock.findings.none')),
+    lifeline,
+    sfNode('h5', {}, t('lock.runbook.h')),
+    sfNode('ol', { class: 'list' }, h.runbook.map((line) => sfNode('li', {}, line)))]);
   return sfNode('div', { id: 'lkd-details', class: 'stack' },
     sfNode('h3', {}, t('lock.details.h', { host })),
     sfNode('p', { class: 'muted small' }, t('lock.ports', { list: h.ports.join(', ') })),
+    now,
     sec('preflight', [sfNode('p', { class: 'muted small' }, t('lock.preflight.lede')), check, checks]),
     sec('cut', [sfNode('p', { class: 'muted small' }, t('lock.cut.lede')), counters, cut]),
     sec('deps', [sfNode('p', { class: 'muted small' }, t('lock.deps.lede')), deps]),
     sec('exempt', [exempt]),
     sec('bg', [sfNode('p', { class: 'muted small' }, t('lock.bg.lede')), bg, may ? sfnAct(t('lock.bg.add'), t('lock.bg.title', { host }), () => lkdBreakglass(h)) : '']),
     sec('acks', acks),
-    may && can('plans.edit') ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe'), t('lock.plan.observe.title', { hosts: host }), () => lkdPlan([host], 'observe'), 'btn sm'),
-      h.mode !== 'absent' || h.on_host === 'observe' ? sfnAct(t('lock.off'), t('lock.plan.absent.title', { hosts: host }), () => lkdPlan([host], 'absent'), 'btn ghost sm') : '') : '');
+    may && can('plans.edit') ? sfNode('div', { class: 'row wrap' },
+      h.mode !== 'enforce' ? sfnAct(t('lock.observe'), t('lock.plan.observe.title', { hosts: host }), () => lkdPlan([host], 'observe'), 'btn sm') : '',
+      h.mode === 'observe' && h.member ? sfnAct(t('lock.enforce'), t('lock.plan.enforce.title', { hosts: host }), () => lkdPlan([host], 'enforce'), 'btn sm') : '',
+      h.mode !== 'absent' || h.on_host || h.require_sfnet ? sfnAct(t('lock.off'), t('lock.plan.off.title', { hosts: host }), () => lkdPlan([host], 'off'), 'btn ghost sm') : '') : '');
 }
 
 async function lockdownTab(content) {
@@ -147,14 +170,20 @@ async function lockdownTab(content) {
     may && h.member ? pick(h) : '', h.member ? h.host : sfNode('span', {}, h.host, ' ', sfNode('span', { class: 'muted small' }, t('lock.no_member'))),
     lkdMode(h), lkdObserving(h), lkdCut(h),
     sfnAct(LKD.host === h.host ? t('lock.hide') : t('lock.show'), t('lock.show.title', { host: h.host }), () => { LKD.host = LKD.host === h.host ? null : h.host; })]));
-  const several = may && can('plans.edit') ? sfNode('div', { class: 'row wrap' }, sfnAct(t('lock.observe.selected'), t('lock.observe.selected.title'), () => {
+  const picked = (mode) => () => {
     if (!LKD.sel.size) { notify(t('lock.select.none'), 'error'); return false; }
-    return lkdPlan([...LKD.sel], 'observe');
-  }, 'btn sm')) : '';
+    return lkdPlan([...LKD.sel], mode);
+  };
+  const locked = d.hosts.some((h) => h.mode !== 'absent' || h.require_sfnet);
+  const several = may && can('plans.edit') ? sfNode('div', { class: 'row wrap' },
+    sfnAct(t('lock.observe.selected'), t('lock.observe.selected.title'), picked('observe'), 'btn sm'),
+    sfnAct(t('lock.enforce.selected'), t('lock.enforce.selected.title'), picked('enforce'), 'btn sm'),
+    locked ? sfnAct(t('lock.unlock_all'), t('lock.unlock_all.title'), () => lkdPlan(['*'], 'off'), 'btn ghost sm') : '') : '';
   const shown = d.hosts.find((h) => h.host === LKD.host);
   content.replaceChildren(
     sfNode('p', { class: 'muted' }, t('lock.lede')),
-    sfNode('p', { class: 'muted small' }, t('lock.enforce_later')),
+    sfNode('p', { class: 'muted small' }, t('lock.enforce_lede', { size: d.batch_size })),
+    d.canary ? sfNode('p', { class: 'muted small' }, t('lock.canary.is', { host: d.canary })) : '',
     d.controller_machine ? sfNode('p', { class: 'muted small' }, t('lock.controller_machine', { host: d.controller_machine })) : '',
     rows, several, shown ? await lkdDetails(shown, d, may) : '');
 }
