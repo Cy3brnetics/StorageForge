@@ -176,6 +176,9 @@ FRESH_PASSWORD = {
     ('POST', '/api/lockdown/<host>/fix'),       # a dependant's fix: an exemption, a move or an API connection over the private network
     ('POST', '/api/lockdown/plan'),             # saves a plan and runs nothing, but asks as every plan that fences administration does
     ('POST', '/api/lockdown/settings'),         # which machine runs the controller
+    ('POST', '/api/lockdown/ui-start'),         # the controller's own UI: the window the link locks it for
+    ('POST', '/api/lockdown/ui-confirm'),       # keeps that lock, from an operator device over the private network only
+    ('POST', '/api/lockdown/ui-off'),
     ('POST', '/api/sfnet/devices'),                        # an operator device: its addresses, hubs and key
     ('POST', '/api/sfnet/devices/<int:device_id>/revoke'),
     ('POST', '/api/sfnet/devices/<int:device_id>/profile'),   # carries the pair's preshared key

@@ -3,7 +3,9 @@
 Three stages, each a plan of its own (review, a fresh second factor, the audit log): observe (who would be cut is logged and
 counted, nothing dropped), enforce (dropped, canary first, confirmed over the storage network alone), and the controller's flag
 (hosts.require_sfnet, set only once an enforce is confirmed: no connection to such a host ever goes to its LAN address). absent
-takes it all back, over the storage network, under the same rollback timer. The controller's own UI (uilock) is a later part.
+takes it all back, over the storage network, under the same rollback timer. The last stage, an explicit option, is the controller's
+own web UI (uilock, below): its port answers over the storage network to the operator devices alone, kept only once a request from one
+of them, over sf0, confirmed it.
 
     PANELS            which scanned listener is an administration panel, and its port
     ports_of()        the ports a host's last reading shows such a panel on, and the ones the operator added
@@ -24,6 +26,11 @@ takes it all back, over the storage network, under the same rollback timer. The 
     heard()           what a new reading says: the lifeline opened or closed, a lockdown taken off at a console, the verify due
     guard()           the dependency guard: a relay, an allocation, relaying, an operator device or an access hub is not taken
                       away while a locked host would drop below two paths or lose its last way in
+    keep_for_locked() the network plan's own part of it: an allocation a locked host's second path rests on is kept, not dropped,
+                      when choose() no longer ranks its relay (refusing the plan would hold up every other change of the network)
+    relay_refusals()  at deploy time: a plan that stops a relay a locked host's second path rests on is refused
+    ui_*()            the controller's own UI (stage D): ui_state, ui_start (the window), ui_confirm (only from an operator device's
+                      address, over sf0, as the link's own table saw it), ui_off
     problems()        the findings, as alerts
     state()           each host's row, with what its last reading shows of the table
 
@@ -35,6 +42,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -1673,6 +1681,13 @@ def problems(conn: Conn) -> dict:
     for r in rows:
         for f in host_findings(conn, r['host'], row=r):
             out[f['key']] = ('lockdown', r['host'], f['title'], f['message'], f['level'])
+    st = _ui(conn)
+    if _ui_phase(st, time.time()) in ('window', 'locked'):
+        from . import sfnetwork
+        if not ui_operators(sfnetwork.load(conn)):
+            out['lockdown-ui-no-device'] = ('lockdown', 'controller', 'The web UI is locked and no operator device is in use',
+                                            'The lock is not written while no operator device could reach the UI over the private network: the UI '
+                                            'answers the LAN again. Enrol a device, then start the UI lock again', 'crit')
     if any(r['mode'] == 'enforce' for r in rows):
         from . import sfnet, sfnetwork
         network = sfnetwork.load(conn)
@@ -1700,6 +1715,37 @@ def ways(network: dict | None, host: str, relayed=frozenset()) -> int:
     return n
 
 
+def _carriers(network: dict, host: str) -> set[str]:
+    """The relays that hold an allocation for the pair of this host and the controller and can carry it now: active members with the
+    relay role, while the network relays."""
+    from . import sfnet, sfnetwork
+    ctl = (network or {}).get('controller')
+    if not ctl or not sfnetwork.relaying(network):
+        return set()
+    key = sfnet.pair_key(host, ctl)
+    out = set()
+    for x in network.get('allocations') or []:
+        if isinstance(x, dict) and x.get('pair') == key:
+            r = sfnet.member(network, x.get('relay') or '')
+            if r and r.get('state') == 'active' and r.get('relay') and r['host'] not in (host, ctl):
+                out.add(r['host'])
+    return out
+
+
+def proven(network: dict | None, host: str, relayed=frozenset()) -> int:
+    """The ways in that are in place, not only possible: the direct path (unless relayed now) and one per failure domain of the relays
+    that hold an allocation for the pair of this host and the controller (what the drill proves). 0 with no way in at all."""
+    from . import sfnet
+    if not ways(network, host, relayed):
+        return 0
+    n = 0 if sfnet.pair_key(host, network['controller']) in relayed else 1
+    return n + len({(sfnet.member(network, r) or {}).get('domain') or r for r in _carriers(network, host)})
+
+
+def _need(conn: Conn, host: str) -> int:
+    return 1 if ((get(conn, host) or {}).get('acks') or {}).get('single_path') else 2
+
+
 def _relayed(conn: Conn) -> set:
     from . import alerts as _alerts
     from .sfnetwork import RING_KEY
@@ -1708,9 +1754,14 @@ def _relayed(conn: Conn) -> set:
     return {k for k, c in (choice or {}).items() if isinstance(c, dict) and c.get('mode') == 'relay'}
 
 
+def _drops(was: int, now: int, need: int) -> bool:
+    return now < was and (now < need or now == 0)
+
+
 def guard(conn: Conn, before: dict | None, after: dict | None, what: str) -> None:
     """The dependency guard: LockdownError when the change from before to after (two states of the network) takes a locked host
-    below two ways in (or, with a single path acknowledged, below one), or leaves locked hosts with no operator device or no hub.
+    below two ways in (or, with a single path acknowledged, below one), counted both by the relays that may carry it and by the
+    allocations in place for it (a relay role, an allocation, relaying), or leaves locked hosts with no operator device or no hub.
     what: the change, for the message."""
     from . import sfnet
     locked = locked_hosts(conn)
@@ -1718,10 +1769,15 @@ def guard(conn: Conn, before: dict | None, after: dict | None, what: str) -> Non
         return
     relayed, bad = _relayed(conn), []
     for h in locked:
+        need = _need(conn, h)
         was, now = ways(before, h, relayed), ways(after, h, relayed)
-        one = bool(((get(conn, h) or {}).get('acks') or {}).get('single_path'))
-        if now < was and (now < (1 if one else 2) or now == 0):
+        if _drops(was, now, need):
             bad.append(f'{h} would have {now} way{"s" if now != 1 else ""} in over the private network (it has {was})')
+            continue
+        was, now = proven(before, h, relayed), proven(after, h, relayed)
+        if _drops(was, now, need):
+            bad.append(f'{h} would have {now} proven path{"s" if now != 1 else ""} with the controller (it has {was}): a relay that carries its pair '
+                       'would stop carrying it')
     if sfnet.devices(before) and not sfnet.devices(after or {}):
         bad.append(f'no operator device would be in use, and {", ".join(locked[:5])} take{"s" if len(locked) == 1 else ""} administration over the private network only')
     if (before or {}).get('topology') == 'hub':
@@ -1735,6 +1791,296 @@ def guard(conn: Conn, before: dict | None, after: dict | None, what: str) -> Non
     if bad:
         text = f'{what} is refused while hosts are under lockdown: ' + '; '.join(dict.fromkeys(bad))
         raise LockdownError(text, [{'code': 'guard', 'text': b} for b in dict.fromkeys(bad)])
+
+
+def keep_for_locked(conn: Conn, network: dict, had: list[dict], want: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(the allocations the network plan stages, those of them kept for a locked host): the automatic side of the guard. When
+    choose() stops ranking a relay for the pair of a locked host and the controller (its probe missed, its endpoint changed), the
+    allocation it had is kept, port and generation, rather than dropped, while dropping it would take that host below two proven
+    paths (below one with a single path acknowledged). The plan is never refused for it, since that would hold up every other change
+    of the network; the relay keeps carrying the pair until the host is unlocked, or another relay in place makes up for it. Only a
+    relay that is still an active member with the relay role, and whose port nothing else took, is kept."""
+    from . import sfnet
+    locked = locked_hosts(conn)
+    ctl = (network or {}).get('controller')
+    if not locked or not ctl:
+        return want, []
+    out, kept = list(want), []
+    relayed = _relayed(conn)
+    for h in locked:
+        key, need = sfnet.pair_key(h, ctl), _need(conn, h)
+        was = proven({**network, 'allocations': had}, h, relayed)
+        for x in had:
+            now = proven({**network, 'allocations': out}, h, relayed)
+            if not _drops(was, now, need):
+                break
+            if not isinstance(x, dict) or x.get('pair') != key or any(y.get('pair') == key and y.get('relay') == x.get('relay') for y in out):
+                continue
+            r = sfnet.member(network, x.get('relay') or '')
+            if not r or r.get('state') != 'active' or not r.get('relay') or any(y.get('relay') == x['relay'] and y.get('port') == x.get('port') for y in out):
+                continue
+            out.append(dict(x))
+            kept.append({'host': h, 'relay': x['relay'], 'port': x.get('port')})
+    return out, kept
+
+
+def relay_refusals(conn: Conn, plan: dict) -> list[str]:
+    """At deploy time: a plan that stops a relay (sfnet-relay absent) is refused while that takes a locked host below two proven
+    paths. A plan saved before the host was locked could hold one."""
+    from . import sfnetwork
+    gone = {t.get('host') for t in plan.get('tasks') or [] if t.get('type') == 'sfnet-relay' and (t.get('params') or {}).get('state') == 'absent'}
+    if not gone or not locked_hosts(conn):
+        return []
+    network = sfnetwork.load(conn)
+    if network is None:
+        return []
+    after = {**network, 'allocations': [x for x in network.get('allocations') or [] if not isinstance(x, dict) or x.get('relay') not in gone]}
+    try:
+        guard(conn, network, after, f'stopping the relay on {", ".join(sorted(h for h in gone if h))}')
+    except LockdownError as exc:
+        return [str(exc)]
+    return []
+
+
+# ── the controller's own UI (stage D, uilock) ────────────────────────
+# The last stage, and an explicit option (decision 8: offered only once an operator device is confirmed over the storage network).
+# The link, which has CAP_NET_ADMIN where the controller has none, loads table inet storageforge_ui in the network it runs in from the
+# want file's uilock section (sfcontroller.ui_lines): the UI's port answers on sf0 to the operator devices' /32s, to the break-glass
+# addresses recorded here, on loopback, and to nobody else; nothing but that port is touched, so the machine's own SSH and the
+# network's own UDP stay as they are. The section carries a sequence number and a deadline: the link takes the table away at the
+# deadline unless the controller wrote that sequence number as confirmed, which it does only for a request (authenticated, with a
+# fresh second factor) that came from an operator device's address over sf0. Where the request came from is the address the server
+# saw: the peer of its own socket, or the address the trusted proxy met (the last X-Forwarded-For entry, which it appends, and only
+# from a proxy identity headers are believed from), never a header a client could set; and the link's table must have seen that
+# address open a connection to the UI's port on sf0 (its set `seen`), so a request that came any other way confirms nothing.
+UI_KEY = 'lockdown.ui'
+UI_MINUTES = 10                     # the window before the deadline, unless another is given
+UI_MAX_MINUTES = 120
+UI_SEEN_WAIT = 7.0                  # what the confirm waits for the link's report (it writes one every 5 s) to list the address
+
+
+def ui_port() -> int:
+    """The UI's port where the link runs: the one the stack's front listens on (STORAGEFORGE_HTTPS_PORT, 8443 by default)."""
+    try:
+        p = int(os.environ.get('STORAGEFORGE_HTTPS_PORT') or 8443)
+    except ValueError:
+        p = 8443
+    return p if 1 <= p <= 65535 else 8443
+
+
+def _ui(conn: Conn) -> dict:
+    got = alerts.get_setting(conn, UI_KEY) or {}
+    return dict(got) if isinstance(got, dict) else {}
+
+
+def ui_operators(network: dict | None) -> list[str]:
+    """The addresses of every operator device in use, both paths: what the UI answers over sf0."""
+    from . import sfnet
+    out = []
+    for d in sfnet.devices(network or {}):
+        for side in ('a', 'b'):
+            a = d.get(f'address_{side}')
+            if a and a not in out:
+                out.append(a)
+    return sorted(out, key=lambda a: ipaddress.ip_address(a))
+
+
+def _ui_phase(st: dict, now: float) -> str:
+    if not st.get('seq') or st.get('off'):
+        return 'off'
+    if st.get('confirmed') == st['seq']:
+        return 'locked'
+    return 'window' if now < int(st.get('deadline') or 0) else 'expired'
+
+
+def ui_section(conn: Conn, network: dict | None = None, now: float | None = None) -> dict | None:
+    """The uilock section of the link's want file, or None: none while the UI lock is off, and none with no operator device in use
+    (a lock that answers nobody over sf0 is never written: the UI answers the LAN again, and that is a finding)."""
+    st = _ui(conn)
+    if _ui_phase(st, time.time() if now is None else now) == 'off':
+        return None
+    if network is None:
+        from . import sfnetwork
+        network = sfnetwork.load(conn)
+    ops = ui_operators(network)
+    if not ops:
+        return None
+    return {'seq': int(st['seq']), 'deadline': int(st['deadline']), 'port': int(st.get('port') or ui_port()),
+            'confirmed': int(st['seq']) if st.get('confirmed') == st['seq'] else None, 'operators': ops, 'breakglass': list(st.get('breakglass') or [])}
+
+
+def ui_refusals(conn: Conn, network: dict | None = None, report: dict | None = None, now: float | None = None) -> list[dict]:
+    """Why the UI lock is not offered now, each {'code', 'text'}; [] when it is. The controller must be a member through its own
+    link (version 4 or later, running), something must listen on the UI's port where the link runs (in the Docker stack the front is
+    the proxy container, in a network of its own, and the UI is not reached over sf0 at all), the link must have nothing else pending,
+    and an operator device in use must have had a handshake with its hub in the last 10 minutes."""
+    from . import sfcontroller, sfnet, sfnetdevices, sfnetwork
+    network = sfnetwork.load(conn) if network is None else network
+    report = sfcontroller.report() if report is None else report
+    out = []
+
+    def no(code, text):
+        out.append({'code': code, 'text': text})
+    ctl = (network or {}).get('controller')
+    if not network or not ctl:
+        no('no-network', 'the controller is not a member of the private network')
+        return out
+    if ctl != sfcontroller.NAME:
+        no('no-link', f'the controller runs on {ctl}, a host of its own, which a lockdown plan locks like any other: its UI is locked there, not by a link')
+        return out
+    me = sfnet.member(network, ctl)
+    if not me or me.get('state') != 'active':
+        no('no-link', 'the controller\'s link is not an active member of the private network')
+    if not report.get('running'):
+        no('link-down', 'the controller\'s link is not running')
+    elif (report.get('version') or 0) < sfcontroller.LINK_UILOCK:
+        no('link-old', f'the controller\'s link is from an earlier release, which cannot lock the UI: {sfcontroller.OLD_LINK}')
+    elif ui_port() not in (report.get('listening') or set()):
+        no('no-front', f'nothing listens on port {ui_port()} where the link runs, so the UI cannot be reached over the private network there. In the '
+                       'Docker stack the UI\'s front is the proxy container, in a network of its own: run the link where the front listens '
+                       '(docs/security.md, "The controller\'s own UI")')
+    if not ui_operators(network):
+        no('no-device', 'no operator device is in use: the UI would answer nobody over the private network')
+    elif not sfnetdevices.fresh_handshake(conn, now):
+        no('no-device', 'no operator device had a handshake with its hub in the last 10 minutes: confirm one over the private network first')
+    try:
+        wanted = sfcontroller.wanted()
+        due = sfnetwork._controller_want(network, sfnetwork.seen(conn, network), sfnetwork._psk_of(conn).get(sfcontroller.NAME))
+        if wanted is None or due is None or sfcontroller.with_ui(due, None) != sfcontroller.with_ui(wanted, None):
+            no('pending', 'the controller\'s link has changes waiting: apply the controller first')
+    except Exception as exc:                       # noqa: BLE001  a want file that cannot be read or made is a refusal, said
+        no('pending', f'what the controller asks of its link cannot be worked out now: {exc}')
+    return out
+
+
+def _ui_write(conn: Conn, network: dict | None = None) -> None:
+    """The want file with the uilock section as the settings have it now, and nothing else in it changed."""
+    from . import sfcontroller
+    text = sfcontroller.wanted()
+    if text is None:
+        raise LockdownError('the controller has asked its link for nothing yet: apply the controller first')
+    sfcontroller.write(sfcontroller.with_ui(text, ui_section(conn, network)))
+
+
+def ui_state(conn: Conn, report: dict | None = None, now: float | None = None) -> dict:
+    """{'phase': off | window | locked | expired, 'offered', 'refusals', 'seq', 'deadline', 'port', 'breakglass', 'started_at',
+    'started_by', 'confirmed_at', 'confirmed_by', 'source', 'link': what the link last said of its table, 'operators', 'findings'}."""
+    from . import sfcontroller, sfnetwork
+    now = time.time() if now is None else now
+    report = sfcontroller.report() if report is None else report
+    network = sfnetwork.load(conn)
+    st = _ui(conn)
+    phase = _ui_phase(st, now)
+    refusals = ui_refusals(conn, network, report, now)
+    link = report.get('ui') if report.get('running') else None
+    findings = []
+    if phase in ('window', 'locked') and not ui_operators(network):
+        findings.append({'level': 'crit', 'text': 'the UI is locked and no operator device is in use: the lock is not written, and the UI answers the LAN again'})
+    if phase in ('window', 'locked') and link is not None and (link.get('seq') != st.get('seq') or link.get('state') not in ('window', 'locked')):
+        findings.append({'level': 'warn', 'text': f'the link has not loaded the lock as asked: it says {link.get("state")}'})
+    return {'phase': phase, 'offered': not refusals, 'refusals': refusals, 'seq': st.get('seq'), 'deadline': st.get('deadline'), 'port': st.get('port') or ui_port(),
+            'breakglass': list(st.get('breakglass') or []), 'started_at': st.get('started_at'), 'started_by': st.get('started_by'),
+            'confirmed_at': st.get('confirmed_at'), 'confirmed_by': st.get('confirmed_by'), 'source': st.get('source'), 'link': link,
+            'operators': ui_operators(network), 'findings': findings, 'minutes': UI_MINUTES}
+
+
+def ui_start(conn: Conn, actor: str, minutes=None, breakglass=None, *, report: dict | None = None, now: float | None = None) -> dict:
+    """Start the window: a new sequence number and a deadline, written for the link, which loads the table at once and takes it away at
+    the deadline unless ui_confirm() came first. breakglass: single addresses the UI answers besides the operator devices (a LAN
+    address of the person's own, for a console). Refused unless ui_refusals() is empty."""
+    from . import sfcontroller, sfnetwork
+    now = time.time() if now is None else now
+    try:
+        minutes = UI_MINUTES if minutes in (None, '') else int(minutes)
+    except (TypeError, ValueError):
+        raise LockdownError(f'the window is 1 to {UI_MAX_MINUTES} minutes') from None
+    if not 1 <= minutes <= UI_MAX_MINUTES:
+        raise LockdownError(f'the window is 1 to {UI_MAX_MINUTES} minutes')
+    bg = lifeline_sources(breakglass or [])
+    network = sfnetwork.load(conn)
+    report = sfcontroller.report() if report is None else report
+    bad = ui_refusals(conn, network, report, now)
+    if bad:
+        raise LockdownError('the UI cannot be locked now: ' + '; '.join(r['text'] for r in bad), bad)
+    st = _ui(conn)
+    seq = int(st.get('seq') or 0) + 1
+    new = {'seq': seq, 'deadline': int(now) + minutes * 60, 'port': ui_port(), 'breakglass': bg, 'confirmed': None, 'off': False,
+           'started_at': int(now), 'started_by': actor, 'confirmed_at': None, 'confirmed_by': None, 'source': None}
+    alerts.set_setting(conn, UI_KEY, new, actor)
+    try:
+        _ui_write(conn, network)
+    except Exception:
+        alerts.set_setting(conn, UI_KEY, st or {'off': True}, actor)
+        raise
+    return ui_state(conn, report, now)
+
+
+def request_source(environ, trusted) -> str:
+    """The address a request came from, as the server saw it: the peer of its own socket, or, when that peer is a proxy identity
+    headers are believed from (identity.from_trusted: the named proxy, with its secret where there is one), the address that proxy
+    met, which it appends as the last X-Forwarded-For entry. Never an earlier entry, and never the header from anyone else."""
+    from . import identity
+    raw = identity.peer(environ)
+    if trusted is not None and identity.from_trusted(environ, trusted):
+        last = (environ.get('HTTP_X_FORWARDED_FOR') or '').rsplit(',', 1)[-1].strip()
+        if last:
+            return last
+    return raw
+
+
+def ui_confirm(conn: Conn, actor: str, source: str, *, report=None, wait: float = UI_SEEN_WAIT, sleep=time.sleep, now: float | None = None) -> dict:
+    """Keep the lock: write the window's sequence number as confirmed. Only for a request from an operator device's address (source,
+    request_source()) that the link's table saw open a connection to the UI's port over sf0, and only inside the window. report: a
+    function giving sfcontroller.report(), asked again for up to wait seconds while the link has not listed the address yet."""
+    from . import sfcontroller, sfnetwork
+    report = report or sfcontroller.report
+    now = time.time() if now is None else now
+    st = _ui(conn)
+    phase = _ui_phase(st, now)
+    if phase != 'window':
+        raise LockdownError({'off': 'the UI lock was not started: start it first, then confirm it from an operator device',
+                             'locked': 'the UI lock is confirmed already',
+                             'expired': 'the window is over: the link took the lock away. Start it again'}[phase])
+    network = sfnetwork.load(conn)
+    try:
+        src = ipaddress.ip_address(str(source or '').split('%')[0]).compressed
+    except ValueError:
+        src = None
+    if src is None or src not in ui_operators(network):
+        raise LockdownError(f'this request came from {source or "an unknown address"}, which is not an operator device\'s address on the private network: '
+                            'open the UI from an operator device over the private network, and confirm there')
+    until = time.time() + max(0.0, wait)
+    said = None
+    while True:
+        r = report()
+        said = r.get('ui') if r.get('running') else None
+        if said and said.get('seq') == st['seq'] and said.get('state') == 'window' and src in (said.get('seen') or []):
+            break
+        if time.time() >= until:
+            why = ('the link is not running' if not r.get('running') else
+                   f'the link has not loaded this lock (it says {said.get("state") if said else "nothing of it"})' if not said or said.get('seq') != st['seq'] or said.get('state') != 'window'
+                   else f'the link\'s table has not seen {src} open a connection to port {st.get("port") or ui_port()} over the private network')
+            raise LockdownError(f'not confirmed: {why}. The lock is taken away at its deadline unless it is confirmed')
+        sleep(1.0)
+    st.update(confirmed=st['seq'], confirmed_at=int(now), confirmed_by=actor, source=src)
+    alerts.set_setting(conn, UI_KEY, st, actor)
+    _ui_write(conn, network)
+    return ui_state(conn, report(), now)
+
+
+def ui_off(conn: Conn, actor: str, *, report: dict | None = None) -> dict:
+    """Take the UI lock away: the section leaves the want file and the link removes the table at its next pass (5 s)."""
+    st = _ui(conn)
+    st['off'] = True
+    alerts.set_setting(conn, UI_KEY, st, actor)
+    from . import sfcontroller
+    text = sfcontroller.wanted()
+    if text is not None and any(line.split('\t', 1)[0] in ('u', 'o', 'g') for line in text.splitlines()):
+        try:
+            sfcontroller.write(sfcontroller.with_ui(text, None))
+        except Exception:                     # noqa: BLE001  no interface line: strip the section all the same
+            sfcontroller.write('\n'.join(line for line in text.splitlines() if line.split('\t', 1)[0] not in ('u', 'o', 'g')) + '\n')
+    return ui_state(conn, report)
 
 
 # ── what the Lockdown tab shows ──────────────────────────────────────
@@ -1789,4 +2135,4 @@ def state(conn: Conn, host: str | None = None) -> dict:
                     'findings': host_findings(conn, n, now, row if row.get('host') else None, reading) if row.get('host') else [],
                     'runbook': runbook(conn, n, row), 'tailnet': tailnet_ifaces(reading), 'would_cut': would_cut(conn, n, reading)})
     return {'hosts': out, 'settings': settings(conn), 'controller_machine': controller_machine(conn, network), 'enforce': True, 'acks': ACKS,
-            'batch_size': _batch_size(conn), 'canary': first}
+            'batch_size': _batch_size(conn), 'canary': first, 'ui': ui_state(conn, now=now)}

@@ -309,7 +309,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-tunnel"]
 # nothing else, in the server's network namespace: it makes the WireGuard interface and keeps the private key, which the
 # server never sees. bash, wg and ip are what it runs, and ping and sed for the path probe it carries (link version 3).
 FROM ${BASE_IMAGE} AS sfnet
-RUN apk add --no-cache bash coreutils grep iproute2 iputils sed wireguard-tools \
+RUN apk add --no-cache bash coreutils grep iproute2 iputils nftables sed wireguard-tools \
  && install -d -m 0700 /etc/wireguard \
  && install -d -m 0755 /run/storageforge-sfnet/want /run/storageforge-sfnet/state \
  && rm -rf /var/cache/apk /etc/apk/cache

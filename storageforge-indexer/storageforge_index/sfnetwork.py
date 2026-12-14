@@ -267,9 +267,10 @@ def _stage(network: dict, m: dict, readings: dict) -> dict | None:
     return {'step': 'tell the peers', 'waiting': waiting} if waiting else {'step': 'switch', 'waiting': []}
 
 
-def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> str | None:
+def _controller_want(network: dict, readings: dict, psk: dict | None = None, ui: dict | None = None) -> str | None:
     """What the controller's link should be asked for now, or None when the controller is not a member through a link. psk: {peer
-    host: the vault secret of that pair's preshared key}, which the want file names and the link finds beside it (psk_files)."""
+    host: the vault secret of that pair's preshared key}, which the want file names and the link finds beside it (psk_files). ui: the
+    lock of the controller's own UI (lockdown.ui_section), written as the want file's uilock section."""
     name = sfcontroller.NAME
     me = sfnet.member(network, name) if network.get('controller') == name else None
     if me is None:
@@ -285,7 +286,13 @@ def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> 
         elif iface and iface.get('next_public_key'):
             rotation = ('cancel', None)
     # its peers are worked out as a host's are: against the network as it is once those ready to switch have
-    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation, psk=psk)
+    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation, psk=psk,
+                             ui=ui if me['state'] == 'active' else None)
+
+
+def _ui_section(conn: Conn, network: dict) -> dict | None:
+    from . import lockdown
+    return lockdown.ui_section(conn, network)
 
 
 def link_path_conf(conn: Conn, network: dict) -> str | None:
@@ -313,7 +320,8 @@ def controller(conn: Conn) -> dict:
     if network is None or not network.get('controller'):
         return out
     out['member'], out['link'] = network['controller'], network['controller'] == sfcontroller.NAME
-    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network), _psk_of(conn).get(sfcontroller.NAME)) != sfcontroller.wanted()
+    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network), _psk_of(conn).get(sfcontroller.NAME),
+                                                                            _ui_section(conn, network)) != sfcontroller.wanted()
     return out
 
 
@@ -367,7 +375,7 @@ def apply_controller(conn: Conn, actor: str, open_vault=None) -> dict:
         raise sfnet.NetworkError('the controller is not on the network through a link')
     _ensure_psk(conn, network, actor, open_vault, only=sfcontroller.NAME)
     refs = _psk_of(conn).get(sfcontroller.NAME) or {}
-    text = _controller_want(network, seen(conn, network), refs)
+    text = _controller_want(network, seen(conn, network), refs, _ui_section(conn, network))
     named = sorted({ref for line in text.splitlines() if line.startswith('p\t') for ref in line.split('\t')[5:6] if ref != '-'})
     values = {}
     try:
@@ -454,13 +462,14 @@ def placed(network: dict, readings: dict) -> dict:
     return {**network, 'devices': out}
 
 
-def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> list[dict]:
+def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None, kept_out: list | None = None) -> list[dict]:
     """The steps of the plan, host by host: the interface where a host has none yet, the half of a rotation that is due, then its
     peers. A host that is ready to switch to its next key does so first, and its peers move its address to that key in the same
     plan. The controller's own member is not in a plan: its link is asked instead (apply_controller). devices: the operator device
     plan's own call, which places every device's paths; any other plan keeps only the paths already placed (placed()).
     While the network relays, a relay member whose ports are not the ones staged gets sfnet-relay, with a rollback timer; staged_out,
-    a list, is given those allocations, which plan() keeps for the steps' scripts."""
+    a list, is given those allocations, which plan() keeps for the steps' scripts; kept_out, those of them kept only because a host
+    under lockdown rests on them (lockdown.keep_for_locked)."""
     observe(conn)
     network = _network(conn)
     readings = seen(conn, network)
@@ -476,6 +485,11 @@ def tasks(conn: Conn, devices: bool = False, staged_out: list | None = None) -> 
     if relaying(network) or any(isinstance(x.get('relay_units'), dict) and x['relay_units'].get('ports') for x in network['members']):
         cring, _, _, _, _, choice = _choose(conn, network, int(time.time()))
         want, _ = _staged(network, cring, choice)
+        # the guard's automatic side: an allocation a locked host's second path rests on stays (lockdown.keep_for_locked)
+        from . import lockdown
+        want, kept = lockdown.keep_for_locked(conn, network, [x for x in network.get('allocations') or [] if isinstance(x, dict)], want)
+        if kept_out is not None:
+            kept_out.extend(kept)
     if staged_out is not None:
         staged_out.extend(want)
     first, out = [], []
@@ -1068,12 +1082,13 @@ def plan(conn: Conn, actor: str, open_vault=None) -> dict:
     observe(conn)
     _ensure_psk(conn, _network(conn), actor, open_vault)
     want: list = []
-    todo = tasks(conn, staged_out=want)
+    kept: list = []
+    todo = tasks(conn, staged_out=want, kept_out=kept)
     _keep_allocations(conn, want, actor)
     if not todo:
-        return {'plan_id': None, 'tasks': 0}
+        return {'plan_id': None, 'tasks': 0, 'kept': kept}
     name = f'Storage network {now_text(seconds=True)}'
-    return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name}
+    return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name, 'kept': kept}
 
 
 def _keep_allocations(conn: Conn, want: list[dict], actor: str) -> None:

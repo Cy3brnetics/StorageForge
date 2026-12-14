@@ -33,6 +33,12 @@ want or state file, in a log or on a command line.
                         carries itself) on sf0 with it, so the controller's own pairs are measured, and steered where the controller's
                         end is their caller, as the members' are
     path_state()        what the link's probe last wrote, checked
+    ui_lines(ui)        the want file's uilock section (link version 4): the lock of the controller's own web UI (lockdown.py, stage D).
+                        The link loads `table inet storageforge_ui` from it, in the network it runs in: the UI's port answers on sf0 to
+                        the operator devices' /32s, to the break-glass addresses, on loopback, and to nobody else. The section carries a
+                        sequence number and a deadline: the link takes the table away at the deadline unless the controller wrote the
+                        same sequence number as confirmed. One mechanism, the want file, and no timer of its own
+    with_ui(text, ui)   the want file it was, with that section put in place (or taken away): nothing else in it changes
 """
 from __future__ import annotations
 
@@ -53,8 +59,12 @@ ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-F
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 STAMP, VERSION = inframeasure.STAMP, inframeasure.PORT   # ASCII digits, bounded, as a host's reading is read
-LINK_VERSION = 3                          # the LINK below, which reports it; one that reports none is from before preshared keys
+LINK_VERSION = 4                          # the LINK below, which reports it; one that reports none is from before preshared keys
 LINK_PROBE = 3                            # the first link version that runs the path probe
+LINK_UILOCK = 4                           # the first that takes the uilock section and loads the UI's table
+UI_TABLE = 'storageforge_ui'
+UI_STATES = ('off', 'window', 'locked', 'expired', 'failed', 'down')
+MAX_UI_OPERATORS, MAX_UI_BREAKGLASS = 512, 64
 PATH_STATE = '/run/storageforge-sfnet/state/sf0.path.json'   # where the link's probe writes (the link names it to the probe itself)
 MAX_PATH_CONF = 256 * 1024
 OLD_REFUSAL = 'the want file is of a version this link does not know'   # what that one says of a want file naming a preshared key
@@ -83,7 +93,8 @@ def report() -> dict:
     again (OLD_LINK). refs: {peer public key: (the name of the preshared key the link gave it, when)}, the proof sfnetwork counts;
     listed: every peer the link has, named or not (a member in the middle of a rotation has two)."""
     path = _file(STATE_ENV, 'state')
-    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set()}
+    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set(),
+           'ui': None, 'listening': set()}
     if path is None:
         return out
     try:
@@ -108,7 +119,27 @@ def report() -> dict:
             if len(f) == 6 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]) and f[3] == '1' and PSK_REF.fullmatch(f[4]) \
                     and STAMP.fullmatch(f[5]):
                 out['refs'][f[2]] = (f[4], int(f[5]))
+        out['ui'] = _ui_report(lines)
+        out['listening'] = {int(f[1]) for f in (line.split('\t') for line in lines if line.startswith('ul\t'))
+                            if len(f) == 2 and f[1].isdigit() and 0 < int(f[1]) < 65536}
     return out
+
+
+UI_SEEN = re.compile(r'\d{1,3}(\.\d{1,3}){3}')
+
+
+def _ui_report(lines: list[str]) -> dict | None:
+    """What the link said of the UI's table (link version 4): {'seq', 'state', 'seen', 'dropped'}. seq: the sequence number of the
+    section it acted on (None with none); state: off (no table), window (loaded, not confirmed, before its deadline), locked (loaded,
+    confirmed), expired (the deadline passed unconfirmed: taken away), failed (nft refused it, or is not there), down (sf0 is not up
+    here: taken away, since nobody could reach the UI over it); seen: the operator addresses that opened a connection to the UI's port
+    over sf0 in the last 15 minutes, as the link's own table recorded them; dropped: what its drop counted. None from an older link."""
+    u = next((line.split('\t') for line in lines if line.startswith('u\t')), None)
+    if u is None or len(u) < 3 or u[2] not in UI_STATES or not (u[1] == '-' or STAMP.fullmatch(u[1])):
+        return None
+    seen = sorted({f[1] for f in (line.split('\t') for line in lines if line.startswith('us\t')) if len(f) == 2 and UI_SEEN.fullmatch(f[1])})
+    dropped = next((int(f[1]) for f in (line.split('\t') for line in lines if line.startswith('ud\t')) if len(f) == 2 and STAMP.fullmatch(f[1])), 0)
+    return {'seq': None if u[1] == '-' else int(u[1]), 'state': u[2], 'seen': seen, 'dropped': dropped}
 
 
 def reading() -> list | None:
@@ -116,7 +147,8 @@ def reading() -> list | None:
     return report()['interfaces']
 
 
-def want(network: dict, member: dict | None, peers: list[dict], rotation: tuple[str, str | None] | None = None, psk: dict | None = None) -> str:
+def want(network: dict, member: dict | None, peers: list[dict], rotation: tuple[str, str | None] | None = None, psk: dict | None = None,
+         ui: dict | None = None) -> str:
     """The want file: the interface, each peer, and the half of a rotation that is due. A member that is revoked or gone asks for
     the interface to be removed. Every value is checked here as well as by the link. psk: {peer host: the name of its preshared
     key}; a peer line then names it in a sixth field, and the file is version 2, which a link from before preshared keys refuses
@@ -141,7 +173,52 @@ def want(network: dict, member: dict | None, peers: list[dict], rotation: tuple[
         if phase not in ('prepare', 'switch', 'cancel') or (phase == 'switch' and not sfnet.WGKEY.fullmatch(key or '')):
             raise sfnet.NetworkError('a rotation is prepare, switch with a key, or cancel')
         lines.append(f'r\t{phase}\t{key if phase == "switch" else "-"}')
+    if ui:
+        lines[0] = 'v\t4'
+        lines += ui_lines(ui)
     return '\n'.join(lines) + '\n'
+
+
+def _single(a: str, version: int | None = None) -> str:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_interface(str(a).strip())
+    except ValueError:
+        raise sfnet.NetworkError(f'{a!r} is not an address') from None
+    if ip.network.num_addresses != 1 or ip.ip.is_unspecified or ip.ip.is_multicast or (version and ip.version != version):
+        raise sfnet.NetworkError(f'the UI lock takes single addresses only, never {a}')
+    return ip.ip.compressed
+
+
+def ui_lines(ui: dict) -> list[str]:
+    """The uilock section: `u SEQ DEADLINE PORT CONFIRMED` (CONFIRMED: the sequence number it confirms, or -), then `o ADDRESS` per
+    operator device address (IPv4, the operator slice) and `g ADDRESS` per break-glass address (one address each, IPv4 or IPv6).
+    Checked here as the link checks it."""
+    seq, deadline, port = ui.get('seq'), ui.get('deadline'), ui.get('port')
+    if type(seq) is not int or not 1 <= seq < 10 ** 12 or type(deadline) is not int or not 0 < deadline < 10 ** 12 \
+            or type(port) is not int or not 1 <= port <= 65535:
+        raise sfnet.NetworkError('the UI lock needs a sequence number, a deadline and a port')
+    done = ui.get('confirmed')
+    if done is not None and done != seq:
+        raise sfnet.NetworkError('the UI lock confirms its own sequence number only')
+    ops = sorted({_single(a.split('/')[0] if str(a).endswith('/32') else a, 4) for a in ui.get('operators') or []})
+    bg = sorted({_single(a) for a in ui.get('breakglass') or []})
+    if not ops:
+        raise sfnet.NetworkError('the UI lock needs an operator device: it would answer nobody over sf0')
+    if len(ops) > MAX_UI_OPERATORS or len(bg) > MAX_UI_BREAKGLASS:
+        raise sfnet.NetworkError('the UI lock has more addresses than the link takes')
+    return ([f'u\t{seq}\t{deadline}\t{port}\t{seq if done else "-"}'] + [f'o\t{a}' for a in ops] + [f'g\t{a}' for a in bg])
+
+
+def with_ui(text: str, ui: dict | None) -> str:
+    """The want file as it was, its uilock section replaced by this one (None: taken away), and its version line with it: 4 with a
+    section, else what the rest of the file needs (2 when a peer names a preshared key, else 1)."""
+    rest = [line for line in (text or '').splitlines() if line and line.split('\t', 1)[0] not in ('v', 'u', 'o', 'g')]
+    if ui and not any(line.startswith('i\t') for line in rest):
+        raise sfnet.NetworkError('the controller\'s link has no interface to lock the UI on: apply the controller first')
+    named = any(line.startswith('p\t') and len(line.split('\t')) >= 6 and line.split('\t')[5] != '-' for line in rest)
+    head = 'v\t4' if ui else ('v\t2' if named else 'v\t1')
+    return '\n'.join([head] + rest + (ui_lines(ui) if ui else [])) + '\n'
 
 
 def wanted() -> str | None:
@@ -261,9 +338,13 @@ LINK = r'''#!/usr/bin/env bash
 # writes beside the want file ($IFACE.path): it pings the peers over the tunnel, writes what it saw to $IFACE.path.json in the state
 # folder, and points the endpoint of a peer at a relay for a pair whose caller this end is. A configuration that names another
 # interface, or a file to read, is refused.
+# Version 4 takes the lock of the web UI of the controller (uilock: u, o and g lines of a want file of version 4) and loads
+# table inet storageforge_ui with nft in the network it runs in: the port of the UI answers on $IFACE to the addresses of the operator devices, to
+# the break-glass addresses and on loopback, and to nobody else. It takes the table away at the deadline the u line carries unless the
+# controller wrote that sequence number as confirmed, when $IFACE is not up, and when it is stopped before that confirm.
 # VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
-VERSION=3
+VERSION=4
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
@@ -280,8 +361,11 @@ RE_NUM="^[0-9]{1,5}\$"
 RE_REF="^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\$"
 RE_PSK="^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\$"
 RE_TIME="^[0-9]{1,12}\$"
+RE_IP4="^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$"
+RE_IP6="^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\$"
 declare -A REF_OF=()
 DIRTY=0
+LASTX=""
 
 up() { wg show "$IFACE" public-key >/dev/null 2>&1; }
 
@@ -331,11 +415,12 @@ state() { local tmp=$STATE.tmp ours=0
       done
       [[ -s $NEXT ]] && printf "n\t%s\t%s\n" "$IFACE" "$(wg pubkey <"$NEXT")"
     fi
+    ui_report
   } >"$tmp" 2>/dev/null
   chmod 0644 "$tmp"; mv -f "$tmp" "$STATE"
 }
 
-stop() { state "$1"; return 1; }
+stop() { LASTX=$1; state "$1"; return 1; }
 
 # The preshared key a want line names, from its file beside the want file, into the variable psk. 1: there is no such key to read.
 readpsk() { local f=$PSKS/$1; psk=""
@@ -346,6 +431,7 @@ readpsk() { local f=$PSKS/$1; psk=""
 
 once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key ref psk nowpsk tmpd
   local -A peers=()
+  LASTX=""
   install -d -m 0755 "$STATE_DIR" 2>/dev/null
   loadrefs
   command -v wg >/dev/null && command -v ip >/dev/null || { stop "this has no wg or no ip command"; return 1; }
@@ -355,7 +441,11 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     ((++n <= 5000)) || { stop "the want file has more lines than it ever should"; return 1; }
     case $kind in
       "") ;;
-      v) [[ $a == 1 || $a == 2 ]] || { stop "the want file is of a version this link does not know"; return 1; } ;;
+      v) [[ $a == 1 || $a == 2 || $a == 4 ]] || { stop "the want file is of a version this link does not know"; return 1; } ;;
+      # the UI lock: checked here as ui_read checks it, which acts on it
+      u) [[ $a =~ $RE_TIME && $b =~ $RE_TIME && $c =~ $RE_NUM ]] && [[ $d == - || $d == "$a" ]] || { stop "the UI lock line is not a sequence number, a deadline, a port and a confirm"; return 1; } ;;
+      o) ip4ok "$a" || { stop "an operator line of the UI lock is not an address"; return 1; } ;;
+      g) ip4ok "$a" || [[ $a =~ $RE_IP6 ]] || { stop "a break-glass line of the UI lock is not an address"; return 1; } ;;
       i) [[ $a == "$IFACE" && $b =~ $RE_ADDR && $c =~ $RE_NUM ]] && ((c >= 1 && c <= 65535)) || { stop "the interface line is not an address and a port"; return 1; }
          address=$b; port=$c ;;
       p) [[ $a =~ $RE_KEY ]] && [[ $b == - || $b =~ $RE_ALLOWED ]] && [[ $c == - || $c =~ $RE_ENDPOINT ]] && [[ $d == - || $d =~ $RE_NUM ]] && [[ -z $e || $e == - || $e =~ $RE_REF ]] || { stop "a peer line is not a key, addresses, a place to call, a keepalive and a preshared key"; return 1; }
@@ -456,16 +546,125 @@ probe_sync() { local n
   fi
 }
 
+# The lock of the web UI of the controller (version 4). One table, inet storageforge_ui, which only this link writes: on the UI TCP
+# port, in input and (for a port published to a container, as Docker DNATs it) in forward, loopback and established connections pass,
+# then a new connection on $IFACE from an operator device address (each one remembered 15 minutes in the set seen, which the report
+# gives: the controller takes a confirm only from an address it lists), then the break-glass addresses, and every other is dropped.
+# Nothing but that port is touched: SSH, the UDP of WireGuard and the rest of this network are left as they are. The deadline of the u line
+# is the only timer: before it, or once the controller wrote its sequence number as confirmed, the table is in place; after it,
+# unconfirmed, it is taken away, and so it is while $IFACE is not up here (no operator could reach the UI over it). The last section
+# taken is kept beside the key ($UIREC): a want file that cannot be read keeps a confirmed lock, and takes an unconfirmed one away at
+# its deadline. Stopped before the confirm (TERM), it takes the table away; a confirmed one stays.
+UI_TABLE=storageforge_ui; UIREC=$KEYS/$IFACE.uilock; UI_SUM=""; UI_SEQ=-; UI_STATE=off; UI_PORT=""
+declare -a U_OPS=() U_BG4=() U_BG6=()
+ip4ok() { local IFS=. o; local -a q
+  [[ ${1:-} =~ $RE_IP4 ]] || return 1
+  read -r -a q <<<"$1"
+  for o in "${q[@]}"; do ((10#$o <= 255)) || return 1; done
+}
+ui_has() { command -v nft >/dev/null 2>&1 && nft list table inet "$UI_TABLE" >/dev/null 2>&1; }
+ui_drop() { if ui_has; then nft delete table inet "$UI_TABLE" 2>/dev/null; fi; UI_SUM=""; }
+# 0: a section, in U_*; 1: none in a want file this reads; 2: one this link does not take, or no want file to read
+ui_read() { local kind a b c d e
+  U_SEQ="" U_DL="" U_PORT="" U_OK="" U_OPS=() U_BG4=() U_BG6=()
+  [[ -f $WANT && ! -L $WANT ]] && (( $(stat -c %s "$WANT") <= 1048576 )) || return 2
+  while IFS=$TAB read -r kind a b c d e || [[ -n $kind ]]; do
+    case $kind in
+      u) [[ -z $U_SEQ && $a =~ $RE_TIME && $b =~ $RE_TIME && $c =~ $RE_NUM ]] && [[ $d == - || $d == "$a" ]] && ((10#$a >= 1 && 10#$c >= 1 && 10#$c <= 65535)) || return 2
+         U_SEQ=$a U_DL=$b U_PORT=$c; [[ $d == - ]] || U_OK=1 ;;
+      o) ip4ok "$a" && ((${#U_OPS[@]} < 512)) || return 2
+         U_OPS+=("$a") ;;
+      g) if ip4ok "$a"; then U_BG4+=("$a"); elif [[ $a =~ $RE_IP6 ]]; then U_BG6+=("$a"); else return 2; fi
+         ((${#U_BG4[@]} + ${#U_BG6[@]} <= 64)) || return 2 ;;
+    esac
+  done <"$WANT"
+  [[ -n $U_SEQ ]] || return 1
+  ((${#U_OPS[@]})) || return 2
+  return 0
+}
+ui_text() { local IFS=,
+  printf "table inet %s {\n" "$UI_TABLE"
+  printf "  set ops { type ipv4_addr; elements = { %s } }\n" "${U_OPS[*]}"
+  if ((${#U_BG4[@]})); then printf "  set bg4 { type ipv4_addr; elements = { %s } }\n" "${U_BG4[*]}"; else printf "  set bg4 { type ipv4_addr; }\n"; fi
+  if ((${#U_BG6[@]})); then printf "  set bg6 { type ipv6_addr; elements = { %s } }\n" "${U_BG6[*]}"; else printf "  set bg6 { type ipv6_addr; }\n"; fi
+  printf "  set seen { type ipv4_addr; size 1024; flags dynamic,timeout; timeout 15m; }\n"
+  printf "  chain gate {\n"
+  printf "    iifname \"lo\" accept\n"
+  printf "    ct state established,related accept\n"
+  printf "    iifname \"%s\" ip saddr @ops update @seen { ip saddr } accept\n" "$IFACE"
+  printf "    ip saddr @bg4 accept\n"
+  printf "    ip6 saddr @bg6 accept\n"
+  printf "    counter drop comment \"storageforge-ui\"\n"
+  printf "  }\n"
+  printf "  chain input {\n    type filter hook input priority -5; policy accept;\n    tcp dport %s jump gate\n  }\n" "$U_PORT"
+  printf "  chain forward {\n    type filter hook forward priority -5; policy accept;\n    meta l4proto tcp ct status dnat ct original proto-dst %s jump gate\n  }\n" "$U_PORT"
+  printf "}\n"
+}
+ui_load() { local text sum f
+  command -v nft >/dev/null 2>&1 || return 1
+  text=$(ui_text); sum=$(printf "%s" "$text" | cksum)
+  [[ $sum == "$UI_SUM" ]] && ui_has && return 0
+  f=$(mktemp) || return 1
+  # one transaction: the table made if it is not there, taken away and made again, so no moment is left without it
+  { printf "table inet %s\ndelete table inet %s\n" "$UI_TABLE" "$UI_TABLE"; printf "%s\n" "$text"; } >"$f"
+  if nft -f "$f" 2>/dev/null; then rm -f "$f"; UI_SUM=$sum; return 0; fi
+  rm -f "$f"; return 1
+}
+ui_keep() { [[ -d $KEYS ]] || return 0; printf "%s\t%s\t%s\n" "$U_SEQ" "$U_DL" "${U_OK:-0}" >"$UIREC.tmp" 2>/dev/null && mv -f "$UIREC.tmp" "$UIREC"; }
+ui_sync() { local now rc seq dl ok
+  now=$(date +%s)
+  ui_read; rc=$?
+  if ((rc == 1)); then
+    ui_drop; rm -f "$UIREC"; UI_SEQ=- UI_STATE=off; return 0
+  fi
+  if ((rc == 2)); then
+    # nothing this link takes: what it took last decides, and never past its deadline unconfirmed
+    if [[ -f $UIREC ]] && IFS=$TAB read -r seq dl ok <"$UIREC" && [[ $seq =~ $RE_TIME && $dl =~ $RE_TIME ]]; then
+      UI_SEQ=$seq
+      if [[ $ok == 1 ]] && ui_has && [[ -e $MARK ]] && up; then UI_STATE=locked
+      elif ((now < 10#$dl)) && ui_has && [[ -e $MARK ]] && up; then UI_STATE=window
+      else ui_drop; UI_STATE=$([[ $ok == 1 ]] && echo down || echo expired); fi
+    else
+      ui_drop; UI_SEQ=- UI_STATE=off
+    fi
+    return 0
+  fi
+  UI_SEQ=$U_SEQ
+  ui_keep
+  if [[ ! -e $MARK ]] || ! up; then ui_drop; UI_STATE=down; return 0; fi
+  if [[ -z $U_OK ]] && ((now >= 10#$U_DL)); then ui_drop; UI_STATE=expired; return 0; fi
+  if ui_load; then UI_STATE=$([[ -n $U_OK ]] && echo locked || echo window); else ui_drop; UI_STATE=failed; fi
+}
+# what the controller may read of it: the state, the operator addresses its table saw on the port of the UI, what it dropped, and which TCP
+# ports anything listens on here (the controller offers the lock only where the port of its UI is one of them: in the Docker stack the
+# front is the proxy container, in a network of its own, and nothing here listens on it)
+ui_report() { local f sl local_ rem st rest
+  printf "u\t%s\t%s\n" "$UI_SEQ" "$UI_STATE"
+  if [[ $UI_STATE == window || $UI_STATE == locked ]]; then
+    nft list set inet "$UI_TABLE" seen 2>/dev/null | grep -oE "([0-9]{1,3}\.){3}[0-9]{1,3}" | sort -u | head -n 1024 | while read -r f; do printf "us\t%s\n" "$f"; done
+    f=$(nft list chain inet "$UI_TABLE" gate 2>/dev/null | grep "storageforge-ui" | grep -oE "packets [0-9]+" | head -n 1)
+    [[ -n $f ]] && printf "ud\t%s\n" "${f#packets }"
+  fi
+  for f in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r $f ]] || continue
+    while read -r sl local_ rem st rest; do
+      [[ $st == 0A && ${local_##*:} =~ ^[0-9A-Fa-f]{4}$ ]] && printf "%d\n" "0x${local_##*:}"
+    done <"$f"
+  done | sort -un | head -n 64 | while read -r f; do printf "ul\t%s\n" "$f"; done
+}
+ui_term() { [[ $UI_STATE == locked ]] || ui_drop; }
+
 # In Docker this shares the network of the server container. When that container restarts alone, its network is made again and
 # this is left in the old one, where only lo and the interface made here remain: stop, so that Docker starts this again in the new one.
 alone() { local n; n=$(ip -o link show 2>/dev/null | grep -cvE "^[0-9]+: (lo|$IFACE)[:@]" || true); ((n == 0)); }
 
 case ${1:-run} in
-  once) once ;;
-  run) trap "probe_stop; [[ -n \$PDIR ]] && rm -rf \"\$PDIR\"; exit 0" TERM INT
+  once) once; rc=$?; ui_sync; state "$LASTX"; exit $rc ;;
+  run) trap "probe_stop; ui_term; [[ -n \$PDIR ]] && rm -rf \"\$PDIR\"; exit 0" TERM INT
        while :; do
-         if alone; then probe_stop; echo "storageforge-sfnet-link: the network this was started in is gone: stopping, to be started again in the one the server has now" >&2; exit 1; fi
+         if alone; then probe_stop; ui_term; echo "storageforge-sfnet-link: the network this was started in is gone: stopping, to be started again in the one the server has now" >&2; exit 1; fi
          if once && up; then probe_sync; else probe_stop; fi
+         ui_sync; state "$LASTX"
          sleep "$EVERY" & wait $!
        done ;;
   *) echo "usage: storageforge-sfnet-link run|once" >&2; exit 2 ;;

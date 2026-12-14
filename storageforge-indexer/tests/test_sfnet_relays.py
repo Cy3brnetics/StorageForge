@@ -428,8 +428,9 @@ class Planned(unittest.TestCase):
 
 class LinkV3(unittest.TestCase):
     def test_the_link_carries_the_probe_and_refuses_a_configuration_for_another_interface(self):
-        self.assertEqual(sfcontroller.LINK_VERSION, 3)
-        self.assertIn('VERSION=3\n', sfcontroller.LINK)
+        self.assertEqual(sfcontroller.LINK_PROBE, 3)
+        self.assertGreaterEqual(sfcontroller.LINK_VERSION, sfcontroller.LINK_PROBE)
+        self.assertIn(f'VERSION={sfcontroller.LINK_VERSION}\n', sfcontroller.LINK)
         self.assertIn(base64.b64encode(rp.AGENT.encode()).decode(), sfcontroller.LINK)
         self.assertNotIn("'", sfcontroller.LINK)
         self.assertNotIn('dump', rp.AGENT, 'the probe never reads the private key a dump begins with')

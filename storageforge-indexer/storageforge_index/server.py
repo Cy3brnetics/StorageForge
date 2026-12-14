@@ -815,6 +815,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     if trusted is None:
         trusted = identity.Trusted('') if breakglass_mode else identity.from_env(proxy_host, auth_trusted)
     trusted.named = bool(proxy_hops and proxy_host)
+    web.extensions['storageforge.trusted'] = trusted    # who identity headers are believed from: lockdown.request_source asks it too
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
         web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers, loopback_ok=trusted.secret is not None)
     # outside everything else: the proxy's secret leaves the request here, before any route, log or error page could see it
