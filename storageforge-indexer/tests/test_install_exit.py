@@ -6,6 +6,7 @@ CrowdSec key made once, the devices port's compose file); in a container, what g
 the private bridge, the table ip storageforge_edge_dnat word for word as storageforge_edge/composefiles.py writes it, the forward
 rules, the Proxmox VE firewall's rules only when that firewall is on, a re-run that changes nothing; the management ports never
 forwarded; the relay ports the same as the exit's compose file publishes; and nft -c on the tables, for real, in a namespace."""
+import json
 import os
 import re
 import shutil
@@ -96,7 +97,12 @@ class OnThisMachine(Base):
         self.assertEqual(env['STORAGEFORGE_EDGE_TOKEN_FILE'], str(tokf))
         self.assertRegex(env['STORAGEFORGE_EDGE_CROWDSEC_KEY'], r'^[0-9a-f]{64}$')
         self.assertIn('"51821:51821/udp"', (ed / 'compose.devices.yml').read_text())
-        self.assertIn('compose -f compose.yml -f compose.devices.yml --env-file .env up -d --build', self.calls())
+        # the CrowdSec key as a file as well, as Compose takes no other secret for the read-only exit
+        keyf = self.dir / 'secrets/edge-exit.crowdsec-key'
+        self.assertEqual(keyf.read_text(), env['STORAGEFORGE_EDGE_CROWDSEC_KEY'] + '\n')
+        self.assertEqual(keyf.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f'secrets:\n  crowdsec-bouncer-key: !override\n    file: {keyf}\n', (ed / 'compose.secrets.yml').read_text())
+        self.assertIn('compose -f compose.yml -f compose.secrets.yml -f compose.devices.yml --env-file .env up -d --build', self.calls())
         self.assertIn('51820/udp, 51821/udp, 41000-41015/udp', got.stdout)
         self.assertNotIn('SecretPart', self.everything_said(got))
         # again, with no token: the one there is kept, the CrowdSec key too, and the ports come from .env
@@ -105,6 +111,21 @@ class OnThisMachine(Base):
         self.assertEqual(tokf.read_text(), TOKEN + '\n')
         again = dict(x.split('=', 1) for x in envf.read_text().splitlines())
         self.assertEqual(again, env)
+
+    @unittest.skipUnless(shutil.which('docker') and subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode == 0,
+                         'needs docker compose')
+    def test_the_real_compose_file_takes_the_key_file(self):
+        real = shutil.which('docker')
+        tok = self.secret_file('tok', TOKEN)
+        self.assertEqual(self.install('--exit', '--exit-token-file', str(tok), '--exit-wg-port', '51820', '--branch', 'main').returncode, 0)
+        ed = self.dir / 'storageforge-indexer/docker/edge-exit'
+        shutil.copy(HERE / 'docker/edge-exit/compose.yml', ed / 'compose.yml')
+        got = subprocess.run([real, 'compose', '-f', 'compose.yml', '-f', 'compose.secrets.yml', '--env-file', '.env', 'config', '--format', 'json'],
+                             cwd=ed, capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        secret = json.loads(got.stdout)['secrets']['crowdsec-bouncer-key']
+        self.assertEqual(secret.get('file'), str(self.dir / 'secrets/edge-exit.crowdsec-key'))
+        self.assertNotIn('environment', secret)
 
     def test_the_first_time_needs_the_token_and_the_port(self):
         got = self.install('--exit', '--exit-wg-port', '51820', '--branch', 'main')

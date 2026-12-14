@@ -867,7 +867,13 @@ install_exit() {
     if [ -z "$(env_get STORAGEFORGE_EDGE_CROWDSEC_KEY "$envf")" ]; then       # made here once, and never leaves this machine
         kv_set "$envf" STORAGEFORGE_EDGE_CROWDSEC_KEY "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     fi
-    set -- -f compose.yml
+    # the CrowdSec key as a file too: Docker Compose takes no secret but a file for a read-only service such as the exit (compose.yml
+    # names it from the environment, which Compose 5 refuses there), and the crowdsec service still reads it from .env
+    keyf=$dir/secrets/edge-exit.crowdsec-key
+    ( umask 077 && env_get STORAGEFORGE_EDGE_CROWDSEC_KEY "$envf" > "$keyf" )
+    printf '%s\n' '# the CrowdSec key as a file, written by install.sh: Compose takes no other kind of secret for a read-only service' \
+        'secrets:' '  crowdsec-bouncer-key: !override' "    file: $keyf" > "$ed/compose.secrets.yml"
+    set -- -f compose.yml -f compose.secrets.yml
     if [ -n "$exit_dev" ]; then
         kv_set "$envf" STORAGEFORGE_EDGE_DEVICES_PORT "$exit_dev"
         printf '%s\n' '# the remote devices'"'"' port, written by install.sh --exit-devices-port' 'services:' '  exit:' "    ports: [\"$exit_dev:$exit_dev/udp\"]" > "$ed/compose.devices.yml"

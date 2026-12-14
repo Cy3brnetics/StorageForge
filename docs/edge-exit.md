@@ -65,7 +65,9 @@ are not forwarded by it.
     sh install.sh --exit --exit-token-file ./edge-exit.token --exit-wg-port 53311 [--exit-devices-port 53312]
 
 It writes the token to `secrets/edge-exit.token` (0600, never on a command line), `docker/edge-exit/.env` (0600) with the WireGuard
-port, the token file and a CrowdSec key made once, and for `--exit-devices-port` a `compose.devices.yml` that publishes that port too;
+port, the token file and a CrowdSec key made once, that key also as `secrets/edge-exit.crowdsec-key` (0600) named by a
+`compose.secrets.yml` (Docker Compose 5 takes no secret but a file for a read-only service, and `compose.yml` gives it from the
+environment), and for `--exit-devices-port` a `compose.devices.yml` that publishes that port too;
 then it builds and starts the exit and checks it stays running. The ports are refused when they are a management port (22, 8006,
 8470, 8471), below 1024, or among the relay ports (41000-41015), and `--exit` takes none of the StorageForge stack's options. A re-run
 needs neither the token nor the ports: it keeps the ones it has. The answers keys are `exit=yes`, `exit_token_file`, `exit_wg_port`
