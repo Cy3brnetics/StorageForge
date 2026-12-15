@@ -33,6 +33,7 @@ CODE = '246810'                 # the one TOTP code the fake sign-in service tak
 KEY_ID = 'good-key'             # and the one security key
 COOKIE_VALUE = 'test-sign-in-session'
 CALLS: list[tuple[str, str]] = []
+USER_INFO = {'method': 'totp', 'has_totp': False, 'has_webauthn': False, 'has_duo': False}   # what POST /api/user/info answers
 
 LOOPBACK = '127.0.0.1 ::1'
 SECRET = secrets.token_urlsafe(48)
@@ -51,6 +52,8 @@ def fake_authelia(method: str, url: str, headers: dict, body):
     CALLS.append((method, url))
     session_ok = headers.get('Cookie') == f'{authelia.COOKIE}={COOKIE_VALUE}'
     cookie = [f'{authelia.COOKIE}={COOKIE_VALUE}; Path=/; HttpOnly; Secure; SameSite=Strict']
+    if url.endswith('/api/user/info') and method == 'POST':
+        return (200, {'status': 'OK', 'data': dict(USER_INFO)}, []) if session_ok else (401, {'status': 'KO'}, [])
     if url.endswith('/api/secondfactor/totp'):
         ok = session_ok and body == {'token': CODE}
     elif url.endswith('/api/secondfactor/webauthn') and method == 'GET':

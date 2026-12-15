@@ -31,6 +31,9 @@ class Stack(unittest.TestCase):
         self.assertEqual(cfg['access_control'], {'default_policy': 'deny', 'rules': [
             {'domain': ['files.example.net'], 'policy': 'two_factor',
              'subject': ['group:files-admins', 'group:files-editors', 'group:files-viewers']}]})
+        # its own project: no app, no code receiver there, so the codes stay in a file (a mail server that is not there stops sign-in)
+        self.assertEqual(cfg['notifier'], {'filesystem': {'filename': '/config/notification.txt'}})
+        self.assertNotIn('certificates_directory', cfg)
         with self.assertRaises(authn.AutheliaError):
             authn.config('files.example.net', 8480, {})
 

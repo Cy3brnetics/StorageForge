@@ -89,7 +89,7 @@ StorageForge est développé activement et ouvertement. Il est jeune : lisez [O
 
 ## Fonctionnalités
 
-**895 fonctionnalités sont réalisées**, et 35 autres sont prévues. [Ce que StorageForge sait faire](docs/capabilities.md) les présente toutes sous forme d'un seul arbre. En résumé :
+**900 fonctionnalités sont réalisées**, et 35 autres sont prévues. [Ce que StorageForge sait faire](docs/capabilities.md) les présente toutes sous forme d'un seul arbre. En résumé :
 
 - **Fichiers :** un index de chaque hôte via SSH, où chercher par nom, taille, ancienneté, hôte ou dossier depuis l'interface web ou la CLI ; ce qui a changé entre deux scans, les dossiers en double, les données froides, l'évolution de la capacité et les journaux des hôtes ; l'inventaire Git, Docker et Podman ; des étapes sur les dossiers (créer, déplacer, mettre à la corbeille, permissions, suppression sécurisée, archives).
 - **Stockage :** disques et partitions, formatage, état SMART et effacement sécurisé ; points de montage et `/etc/fstab` ; btrfs, ZFS, LVM, mdadm et LUKS, de la création d'un pool au remplacement d'un disque ; un calculateur RAID ; un planificateur qui conçoit un hôte entier et exporte des fichiers Bash, Ansible, systemd et blueprint.
@@ -204,13 +204,13 @@ docker compose up -d --build
 docker compose exec storageforge cat /run/sf-secrets/vault_secret
 ```
 
-**3. Créez le premier administrateur, puis connectez-vous.**
+**3. Créez le premier administrateur par un lien d'invitation, puis connectez-vous.**
 
 ```bash
-docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
+docker compose exec storageforge storageforge-index setup invite admin --role admin --email you@example.org --qr
 ```
 
-Ouvrez `https://storageforge.lan:8443` (le nom de `STORAGEFORGE_AUTH_DOMAIN`). Le certificat est autosigné : avant de l'accepter, comparez son empreinte avec `docker compose logs init-secrets`. Connectez-vous au portail et enregistrez un second facteur ; le code à usage unique qui confirme que c'est vous se lit avec `docker compose exec storageforge storageforge-index authelia codes`.
+Elle affiche un lien à usage unique, `https://storageforge.lan:8443/invite/…` (le nom de `STORAGEFORGE_AUTH_DOMAIN`), et son code QR pour un téléphone. L'installateur crée ce lien pour vous quand vous nommez l'administrateur sans donner de mot de passe, et sinon affiche cette commande dans ses dernières étapes ; si le lien est perdu ou expiré, `setup invite admin --renew --qr` en donne un nouveau. Ouvrez le lien : la page vous fait installer l'autorité web propre à ce serveur, qui signe son certificat (comparez d'abord son empreinte avec `docker compose exec storageforge storageforge-index tls state`), choisir un mot de passe, puis vous connecter au portail et ajouter un second facteur. Le code à usage unique que le portail demande pour confirmer que c'est vous s'affiche sur la page d'invitation. La page **Setup** s'ouvre ensuite : invitez d'autres personnes en lot et connectez vos serveurs en lot. (`authelia user add` crée plutôt un compte avec un mot de passe ; son code est sur `/account/code`.)
 
 **4. Scannez un hôte.** Sur l'hôte, créez un compte `scan` sans mot de passe. Générez ensuite une clé dans le coffre et placez sa partie publique dans `~scan/.ssh/authorized_keys` sur cet hôte, ou utilisez **Keys → Install on a host**. Puis :
 

@@ -2655,6 +2655,55 @@ def cmd_user(args) -> int:
     return 0
 
 
+def cmd_setup(args) -> int:
+    """`setup invite NAME --role R [--email E] [--days N] [--qr]`: a locked account and a one-time link for a new person (invites.py);
+    --qr prints the link's QR code after it, for a phone (install.sh, the first admin). `setup invite NAME --renew [--days N] [--qr]`:
+    a new link for a person whose invite is still unused (lost or run out; the old link stops working), never for an account that
+    was not made by an invite or whose person already set a password."""
+    from . import authelia, invites
+    from .vault import actor_name
+    if args.renew and (args.role or args.email):
+        print('error: --renew keeps the role and email the invite was made with', file=sys.stderr)
+        return 2
+    if not args.renew and not args.role:
+        print('error: --role is needed for a new invite', file=sys.stderr)
+        return 2
+    db, conn = open_db(args)
+    audit = lambda action, detail: _audit_any(db, conn, action, **detail)       # noqa: E731
+    try:
+        if args.renew:
+            got = {'ok': True, **invites.renew(conn, args.name, actor_name(), args.days, where=authelia.folder(), audit=audit)}
+        else:
+            got = invites.create(conn, authelia.folder(), [{'username': args.name, 'email': args.email or '', 'role': args.role}], actor_name(),
+                                 args.days, audit=audit)[0]
+    except invites.InviteError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    if not got['ok']:
+        print(f'error: {got["reason"]}', file=sys.stderr)
+        return 2
+    if args.renew:
+        print(f'a new link for {args.name}; the old one no longer works; this one works once, for {args.days:g} day(s), and is shown only now')
+    else:
+        print(f'invited {args.name} ({args.role}); the link works once, for {args.days:g} day(s), and is shown only now')
+    ca = invites.ca_fingerprint()                 # in the link's fragment: the person checks the first visit by it
+    print(got['url_path'] + invites.fragment(ca))
+    full = invites.full_url(got['token'], ca=ca)
+    if full:
+        print(full)
+    if args.qr:
+        from . import qrsvg
+        qr = qrsvg.terminal(full) if full else ''
+        if qr:
+            print(qr)
+        else:
+            print('no QR code: ' + ('the link is too long for one' if full else 'STORAGEFORGE_AUTH_DOMAIN names no sign-in name to put before the path'),
+                  file=sys.stderr)
+    return 0
+
+
 def _pg_of(url: str) -> dict:
     from urllib.parse import urlsplit
     u = urlsplit(url)
@@ -2772,7 +2821,7 @@ def cmd_authelia(args) -> int:
             if u == 'add':
                 authelia.add_user(where, args.name, _sign_in_password(args), groups, args.email or '', args.display_name or '')
                 print(f'added {args.name} ({", ".join(groups)}). They register a second factor (an authenticator app or a security key) at '
-                      'their first sign-in; the one-time code that confirms it is them is in: storageforge-index authelia codes')
+                      'their first sign-in; the one-time code that confirms it is them: storageforge-index authelia codes')
             elif u == 'passwd':
                 authelia.set_password(where, args.name, _sign_in_password(args))
                 print(f'new password for {args.name}')
@@ -2836,7 +2885,24 @@ def cmd_authelia(args) -> int:
                 print(u + ('   (on the tailnet)' if n == s.get('tailnet') else ''))
             return 0
         elif a == 'codes':
-            print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
+            if 'smtp' in authelia.mailed(where):
+                # mailed to the running server, which keeps them in memory: asked over its socket (codecatch.Local)
+                from . import codecatch
+                try:
+                    live = codecatch.local_codes()
+                except OSError:
+                    print('the sign-in service mails its codes to the running server, and none answers here: run this inside the '
+                          'storageforge container (docker compose exec storageforge storageforge-index authelia codes). A person with an '
+                          'invite link sees theirs on its page', file=sys.stderr)
+                    return 1
+                by_address = {u['email'].lower(): u['username'] for u in authelia.list_users(where) if u['email']}
+                for c in live:
+                    print(f'{by_address.get(c["address"], c["address"])}  {c["code"]}  ({c["age"]} s ago)')
+                if not live:
+                    print('no codes now: one comes when a person asks to register a second factor, and lasts 5 minutes')
+                _pq_audit(db, conn, 'codes.view', None, {'via': 'shell', 'usernames': sorted(by_address.get(c['address'], '?') for c in live)})
+            else:
+                print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
         elif a == 'assets':
             got = authelia.write_assets(where, conn)
             print(f'portal logo: {got["logo"]}, icon: {got["favicon"]}')
@@ -3093,6 +3159,39 @@ def cmd_schedule(args) -> int:
     finally:
         conn.close()
     return 0
+
+
+def cmd_tls(args) -> int:
+    """The web authority and the web certificate (tlssigner.py): init at deploy, the signer service, its state, and a request."""
+    from . import tlssigner
+    env = dict(os.environ)
+
+    def say(line):
+        print(f'init-secrets: {line}', file=sys.stderr)
+    if args.tls_cmd == 'init':
+        host = tlssigner.host_info(args.hostname or None, args.fqdn if args.hostname else None)
+        state = tlssigner.init(args.webca, args.tls, args.req, env, host=host, log=say)
+        if state['leaf_fingerprint']:
+            say(f'web certificate SHA-256 Fingerprint={state["leaf_fingerprint"]}')
+        if state['mode'] == 'authority':
+            name = (env.get('STORAGEFORGE_AUTH_DOMAIN') or '').strip().lower() or (state['names'] or state['addresses'] or ['<this machine>'])[0]
+            port = env.get('STORAGEFORGE_HTTPS_PORT') or '8443'
+            say(f'web authority SHA-256 Fingerprint={state["ca_fingerprint"]}')
+            say(f'install the authority from Setup or https://{name}:{port}/ca on each device, once')
+        for n in state['uncovered']:
+            say(tlssigner.warn_uncovered(state, n))
+        if state['error']:
+            say(f'warning: {state["error"]}')
+        return 0 if state['leaf_fingerprint'] or state['mode'] == 'self-signed' else 1
+    if args.tls_cmd == 'signer':
+        tlssigner.loop(args.webca, args.tls, args.req, env)
+        return 0
+    if args.tls_cmd == 'request':
+        print(tlssigner.request(args.req, args.kind, args.by))
+        return 0
+    state = tlssigner.read_state(args.req)
+    print(json.dumps(state, indent=2))
+    return 0 if state else 1
 
 
 def cmd_healthcheck(args) -> int:
@@ -4032,6 +4131,17 @@ def build_parser() -> argparse.ArgumentParser:
         us.add_parser(name, help=text).add_argument('name')
     u.set_defaults(fn=cmd_user)
 
+    st = sub.add_parser('setup', help='the setup wizard from the shell: invite people')
+    sts = st.add_subparsers(dest='setup_cmd', required=True)
+    si = sts.add_parser('invite', help='a one-time link for a new person (their account stays locked until they set a password)')
+    si.add_argument('name')
+    si.add_argument('--role', help='the role a new invite gives (needed unless --renew)')
+    si.add_argument('--email', help='where the sign-in service sends their confirmation codes (default NAME@invite.invalid)')
+    si.add_argument('--days', type=float, default=7, help='how long the link works: 1 hour to 30 days (default 7)')
+    si.add_argument('--qr', action='store_true', help="print the link's QR code too, for a phone to open")
+    si.add_argument('--renew', action='store_true', help='a new link for a person whose invite is unused (lost or run out): the old one stops working')
+    st.set_defaults(fn=cmd_setup)
+
     au = sub.add_parser('authelia', help='the sign-in service: its configuration, users, the groups that give each role, and moving the old accounts in')
     aus = au.add_subparsers(dest='authelia_cmd', required=True)
     x = aus.add_parser('init', help='write its configuration and make its secrets and certificate (again: the secrets stay)')
@@ -4067,7 +4177,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--dry-run', action='store_true')
     x.add_argument('--json', action='store_true')
     aus.add_parser('names', help='the addresses people sign in at: the main name, the extra ones and the tailnet\'s').add_argument('--json', action='store_true')
-    aus.add_parser('codes', help='the one-time codes the sign-in service wrote (to confirm a person registering a second factor)')
+    aus.add_parser('codes', help='the one-time codes that confirm a person registering a second factor, from the running server (or the file)')
     aus.add_parser('assets', help='write the portal\'s logo and icon again from the name and logo settings')
     au.set_defaults(fn=cmd_authelia)
 
@@ -4134,6 +4244,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sc.set_defaults(fn=cmd_schedule)
 
+    from . import tlssigner
+    tl = sub.add_parser('tls', help='the web authority and the certificate it signs (the tls-signer service; docs/operations.md, Certificates)')
+    tls_sub = tl.add_subparsers(dest='tls_cmd', required=True)
+    folders = {'webca': ('--webca', tlssigner.WEBCA_DIR, "the authority's folder (the signer's alone)"),
+               'tls': ('--tls', tlssigner.TLS_DIR, "the proxy's certificate folder"),
+               'req': ('--req', tlssigner.TLSREQ_DIR, 'the folder shared with the app: public/ and requests/')}
+    for name, help_, keys in (('init', 'at deploy (init-secrets): an authority and its certificate on a fresh install; keep one that is there', ('webca', 'tls', 'req')),
+                              ('signer', 'the tls-signer service: reissue when due and when asked', ('webca', 'tls', 'req')),
+                              ('state', "print state.json: the mode, fingerprints, names and what the authority does not cover", ('req',)),
+                              ('request', 'ask the signer for a reissue, a switch to an authority or a new authority', ('req',))):
+        x = tls_sub.add_parser(name, help=help_)
+        for k in keys:
+            flag, default, h = folders[k]
+            x.add_argument(flag, default=default, help=f'{h} (default {default})')
+        if name == 'init':
+            x.add_argument('--hostname', help="the host's name (default: this machine's)")
+            x.add_argument('--fqdn', default='', help='its full name, with --hostname')
+        if name == 'request':
+            x.add_argument('kind', choices=tlssigner.KINDS)
+            x.add_argument('--by', default='cli', help='who asks, for the record')
+    tl.set_defaults(fn=cmd_tls)
+
     hc = sub.add_parser('healthcheck', help='probe /healthz (for Docker HEALTHCHECK)')
     hc.add_argument('--url', default=f"http://127.0.0.1:{os.environ.get('STORAGEFORGE_PORT', '8080')}/healthz")
     hc.set_defaults(fn=cmd_healthcheck)
@@ -4143,7 +4275,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if getattr(args, 'db', None) and getattr(args, 'cmd', None) not in ('serve', 'restore', 'reset', 'migrate', 'healthcheck'):
+        if getattr(args, 'db', None) and getattr(args, 'cmd', None) not in ('serve', 'restore', 'reset', 'migrate', 'healthcheck', 'tls'):
             from . import sfnetwork
             sfnetwork.carry(Database(args.db))      # a scan or a deploy from the command line takes the StorageForge network as the server does
             from . import pqpolicy

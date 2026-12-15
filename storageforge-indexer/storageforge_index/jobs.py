@@ -361,10 +361,23 @@ def pinned_key(host: dict, alias: str = 'storageforge-source') -> str:
 
 
 def report_ca(report_url: str | None) -> str | None:
-    """For an https report URL: the certificate StorageForge is served with (STORAGEFORGE_REPORT_CA_FILE), which hosts
-    then trust for reports and nothing else. None when there is no such file: hosts use their system CAs."""
+    """For an https report URL: what hosts then trust for reports and nothing else. The web authority once the signer serves a
+    certificate it signed (tlssigner.py: it outlives every reissue), else the certificate StorageForge is served with
+    (STORAGEFORGE_REPORT_CA_FILE). None when there is neither: hosts use their system CAs."""
+    if not (report_url or '').startswith('https://'):
+        return None
+    req = os.environ.get('STORAGEFORGE_TLSREQ_DIR')
+    if req:
+        from . import tlssigner
+        if tlssigner.read_state(req).get('mode') == 'authority':
+            try:
+                pem = open(os.path.join(req, 'public', 'ca.crt')).read().strip()
+            except OSError:
+                pem = ''
+            if pem.startswith('-----BEGIN CERTIFICATE-----'):
+                return pem + '\n'
     path = os.environ.get('STORAGEFORGE_REPORT_CA_FILE')
-    if not (report_url or '').startswith('https://') or not path:
+    if not path:
         return None
     try:
         pem = open(path).read().strip()
