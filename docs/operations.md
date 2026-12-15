@@ -289,7 +289,9 @@ docker compose logs init-secrets | grep -i fingerprint
 
 The authority is constrained to exactly the names and addresses this server goes by when it is made: the sign-in names
 (`STORAGEFORGE_AUTH_DOMAIN`, `STORAGEFORGE_AUTH_DOMAINS`), `STORAGEFORGE_TLS_NAMES`, the host's short name with its `.local` and `.lan`
-forms, its full name, and its addresses. Never `localhost`, a loopback address, a wildcard or the tailnet's name (that one has a
+forms, its full name, and its addresses. Of its IPv6 addresses only a stable one counts: a temporary (privacy) address, which
+changes every day where privacy extensions are on, or a deprecated one is left out for the stable address on the same interface,
+or left out altogether when there is none (name it in `STORAGEFORGE_TLS_NAMES` to have it covered). Never `localhost`, a loopback address, a wildcard or the tailnet's name (that one has a
 certificate from the tailnet). A device that trusts it trusts it for those names and nothing else, so a stolen authority key can vouch
 for no other site. Open the web UI by one of those names: `https://localhost` and `https://127.0.0.1` are not on the certificate.
 

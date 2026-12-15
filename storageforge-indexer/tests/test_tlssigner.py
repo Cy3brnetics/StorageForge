@@ -215,6 +215,47 @@ class Names(unittest.TestCase):
         self.assertEqual(names, ['sf.home.lan', 'also.home.lan', 'forge.office.example', 'nas.home', 'box', 'box.local', 'box.lan', 'box.example.org'])
         self.assertEqual(addrs, ['10.0.0.9', '10.0.0.5', '2001:db8::5'])
 
+    def host_info_seeing(self, v6: str, table: str | None):
+        """host_info() on a host whose default routes leave from 192.0.2.50 and v6, with this /proc/net/if_inet6 (None: there is none)."""
+        class Probe:
+            def __init__(self, family, kind):
+                self.family = family
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def connect(self, where):
+                pass
+            def getsockname(self):
+                return ('192.0.2.50', 1) if self.family == tlssigner.socket.AF_INET else (v6, 1, 0, 0)
+        tmp = Path(tempfile.mkdtemp(prefix='sfinet6-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / 'if_inet6'
+        if table is not None:
+            path.write_text(table)
+        with mock.patch.object(tlssigner.socket, 'socket', Probe):
+            return tlssigner.host_info('box', '', if_inet6=path)['addresses']
+
+    # /proc/net/if_inet6 as a host with IPv6 privacy extensions has it (use_tempaddr=2, as Ubuntu sets): on eth0 a temporary address
+    # (flags 0x01), the stable one it was made from (mngtmpaddr, 0x100), an older temporary one now deprecated (0x21), a link-local one
+    IF_INET6 = (
+        '20010db8000000010000000000aaaa01 02 40 00 01     eth0\n'
+        '20010db8000000010000000000000005 02 40 00 100     eth0\n'
+        '20010db800000001000000000000dead 02 40 00 21     eth0\n'
+        '20010db800000002000000000000000b 03 40 00 00     eth1\n'
+        'fe800000000000000000000000000005 02 40 20 80     eth0\n'
+        '00000000000000000000000000000001 01 80 10 80       lo\n')
+
+    def test_a_temporary_or_deprecated_ipv6_address_is_left_out_for_the_stable_one_beside_it(self):
+        # a temporary address changes every day: an authority made for it would be 'not covered' on the next deploy, every day
+        self.assertEqual(self.host_info_seeing('2001:db8:0:1::aa:aa01', self.IF_INET6), ['192.0.2.50', '2001:db8:0:1::5'])
+        self.assertEqual(self.host_info_seeing('2001:db8:0:1::dead', self.IF_INET6), ['192.0.2.50', '2001:db8:0:1::5'], 'deprecated too')
+        self.assertEqual(self.host_info_seeing('2001:db8:0:1::5', self.IF_INET6), ['192.0.2.50', '2001:db8:0:1::5'], 'a stable one stays')
+        only_temp = '20010db8000000010000000000aaaa01 02 40 00 01     eth0\n'
+        self.assertEqual(self.host_info_seeing('2001:db8:0:1::aa:aa01', only_temp), ['192.0.2.50'], 'no stable one there: no IPv6 address')
+        self.assertEqual(self.host_info_seeing('2001:db8:0:1::aa:aa01', None), ['192.0.2.50', '2001:db8:0:1::aa:aa01'],
+                         'no table to tell by: as before')
+
     def test_label_is_the_operator_s_then_the_sign_in_name_then_the_host(self):
         self.assertEqual(tlssigner.label({'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan'}, HOST, 'Acme'), 'Acme')
         self.assertEqual(tlssigner.label({'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan'}, HOST, None), 'sf.home.lan')

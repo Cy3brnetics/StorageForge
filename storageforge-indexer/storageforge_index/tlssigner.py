@@ -102,9 +102,46 @@ def server_names(env: dict, host_info: dict) -> tuple[list[str], list[str]]:
     return names, addrs
 
 
-def host_info(hostname: str | None = None, fqdn: str | None = None) -> dict:
-    """The host's short name, FQDN and the addresses of its default routes. Run on the host's network (init-secrets): the signer has
-    no network and reads what init saw (host.json)."""
+IF_INET6 = Path('/proc/net/if_inet6')
+IFA_F_TEMPORARY = 0x01                 # an IPv6 privacy address (RFC 8981): a new one every day or so
+IFA_F_DEPRECATED = 0x20                # one past its preferred lifetime, on its way out
+
+
+def _inet6_table(path: Path) -> list[tuple[str, str, int, int]] | None:
+    """(address, interface, scope, flags) for each line of /proc/net/if_inet6, or None when it cannot be read."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    rows = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) != 6 or len(f[0]) != 32:
+            continue
+        try:
+            addr = str(ipaddress.IPv6Address(int(f[0], 16)))
+            rows.append((addr, f[5], int(f[3], 16), int(f[4], 16)))
+        except ValueError:
+            continue
+    return rows
+
+
+def _stable_v6(addr: str, table: list[tuple[str, str, int, int]] | None) -> str | None:
+    """addr, unless it is a temporary or deprecated address: then the stable global address on the same interface (the one the host
+    keeps), or None when it has none. A name constraint and a certificate for an address that changes daily would be 'not covered'
+    on every deploy after. Without a table to tell by, addr as it is."""
+    if table is None:
+        return addr
+    bad = IFA_F_TEMPORARY | IFA_F_DEPRECATED
+    mine = next((r for r in table if r[0] == addr), None)
+    if mine is None or not mine[3] & bad:
+        return addr
+    return next((a for a, dev, scope, flags in table if dev == mine[1] and scope == 0 and not flags & bad), None)
+
+
+def host_info(hostname: str | None = None, fqdn: str | None = None, if_inet6: Path = IF_INET6) -> dict:
+    """The host's short name, FQDN and the addresses of its default routes, an IPv6 one only when stable (_stable_v6). Run on the
+    host's network (init-secrets): the signer has no network and reads what init saw (host.json)."""
     name = hostname or socket.gethostname()
     if fqdn is None:
         fqdn = '' if hostname else socket.getfqdn()
@@ -113,9 +150,13 @@ def host_info(hostname: str | None = None, fqdn: str | None = None) -> dict:
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:
                 s.connect((probe, 9))          # connecting a UDP socket sends nothing
-                addresses.append(s.getsockname()[0])
+                got = s.getsockname()[0]
         except OSError:
-            pass
+            continue
+        if family == socket.AF_INET6:
+            got = _stable_v6(str(ipaddress.IPv6Address(got.split('%')[0])), _inet6_table(Path(if_inet6)))
+        if got:
+            addresses.append(got)
     return {'short': name.split('.')[0], 'fqdn': fqdn, 'addresses': addresses}
 
 
