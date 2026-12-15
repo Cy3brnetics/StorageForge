@@ -829,7 +829,12 @@ class Elevation:
             return None
         status, answer = self._call('POST', '/api/user/info', cookie, client, None)
         data = answer.get('data') if status == 200 and answer.get('status') == 'OK' else None
-        return data if isinstance(data, dict) else None
+        # all three kinds of factor said, as booleans, and whose it is: an answer of another shape (an upgrade that renamed a field)
+        # is no answer, never "no factor"
+        if not isinstance(data, dict) or not isinstance(data.get('display_name'), str) \
+                or not all(isinstance(data.get(k), bool) for k in ('has_totp', 'has_webauthn', 'has_duo')):
+            return None
+        return data
 
     def totp(self, cookie: str, code: str, client: str) -> bool:
         if not cookie or not re.fullmatch(r'\d{6,8}', str(code or '')):

@@ -36,7 +36,10 @@ A person's own code (the sign-in service lets one factor through to these two pa
                                                 Only for an account with no second factor yet: the app asks the sign-in service (POST
                                                 /api/user/info, with the person's own session) at each request, and an account that
                                                 has one gets {code: null, second_factor: true} (it confirms it is them with that
-                                                factor; authelia.config, identity_validation); no answer, 503 and no code
+                                                factor; authelia.config, identity_validation); no answer, or one without all three
+                                                kinds of factor as booleans, 503 and no code. The session asked about must be the
+                                                one the proxy named: one sign-in cookie only, and the answer's display name (4.39
+                                                gives no username there) that of the users file for Remote-User and Remote-Name's
 
 The link is spent (invites.signed_in) when its person first reaches the web UI past the sign-in service, which takes two factors for
 every name: the portal sends them on to the web UI once they have added a second factor and used it; the page's status then says done.
@@ -256,6 +259,10 @@ def register(web, ctx):
         return jsonify(request=rid, kind=kind), 202
 
     # ── a person's own code, with one factor ────────────────────────
+    def no_store(resp):
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
     def own_person(at: str):
         """(the person the proxy names, None), or (None, the answer that refuses): 401 without identity headers, 403 for headers that
         are not the proxy's, for a person in no group that gives a role, or for one turned off here."""
@@ -297,27 +304,36 @@ def register(web, ctx):
         name = who['username']
         # Only an account with no second factor yet is shown a code: one that has one confirms it is them with it. Asked of the sign-in
         # service with this person's own session, at every request; no answer, no code
-        cookie = request.cookies.get(authelia.COOKIE, '')
-        if not cookie:
+        person = next((u for u in authelia.list_users(authelia.folder()) if u['username'].lower() == name.lower()), None)
+        if person is None or person['disabled']:
+            return no_store(jsonify(code=None))           # no account to have mailed a code to
+        cookies = request.cookies.getlist(authelia.COOKIE)
+        if not cookies:
             return jsonify(error='sign in required', signin='/authelia/'), 401
-        info = ctx.elevation().user_info(cookie, request.remote_addr or '')
+
+        def refused(why: str):
+            core.audit(conn(), f'web:{name}', 'codes.self_view', 'denied', None, {'username': name, 'why': why})
+            return jsonify(error=f'refused: {why}'), 403
+        if len(cookies) > 1:                               # which one the sign-in service read is not known
+            return refused('more than one sign-in session cookie')
+        info = ctx.elevation().user_info(cookies[0], request.remote_addr or '')
         if info is None:
             return jsonify(error='the sign-in service did not answer just now: try again in a moment'), 503
-        person = next((u for u in authelia.list_users(authelia.folder()) if u['username'].lower() == name.lower()), None)
-        email = person['email'] if person and not person['disabled'] else ''
+        # the session asked about must be the person the proxy names: 4.39's answer carries their display name (no username), the users
+        # file's for Remote-User, and Remote-Name when the proxy sends it
+        shown = info['display_name']
+        if shown != (person['displayname'] or name) or (who['name'] and who['name'] != shown[:128]):
+            return refused('the sign-in session is not this account\'s')
+        email = person['email']
         now = time.time()
         code = codecatch.STORE.take(email, now) if email else None
         if info.get('has_totp') or info.get('has_webauthn') or info.get('has_duo'):
             if code is not None and codecatch.SELF_SEEN.first(f'withheld:{name}', code, now):     # once for each code held back
                 core.audit(conn(), f'web:{name}', 'codes.self_view', 'denied', None, {'username': name, 'why': 'has a second factor'})
-            resp = jsonify(code=None, second_factor=True)
-            resp.headers['Cache-Control'] = 'no-store'
-            return resp
+            return no_store(jsonify(code=None, second_factor=True))
         if code is not None and codecatch.SELF_SEEN.first(name, code, now):      # once for each code: no copy of it is kept for that
             core.audit(conn(), f'web:{name}', 'codes.self_view', 'ok', None, {'username': name})
-        resp = jsonify(code=code)
-        resp.headers['Cache-Control'] = 'no-store'
-        return resp
+        return no_store(jsonify(code=code))
 
     # ── public: the invite page ─────────────────────────────────────
     def opened(token: str, at: str):

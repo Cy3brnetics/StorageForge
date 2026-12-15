@@ -520,13 +520,22 @@ class OwnCode(Base):
         info = mock.patch.dict(signin.USER_INFO, {'has_totp': False, 'has_webauthn': False, 'has_duo': False})
         info.start()
         self.addCleanup(info.stop)
-        self.web.config['SF_AUTHELIA_SEND'] = signin.fake_authelia
+        self.web.config['SF_AUTHELIA_SEND'] = self.authelia_send
+
+    @staticmethod
+    def authelia_send(method, url, headers, body):
+        """The sign-in service's POST /api/user/info as 4.39.28 answers it: the session's display name (no username), and its factors."""
+        signin.CALLS.append((method, url))
+        m = re.fullmatch(rf'{authelia.COOKIE}=sess-(\S+)', headers.get('Cookie', ''))
+        if method != 'POST' or not url.endswith('/api/user/info') or not m:
+            return 401, {'status': 'KO'}, []
+        return 200, {'status': 'OK', 'data': {'display_name': m[1], **signin.USER_INFO}}, []
 
     def proxied(self, name, groups=('viewers',), web=None):
         """A browser the sign-in service let through with one factor: the proxy's identity headers, and its secret."""
         c = (web or self.web).test_client()
         c.environ_base.update(HTTP_REMOTE_USER=name, HTTP_REMOTE_GROUPS=','.join(groups), **PROXY)
-        c.set_cookie(authelia.COOKIE, COOKIE_VALUE)          # the sign-in service's session, which the app asks about the account
+        c.set_cookie(authelia.COOKIE, f'sess-{name}')        # the sign-in service's session, which the app asks about the account
         return c
 
     def test_an_account_with_a_second_factor_is_shown_no_code(self):
@@ -541,6 +550,36 @@ class OwnCode(Base):
         self.assertEqual(self.audit('codes.self_view'), [('codes.self_view', 'denied', {'username': 'ana', 'why': 'has a second factor'})])
         self.assertIn(('POST', 'https://authelia:9091/authelia/api/user/info'), signin.CALLS)
         self.assertEqual(self.proxied('ana').get('/api/account/code').get_json(), {'code': self.CODE}, 'no factor: the code')
+
+    def test_an_answer_without_its_factors_shows_no_code(self):
+        """An answer that does not say, as booleans, all three kinds of factor (an upgrade that renamed one) is no answer: no code."""
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        for change in ({'has_duo': None}, {'has_totp': 'false'}, {'has_webauthn': 0}):
+            info = {**signin.USER_INFO, **change}
+            info = {k: v for k, v in info.items() if v is not None}
+            with mock.patch.dict(signin.USER_INFO, info, clear=True):
+                r = self.proxied('ana').get('/api/account/code')
+            self.assertEqual(r.status_code, 503, change)
+            self.assertNotIn(self.CODE, r.get_data(as_text=True))
+
+    def test_the_session_asked_about_must_be_the_persons_the_proxy_names(self):
+        codecatch.STORE.put('ben@example.org', self.BENS, time.time())
+        ben = self.proxied('ben')
+        ben.set_cookie(authelia.COOKIE, 'sess-ana')            # ana's session (no factor), with the proxy naming ben (who has none either)
+        r = ben.get('/api/account/code')
+        self.assertEqual(r.status_code, 403)
+        self.assertNotIn(self.BENS, r.get_data(as_text=True))
+        r = self.proxied('ben').get('/api/account/code', headers={'Remote-Name': 'Ana A.'})
+        self.assertEqual(r.status_code, 403, 'the proxy\'s Remote-Name says another person')
+        self.assertNotIn(self.BENS, r.get_data(as_text=True))
+        two = self.web.test_client(use_cookies=False)          # a jar would write its own Cookie header over this one
+        two.environ_base.update(HTTP_REMOTE_USER='ben', HTTP_REMOTE_GROUPS='viewers', **PROXY)
+        r = two.get('/api/account/code', headers={'Cookie': f'{authelia.COOKIE}=sess-ben; {authelia.COOKIE}=sess-ana'})
+        self.assertEqual(r.status_code, 403, 'two session cookies: which one the sign-in service read is not known')
+        self.assertNotIn(self.BENS, r.get_data(as_text=True))
+        self.assertEqual([(o, d['why']) for a, o, d in self.audit('codes.self_view')],
+                         [('denied', 'the sign-in session is not this account\'s')] * 2 + [('denied', 'more than one sign-in session cookie')])
+        self.assertEqual(self.proxied('ben').get('/api/account/code', headers={'Remote-Name': 'ben'}).get_json(), {'code': self.BENS})
 
     def test_no_word_from_the_sign_in_service_no_code(self):
         codecatch.STORE.put('ana@example.org', self.CODE, time.time())
