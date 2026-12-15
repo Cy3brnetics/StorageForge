@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import ipaddress
 import logging
 import shutil
 import smtplib
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -201,6 +203,126 @@ class Receiver(unittest.TestCase):
         self.assertNotIn(CODE, logged)
         self.assertNotIn(CODE.lower(), logged.lower())
 
+    # ── the guards, one by one ──────────────────────────────────────
+    def raw(self) -> socket.socket:
+        """A plain socket past the greeting, for what smtplib will not send."""
+        sock = socket.create_connection(('127.0.0.1', self.server.port), timeout=10)
+        self.addCleanup(sock.close)
+        self.assertTrue(self.read(sock).startswith(b'220'))
+        return sock
+
+    @staticmethod
+    def read(sock) -> bytes:
+        buf = b''
+        while not buf.endswith(b'\r\n') or buf.split(b'\r\n')[-2][3:4] == b'-':
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def closed(self, sock) -> bool:
+        try:
+            return sock.recv(100) == b''
+        except (ConnectionResetError, TimeoutError):
+            return True
+
+    def test_a_command_sent_with_starttls_in_the_same_packet_ends_the_connection(self):
+        sock = self.raw()
+        sock.sendall(b'EHLO localhost\r\n')
+        self.read(sock)
+        sock.sendall(b'STARTTLS\r\nMAIL FROM:<x@y.invalid>\r\n')        # pipelined: would run inside TLS (CVE-2011-0411)
+        self.assertTrue(self.read(sock).startswith(b'501'))
+        self.assertTrue(self.closed(sock))
+
+    def test_too_many_errors_end_the_connection(self):
+        sock = self.raw()
+        replies = b''
+        for _ in range(codecatch.MAX_ERRORS):
+            sock.sendall(b'BOGUS\r\n')
+            replies += self.read(sock)
+        if b'421' not in replies:
+            replies += self.read(sock)                    # the last 502 and the 421 may come apart
+        self.assertEqual(replies.count(b'502'), codecatch.MAX_ERRORS)
+        self.assertIn(b'421', replies)
+        self.assertTrue(self.closed(sock))
+
+    def test_the_recipients_are_capped(self):
+        s = self.smtp()
+        s.ehlo('localhost')
+        s.starttls(context=self.ctx)
+        s.ehlo('localhost')
+        self.assertEqual(s.mail('signin@localhost.invalid')[0], 250)
+        got = [s.rcpt(f'p{i}@invite.invalid')[0] for i in range(codecatch.MAX_RCPT + 1)]
+        self.assertEqual(got, [250] * codecatch.MAX_RCPT + [452])
+
+    def test_dots_are_unstuffed_and_a_lone_dot_ends_the_message(self):
+        seen = []
+        with mock.patch.object(codecatch, 'parse', side_effect=lambda m: seen.append(m)):
+            s = self.smtp()
+            s.ehlo('localhost')
+            s.starttls(context=self.ctx)
+            s.ehlo('localhost')
+            s.mail('signin@localhost.invalid')
+            s.rcpt(TO)
+            s.putcmd('DATA')
+            self.assertEqual(s.getreply()[0], 354)
+            s.send(b'Subject: x\r\n\r\n..starts with a dot\r\n.\r\n')
+            self.assertEqual(s.getreply()[0], 250)
+            self.assertEqual(s.noop()[0], 250, 'the lone dot ended it: the next line is a command again')
+            s.quit()
+        self.assertEqual(seen, [b'Subject: x\r\n\r\n.starts with a dot\r\n'])
+
+    def test_an_idle_connection_is_closed(self):
+        with mock.patch.object(codecatch, 'TIMEOUT', 0.5):
+            sock = self.raw()
+            sock.settimeout(5)
+            started = time.monotonic()
+            self.assertTrue(self.closed(sock))
+            self.assertLess(time.monotonic() - started, 4)
+
+    def test_more_connections_than_the_slots_are_told_to_come_back(self):
+        server = codecatch.Server('127.0.0.1', 0, self.tmp / 'smtp.crt', self.tmp / 'smtp.key', self.store, peer=self.peer)
+        server.slots = threading.BoundedSemaphore(2)
+        server.start()
+        self.addCleanup(server.stop)
+        held = []
+        for _ in range(2):
+            sock = socket.create_connection(('127.0.0.1', server.port), timeout=10)
+            self.addCleanup(sock.close)
+            self.assertTrue(self.read(sock).startswith(b'220'))
+            held.append(sock)
+        extra = socket.create_connection(('127.0.0.1', server.port), timeout=10)
+        self.addCleanup(extra.close)
+        self.assertTrue(self.read(extra).startswith(b'421'))
+        self.assertTrue(self.closed(extra))
+        held[0].sendall(b'QUIT\r\n')
+        self.read(held[0])
+        time.sleep(0.2)
+        again = socket.create_connection(('127.0.0.1', server.port), timeout=10)
+        self.addCleanup(again.close)
+        self.assertTrue(self.read(again).startswith(b'220'), 'a freed slot is taken again')
+
+
+class Peers(unittest.TestCase):
+    def test_a_new_address_is_looked_up_again_and_the_old_one_dropped(self):
+        answers = [{ipaddress.ip_address('172.20.0.7')}]
+        clock = [100.0]
+        with mock.patch('storageforge_index.vault.resolve_ips', side_effect=lambda name, timeout: set(answers[0])) as looked, \
+                mock.patch.object(codecatch.time, 'monotonic', side_effect=lambda: clock[0]):
+            p = codecatch._Peers('authelia')
+            self.assertTrue(p.allowed('172.20.0.7'))
+            self.assertTrue(p.allowed('::ffff:172.20.0.7'), 'the same address, IPv4-mapped')
+            self.assertEqual(looked.call_count, 1)
+            answers[0] = {ipaddress.ip_address('172.20.0.9')}     # the container was made again
+            self.assertFalse(p.allowed('172.20.0.9'), 'not within 5 seconds of the last lookup')
+            clock[0] += 6
+            self.assertTrue(p.allowed('172.20.0.9'))
+            self.assertFalse(p.allowed('172.20.0.7'), 'the old address is gone')
+            clock[0] += 31
+            p.allowed('172.20.0.9')
+            self.assertEqual(looked.call_count, 3, 'and every 30 seconds')
+
 
 class OtherPeers(Receiver):
     """A receiver that takes mail only from the sign-in service's address: anyone else is told no and nothing is read."""
@@ -220,6 +342,9 @@ class OtherPeers(Receiver):
     test_the_certificate_is_the_internal_ones_for_the_name_storageforge = test_starttls_required = None
     test_less_than_tls_1_3_is_refused = test_oversize_refused = test_a_line_longer_than_smtp_allows_ends_the_connection = None
     test_the_recipient_must_be_the_envelopes = test_codes_never_logged = None
+    test_a_command_sent_with_starttls_in_the_same_packet_ends_the_connection = test_too_many_errors_end_the_connection = None
+    test_the_recipients_are_capped = test_dots_are_unstuffed_and_a_lone_dot_ends_the_message = test_an_idle_connection_is_closed = None
+    test_more_connections_than_the_slots_are_told_to_come_back = None
 
 
 class Local(unittest.TestCase):

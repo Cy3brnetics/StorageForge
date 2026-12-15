@@ -929,7 +929,10 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
                        {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
             # past the sign-in service means two factors: an invite whose password was set is spent now (its page then says done)
-            invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
+            try:                      # bookkeeping: it never stands in the way of a sign-in
+                invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
+            except Exception:
+                errlog.trace()
         return user
 
     @login.unauthorized_handler

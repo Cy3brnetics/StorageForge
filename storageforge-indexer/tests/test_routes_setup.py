@@ -398,9 +398,6 @@ class NoAuthority(Base):
         self.assertEqual((st['step'], st['ca_fingerprint']), ('password', None))
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class Codes(Base):
     """The confirmation codes: on the invite page of that account once its password is set through the link, and to an admin."""
@@ -477,6 +474,16 @@ class Codes(Base):
         self.assertEqual(c.get(f'/invite/{ana}/status').get_json(), {'step': 'done'})
         self.assertEqual([d for a, o, d in self.audit('invite.finish')], [{'username': 'ana'}])
 
+    def test_a_failing_invite_lookup_never_blocks_a_sign_in(self):
+        self.invite('ana', role='viewer')
+        person = self.web.test_client()
+        with mock.patch.object(invites, 'signed_in', side_effect=RuntimeError('database gone')), \
+                mock.patch.object(errlog, 'trace') as traced:
+            self.assertEqual(sign_in(person, 'ana', role='viewer', fresh=False).status_code, 200)
+            r = person.get('/api/me')
+        self.assertEqual((r.status_code, r.get_json()['username']), (200, 'ana'))
+        self.assertTrue(traced.called)
+
     def test_codes_are_in_no_log_audit_row_or_table(self):
         ana, = self.invite('ana')
         c = self.public()
@@ -491,3 +498,7 @@ class Codes(Base):
             self.assertNotIn(self.CODE.encode(), wal.read_bytes())
         self.conn = self.db.connect()
         self.addCleanup(self.conn.close)
+
+
+if __name__ == '__main__':
+    unittest.main()
