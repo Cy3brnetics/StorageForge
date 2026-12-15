@@ -3,7 +3,8 @@
 Admin (signed in; writes take a fresh second factor and are audited):
     GET  /api/setup/invites                     each person's latest invite and where it stands, never a token or a link
     POST /api/setup/invites                     {text, days, offer_device}: one account and link per pasted line; the full link (and a
-                                                QR code of it) is in this answer and nowhere else, ever
+                                                QR code of it) is in this answer and nowhere else, ever. Once there is a web authority
+                                                the link ends in #ca=<its fingerprint> (invites.fragment), as a renewed one does
     POST /api/setup/invites/<name>/renew|revoke a new link (the old one stops working), or the link and its unused account taken back
     GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away,
                                                 whether the code receiver runs (codes: off, running or down),
@@ -169,6 +170,7 @@ def register(web, ctx):
         except invites.InviteError as exc:
             return jsonify(error=str(exc)), 400
         by_name = {m['username']: m for m in made}
+        frag = invites.fragment(invites.ca_fingerprint())
         results = []
         for row in rows:
             got = refused.get(row['username']) or by_name.get(row['username'])
@@ -177,7 +179,7 @@ def register(web, ctx):
             if not got['ok']:                          # every refusal is audited: the role above this account's, or the invite's own
                 audit('invite.create', {'username': row['username'], 'role': row['role'], 'reason': got['reason']}, 'denied')
             if got['ok']:
-                url = base() + got['url_path']
+                url = base() + got['url_path'] + frag
                 got = {'username': got['username'], 'ok': True, 'url': url, 'qr_svg': qrsvg.svg(url) or None}
             results.append(got)
         return jsonify(results=results, errors=errors)
@@ -209,7 +211,7 @@ def register(web, ctx):
                                 audit=audit, offer_device=offer if isinstance(offer, bool) else None)
         except invites.InviteError as exc:
             return jsonify(error=str(exc)), 409
-        url = base() + got['url_path']
+        url = base() + got['url_path'] + invites.fragment(invites.ca_fingerprint())
         return jsonify(username=got['username'], url=url, qr_svg=qrsvg.svg(url) or None)
 
     @web.post('/api/setup/invites/<name>/revoke')

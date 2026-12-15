@@ -1093,6 +1093,8 @@
   "invite.trust.heading": "Trust this server",
   "invite.trust.lede": "Your device does not know this server's certificate authority yet. Download it for your device and install it as trusted: it vouches for this server's own names and for nothing else.",
   "invite.trust.fingerprint": "Before you install it, check that its fingerprint is this one:",
+  "invite.trust.fingerprint.link": "Your link names this server's authority by its fingerprint. When your device shows the certificate before you install it, check that its fingerprint is this one:",
+  "invite.mismatch": "Stop: this page was sent a certificate authority other than the one your link names. Someone may be between you and the server. Do not install anything or choose a password here: ask whoever invited you for a new link.",
   "invite.trust.crt": "Windows, Android, Linux and Firefox (.crt)",
   "invite.trust.apple": "iPhone, iPad and Mac (a profile)",
   "invite.trust.cer": "Other systems (.cer)",

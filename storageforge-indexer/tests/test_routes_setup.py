@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import authelia, codecatch, errlog, invites, server, users, webca
+from storageforge_index import authelia, codecatch, errlog, invites, qrsvg, server, users, webca
 from storageforge_index.db import Database
 import signin
 from signin import COOKIE_VALUE, PROXY, confirm, sign_in
@@ -55,6 +55,8 @@ class Base(unittest.TestCase):
             self.ca, _key = webca.make_authority(['sf.test'], [], 'Lab web')
             (self.req / 'public' / 'ca.crt').write_bytes(self.ca)
             self.state.update(mode='authority', ca_fingerprint=webca.fingerprint(self.ca))
+        # what each link carries after a '#' (never sent to the server): the authority's fingerprint, to check the first visit by
+        self.frag = re.escape('#ca=' + webca.fingerprint(self.ca).replace(':', '').lower()) if self.with_ca else ''
         (self.req / 'public' / 'state.json').write_text(json.dumps(self.state))
         env = mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(self.where), 'STORAGEFORGE_DATA_DIR': str(self.tmp),
                                            'STORAGEFORGE_TLSREQ_DIR': str(self.req)})
@@ -106,7 +108,9 @@ class AdminRoutes(Base):
         ok = [x for x in body['results'] if x['ok']]
         self.assertEqual([x['username'] for x in ok], ['ana', 'bob'])
         for x in ok:
-            self.assertRegex(x['url'], r'^https://localhost/invite/[A-Za-z0-9_-]{43}$')
+            self.assertRegex(x['url'], r'^https://localhost/invite/[A-Za-z0-9_-]{43}' + self.frag + '$')
+            self.assertRegex(x['url'], r'#ca=[0-9a-f]{64}$')
+            self.assertEqual(x['qr_svg'], qrsvg.svg(x['url']), 'the QR code is of the link with its fingerprint')
         self.assertEqual([e['line'] for e in body['errors']], [3])
         self.assertEqual([a for a, _o, _d in self.audit('invite.create')], ['invite.create', 'invite.create'])
         listing = c.get('/api/setup/invites')
@@ -114,7 +118,7 @@ class AdminRoutes(Base):
         self.assertEqual({p['username']: p['status'] for p in listing.get_json()['people']}, {'ana': 'invited', 'bob': 'invited'})
         text = listing.get_data(as_text=True)
         for x in ok:
-            self.assertNotIn(x['url'].rsplit('/', 1)[1], text)
+            self.assertNotIn(x['url'].rsplit('/', 1)[1].split('#')[0], text)
         self.assertNotIn('/invite/', text)
 
     def test_the_link_names_the_sign_in_name_and_its_port(self):
@@ -125,7 +129,7 @@ class AdminRoutes(Base):
         c.set_cookie(authelia.COOKIE, COOKIE_VALUE, domain='sf.test')      # the sign-in service's cookie, for the name asked by
         self.assertEqual(confirm(c).status_code, 200)
         r = c.post('/api/setup/invites', json={'text': 'ana,,viewer'})
-        self.assertRegex(r.get_json()['results'][0]['url'], r'^https://sf\.test:8443/invite/[A-Za-z0-9_-]{43}$')
+        self.assertRegex(r.get_json()['results'][0]['url'], r'^https://sf\.test:8443/invite/[A-Za-z0-9_-]{43}' + self.frag + '$')
 
     def test_writes_need_a_fresh_second_factor_and_reads_do_not(self):
         c = self.admin(fresh=False)
@@ -180,9 +184,10 @@ class AdminRoutes(Base):
         c = self.admin()
         r = c.post('/api/setup/invites/ana/renew', json={'days': 1})
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        self.assertRegex(r.get_json()['url'], r'^https://localhost/invite/[A-Za-z0-9_-]{43}$')
+        self.assertRegex(r.get_json()['url'], r'^https://localhost/invite/[A-Za-z0-9_-]{43}' + self.frag + '$')
+        self.assertEqual(r.get_json()['qr_svg'], qrsvg.svg(r.get_json()['url']))
         self.assertEqual(self.public().get(f'/invite/{old}').status_code, 404)
-        new = r.get_json()['url'].rsplit('/', 1)[1]
+        new = r.get_json()['url'].rsplit('/', 1)[1].split('#')[0]
         self.assertEqual(self.public('192.0.2.11').get(f'/invite/{new}').status_code, 200)
         r = c.post('/api/setup/invites/bob/revoke', json={})
         self.assertEqual(r.status_code, 200)
@@ -472,6 +477,10 @@ class NoAuthority(Base):
         tok, = self.invite('ana')
         st = self.public('192.0.2.11').get(f'/invite/{tok}/status').get_json()
         self.assertEqual((st['step'], st['ca_fingerprint']), ('password', None))
+
+    def test_no_authority_no_fingerprint_in_the_link(self):
+        r = self.admin().post('/api/setup/invites', json={'text': 'ana,,viewer'})
+        self.assertRegex(r.get_json()['results'][0]['url'], r'^https://localhost/invite/[A-Za-z0-9_-]{43}$')
 
 
 

@@ -2688,8 +2688,9 @@ def cmd_setup(args) -> int:
         print(f'a new link for {args.name}; the old one no longer works; this one works once, for {args.days:g} day(s), and is shown only now')
     else:
         print(f'invited {args.name} ({args.role}); the link works once, for {args.days:g} day(s), and is shown only now')
-    print(got['url_path'])
-    full = invites.full_url(got['token'])
+    ca = invites.ca_fingerprint()                 # in the link's fragment: the person checks the first visit by it
+    print(got['url_path'] + invites.fragment(ca))
+    full = invites.full_url(got['token'], ca=ca)
     if full:
         print(full)
     if args.qr:

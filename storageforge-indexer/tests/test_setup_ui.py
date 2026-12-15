@@ -164,7 +164,7 @@ class BrowserSetup(unittest.TestCase):
 
         page.click('#setup-people-table tr[data-user="ana"] .setup-copy')
         link = page.evaluate('navigator.clipboard.readText()')
-        self.assertRegex(link, r'^https://127\.0\.0\.1:\d+/invite/[A-Za-z0-9_-]{43}$')
+        self.assertRegex(link, r'^https://127\.0\.0\.1:\d+/invite/[A-Za-z0-9_-]{43}#ca=[0-9a-f]{64}$')
         invite = self.context.new_page()            # the invite page's factor step links the person's own code page
         invite.goto(self.base + '/invite/' + link.rsplit('/', 1)[1])
         self.assertEqual(invite.locator('#step-factor a[href="/account/code"]').count(), 1)
@@ -194,6 +194,42 @@ class BrowserSetup(unittest.TestCase):
         page.click('#setup-people-table tr[data-user="ana"] .setup-copy')
         self.assertNotEqual(page.evaluate('navigator.clipboard.readText()'), link, 'a new link, the old one stops working')
         self.assertIn('done', page.get_attribute('#setup-progress [data-step="people"]', 'class'))
+        self.assertEqual(self.errors, [])
+
+    def test_the_invite_page_checks_the_fingerprint_its_link_carries(self):
+        conn = self.db.connect()
+        try:
+            token = invites.create(conn, self.where, [{'username': 'fpcheck', 'email': '', 'role': 'viewer'}], 'test',
+                                   audit=lambda a, d: None)[0]['token']
+        finally:
+            conn.close()
+        fp = webca.fingerprint(self.ca)
+        page = self.page
+
+        page.goto(f'{self.base}/invite/{token}#ca={fp.replace(":", "").lower()}')
+        page.wait_for_selector('#step-trust:not([hidden])')
+        self.assertEqual(page.text_content('#ca-fp'), fp)
+        self.assertTrue(page.is_visible('#ca-fp-link'), 'the person is told to check it against what their device shows')
+        self.assertFalse(page.is_visible('#ca-mismatch'))
+        self.assertTrue(page.is_enabled('#trust-next'))
+
+        other = webca.fingerprint(webca.make_authority(['sf.test'], [], 'Someone else')[0])
+        page.goto('about:blank')                            # a fresh load: only the fragment differs
+        page.goto(f'{self.base}/invite/{token}#ca={other.replace(":", "")}')
+        page.wait_for_selector('#ca-mismatch:not([hidden])')
+        self.assertEqual(page.text_content('#ca-fp'), other, 'the link\'s fingerprint is the one to check against')
+        self.assertFalse(page.is_visible('#trust-downloads'), 'nothing to install from a server that is not the one named')
+        self.assertFalse(page.is_enabled('#trust-next'))
+        self.assertEqual(page.text_content('#ca-mismatch').strip(), json.loads((STATIC / 'locales' / 'en.json').read_text())['invite.mismatch'])
+
+        page.goto('about:blank')
+        page.goto(f'{self.base}/invite/{token}')          # a link made before links carried it: nothing extra
+        page.wait_for_selector('#step-trust:not([hidden])')
+        self.assertEqual(page.text_content('#ca-fp'), fp)
+        self.assertTrue(page.is_visible('#ca-fp-page'))
+        self.assertFalse(page.is_visible('#ca-fp-link'))
+        self.assertFalse(page.is_visible('#ca-mismatch'))
+        self.assertTrue(page.is_visible('#trust-downloads'))
         self.assertEqual(self.errors, [])
 
     def test_servers_step_table_and_results(self):

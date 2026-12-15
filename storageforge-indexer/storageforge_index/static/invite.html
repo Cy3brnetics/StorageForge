@@ -16,6 +16,7 @@
   <p id="invite-step" class="muted small" hidden></p>
   <p id="invite-loading" class="muted small" data-i18n="invite.loading">Checking your link…</p>
   <p id="invite-msg" class="st-failed small" hidden></p>
+  <p id="ca-mismatch" class="st-failed" role="alert" hidden><strong data-i18n="invite.mismatch">Stop: this page was sent a certificate authority other than the one your link names. Someone may be between you and the server. Do not install anything or choose a password here: ask whoever invited you for a new link.</strong></p>
 
   <section id="step-bad" class="stack" hidden>
     <p data-i18n="invite.bad">This link does not work: it was used, it expired or it was taken back. Ask whoever invited you for a new one.</p>
@@ -24,8 +25,8 @@
   <section id="step-trust" class="stack" hidden>
     <h2 data-i18n="invite.trust.heading">Trust this server</h2>
     <p class="small" data-i18n="invite.trust.lede">Your device does not know this server's certificate authority yet. Download it for your device and install it as trusted: it vouches for this server's own names and for nothing else.</p>
-    <p class="small"><span data-i18n="invite.trust.fingerprint">Before you install it, check that its fingerprint is this one:</span> <code id="ca-fp"></code></p>
-    <ul class="small">
+    <p class="small"><span id="ca-fp-page" data-i18n="invite.trust.fingerprint">Before you install it, check that its fingerprint is this one:</span><span id="ca-fp-link" data-i18n="invite.trust.fingerprint.link" hidden>Your link names this server's authority by its fingerprint. When your device shows the certificate before you install it, check that its fingerprint is this one:</span> <code id="ca-fp"></code></p>
+    <ul id="trust-downloads" class="small">
       <li><a href="/ca.crt" download data-i18n="invite.trust.crt">Windows, Android, Linux and Firefox (.crt)</a></li>
       <li><a href="/ca.mobileconfig" download data-i18n="invite.trust.apple">iPhone, iPad and Mac (a profile)</a></li>
       <li><a href="/ca.cer" download data-i18n="invite.trust.cer">Other systems (.cer)</a></li>

@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import contextlib
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -322,6 +323,24 @@ class Cli(Base):
         self.assertEqual(self.user('alice')['email'], 'a@example.org')
         self.assertIsNotNone(invites.check(self.conn, path.rsplit('/', 1)[1]))
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'invite.create'"), 1)
+
+    def test_setup_invite_link_carries_the_authority_s_fingerprint_once_there_is_one(self):
+        from storageforge_index import qrsvg, webca
+        req = self.tmp / 'tlsreq'
+        (req / 'public').mkdir(parents=True)
+        ca, _key = webca.make_authority(['sf.home.lan'], [], 'Lab web')
+        (req / 'public' / 'ca.crt').write_bytes(ca)
+        frag = '#ca=' + webca.fingerprint(ca).replace(':', '').lower()
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan', 'STORAGEFORGE_HTTPS_PORT': '443',
+                                          'STORAGEFORGE_TLSREQ_DIR': str(req)}):
+            code, out, err = self.run_cli('setup', 'invite', 'alice', '--role', 'admin', '--qr')
+        self.assertEqual(code, 0, err)
+        lines = out.rstrip('\n').split('\n')
+        at = next(i for i, line in enumerate(lines) if line.startswith('https://'))
+        self.assertTrue(lines[at - 1].startswith('/invite/') and lines[at - 1].endswith(frag), lines[at - 1])
+        self.assertRegex(lines[at], r'^https://sf\.home\.lan/invite/[A-Za-z0-9_-]{43}' + re.escape(frag) + '$')
+        self.assertEqual('\n'.join(lines[at + 1:]), qrsvg.terminal(lines[at]), 'the QR code carries it too')
+        self.assertIsNotNone(invites.check(self.conn, lines[at].rsplit('/', 1)[1].split('#')[0]))
 
     def test_setup_invite_with_qr_prints_the_link_s_code_after_it(self):
         from storageforge_index import qrsvg

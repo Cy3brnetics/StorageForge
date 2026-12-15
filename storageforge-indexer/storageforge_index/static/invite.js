@@ -5,12 +5,35 @@
    device step is offered after the second factor when the invite offers it. The token goes only to this server, and the page sends
    no Referer (the server's Referrer-Policy). Public routes are limited to a few requests a minute: the page asks again slowly. On the
    factor step it also asks for the confirmation code the portal mails (/invite/<token>/code, a limit of its own) every few seconds while
-   it is in view, and shows it with a copy button. */
-const INV = { token: decodeURIComponent(location.pathname.split('/')[2] || ''), trust: false, device: false, step: '', timer: null, codeTimer: null };
+   it is in view, and shows it with a copy button.
+   A link made once the server had its authority ends in #ca=<fingerprint> (invites.fragment), which the browser never sends. That is
+   the fingerprint the person is asked to check, and the page warns, and goes no further, when the one it is sent differs. A link
+   without it shows the fingerprint the page is sent, as before. */
+const INV = { token: decodeURIComponent(location.pathname.split('/')[2] || ''), trust: false, device: false, step: '', timer: null, codeTimer: null,
+              linkFp: invLinkFingerprint() };
 const INV_STEPS = ['bad', 'trust', 'password', 'factor', 'device', 'done'];
 const INV_POLL_MS = 20000;
 const INV_CODE_MS = 4000;
 const invEl = (id) => document.getElementById(id);
+
+/* The authority's fingerprint from the link's fragment, as the server writes one (AA:BB:...), or '' when the link has none. */
+function invLinkFingerprint() {
+  const m = /^#(?:.*&)?ca=([0-9a-fA-F]{64})(?:&|$)/.exec(location.hash || '');
+  return m ? m[1].toUpperCase().match(/../g).join(':') : '';
+}
+
+/* The fingerprint to check: the link's when it has one, else the page's. A link's that the page contradicts stops everything here. */
+function invFingerprint(sent) {
+  const mine = INV.linkFp;
+  invEl('ca-fp').textContent = mine || sent || '';
+  invEl('ca-fp-link').hidden = !mine;
+  invEl('ca-fp-page').hidden = !!mine;
+  const mismatch = !!mine && mine !== (sent || '');
+  invEl('ca-mismatch').hidden = !mismatch;
+  invEl('trust-downloads').hidden = mismatch;
+  invEl('trust-next').disabled = mismatch;
+  invEl('pw-submit').disabled = mismatch;
+}
 
 function invSay(text) {
   const msg = invEl('invite-msg');
@@ -59,7 +82,7 @@ async function invLoad() {
   if (s.step === 'done') { invShow(INV.device && INV.step !== 'done' ? 'device' : 'done'); return; }
   INV.device = !!s.device;
   if (s.portal_url) invEl('portal').href = s.portal_url;
-  invEl('ca-fp').textContent = s.ca_fingerprint || '';
+  invFingerprint(s.ca_fingerprint);
   if (s.step === 'trust') INV.trust = true;
   // Continue on the trust step is the person's word, kept until the page is loaded again
   if (s.step === 'trust' && INV.step === 'password') return;

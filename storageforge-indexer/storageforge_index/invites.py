@@ -52,14 +52,29 @@ def url_path(token: str) -> str:
     return f'/invite/{token}'
 
 
-def full_url(token: str, env=None) -> str | None:
-    """https://<sign-in name>[:port]/invite/<token> when the environment names the sign-in domain, else None."""
+def fragment(ca_fingerprint: str | None) -> str:
+    """What a link carries after its '#': the web authority's fingerprint (#ca=<64 hex>), so the person can check the first visit,
+    before their device trusts the server, against what their device shows (invite.js compares it with what the page is sent). A
+    fragment never reaches the server or its logs. '' while there is no authority."""
+    return f'#ca={ca_fingerprint.replace(":", "").lower()}' if ca_fingerprint else ''
+
+
+def ca_fingerprint(env=None) -> str | None:
+    """The fingerprint of the web authority the signer published (tlssigner.read_ca), None while there is none."""
+    from . import tlssigner, webca
+    env = os.environ if env is None else env
+    ca = tlssigner.read_ca(env.get('STORAGEFORGE_TLSREQ_DIR') or tlssigner.TLSREQ_DIR)
+    return webca.fingerprint(ca) if ca is not None else None
+
+
+def full_url(token: str, env=None, ca: str | None = None) -> str | None:
+    """https://<sign-in name>[:port]/invite/<token>[#ca=<fingerprint>] when the environment names the sign-in domain, else None."""
     env = os.environ if env is None else env
     domain = (env.get('STORAGEFORGE_AUTH_DOMAIN') or '').strip().lower().rstrip('.')
     if not domain:
         return None
     port = (env.get('STORAGEFORGE_HTTPS_PORT') or '8443').strip()
-    return f'https://{domain}{"" if port == "443" else ":" + port}{url_path(token)}'
+    return f'https://{domain}{"" if port == "443" else ":" + port}{url_path(token)}{fragment(ca)}'
 
 
 def _seconds(days) -> int:
