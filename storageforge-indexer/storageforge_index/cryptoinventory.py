@@ -907,6 +907,7 @@ ACCOUNTED = {
     'storageforge_index/enclave.py': {'ed25519': 'ssh-user-keys', 'x25519': 'enclave-channel', 'webauthn': 'webauthn'},
     'storageforge_index/enclave_start.py': {'webauthn': 'webauthn'},
     'storageforge_index/enclave_stepup.py': {'webauthn': 'webauthn'},
+    'storageforge_index/hostbatch.py': {'ed25519': 'ssh-user-keys'},      # servers in bulk: the vault key it makes on first use
     'storageforge_index/hostkeys.py': {'ed25519': 'ssh-host-keys'},
     'storageforge_index/infragraph.py': {'nebula': 'nebula'},
     'storageforge_index/inframeasure.py': {'rsa': 'third-party-tools', 'nebula': 'nebula'},          # easy-rsa: OpenVPN's PKI, read by the scan
@@ -934,6 +935,7 @@ ACCOUNTED = {
                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/routes_setup.py': {'webauthn': 'webauthn'},       # whether a person has a factor already (the sign-in service's answer)
     'storageforge_index/share_rclone.py': {'x25519': ('ssh-kex-rclone', 'tls-share-rclone')},
     'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
