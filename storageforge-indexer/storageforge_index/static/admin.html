@@ -14,6 +14,7 @@
   <aside class="sf-sidebar" data-here="admin" aria-label="Workspace navigation">
     <div class="sf-context">
     <nav id="adnav" class="win-nav" aria-label="Administration sections">
+      <button type="button" data-sec="setup" data-i18n="setup.title">Setup</button>
       <button type="button" data-sec="keys" aria-current="page">SSH Keys</button>
       <button type="button" data-sec="connections">Connections</button>
       <button type="button" data-sec="enclave">Enclave, Agent &amp; CA</button>
@@ -36,6 +37,10 @@
     <div id="ad-kpis" class="pve-kpis" style="margin-bottom:14px" hidden></div>
     <div class="win-body">
       <p id="instmsg" role="status" hidden></p>
+      <section id="ad-sec-setup" class="stack" hidden>
+        <div id="setupbox" class="stack" aria-live="polite"></div>
+      </section>
+
       <section id="ad-sec-keys" class="stack">
         <div id="ad-generate-key" class="card stack" hidden>
           <h3>Generate a key</h3>
@@ -140,7 +145,7 @@
       <section id="ad-sec-users" class="stack" hidden>
         <div id="userscard" class="card stack" hidden>
           <h3>Accounts</h3>
-          <p class="muted small">Who has used the web UI, and the role their groups in the sign-in service give them. Accounts, passwords and second factors are the sign-in service's: add a person on the machine with <code>storageforge-index authelia user add NAME --role viewer</code>. Turning a person off here keeps them out of the web UI whatever the sign-in service says.</p>
+          <p class="muted small">Who has used the web UI, and the role their groups in the sign-in service give them. Accounts, passwords and second factors are the sign-in service's: invite people from <a href="/admin#/setup">Setup</a>. Turning a person off here keeps them out of the web UI whatever the sign-in service says.</p>
           <ol id="userlist" class="list"></ol>
           <span id="usermsg" class="muted"></span>
         </div>
@@ -188,7 +193,7 @@
         <div class="card stack">
           <h3>Your sign-in</h3>
           <p class="muted small">Your password, authenticator app and security keys are kept by the sign-in service.</p>
-          <div class="row wrap"><a class="btn" href="/authelia/settings">Manage them there</a><button id="signoutbtn" type="button" class="btn ghost">Sign out</button></div>
+          <div class="row wrap"><a class="btn" href="/authelia/settings">Manage them there</a><a class="btn ghost" href="/account/code" target="_blank" rel="noopener">My confirmation code</a><button id="signoutbtn" type="button" class="btn ghost">Sign out</button></div>
         </div>
       </section>
     </div>
@@ -210,6 +215,7 @@
 <script src="/pqsshview.js"></script>
 <script src="/cryptoinventoryview.js"></script>
 <script src="/adminview.js"></script>
+<script src="/setupview.js"></script>
 <script src="/featuresview.js"></script>
 <script src="/adminpage.js"></script>
 </body>

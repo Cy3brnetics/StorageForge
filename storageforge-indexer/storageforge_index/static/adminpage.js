@@ -3,11 +3,12 @@
    Connections, Secrets, Accounts & Roles, and Audit Log & Backups cleanly in focused sections. */
 
 const AD_SECS = {
+  setup: [t('setup.title'), t('setup.sub')],
   keys: ['SSH Keys', 'Generate and inspect SSH keys kept in the vault.'],
   connections: ['Connections', 'Manage SSH access and platform APIs from one place.'],
   enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, host agents, and short-lived SSH certificates.'],
   secrets: ['Secrets', 'Manage vault secrets used by plan steps.'],
-  users: ['User Management', 'Manage user accounts, one-time invite links, password resets and role permissions.'],
+  users: ['User Management', 'Manage user accounts and role permissions.'],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and essentials backups of this server.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
   features: [t('features.title'), t('features.sub')],
@@ -17,6 +18,7 @@ const AD_SECS = {
 const AD = { sec: 'keys', booted: false };
 
 function adAllowed(sec) {
+  if (sec === 'setup') return can('settings.manage') || can('accounts.manage');
   if (sec === 'connections') return can('keys.view') || can('deploy.view');
   if (sec === 'keys' || sec === 'enclave' || sec === 'secrets') return can('keys.view');
   if (sec === 'users') return can('users.manage') || can('roles.manage');
@@ -50,6 +52,7 @@ function adOpen(sec, push = true) {
   $('#adtitle').textContent = title;
   $('#adsub').textContent = sub;
   if (push && AD.booted) sfPushHash(sfFormatHash([sec]));
+  if (sec === 'setup') loadSetup();
   if (sec === 'keys') loadKeys();
   if (sec === 'connections') loadConnections();
   if (sec === 'enclave') { loadEnclave(); if (sfFeatureOn('agent')) loadAgents(); loadSshCa(); }

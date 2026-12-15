@@ -107,6 +107,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_ANY, r'/api/setup/invites(/[^/]+/(renew|revoke))?', 'accounts.manage'),     # invites (invites.py): new accounts and their one-time links
     (READ, r'/api/setup/codes', 'accounts.manage'),                   # a person's confirmation code, to help them (codecatch.py)
     (READ, r'/api/setup/state', 'settings.manage'),                   # the Setup page: the web authority, people and servers (see _ALSO_ALLOW)
+    (('POST',), r'/api/setup/dismiss', 'settings.manage'),           # this person's own Setup page put away; whoever may see it (see _ALSO_ALLOW)
     (('POST',), r'/api/setup/tls', 'settings.manage'),               # a request to the signer: reissue, switch, a new authority (tlssigner.py)
     (_ANY, r'/api/setup/servers(/.*)?', 'keys.manage'),             # servers in bulk (hostbatch.py): keys installed; the routes also take access.manage, and scans.run or plans.edit for those options
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),
@@ -343,6 +344,7 @@ _ALSO_ALLOW = {
     ('HEAD', '/api/roles'): ('roles.manage',),
     ('GET', '/api/setup/state'): ('accounts.manage',),
     ('HEAD', '/api/setup/state'): ('accounts.manage',),
+    ('POST', '/api/setup/dismiss'): ('accounts.manage',),
 }
 
 

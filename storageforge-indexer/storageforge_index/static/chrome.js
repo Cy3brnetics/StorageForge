@@ -226,8 +226,10 @@ async function sfMountSidebar(sidebar) {
   const chip = sfNode('button', { id: 'threatbanner', type: 'button', class: 'threat sec-unknown', hidden: true });
   const bell = sfNode('button', { id: 'notifchip', type: 'button', class: 'threat nt-none', hidden: true });
   const lock = sfNode('button', { id: 'lock', type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, t('chrome.signout'));
+  // the code the sign-in portal asks for while a person adds a factor (routes_setup.py, /account/code): found from here, not only from a link
   const account = sfNode('div', { class: 'sf-user' },
     sfNode('button', { id: 'prefs', type: 'button', class: 'sf-btn ghost', onclick: sfPreferences }, t('chrome.prefs')),
+    sfNode('a', { id: 'mycode', class: 'sf-btn ghost', href: '/account/code', target: '_blank', rel: 'noopener' }, t('chrome.mycode')),
     lock);
   sidebar.append(sfNode('div', { id: 'sf-account', class: 'sf-account sf-chrome' }, sfNode('div', { class: 'sf-status' }, chip, bell), sfLangSwitcher(), account));
 

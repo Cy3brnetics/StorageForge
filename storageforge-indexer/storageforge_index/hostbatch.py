@@ -234,9 +234,9 @@ def _match(host: str, keys: list[dict], fingerprints: dict[str, set[str]]) -> st
 
 def fetch_keys(targets: list[dict], workers: int = KEY_WORKERS, timeout: float = FETCH_TIMEOUT,
                fingerprints: dict[str, set[str]] | None = None) -> list[dict]:
-    """Each target's host key: [{host, port, user, keys: [{type, fingerprint, match}], match, error}], in the order given. A key's match
-    is 'no' when the pasted lines for its host name other keys, 'unlisted' when fingerprints were pasted and none is its; the row's match
-    is the best of its keys'."""
+    """Each target's host key: [{host, port, user, keys: [{type, fingerprint, match, refused?}], match, error}], in the order given. A
+    key's match is 'no' when the pasted lines for its host name other keys, 'unlisted' when fingerprints were pasted and none is its; such
+    a key carries refused, why it is never confirmable (REFUSED). The row's match is the best of its keys'."""
     fingerprints = fingerprints or {}
 
     def one(t):
@@ -246,11 +246,16 @@ def fetch_keys(targets: list[dict], workers: int = KEY_WORKERS, timeout: float =
             return {**t, 'keys': [], 'match': 'unknown', 'error': str(exc)[:300]}
         for k in keys:
             k['match'] = _match(t['host'], [k], fingerprints)
+            if k['match'] in REFUSED:
+                k['refused'] = REFUSED[k['match']]
         return {**t, 'keys': keys, 'match': _match(t['host'], keys, fingerprints), 'error': None}
     return _bounded(targets, one, workers, timeout,
                     lambda t, why: {**t, 'keys': [], 'match': 'unknown', 'error': f'{t["host"]}:{t["port"]} {why}'})
 
 
+# a key's match that is never confirmable, and why: fetch_keys gives it with the key, refused gives it for a row that names that key
+REFUSED = {'no': 'this key is not the one the pasted fingerprints name for this host: it cannot be confirmed',
+           'unlisted': 'this key is not in the fingerprints you pasted: it cannot be confirmed'}
 _fetched: dict[str, dict] = {}          # actor -> {(host, port): {fingerprint: match}}, with when
 _fetched_lock = threading.Lock()
 
@@ -278,11 +283,7 @@ def refused(actor: str, host: str, port: int, fingerprint: str) -> str | None:
         seen = (mine['hosts'].get((host.lower(), port)) if mine and time.time() - mine['at'] <= _FETCH_KEEP else None) or {}
     if fingerprint not in seen:
         return 'this is not a key fetched for this host: fetch the host keys again and confirm the one shown'
-    if seen[fingerprint] == 'no':
-        return 'this key is not the one the pasted fingerprints name for this host: it cannot be confirmed'
-    if seen[fingerprint] == 'unlisted':
-        return 'this key is not in the fingerprints you pasted: it cannot be confirmed'
-    return None
+    return REFUSED.get(seen[fingerprint])
 
 
 # ── batches ─────────────────────────────────────────────────────────

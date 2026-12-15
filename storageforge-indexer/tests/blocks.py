@@ -39,6 +39,8 @@ HEAVY = {
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
     'test_browser_files_editor.BrowserFilesEditor',
+    'test_setup_ui.BrowserSetup',
+    'test_setup_ui.BrowserTrustsTheAuthority',   # Chromium trusting the web authority through a fresh NSS database (certutil)
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker

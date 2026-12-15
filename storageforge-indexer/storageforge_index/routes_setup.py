@@ -2,10 +2,13 @@
 
 Admin (signed in; writes take a fresh second factor and are audited):
     GET  /api/setup/invites                     each person's latest invite and where it stands, never a token or a link
-    POST /api/setup/invites                     {text, days, offer_device}: one account and link per pasted line; the full link is in
-                                                this answer and nowhere else, ever
+    POST /api/setup/invites                     {text, days, offer_device}: one account and link per pasted line; the full link (and a
+                                                QR code of it) is in this answer and nowhere else, ever
     POST /api/setup/invites/<name>/renew|revoke a new link (the old one stops working), or the link and its unused account taken back
-    GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away
+    GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away,
+                                                and where a phone downloads the authority (its address and a QR code of it)
+    POST /api/setup/dismiss                     {dismissed}: this person puts the Setup page away (it no longer opens at sign-in), or
+                                                takes it back; their own account only, audited, limited
     GET  /api/setup/codes?user=NAME             {username, code}: the confirmation code the sign-in service just mailed that person, if
                                                 any (codecatch.py); a fresh second factor, audited (codes.view, never the code), limited
     POST /api/setup/tls                         {kind}: a request for the signer (tlssigner.py): reissue, switch, new-authority
@@ -68,7 +71,7 @@ from flask_login import current_user, login_required
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-from . import authelia, branding, codecatch, hostbatch, identity, invites, keyinstall, tlssigner, users, webca
+from . import authelia, branding, codecatch, hostbatch, identity, invites, keyinstall, qrsvg, tlssigner, users, webca
 
 STATIC = Path(__file__).with_name('static')
 PUBLIC_LIMIT = '10 per minute'
@@ -79,6 +82,7 @@ NOT_OPEN = 'this link does not work: it was used, it expired or it was taken bac
 _STAND_IN = 'x' * 43                     # looked up in place of a token of the wrong length, so it costs what a real lookup does
 _TOKEN_PATH = re.compile(r'^/invite/(?!assets/)[^/]+')
 DISMISSED_KEY = 'setup.dismissed'        # settings: the accounts that put the Setup page away
+DISMISS_LIMIT = '20 per minute'          # a person putting their own Setup page away or back, per account
 
 
 def log_path(path: str) -> str:
@@ -170,7 +174,8 @@ def register(web, ctx):
             if got is None:
                 continue
             if got['ok']:
-                got = {'username': got['username'], 'ok': True, 'url': base() + got['url_path']}
+                url = base() + got['url_path']
+                got = {'username': got['username'], 'ok': True, 'url': url, 'qr_svg': qrsvg.svg(url) or None}
             results.append(got)
         return jsonify(results=results, errors=errors)
 
@@ -200,7 +205,8 @@ def register(web, ctx):
                                 audit=audit, offer_device=offer if isinstance(offer, bool) else None)
         except invites.InviteError as exc:
             return jsonify(error=str(exc)), 409
-        return jsonify(username=got['username'], url=base() + got['url_path'])
+        url = base() + got['url_path']
+        return jsonify(username=got['username'], url=url, qr_svg=qrsvg.svg(url) or None)
 
     @web.post('/api/setup/invites/<name>/revoke')
     @login_required
@@ -215,19 +221,57 @@ def register(web, ctx):
             return jsonify(error=str(exc)), 409
         return jsonify(revoked=name)
 
+    def dismissed_list(c) -> list:
+        try:
+            got = json.loads(c.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': DISMISSED_KEY}) or '[]')
+        except ValueError:
+            return []
+        return [n for n in got if isinstance(n, str)] if isinstance(got, list) else []
+
     @web.get('/api/setup/state')
     @login_required
     def api_setup_state():
         people = collections.Counter(p['status'] for p in invites.listing(conn()))
-        try:
-            dismissed = json.loads(conn().scalar('SELECT value_json FROM settings WHERE key = :k', {'k': DISMISSED_KEY}) or '[]')
-        except ValueError:
-            dismissed = []
-        return jsonify(tls=tlssigner.read_state(req_dir()),
-                       people={s: people.get(s, 0) for s in ('invited', 'joined', 'expired', 'revoked')},
-                       servers={'total': conn().scalar('SELECT count(*) FROM hosts') or 0,
-                                'scanned': conn().scalar('SELECT count(*) FROM hosts WHERE last_scanned_at IS NOT NULL') or 0},
-                       dismissed=isinstance(dismissed, list) and current_user.username in dismissed)
+        tls = tlssigner.read_state(req_dir())
+        servers = {'total': conn().scalar('SELECT count(*) FROM hosts') or 0,
+                   'scanned': conn().scalar('SELECT count(*) FROM hosts WHERE last_scanned_at IS NOT NULL') or 0}
+        # a step is done once it can be seen done: the web certificate from the authority and covering every name, someone invited,
+        # a server scanned. Setup is finished when all three are; until then it opens for an admin at sign-in (unless put away)
+        done = {'authority': tls.get('mode') == 'authority' and not tls.get('uncovered'),
+                'people': people.get('invited', 0) + people.get('joined', 0) > 0, 'servers': servers['scanned'] > 0}
+        ca_url = base() + '/ca.crt'
+        resp = jsonify(tls=tls, people={s: people.get(s, 0) for s in ('invited', 'joined', 'expired', 'revoked')}, servers=servers,
+                       done=done, finished=all(done.values()), dismissed=current_user.username in dismissed_list(conn()),
+                       ca_url=ca_url, ca_qr_svg=(qrsvg.svg(ca_url) or None) if authority() is not None else None)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    dismiss_writes = limiter.limit(DISMISS_LIMIT, key_func=lambda: f'setup-dismiss:{current_user.get_id()}',
+                                   error_message='too many changes: wait a minute')
+
+    @web.post('/api/setup/dismiss')
+    @login_required
+    @dismiss_writes
+    def api_setup_dismiss():
+        """This person's own Setup page put away (it no longer opens at sign-in) or back: the list is read and written in one transaction,
+        so two people at once both land in it."""
+        want = json_body().get('dismissed')
+        if not isinstance(want, bool):
+            return jsonify(error='dismissed is true or false'), 400
+        me = current_user.username
+        c = conn()
+        with c.tx():
+            c.execute('INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (:k, :v, :t, :a) ON CONFLICT (key) DO NOTHING',
+                      {'k': DISMISSED_KEY, 'v': '[]', 't': int(time.time()), 'a': me})
+            if c.dialect != 'sqlite':                     # sqlite's BEGIN IMMEDIATE holds the write lock already
+                c.execute('SELECT value_json FROM settings WHERE key = :k FOR UPDATE', {'k': DISMISSED_KEY})
+            names = [n for n in dismissed_list(c) if n != me]
+            if want:
+                names.append(me)
+            c.execute('UPDATE settings SET value_json = :v, updated_at = :t, updated_by = :a WHERE key = :k',
+                      {'k': DISMISSED_KEY, 'v': json.dumps(sorted(names)), 't': int(time.time()), 'a': me})
+        audit('setup.dismiss', {'dismissed': want})
+        return jsonify(dismissed=want)
 
     @web.get('/api/setup/codes')
     @login_required

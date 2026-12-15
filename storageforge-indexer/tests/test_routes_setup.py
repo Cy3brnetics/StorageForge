@@ -227,6 +227,70 @@ class AdminRoutes(Base):
         self.assertEqual(c.post('/api/setup/tls', json={'kind': 'everything'}).status_code, 400)
 
 
+class Dismiss(Base):
+    """POST /api/setup/dismiss: a person puts their own Setup page away and takes it back; the list keeps everyone else's."""
+
+    def test_each_person_dismisses_only_their_own_and_back(self):
+        users.create(self.conn, 'rita', PW, 'admin')
+        root, rita = self.admin(fresh=False), self.web.test_client()
+        self.assertEqual(sign_in(rita, 'rita', fresh=False).status_code, 200)
+        r = root.post('/api/setup/dismiss', json={'dismissed': True})
+        self.assertEqual((r.status_code, r.get_json()), (200, {'dismissed': True}), 'no fresh second factor: it is a preference')
+        self.assertIs(root.get('/api/setup/state').get_json()['dismissed'], True)
+        self.assertIs(rita.get('/api/setup/state').get_json()['dismissed'], False)
+        self.assertEqual(rita.post('/api/setup/dismiss', json={'dismissed': True}).status_code, 200)
+        stored = lambda: json.loads(self.conn.scalar("SELECT value_json FROM settings WHERE key = 'setup.dismissed'"))
+        self.assertEqual(stored(), ['rita', 'root'])
+        self.assertEqual(root.post('/api/setup/dismiss', json={'dismissed': False}).status_code, 200)
+        self.assertEqual(stored(), ['rita'])
+        self.assertIs(root.get('/api/setup/state').get_json()['dismissed'], False)
+        self.assertEqual(root.post('/api/setup/dismiss', json={'dismissed': 'yes'}).status_code, 400)
+        self.assertEqual(root.post('/api/setup/dismiss', json={'user': 'rita', 'dismissed': False}).status_code, 200)
+        self.assertEqual(stored(), ['rita'], 'a name in the body is not read: only the signed-in account is')
+        self.assertEqual([(o, d) for _a, o, d in self.audit('setup.dismiss')],
+                         [('ok', {'dismissed': True}), ('ok', {'dismissed': True}), ('ok', {'dismissed': False}), ('ok', {'dismissed': False})])
+
+    def test_many_at_once_all_land_in_the_list(self):
+        names = [f'adm{i}' for i in range(6)]
+        clients = []
+        for n in names:
+            users.create(self.conn, n, PW, 'admin')
+            c = self.web.test_client()
+            self.assertEqual(sign_in(c, n, fresh=False).status_code, 200)
+            clients.append(c)
+        go = threading.Barrier(len(clients))
+        codes = []
+
+        def one(c):
+            go.wait()
+            codes.append(c.post('/api/setup/dismiss', json={'dismissed': True}).status_code)
+        threads = [threading.Thread(target=one, args=(c,)) for c in clients]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(codes, [200] * len(names))
+        self.assertEqual(json.loads(self.conn.scalar("SELECT value_json FROM settings WHERE key = 'setup.dismissed'")), sorted(names))
+
+    def test_rate_limited_and_not_for_a_viewer(self):
+        c = self.admin(fresh=False)
+        got = [c.post('/api/setup/dismiss', json={'dismissed': i % 2 == 0}).status_code for i in range(21)]
+        self.assertEqual(got, [200] * 20 + [429])
+        v = self.web.test_client()
+        self.assertEqual(sign_in(v, 'vera').status_code, 200)
+        self.assertEqual(v.post('/api/setup/dismiss', json={'dismissed': True}).status_code, 403)
+
+    def test_links_and_the_authority_come_with_a_qr_code(self):
+        c = self.admin()
+        r = c.post('/api/setup/invites', json={'text': 'ana,,viewer'}).get_json()['results'][0]
+        self.assertTrue(r['qr_svg'].startswith('<svg'))
+        self.assertEqual(c.post('/api/setup/invites/ana/renew', json={}).get_json()['qr_svg'][:4], '<svg')
+        st = c.get('/api/setup/state').get_json()
+        self.assertEqual((st['done'], st['finished']), ({'authority': True, 'people': True, 'servers': False}, False))
+        self.assertEqual(st['ca_url'], 'https://localhost/ca.crt')
+        self.assertTrue(st['ca_qr_svg'].startswith('<svg'))
+
+
 class PublicPage(Base):
     def test_a_good_link_opens_the_page_and_a_bad_one_the_same_page_as_404(self):
         tok, used, gone = self.invite('ana', 'bob', 'cy')
