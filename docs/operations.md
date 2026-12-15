@@ -251,13 +251,13 @@ People sign in at [Authelia](https://www.authelia.com/), which the stack runs as
 
 | Command | Does |
 | :--- | :--- |
-| `authelia init --domain NAME [--port 8443] [--also NAMES] [--tailnet NAME]` | Writes `configuration.yml` (default deny, two factors for every mapped group, argon2id passwords, password reset off, the portal under `/authelia`, a session cookie for `NAME`, and one for each name of `--also` on the same port and for the `--tailnet` name on 443, each with its portal on that name), and makes what is missing: the JWT, session and storage-encryption secrets (64 hex characters each, 0600), an empty users file, and the internal TLS certificate. Run again, it keeps the secrets, users and certificate. The container's entrypoint runs it at each start from `STORAGEFORGE_AUTH_DOMAIN`, `STORAGEFORGE_AUTH_DOMAINS`, `STORAGEFORGE_TS_DOMAIN` and `STORAGEFORGE_HTTPS_PORT`. With PostgreSQL it uses a database `authelia` on the same server under a login of its own, `authelia` (no superuser, the database's owner and nothing else's), which it makes with the server's credentials, with a password of its own in `secrets/postgres_password`; an installation where Authelia logged in as the server's role is moved over, and Authelia uses the new login from its next restart. `--no-create-database` if someone else makes the database: then Authelia logs in as the server's role, as before |
+| `authelia init --domain NAME [--port 8443] [--also NAMES] [--tailnet NAME]` | Writes `configuration.yml` (default deny, two factors for every mapped group, one only for a person's own confirmation code at `/account/code`, argon2id passwords, password reset off, the portal under `/authelia`, a session cookie for `NAME`, and one for each name of `--also` on the same port and for the `--tailnet` name on 443, each with its portal on that name), and makes what is missing: the JWT, session and storage-encryption secrets (64 hex characters each, 0600), an empty users file, and the internal TLS certificate. Run again, it keeps the secrets, users and certificate. The container's entrypoint runs it at each start from `STORAGEFORGE_AUTH_DOMAIN`, `STORAGEFORGE_AUTH_DOMAINS`, `STORAGEFORGE_TS_DOMAIN` and `STORAGEFORGE_HTTPS_PORT`. With PostgreSQL it uses a database `authelia` on the same server under a login of its own, `authelia` (no superuser, the database's owner and nothing else's), which it makes with the server's credentials, with a password of its own in `secrets/postgres_password`; an installation where Authelia logged in as the server's role is moved over, and Authelia uses the new login from its next restart. `--no-create-database` if someone else makes the database: then Authelia logs in as the server's role, as before |
 | `authelia names [--json]` | The addresses people sign in at: the main name, the extra ones and the tailnet's |
 | `authelia user add NAME --role ROLE \| --group GROUP [--email] [--display-name] [--password-stdin \| --password-env VAR]` | Makes an account (a password of 12 characters or more, argon2id) in the group that gives the role |
 | `authelia user list [--json]`, `passwd NAME`, `groups NAME --role/--group`, `disable NAME`, `enable NAME`, `remove NAME` | The rest of an account's life. Authelia reads its users file again by itself |
 | `authelia groups [--set GROUP=ROLE,… \| --reset] [--json]` | Which group gives which role. Also **Audit → Roles** |
 | `authelia migrate [--dry-run] [--json]` | Moves the accounts the web UI had: see below |
-| `authelia codes` | The one-time codes Authelia wrote to confirm a person registering a second factor (there is no mail server) |
+| `authelia codes` | The one-time codes the sign-in service sent to confirm a person registering a second factor, from the running server (it mails them to the storageforge container, which keeps them in memory a few minutes); with `STORAGEFORGE_CODECATCH=0`, from the file it writes instead |
 | `authelia assets` | Writes the portal's logo and icon again from the name and logo settings (saving them in **Preferences** does it too) |
 
 **White label.** The portal shows the operator's logo and favicon from **Preferences → Name and logo** (served from Authelia's `asset_path`), and the name there as the TOTP issuer and the security-key display name; with no name set, it is the address. An SVG logo cannot be the portal's (Authelia serves a PNG), so the portal then shows none. Authelia writes its own name into its text (a "Powered by" footer and the tab titles) and refuses a translation that leaves it out, so the proxy sends the portal's requests for its text (`/authelia/locales/…`) and its web app manifest to the app, which hands back Authelia's own text with the footer empty and the name made the operator's (`/sign-in/locales/…`, asked of Authelia at most once an hour). The portal's address keeps the path `/authelia/`.
@@ -279,14 +279,53 @@ Running [the installer](install.md#upgrading-to-the-sign-in-service) again over 
 
 ## Certificates
 
-The self-signed certificate lasts 825 days. An alert opens 30 days before the end and goes critical at 7. To replace it, delete it from its volume and deploy again:
+**The web authority.** A fresh install makes a certificate authority of its own for the web UI (the `init-secrets` service, at the
+first deploy) and signs the web certificate with it. A device installs the authority once: from Setup, or from
+`https://<sign-in name>:<port>/ca`. Its fingerprint (SHA-256) is in the first deploy's log:
+
+```bash
+docker compose logs init-secrets | grep -i fingerprint
+```
+
+The authority is constrained to exactly the names and addresses this server goes by when it is made: the sign-in names
+(`STORAGEFORGE_AUTH_DOMAIN`, `STORAGEFORGE_AUTH_DOMAINS`), `STORAGEFORGE_TLS_NAMES`, the host's short name with its `.local` and `.lan`
+forms, its full name, and its addresses. Of its IPv6 addresses only a stable one counts: a temporary (privacy) address, which
+changes every day where privacy extensions are on, or a deprecated one is left out for the stable address on the same interface,
+or left out altogether when there is none (name it in `STORAGEFORGE_TLS_NAMES` to have it covered). Never `localhost`, a loopback address, a wildcard or the tailnet's name (that one has a
+certificate from the tailnet). A device that trusts it trusts it for those names and nothing else, so a stolen authority key can vouch
+for no other site. Open the web UI by one of those names: `https://localhost` and `https://127.0.0.1` are not on the certificate.
+
+**The tls-signer service** is the only holder of the authority's key (volume `sf-webca`) and of the web certificate's key (`sf-tls`,
+which the proxy reads); the app holds neither. It checks every minute, and reissues the certificate (397 days) when 30 days or less are
+left or when a name the authority covers is missing from it. The proxy picks up a new certificate within 30 seconds, without a
+restart, and devices need nothing new. An alert opens if the certificate gets within 30 days of its end anyway, and goes critical at 7:
+then look at `docker compose logs tls-signer`. What it last did is in `docker compose exec storageforge storageforge-index tls state`.
+
+**A name the authority does not cover** (a sign-in name added to `.env` later) is never signed: the old certificate keeps serving, and
+the deploy's log, the signer's log and Setup say so. **Make a new authority** in Setup to cover it: the certificate is reissued at once,
+and every device must install the new authority (the old one no longer matches).
+
+**An install from before the authority** keeps its self-signed certificate, byte for byte, until you choose **Switch to an authority**
+in Setup: that makes the authority and reissues the certificate; browsers then need the authority installed once. Nothing changes
+before that. The same three actions from a shell, for the signer to carry out within seconds:
+
+```bash
+docker compose exec storageforge storageforge-index tls request switch          # or: reissue, new-authority
+docker compose exec storageforge storageforge-index tls state
+```
+
+Hosts that report over `https` trust the authority once there is one, so a reissue changes nothing for them. After a switch or a new
+authority, deploy your jobs again, because each one trusts what it was deployed with. SF Files pinned to the old certificate
+(`storageforge-files index set --pin`) is given the authority instead: `--cafile` with the authority's certificate.
+
+**Your own certificate**: put `tls_cert` and `tls_key` in `./secrets` and delete the ones in the volume, then deploy:
 
 ```bash
 docker compose run --rm --no-deps --entrypoint sh init-secrets -c 'rm -f /secrets/proxy/tls_cert /secrets/proxy/tls_key'
 docker compose up -d
 ```
 
-To use your own, put `tls_cert` and `tls_key` in `./secrets` before that second command. Either way, deploy your jobs again afterwards if they report over `https`, because each one trusts the certificate it was deployed with.
+A certificate the authority did not sign is kept as it is: the signer never replaces it unless you ask to switch.
 
 ## Post-quantum TLS
 

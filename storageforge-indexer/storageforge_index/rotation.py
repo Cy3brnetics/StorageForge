@@ -25,6 +25,7 @@ import shlex
 import subprocess
 import time
 
+from . import authelia, invites
 from .keyinstall import key_session
 from .remote import RemoteError
 from .vault import NoBinding, Vault, VaultError
@@ -253,7 +254,7 @@ def plan(db, conn) -> dict:
         creds = len(v.list_credentials())
     return {'keys': keys,
             'sessions': conn.scalar('SELECT count(*) FROM web_sessions'),
-            'invites': conn.scalar('SELECT count(*) FROM invites WHERE used_at IS NULL AND revoked_at IS NULL'),
+            'invites': conn.scalar('SELECT count(*) FROM invites WHERE used_at IS NULL AND revoked_at IS NULL') + invites.open_count(conn),
             'device_credentials': creds,
             'manual': [{'what': w, 'how': h} for w, h in MANUAL]}
 
@@ -315,7 +316,10 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
                     on_rotated(k['key'], r)
         ended = conn.execute('DELETE FROM web_sessions').rowcount
         revoked = conn.execute('UPDATE invites SET revoked_at = :t WHERE used_at IS NULL AND revoked_at IS NULL', {'t': int(time.time())}).rowcount
-        audit.append(actor, 'rotate.sessions', 'ok', None, None, {'ended': ended, 'invites_revoked': revoked})
+        # and every account invite: a link is a bearer token for a new account. The locked accounts nobody used go with them
+        people = invites.revoke_all(conn, authelia.folder())
+        revoked += people['revoked']
+        audit.append(actor, 'rotate.sessions', 'ok', None, None, {'ended': ended, 'invites_revoked': revoked, 'accounts_removed': people['removed']})
         rewrapped = None
         if new_vault_secret:
             rewrapped = v.rotate_secret(new_vault_secret)

@@ -19,7 +19,7 @@ docker compose up -d --build
 docker compose exec storageforge storageforge-index authelia user add admin --role admin
 ```
 
-The first deploy runs the one-shot `init-secrets` service, which creates the vault secret, session secret and a self-signed certificate in Docker volumes, and exits. No step on the host is needed, so a stack manager can deploy the repo as it is. The certificate names the host's hostname and main address; set `STORAGEFORGE_TLS_NAMES` before the first deploy to add others. Existing secrets in `./secrets` are copied instead of replaced.
+The first deploy runs the one-shot `init-secrets` service, which creates the vault secret, session secret, a web authority of this server's own and the certificate it signs in Docker volumes, and exits; the `tls-signer` service keeps the authority's key and reissues the certificate from then on (docs/operations.md, Certificates). No step on the host is needed, so a stack manager can deploy the repo as it is. The authority covers exactly the sign-in names, the host's names and its main address, never `localhost`; set `STORAGEFORGE_TLS_NAMES` before the first deploy to add others. Existing secrets in `./secrets` are copied instead of replaced.
 
 Back up the vault secret somewhere else: without it the vault cannot be decrypted, and backups never contain it. `docker compose down -v` deletes it.
 

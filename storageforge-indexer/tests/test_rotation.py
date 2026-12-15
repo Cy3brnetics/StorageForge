@@ -139,6 +139,33 @@ class Rotation(unittest.TestCase):
         self.assertEqual([x['key'] for x in r['results']], ['spare'])
         self.assertEqual(self.fleet.pub('fleet'), self.old['pub'])
 
+    def test_every_open_link_is_taken_back_and_its_unused_account_removed(self):
+        from storageforge_index import authelia, invites
+        where = Path(self.tmp) / 'authelia'
+        where.mkdir()
+        authelia.empty_users(where)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_AUTHELIA_DIR': str(where)})
+        env.start()
+        self.addCleanup(env.stop)
+        noop = lambda a, d: None                                                # noqa: E731
+        made = invites.create(self.conn, where, [{'username': n, 'email': '', 'role': 'viewer'} for n in ('ana', 'ben')], 'test', audit=noop)
+        tokens = {m['username']: m['token'] for m in made}
+        invites.set_password(self.conn, where, tokens['ben'], 'a long enough password')
+        bens = authelia._users(where)['ben']['password']
+        self.conn.execute("INSERT INTO invites (token_hash, role, created_by, created_at, expires_at) VALUES ('t1', 'viewer', 'test', 1, :x)",
+                          {'x': int(time.time()) + 3600})
+        self.assertEqual(rotation.plan(self.db, self.conn)['invites'], 3, 'the web UI\'s old invites and the account invites')
+        r = rotation.apply(self.db, self.conn, 'test')
+        self.assertEqual(r['invites_revoked'], 3)
+        self.assertEqual(rotation.plan(self.db, self.conn)['invites'], 0)
+        for t in tokens.values():
+            self.assertIsNone(invites.check(self.conn, t), 'no link made before the rotation works after it')
+        users = authelia._users(where)
+        self.assertNotIn('ana', users, 'the locked account nobody used is gone')
+        self.assertEqual(users['ben']['password'], bens, 'a person who set a password keeps the account')
+        detail = next(e['detail'] for e in AuditLog(self.db, self.conn, None).tail(20) if e['action'] == 'rotate.sessions')
+        self.assertEqual((detail['invites_revoked'], detail['accounts_removed']), (3, ['ana']))
+
     def test_a_new_vault_secret_wraps_everything_again(self):
         r = rotation.apply(self.db, self.conn, 'test', new_vault_secret=b'n' * 40)
         self.assertEqual(r['vault_rewrapped'], 2)

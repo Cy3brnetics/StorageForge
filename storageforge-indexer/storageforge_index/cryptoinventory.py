@@ -54,7 +54,9 @@ AUTHELIA_HOP_EXCEPTION = ('Exception recorded on 2026-12-12, when Authelia becam
                           'internal certificate that hop checks is ECDSA on P-256, made by storageforge-index authelia init and trusted '
                           'by name on that one hop alone, because Authelia\'s TLS (Go) has no post-quantum signature for a certificate yet. '
                           'Until it has: the hop never leaves the compose network, and a forged certificate would need the key in the '
-                          'sf-authelia-tls volume.')
+                          'sf-authelia-tls volume. The same holds for the hop back, where the sign-in service mails its confirmation codes '
+                          'to the app (codecatch.py, STARTTLS, TLS 1.3, OpenSSL\'s hybrid groups first): the app\'s certificate there, '
+                          'smtp.crt, is ECDSA P-256 too, signed by the internal one, and checked against it alone.')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange the controller allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -589,8 +591,10 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
                        'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
     out += _tls_clients(conn)
-    out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
+    out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (signed by the web authority; self-signed on an install from before it) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    out.append(row('web-authority', 'TLS', 'The web authority and the web certificate', 'ECDSA P-256 (web authority and the web certificate)',
+                   'classical-exception', 'Browsers accept no post-quantum certificates; name-constrained to this server\'s names; recorded 2026-12-14 by the owner\'s design.'))
     out.append(row('tls-share-rclone', 'TLS', 'rclone serve / S3 / WebDAV share TLS',
                    'Go crypto/tls (X25519MLKEM768 from Go 1.24+, draft X25519Kyber768Draft00 on Go 1.23, classical X25519 before Go 1.24)',
                    'classical-no-pq',
@@ -786,7 +790,7 @@ def _other(conn) -> list[dict]:
     return [
         row('webauthn', 'Accounts', 'Hardware keys (WebAuthn, FIDO2)', 'ES256: ECDSA on P-256', 'classical-no-pq',
             f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
-        row('authelia-hop', 'Accounts', 'The proxy to the sign-in service', 'TLS 1.3, hybrid key exchange; an internal ECDSA P-256 certificate',
+        row('authelia-hop', 'Accounts', 'The proxy to the sign-in service, and its codes to the app', 'TLS 1.3, hybrid key exchange; internal ECDSA P-256 certificates',
             'classical-exception', AUTHELIA_HOP_EXCEPTION),
         row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
             f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s){rot_note} in the vault.'),
@@ -905,6 +909,7 @@ ACCOUNTED = {
     'storageforge_index/enclave.py': {'ed25519': 'ssh-user-keys', 'x25519': 'enclave-channel', 'webauthn': 'webauthn'},
     'storageforge_index/enclave_start.py': {'webauthn': 'webauthn'},
     'storageforge_index/enclave_stepup.py': {'webauthn': 'webauthn'},
+    'storageforge_index/hostbatch.py': {'ed25519': 'ssh-user-keys'},      # servers in bulk: the vault key it makes on first use
     'storageforge_index/hostkeys.py': {'ed25519': 'ssh-host-keys'},
     'storageforge_index/infragraph.py': {'nebula': 'nebula'},
     'storageforge_index/inframeasure.py': {'rsa': 'third-party-tools', 'nebula': 'nebula'},          # easy-rsa: OpenVPN's PKI, read by the scan
@@ -932,6 +937,7 @@ ACCOUNTED = {
                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/routes_setup.py': {'webauthn': 'webauthn'},       # whether a person has a factor already (the sign-in service's answer)
     'storageforge_index/share_rclone.py': {'x25519': ('ssh-kex-rclone', 'tls-share-rclone')},
     'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
@@ -988,6 +994,7 @@ ACCOUNTED = {
     'storageforge_index/users.py': {'webauthn': 'webauthn'},
     'storageforge_index/vault.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/webauthn.py': {'ecdsa': 'webauthn', 'nist-curve': 'webauthn', 'webauthn': 'webauthn'},
+    'storageforge_index/webca.py': {'ecdsa': 'web-authority', 'nist-curve': 'web-authority'},
     'storageforge_index/wlexport.py': {'pgp': 'upstream-signatures'},
     'agent/examples/sigcheck.rs': {'ed25519': 'agent-signing'},
     'agent/src/batchsig.rs': {'ed25519': 'agent-batch-signatures'},
@@ -1009,7 +1016,6 @@ ACCOUNTED = {
                             'rsa': 'ssh-user-keys', 'nist-curve': ('ssh-user-keys', 'webauthn'), 'webauthn': 'webauthn'},
     'wire/src/noise.rs': {'x25519': 'agent-tunnel', 'curve25519': 'agent-tunnel'},
     'docker/init-secrets.sh': {'nist-curve': 'tls-certificates'},
-    'docker/init-volumes.sh': {'nist-curve': 'tls-certificates'},
     'docker/nginx*.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},
     'docker/edge/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},    # the edge controller's proxy; its own inventory (storageforge_edge/inventory.py) has the detail
     'storageforge_index/edgeconnection.py': {'x25519': 'wireguard-peers'},            # this controller's own way in over the edge network (its row, edge-admin-tunnel, when it has one)

@@ -4,6 +4,7 @@
    No third-party code, so it runs offline under a strict 'self' CSP. */
 
 const $ = (s) => document.querySelector(s);
+const SF_ASKED_HASH = location.hash;      // what the address asked for before the page chose a view: the Setup page never overrides it
 const KINDS = ['Host', 'StoragePool', 'Filesystem', 'MountPoint', 'Symlink'];
 const RADIUS = { Host: 22, StoragePool: 16, Filesystem: 11, MountPoint: 9, Symlink: 8 };
 const DIST = { CONTAINS: 70, MOUNTED_AT: 55, SYMLINK_TO: 75, REPLICATES_TO: 190 };
@@ -1277,6 +1278,24 @@ async function showVersion() {
   el.hidden = false;
 }
 
+/* An admin whose Setup is not finished and not put away goes to Admin → Setup (setupview.js), once a browser session, and only when the
+   address named no view of its own. Only where the certificate service has reported (its state has a mode): a run without it (a
+   development server, a stack still starting) cannot finish the first step, and Setup stays under Admin there. True when the page is
+   leaving for it. */
+async function setupFirst() {
+  try {
+    if (!(can('settings.manage') || can('accounts.manage')) || (SF_ASKED_HASH && SF_ASKED_HASH !== '#')) return false;
+    if (sessionStorage.getItem('sf.setup.checked')) return false;
+    const st = await getJSON('/api/setup/state');
+    sessionStorage.setItem('sf.setup.checked', '1');        // asked once a browser session, whatever the answer
+    if (st.dismissed || st.finished || !st.tls?.mode) return false;
+    location.assign('/admin#/setup');
+    return true;
+  } catch { return false; }       // storage blocked or the state unknown: the page as it is
+  // only for the tests (test_setup_ui.py): a mark that the check above ran, so a test can wait for it; nothing reads it otherwise
+  finally { document.body.dataset.setupChecked = '1'; }
+}
+
 /* An empty install: three steps, each a link into the panel where it is done, ticked when they can be seen to be done. Gone once dismissed. */
 async function firstRun(who) {
   const card = $('#firstrun');
@@ -1308,7 +1327,7 @@ async function boot() {
     routeStart();
     await Promise.all([loadGraph(), loadDesigns()]);
     if (T.mode === 'tasks' && typeof loadTasks === 'function') loadTasks();
-    firstRun(me.username);
+    if (!(await setupFirst())) firstRun(me.username);
   }
   catch (err) { if (!/Sign in/.test(err.message)) alertPanel(err.message); }
   finally { if (!ROUTE.ready) routeStart(); }

@@ -39,7 +39,7 @@ _names = threading.Lock()
 
 ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'users', 'hosts', 'blueprint_archive_v1', 'host_design_sections', 'move_plans', 'audit_log',
              'change_plans', 'storage_tasks', 'settings', 'deploy_access', 'deployed', 'jobs',
-             'host_key_confirmations', 'pq_exceptions', 'host_configs', 'network_devices', 'network_changes', 'schedules', 'roles', 'invites', 'remote_nodes', 'clamav_detections',
+             'host_key_confirmations', 'pq_exceptions', 'host_configs', 'network_devices', 'network_changes', 'schedules', 'roles', 'invites', 'account_invites', 'remote_nodes', 'clamav_detections',
              'security_timelock_queue', 'security_canaries', 'security_quarantine', 'security_retention_holds', 'security_events', 'map_views', 'map_manual', 'map_annotations', 'map_designs',
              'scan_signers', 'security_waivers', 'security_profiles', 'security_retention_policies', 'security_playbooks', 'security_yara_rules', 'security_dashboards', 'security_webauthn',
              'design_versions', 'enclave_stepup',

@@ -92,7 +92,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`. Nor 
 | `--display-name NAME` | The name the web UI shows, at most 64 characters (white label). Set with `site init` on a site that has no name yet; an existing site keeps its own, changed in **Preferences → Name and logo** |
 | `--logo FILE` | An SVG or PNG logo, at most 256 KiB, on this machine |
 | `--site-name NAME` | The site's own name for `site init`. Default: the display name |
-| `--admin-user NAME` | Make the first admin with this name. The password comes from `STORAGEFORGE_ADMIN_PASSWORD`, 12 characters or more, and goes to the app on stdin, never on a command line. Without it, the last steps say how to make the admin yourself |
+| `--admin-user NAME` | Make the first admin with this name. The password comes from `STORAGEFORGE_ADMIN_PASSWORD`, 12 characters or more, and goes to the app on stdin, never on a command line. Without it, the last steps give an invite link (and its QR code) where the admin chooses the password; on a version from before invites, they say how to make the admin yourself |
 | `--admin-email EMAIL` | The first admin's email, in the sign-in service. Optional |
 | `--interactive` | Ask, even with options, which become the answers already chosen. It needs a terminal |
 | `--non-interactive` | Ask nothing, even in a terminal |
@@ -147,7 +147,21 @@ Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- -
 printf '%s\n' "$PW" | docker compose exec -T storageforge storageforge-index authelia user add NAME --role admin --email ADDR --password-stdin
 ```
 
-It does not run `authelia init`: the container's entrypoint does at each start, before the app is healthy. The last steps say to open `https://<sign-in name>:<port>`, sign in, register a second factor (an authenticator app or a security key) and read the one-time code that confirms it is you with `docker compose exec storageforge storageforge-index authelia codes`. A release from before the sign-in service (0.6.11 and older) still gets a local account with `user add`.
+It does not run `authelia init`: the container's entrypoint does at each start, before the app is healthy. The last steps say to open `https://<sign-in name>:<port>`, sign in and register a second factor (an authenticator app or a security key); the one-time code that confirms it is you is shown at `https://<sign-in name>:<port>/account/code`, and `authelia codes` reads it at the shell as a fallback. A release from before the sign-in service (0.6.11 and older) still gets a local account with `user add`.
+
+**Without a password** (no `STORAGEFORGE_ADMIN_PASSWORD`, or an empty one at the question), the installer makes the admin from an invite link instead, at the same point, so the sign-in service still finds an account when it first starts:
+
+```bash
+docker compose exec -T storageforge storageforge-index setup invite NAME --role admin --email ADDR --qr
+```
+
+That is an account that cannot sign in until a password is set through the link. The last steps print the link, `https://<sign-in name>:<port>/invite/<token>`, with its QR code for a phone, and the web authority's fingerprint and download address (`tls state`, `/ca`). The link works once, for 7 days, and is shown only there. On it the admin installs the authority, chooses a password, then signs in and adds a second factor: the confirmation code the portal asks for is shown on the invite page, with nothing to read at the shell. The steps also give the command for a new link, should this one be lost or run out before it is used (the old one then stops working):
+
+```bash
+docker compose exec storageforge storageforge-index setup invite NAME --renew --qr
+```
+
+It works only for an account an invite made whose person has not set a password yet; it refuses any other account. If no link can be made, the steps say instead: with an account of that name already there from an invite, that `--renew` command; on a release from before invites, `authelia user add` as above. Without `--admin-user` at all, the last steps give the `setup invite admin --role admin --qr` command to run.
 
 **An upgrade into the sign-in service** (run the installer again over an installation from before it) does the rest of [Moving to the sign-in service](operations.md#moving-to-the-sign-in-service) for you: it asks for the sign-in name (or takes `--auth-domain`, `.env`'s or the machine's), writes it, starts the new release, runs `authelia migrate` and then `docker compose restart authelia`. The last steps list the accounts that moved, those whose passwords could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read) with the command that gives each a new one, `authelia user passwd NAME`, and any not moved for want of a group. Security keys registered with the old sign-in cannot move: everyone registers a second factor again at their first sign-in. The certificate was made before and does not name the sign-in name, so they also show how to make a new one. It moves them whenever the sign-in service has no accounts yet, so a run that stopped half way is caught up by the next; an upgrade where it has some moves nothing.
 
@@ -206,7 +220,7 @@ Put settings in a file `.env` beside `docker-compose.yml`. One is required, the 
 # .env
 STORAGEFORGE_AUTH_DOMAIN=storageforge.lan              # required: the name browsers open the web UI by, with a dot in it
 # STORAGEFORGE_AUTH_DOMAINS=nas.example.org            # more names people sign in by, separated by commas
-STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the self-signed certificate
+STORAGEFORGE_TLS_NAMES=storageforge.lan,10.0.20.10     # extra names and addresses for the web authority and its certificate
 STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is published on
 # STORAGEFORGE_HTTPS_BIND=127.0.0.1                    # only this machine, for a reverse proxy in front
 # STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf           # refuse browsers and hosts without post-quantum key exchange
@@ -229,7 +243,7 @@ The first start runs the one-shot `init-secrets` service, then exits. It makes t
 
 - the vault secret, which unlocks the encrypted key vault;
 - the session secret;
-- the self-signed certificate.
+- the web authority and the certificate it signs (an install from before keeps its self-signed certificate until you switch: docs/operations.md, Certificates).
 
 The `storageforge` service then writes the sign-in service's configuration, secrets and internal certificate (`authelia init`, at each start), and the `authelia` service starts once it is healthy.
 
@@ -265,7 +279,13 @@ docker compose exec storageforge cat /run/sf-secrets/vault_secret
 
 ### Make the first admin
 
-Accounts are the sign-in service's. Make the first one, in the group that gives `admin`:
+Accounts are the sign-in service's. Make the first one, in the group that gives `admin`, from an invite link:
+
+```bash
+docker compose exec storageforge storageforge-index setup invite admin --role admin --email you@example.org --qr
+```
+
+It prints a one-time link (and with `--qr` its QR code, for a phone): open it, and the page walks you through trusting the web authority, choosing a password and adding a second factor. The link works once, for 7 days (`--days`, 1 hour to 30 days); it is shown only now, and only its hash is kept. Lost it, or it ran out? `setup invite admin --renew --qr` gives a new one and ends the old one; it works only while the account is still an unused invite. Or make the account with a password straight away:
 
 ```bash
 docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
@@ -276,19 +296,20 @@ The sign-in service reads its users file again by itself. To name the site and s
 
 ### Sign in
 
-Open `https://<STORAGEFORGE_AUTH_DOMAIN>:8443`. The browser warns about the certificate the first time. Before you accept it, compare its fingerprint with the one the stack printed:
+Open the invite link, or `https://<STORAGEFORGE_AUTH_DOMAIN>:8443`. The browser warns about the certificate until the device trusts this server's web authority: install it once from the invite page, from **Setup**, or from `https://<STORAGEFORGE_AUTH_DOMAIN>:8443/ca` ([Certificates](operations.md#certificates)). Before you trust it, compare its fingerprint with the one the stack has:
 
 ```bash
-docker compose logs init-secrets | grep -i fingerprint
+docker compose exec storageforge storageforge-index tls state      # ca_fingerprint
+docker compose logs init-secrets | grep -i fingerprint              # the same, from the first deploy
 ```
 
-You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server, so the one-time code that confirms it is you is written to a file instead:
+You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server: the sign-in service mails the one-time code that confirms it is you to the storageforge container itself, on the compose network, which keeps it in memory for a few minutes. With an invite link the code is shown on its page. For an account made with `authelia user add`, open `https://<STORAGEFORGE_AUTH_DOMAIN>:8443/account/code` in another tab, or ask the running server:
 
 ```bash
 docker compose exec storageforge storageforge-index authelia codes
 ```
 
-Add other people with `authelia user add NAME --role viewer` (or `--group GROUP`), each with the role they need. Which group gives which role is in **Audit → Roles**. See [The sign-in service](operations.md#the-sign-in-service) and [Administration](features/administration.md#accounts-and-sign-in).
+At the first admin's first sign-in the **Setup** page opens (later: **Admin → Setup**): the web authority, people in bulk by invite link (paste `name, email, role` lines; each gets a link to copy, show as a QR code or print), and servers in bulk. Each step can be skipped and come back to. From the shell, `setup invite NAME --role viewer` makes one invite, or `authelia user add NAME --role viewer` (or `--group GROUP`) an account with a password, each with the role they need. Which group gives which role is in **Audit → Roles**. See [The sign-in service](operations.md#the-sign-in-service) and [Administration](features/administration.md#accounts-and-sign-in).
 
 ## 3. Your first host
 
@@ -686,7 +707,7 @@ docker compose restart authelia
 docker compose exec storageforge storageforge-index authelia user passwd NAME   # for each account migrate lists as not carried over
 ```
 
-Then open `https://sf.home.lan:8443`, sign in and register a second factor; read the one-time code with `docker compose exec storageforge storageforge-index authelia codes`. Add the name to `STORAGEFORGE_TLS_NAMES` and make a new certificate ([Certificates](operations.md#certificates)) for browsers to stop warning about the name.
+Then open `https://sf.home.lan:8443`, sign in and register a second factor; the one-time code is at `https://sf.home.lan:8443/account/code` (or `docker compose exec storageforge storageforge-index authelia codes`). Add the name to `STORAGEFORGE_TLS_NAMES` and make a new certificate ([Certificates](operations.md#certificates)) for browsers to stop warning about the name.
 
 **With automatic updates on** (`--auto-update`), set `STORAGEFORGE_AUTH_DOMAIN` in `.env` before the release arrives, then move the accounts as above once it is installed: an automatic update does not move them. Without the setting:
 

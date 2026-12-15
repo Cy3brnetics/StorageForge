@@ -66,6 +66,7 @@ CATALOG = (
     ('Administration', (
         ('users.manage', 'See who has used the web UI, and turn a person off here', False),
         ('roles.manage', 'Create and change custom roles, and say which sign-in groups give which role', False),
+        ('accounts.manage', 'Invite new people: make their sign-in accounts, each with a one-time link, renew and take back the links', True),
         ('settings.manage', 'Change report URL, alert channels and the example host', True),
         ('backups.view', 'See backups', False),
         ('backups.manage', 'Make backups and set where they are copied', True),)),
@@ -85,9 +86,10 @@ BUILTIN = {
 }
 
 # Routes every signed-in person may reach: their own session, confirmation, route key and page settings. Signing in is the sign-in
-# service's (identity.py); /api/breakglass exists only on the break-glass socket (breakglass.py).
+# service's (identity.py); /api/breakglass exists only on the break-glass socket (breakglass.py); /api/account/code is a person's own
+# confirmation code, which reads who they are from the proxy itself (routes_setup.py).
 ANYONE = ('/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/version', '/api/breakglass',
-          '/api/branding', '/api/licences')
+          '/api/branding', '/api/licences', '/api/account/code')
 # An account's own hardware keys (the vault's step-up, not a sign-in): any signed-in account lists, enrolls, touches and removes
 # its own. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh confirmation and, once a
 # key is there, a touch on it. What a touch unlocks (holds, the offline key, the airgap) keeps its own permission below.
@@ -102,6 +104,12 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_ANY, r'/api/users(/.*)?', 'users.manage'),
     (READ, r'/api/roles', 'users.manage'),                             # who manages users or roles needs to list them (see _ALSO_ALLOW below)
     (_ANY, r'/api/roles(/.*)?', 'roles.manage'),
+    (_ANY, r'/api/setup/invites(/[^/]+/(renew|revoke))?', 'accounts.manage'),     # invites (invites.py): new accounts and their one-time links
+    (READ, r'/api/setup/codes', 'accounts.manage'),                   # a person's confirmation code, to help them (codecatch.py)
+    (READ, r'/api/setup/state', 'settings.manage'),                   # the Setup page: the web authority, people and servers (see _ALSO_ALLOW)
+    (('POST',), r'/api/setup/dismiss', 'settings.manage'),           # this person's own Setup page put away; whoever may see it (see _ALSO_ALLOW)
+    (('POST',), r'/api/setup/tls', 'settings.manage'),               # a request to the signer: reissue, switch, a new authority (tlssigner.py)
+    (_ANY, r'/api/setup/servers(/.*)?', 'keys.manage'),             # servers in bulk (hostbatch.py): keys installed; the routes also take access.manage, and scans.run or plans.edit for those options
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),
     (('PUT',), r'/api/console/settings', 'settings.manage'),
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
@@ -340,6 +348,9 @@ def required(method: str, path: str) -> str | None:
 _ALSO_ALLOW = {
     ('GET', '/api/roles'): ('roles.manage',),
     ('HEAD', '/api/roles'): ('roles.manage',),
+    ('GET', '/api/setup/state'): ('accounts.manage',),
+    ('HEAD', '/api/setup/state'): ('accounts.manage',),
+    ('POST', '/api/setup/dismiss'): ('accounts.manage',),
 }
 
 
