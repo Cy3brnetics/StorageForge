@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **A share an earlier install wrote can be removed, and a deploy no longer takes it away unseen.** A share in the controller's own `/etc/exports.d/storageforge.exports` or `/etc/samba/storageforge.conf` that this controller's design did not hold (an earlier install, or another controller, wrote it) could not be removed: **Remove…** said it was not in `/etc/exports` or `/etc/exports.d` at all, since that file was skipped as the controller's own. It is now removable whole: the removal goes in the design, and the deploy writes that file again without it, as every shares deploy writes it whole. The shares check now warns of such a share, since deploying any share of that host removes it; **Edit** takes it over to keep it. The share wizard's **Remove it from the host instead…** stays disabled while the controller checks whether the share can go, instead of answering a click with why not. [Plans and scripts](docs/plans-and-scripts.md)
+
 ## 0.6.14 — 2026-12-15
 
 ### Fixed
