@@ -1128,6 +1128,7 @@
   "mycode.heading": "Your confirmation code",
   "mycode.lede": "When the portal asks you for a confirmation code, it appears here. Go back to the portal's tab and type it there.",
   "mycode.waiting": "No code yet. Keep this page open: it checks every few seconds.",
+  "mycode.factor": "Your account already has a second factor: when the portal asks you to confirm it is you, use it there. No code is shown here.",
   "mycode.copy": "Copy the code",
   "mycode.copied": "Copied",
   "mycode.once": "The code works once, for a few minutes. If it has stopped working, ask the portal for a new one.",

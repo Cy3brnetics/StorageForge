@@ -1,7 +1,7 @@
 'use strict';
 /* A person's own confirmation code (mycode.html, routes_setup.py): while they add a second factor at the portal, it mails a code, and
    this page shows it. It asks /api/account/code every few seconds while in view (30 a minute is the limit) and shows the code only
-   while there is one; nothing at all otherwise. */
+   while there is one; nothing at all otherwise. An account that already has a second factor is shown no code, only to use that factor. */
 const MYCODE_MS = 4000;
 const myEl = (id) => document.getElementById(id);
 let myTimer = null;
@@ -11,10 +11,11 @@ function mySay(text) {
   myEl('mycode-msg').hidden = !text;
 }
 
-function myShow(code) {
+function myShow(code, secondFactor = false) {
   myEl('mycode-value').textContent = code || '';
   myEl('mycode-box').hidden = !code;
-  myEl('mycode-waiting').hidden = !!code;
+  myEl('mycode-waiting').hidden = !!code || secondFactor;
+  myEl('mycode-factor').hidden = !secondFactor;
 }
 
 async function myCode() {
@@ -30,7 +31,7 @@ async function myCode() {
   try { body = await r.json(); } catch { /* not JSON */ }
   if (r.status !== 200) { myShow(null); mySay(body.error || t('mycode.failed')); return; }
   mySay('');
-  myShow(body.code);
+  myShow(body.code, !!body.second_factor);             // an account with a second factor confirms it is them with it: no code here
 }
 
 function myPoll(ms = MYCODE_MS) {

@@ -648,11 +648,13 @@ class App:
 class _FromProxy(identity.NamedProxy):
     """X-Forwarded-For and -Proto, believed only from the proxy (proxy_host: its name or address). Anything else that
     reaches the app directly, on a Docker network it shares, could claim any client address. The name is looked up
-    again every 30 seconds (a recreated proxy container gets a new address), and at most every 5 for an unknown peer.
+    again every 30 seconds (a recreated proxy container gets a new address), and at most every 5 for an unknown peer;
+    for an unknown peer whose request says who is signed in, before that request is decided (recheck).
 
-    The lookup never runs inside a request: getaddrinfo has no timeout of its own, and where the container's resolver is
-    slow (an mDNS or search-domain timeout) every request that triggered it waited for it, 8 s at a time. One bounded lookup
-    at start, then a background thread refreshes the addresses while requests read the last ones known."""
+    The lookup runs inside a request only for that recheck, bounded: getaddrinfo has no timeout of its own, and where the
+    container's resolver is slow (an mDNS or search-domain timeout) every request that triggered it waited for it, 8 s at a
+    time. One bounded lookup at start, then a background thread refreshes the addresses while requests read the last ones
+    known; the recheck is one lookup of LOOKUP_SECS at most, at most every RECHECK_SECS."""
 
     def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False, loopback_ok: bool = False):
         # Proto from the nearest proxy only: it is the one that terminated TLS
@@ -702,6 +704,12 @@ class _FromProxy(identity.NamedProxy):
     def _is_proxy(self, peer: str) -> bool:
         return super()._is_proxy(peer) and (self.loopback_ok or not identity.is_loopback(peer))
 
+    def _rechecked(self, environ, peer: str) -> bool:
+        """A request that says who is signed in, from an address not known to be the proxy's: the name looked up again before it is
+        refused (identity.NamedProxy.recheck). Only for such a request: any other one is answered the same whoever sent it."""
+        says_who = any(environ.get('HTTP_' + h.upper().replace('-', '_')) for h in identity.HEADERS)
+        return says_who and self.recheck(peer) and (self.loopback_ok or not identity.is_loopback(peer))
+
     def __call__(self, environ, start_response):
         # /healthz uses no forwarded header and needs no lookup: compose starts the proxy only once the app is healthy, so
         # until then the name doesn't exist, and a DNS server that is slow to say so would time out the health check
@@ -711,7 +719,8 @@ class _FromProxy(identity.NamedProxy):
             # X-Forwarded-For is safe from any proxy, which appends to it. The TLS headers are not: with no proxy named, whoever
             # reached the app could have set them, so the group of these requests is not known (pqtls.py)
             return self.fixed(environ, start_response)
-        if self._is_proxy(environ.get('REMOTE_ADDR', '')):
+        peer = environ.get('REMOTE_ADDR', '')
+        if self._is_proxy(peer) or self._rechecked(environ, peer):
             # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
             # and only where it is the proxy that met the client
             environ[pqtls.TRUSTED] = pqtls.RELAYED_HERE if self.trusted and self._from_here(environ) else self.trusted
@@ -1407,7 +1416,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     ctx = SimpleNamespace(reauth_limit=REAUTH_LIMIT, second_factor=second_factor, handed_on=handed_on, breakglass_mode=breakglass_mode, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
                           arg_num=arg_num, password_stale=password_stale, password_confirmed=password_confirmed,
                           need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download,
-                          proxied=lambda: identity.identity(request.environ, request.headers, trusted))
+                          proxied=lambda: identity.identity(request.environ, request.headers, trusted), elevation=elevation)
     routes_accounts.register(web, ctx)
     routecode.register(web, ctx, session_secret)
 

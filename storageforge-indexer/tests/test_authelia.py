@@ -106,6 +106,51 @@ class Spoofing(Base):
         self.assertEqual(c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER}, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 200)
         self.assertEqual(c.get('/api/me', headers=self.HEADERS, environ_base={'REMOTE_ADDR': '127.0.0.2'}).status_code, 403, 'not without the secret')
 
+    def test_a_proxy_that_started_after_the_app_is_looked_up_again_before_its_first_sign_in_is_refused(self):
+        """At the app's start the proxy's name resolves to nothing (compose starts the proxy once the app is healthy). The first
+        request that says who is signed in, from the address the name now has, is not refused: the name is looked up again then. A
+        stranger is still refused, and makes no lookup more often than every RECHECK_SECS. A proxy that moves is found again."""
+        import ipaddress
+        from storageforge_index import vault
+        users.create(self.conn, 'mallory', PW, 'admin')
+        answer, asked = set(), []
+
+        def resolve(host, timeout=3.0):
+            asked.append(host)
+            return set(answer)
+        with mock.patch.object(vault, 'resolve_ips', side_effect=resolve), mock.patch.dict(os.environ):
+            os.environ.pop(identity.TRUSTED_ENV)
+            web = server.create_app(server.App(self.db), 's' * 48, proxy_hops=1, proxy_host='proxy.test')
+            proxy = web.wsgi_app
+            while not isinstance(proxy, identity.NamedProxy):    # the middlewares around it: ProxyProof, then _FromProxy
+                proxy = proxy.app
+            c = web.test_client()
+
+            def me(addr):
+                return c.get('/api/me', headers={**self.HEADERS, **PROXY_HEADER}, environ_base={'REMOTE_ADDR': addr}).status_code
+            self.assertEqual(asked, ['proxy.test'], 'one lookup at start, which found nothing')
+            answer.add(ipaddress.ip_address('192.0.2.7'))
+            self.assertEqual(me('192.0.2.7'), 200, 'the proxy, now that its name resolves: looked up again, then believed')
+            self.assertEqual(len(asked), 2)
+            self.assertEqual(me('192.0.2.8'), 403, 'a stranger is still refused')
+            self.assertEqual(me('192.0.2.8'), 403)
+            self.assertEqual(len(asked), 2, f'no lookup more often than every {identity.NamedProxy.RECHECK_SECS} s')
+            proxy.checked_at -= identity.NamedProxy.RECHECK_SECS + 1
+            self.assertEqual(me('192.0.2.8'), 403, 'looked up again, and still not the proxy')
+            self.assertEqual(len(asked), 3)
+            # the proxy is recreated with a new address
+            answer.clear()
+            answer.add(ipaddress.ip_address('192.0.2.9'))
+            proxy.checked_at -= identity.NamedProxy.RECHECK_SECS + 1
+            self.assertEqual(me('192.0.2.9'), 200)
+            proxy.checked_at -= identity.NamedProxy.RECHECK_SECS + 1
+            self.assertEqual(me('192.0.2.7'), 403, 'its old address is not the proxy any more')
+            # a request that says nobody's name makes no lookup in the request
+            before = len(asked)
+            self.assertEqual(c.get('/api/me', environ_base={'REMOTE_ADDR': '192.0.2.10'}).status_code, 401)
+            proxy.checked_at -= identity.NamedProxy.RECHECK_SECS + 1
+            self.assertLessEqual(len(asked) - before, 1, 'at most the background refresh')
+
     def test_what_the_proxy_sends_is_checked_too(self):
         c = self.web.test_client()
         for headers in ({'Remote-User': 'a b', 'Remote-Groups': 'admins'}, {'Remote-User': '~breakglass', 'Remote-Groups': 'admins'},
@@ -501,6 +546,19 @@ class OwnCodeRule(Base):
                      '/api/account/code/../me', '/account/code%2F..%2Fapi%2Fme', '//account/code', '/ACCOUNT/CODE', '/invite/x/code'):
             self.assertFalse(any(r.search(path) for r in one), path)
         self.assertEqual(sorted(authelia.ONE_FACTOR_PATHS), ['/account/code', '/api/account/code'])
+
+    def test_an_account_that_has_a_second_factor_elevates_with_it_never_with_a_mailed_code(self):
+        """Authelia 4.39 by default confirms anyone who adds a factor with a mailed code alone (require_second_factor: false): with
+        /account/code that would let someone holding only a password add their own factor to an account that has one. So: an account
+        with a second factor must use it (and is mailed no code), and once it has, adds another without a code. The code page then only
+        ever serves an account with no factor yet, whose password is all there is."""
+        for cfg in (authelia.config('sf.home.lan', 8443, {'admins': 'admin'}), authelia.config('sf.home.lan', 8443, {'admins': 'admin'}, own_code=False)):
+            self.assertEqual(cfg['identity_validation'], {'elevated_session': {'require_second_factor': True, 'skip_second_factor': True}})
+        self.init()
+        written = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertEqual(written['identity_validation']['elevated_session'], {'require_second_factor': True, 'skip_second_factor': True})
+        # the reset-password secret still comes from its file, through the environment, as before
+        self.assertEqual(authelia.env_for_container()['AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE'], '/config/secrets/jwt')
 
     def test_the_written_configuration_has_both_rules(self):
         self.init()

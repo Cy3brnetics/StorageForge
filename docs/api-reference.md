@@ -162,8 +162,8 @@ A person who signed in at the portal with their password and is adding a second 
 
 | Method | Path | Body | |
 | :--- | :--- | :--- | :--- |
-| GET | `/account/code` | | the page: the code when there is one, and to go back to the portal's tab and type it there; its script and styles come from `/invite/assets/` |
-| GET | `/api/account/code` | | `{code}`: the one-time code mailed to the address the users file has for the signed-in name, or `null` while none is waiting; never anyone else's. 403 for a person in no group that gives a role, or turned off here. 30 a minute per person (and at the proxy per address). Audited `codes.self_view` the first time each code is shown (never the code), and refusals |
+| GET | `/account/code` | | the page: the code when there is one, and to go back to the portal's tab and type it there; its script and styles come from `/invite/assets/`. 30 a minute per person, a budget of its own |
+| GET | `/api/account/code` | | `{code}`: the one-time code mailed to the address the users file has for the signed-in name, or `null` while none is waiting; never anyone else's. Only for an account with no second factor yet: the app asks the sign-in service with the person's own session (`POST /authelia/api/user/info`) at each request, and an account with a TOTP device, a security key or Duo gets `{code: null, second_factor: true}` (it confirms it is them with that factor); 503 and no code when the sign-in service does not answer, 401 without its session cookie. 403 for a person in no group that gives a role, or turned off here. 30 a minute per person (and at the proxy per address). Audited `codes.self_view` the first time each code is shown or held back (never the code), and refusals |
 
 ## Keys, access and audit
 

@@ -23,7 +23,8 @@ Public (no sign-in: the person has no account yet; the token is the key, and onl
     GET  /ca, /ca.crt|cer|mobileconfig          the web authority, for a device to trust (the certificate, public)
 
 A person's own code (the sign-in service lets one factor through to these two paths and no others: authelia.ONE_FACTOR_PATHS):
-    GET  /account/code                          the page: go back to the portal's tab and type the code shown here
+    GET  /account/code                          the page: go back to the portal's tab and type the code shown here; 30 a minute per
+                                                person, a budget of its own
     GET  /api/account/code                      {code}: the code mailed to the person the proxy's Remote-User names (or null); 30 a
                                                 minute per person; audited (codes.self_view) the first time each code is shown, never
                                                 the code. Who it is comes from the proxy's identity headers on that request alone
@@ -31,7 +32,11 @@ A person's own code (the sign-in service lets one factor through to these two pa
                                                 session the browser has; and no request here signs anyone in to the web UI or spends a
                                                 link (server.py, the request loader). The code is the one mailed to the address the
                                                 users file has for that name, the address the sign-in service mailed it to, not the
-                                                Remote-Email header: one source, the same one codecatch.py matches, and unique there
+                                                Remote-Email header: one source, the same one codecatch.py matches, and unique there.
+                                                Only for an account with no second factor yet: the app asks the sign-in service (POST
+                                                /api/user/info, with the person's own session) at each request, and an account that
+                                                has one gets {code: null, second_factor: true} (it confirms it is them with that
+                                                factor; authelia.config, identity_validation); no answer, 503 and no code
 
 The link is spent (invites.signed_in) when its person first reaches the web UI past the sign-in service, which takes two factors for
 every name: the portal sends them on to the web UI once they have added a second factor and used it; the page's status then says done.
@@ -101,10 +106,12 @@ def register(web, ctx):
                                error_message='too many looks at codes: wait a minute')
     # a person's own code, asked for as often as the invite page asks: per person (the proxy's Remote-User, believed by then: a request
     # whose identity headers are not the proxy's was refused before any route), else per address
-    own_polls = limiter.limit(f'{codecatch.POLL_PER_MINUTE} per minute',
-                              key_func=lambda: f'account-code:{(request.headers.get("Remote-User") or "").lower() or request.remote_addr}',
+    def own_key() -> str:
+        return f'account-code:{(request.headers.get("Remote-User") or "").lower() or request.remote_addr}'
+    own_polls = limiter.limit(f'{codecatch.POLL_PER_MINUTE} per minute', key_func=own_key, error_message='too many tries: wait a minute')
+    # the page the same per person, a budget of its own (a reload never stops the code from answering): each refused visit is audited
+    own_pages = limiter.limit(f'{codecatch.POLL_PER_MINUTE} per minute', key_func=lambda: 'page-' + own_key(),
                               error_message='too many tries: wait a minute')
-    own_shown: dict[str, str] = {}       # username: the code last shown to them here, so each code is audited once (memory only)
 
     def base() -> str:
         """https://<the name this request came by>[:port]: the port is the sign-in name's, as the proxy passes the name without it."""
@@ -270,6 +277,7 @@ def register(web, ctx):
         return who, None
 
     @web.get('/account/code')
+    @own_pages
     def account_code_page():
         _who, refused = own_person('page')
         if refused:
@@ -287,13 +295,25 @@ def register(web, ctx):
         if refused:
             return refused
         name = who['username']
+        # Only an account with no second factor yet is shown a code: one that has one confirms it is them with it. Asked of the sign-in
+        # service with this person's own session, at every request; no answer, no code
+        cookie = request.cookies.get(authelia.COOKIE, '')
+        if not cookie:
+            return jsonify(error='sign in required', signin='/authelia/'), 401
+        info = ctx.elevation().user_info(cookie, request.remote_addr or '')
+        if info is None:
+            return jsonify(error='the sign-in service did not answer just now: try again in a moment'), 503
         person = next((u for u in authelia.list_users(authelia.folder()) if u['username'].lower() == name.lower()), None)
         email = person['email'] if person and not person['disabled'] else ''
-        code = codecatch.STORE.take(email, time.time()) if email else None
-        if code is not None and own_shown.get(name.lower()) != code:
-            if len(own_shown) > 1000:
-                own_shown.clear()
-            own_shown[name.lower()] = code
+        now = time.time()
+        code = codecatch.STORE.take(email, now) if email else None
+        if info.get('has_totp') or info.get('has_webauthn') or info.get('has_duo'):
+            if code is not None and codecatch.SELF_SEEN.first(f'withheld:{name}', code, now):     # once for each code held back
+                core.audit(conn(), f'web:{name}', 'codes.self_view', 'denied', None, {'username': name, 'why': 'has a second factor'})
+            resp = jsonify(code=None, second_factor=True)
+            resp.headers['Cache-Control'] = 'no-store'
+            return resp
+        if code is not None and codecatch.SELF_SEEN.first(name, code, now):      # once for each code: no copy of it is kept for that
             core.audit(conn(), f'web:{name}', 'codes.self_view', 'ok', None, {'username': name})
         resp = jsonify(code=code)
         resp.headers['Cache-Control'] = 'no-store'

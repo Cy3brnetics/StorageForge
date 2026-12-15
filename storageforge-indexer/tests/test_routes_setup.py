@@ -20,6 +20,7 @@ from unittest import mock
 
 from storageforge_index import authelia, codecatch, errlog, invites, server, users, webca
 from storageforge_index.db import Database
+import signin
 from signin import COOKIE_VALUE, PROXY, confirm, sign_in
 
 PW = 'a long enough password'
@@ -513,12 +514,45 @@ class OwnCode(Base):
         self.addCleanup(codecatch.STORE.clear)
         authelia.add_user(self.where, 'ana', NEW_PW, ['viewers'], email='ana@example.org')
         authelia.add_user(self.where, 'ben', NEW_PW, ['viewers'], email='ben@example.org')
+        seen = mock.patch.object(codecatch, 'SELF_SEEN', codecatch.Seen())
+        seen.start()
+        self.addCleanup(seen.stop)
+        info = mock.patch.dict(signin.USER_INFO, {'has_totp': False, 'has_webauthn': False, 'has_duo': False})
+        info.start()
+        self.addCleanup(info.stop)
+        self.web.config['SF_AUTHELIA_SEND'] = signin.fake_authelia
 
     def proxied(self, name, groups=('viewers',), web=None):
         """A browser the sign-in service let through with one factor: the proxy's identity headers, and its secret."""
         c = (web or self.web).test_client()
         c.environ_base.update(HTTP_REMOTE_USER=name, HTTP_REMOTE_GROUPS=','.join(groups), **PROXY)
+        c.set_cookie(authelia.COOKIE, COOKIE_VALUE)          # the sign-in service's session, which the app asks about the account
         return c
+
+    def test_an_account_with_a_second_factor_is_shown_no_code(self):
+        """Authelia mails a code to anyone who asks to elevate, one factor or not, and takes require_second_factor only for an account
+        it has a preferences row for. So the app asks it, with the person's own session, whether the account has a second factor:
+        then no code, ever, on this page (the person confirms it is them with that factor), and the attempt is audited once per code."""
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        for factor in ('has_totp', 'has_webauthn', 'has_duo'):
+            with mock.patch.dict(signin.USER_INFO, {factor: True}):
+                r = self.proxied('ana').get('/api/account/code')
+                self.assertEqual((r.status_code, r.get_json()), (200, {'code': None, 'second_factor': True}), factor)
+        self.assertEqual(self.audit('codes.self_view'), [('codes.self_view', 'denied', {'username': 'ana', 'why': 'has a second factor'})])
+        self.assertIn(('POST', 'https://authelia:9091/authelia/api/user/info'), signin.CALLS)
+        self.assertEqual(self.proxied('ana').get('/api/account/code').get_json(), {'code': self.CODE}, 'no factor: the code')
+
+    def test_no_word_from_the_sign_in_service_no_code(self):
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        self.web.config['SF_AUTHELIA_SEND'] = lambda *a: (502, {}, [])
+        r = self.proxied('ana').get('/api/account/code')
+        self.assertEqual(r.status_code, 503)
+        self.assertNotIn(self.CODE, r.get_data(as_text=True))
+        c = self.proxied('ana')
+        c.delete_cookie(authelia.COOKIE)
+        r = c.get('/api/account/code')
+        self.assertEqual(r.status_code, 401, 'no session at the sign-in service to ask about')
+        self.assertNotIn(self.CODE, r.get_data(as_text=True))
 
     def test_code_only_for_self(self):
         codecatch.STORE.put('ana@example.org', self.CODE, time.time())
@@ -578,6 +612,32 @@ class OwnCode(Base):
         self.assertEqual(self.audit('codes.self_view'), [('codes.self_view', 'ok', {'username': 'ana'})], 'once for each code')
         self.assertNotIn(self.CODE, '\n'.join(self.said))
         self.assertNotIn(self.CODE, json.dumps(self.conn.all('SELECT * FROM audit_log')))
+
+    def test_nothing_holds_a_code_past_its_expiry(self):
+        start = time.time()
+        codecatch.STORE.put('ana@example.org', self.CODE, start)
+        ana = self.proxied('ana')
+        self.assertEqual(ana.get('/api/account/code').get_json(), {'code': self.CODE})
+        self.assertEqual(len(codecatch.SELF_SEEN), 1)
+        later = start + codecatch.TTL + 1
+        with mock.patch('time.time', return_value=later):
+            self.assertEqual(ana.get('/api/account/code').get_json(), {'code': None}, 'Authelia\'s 5 minutes are over')
+            codecatch.SELF_SEEN.forget(later)
+            self.assertEqual(len(codecatch.SELF_SEEN), 0, 'not even a hash of it is kept')
+            codecatch.STORE.put('ana@example.org', self.CODE, later)        # the same eight characters, mailed again
+            self.assertEqual(ana.get('/api/account/code').get_json(), {'code': self.CODE})
+        self.assertEqual([o for a, o, d in self.audit('codes.self_view')], ['ok', 'ok'], 'a new mail: shown, and audited, again')
+
+    def test_the_page_is_limited_per_person_too(self):
+        ana = self.proxied('ana')
+        got = [ana.get('/account/code').status_code for _ in range(codecatch.POLL_PER_MINUTE + 1)]
+        self.assertEqual(got, [200] * codecatch.POLL_PER_MINUTE + [429])
+        self.assertEqual(self.proxied('ben').get('/account/code').status_code, 200, 'per person')
+        self.assertEqual(ana.get('/api/account/code').status_code, 200, 'the page\'s own budget: the code still answers')
+        refused = self.proxied('nobody-here', groups=('nobody',))
+        got = [refused.get('/account/code').status_code for _ in range(codecatch.POLL_PER_MINUTE + 5)]
+        self.assertEqual(got[-1], 429)
+        self.assertEqual(len(self.audit('codes.self_view')), codecatch.POLL_PER_MINUTE, 'a refusal past the limit writes no row')
 
     def test_a_name_in_a_header_not_from_the_proxy_uses_up_no_ones_limit(self):
         spoofer = self.web.test_client()

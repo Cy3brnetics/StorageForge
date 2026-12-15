@@ -11,6 +11,7 @@ admin on Setup.
                                            up again as containers come and go); a few connections at once, each with a time limit
     parse(message)                         (recipient, code) from Authelia's identity-verification mail, else None
     CodeStore / STORE                      the codes by address: the newest, for Authelia's own 5 minutes or 10 after it was first shown
+    Seen / SELF_SEEN                       which code a person was last shown on their own page, as an HMAC, for at most TTL
     Local / local_codes                    the live codes for `storageforge-index authelia codes` on the machine: a Unix socket in
                                            /run/storageforge (0700, this account's), 0600, only this account's processes; for a
                                            person added from the shell, who has no invite page
@@ -23,6 +24,8 @@ A code is never written anywhere: not to a log line, an audit row, an exception'
 from __future__ import annotations
 
 import email
+import hashlib
+import hmac
 import json
 import email.policy
 import email.utils
@@ -137,6 +140,45 @@ class CodeStore:
 
 
 STORE = CodeStore()                  # the one the server and its routes share
+
+
+class Seen:
+    """Which code each person was last shown (a person's own page, routes_setup.py), so each is audited once: an HMAC of the code under
+    a key of this process, never the code, forgotten TTL after it was first shown, by when no code is alive any more. Bounded."""
+
+    def __init__(self, ttl: int = TTL):
+        self.ttl = ttl
+        self._key = os.urandom(32)
+        self._lock = threading.Lock()
+        self._seen: dict[str, tuple[bytes, float]] = {}    # who: (HMAC of the code, forgotten at)
+
+    def forget(self, now: float) -> int:
+        """Drop what has outlived any code; how many."""
+        with self._lock:
+            gone = [k for k, (_, until) in self._seen.items() if until <= now]
+            for k in gone:
+                del self._seen[k]
+            return len(gone)
+
+    def first(self, who: str, code: str, now: float) -> bool:
+        """Whether this is the first time who is shown this code (and remember it)."""
+        self.forget(now)
+        digest = hmac.new(self._key, code.encode(), hashlib.sha256).digest()
+        key = (who or '').lower()
+        with self._lock:
+            if self._seen.get(key, (None,))[0] == digest:
+                return False
+            self._seen.pop(key, None)
+            self._seen[key] = (digest, now + self.ttl)
+            while len(self._seen) > MAX_CODES:
+                del self._seen[next(iter(self._seen))]
+            return True
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+SELF_SEEN = Seen()                   # a person's own page: one audit row for each code shown there
 
 
 # ── who may send ────────────────────────────────────────────────────

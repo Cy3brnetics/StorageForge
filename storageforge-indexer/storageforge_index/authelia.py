@@ -366,6 +366,12 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
                     'cookies': [{'domain': n, 'authelia_url': f'{public_url(n, p)}/authelia', 'default_redirection_url': f'{public_url(n, p)}/'}
                                 for n, p in names]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
+        # Adding a factor takes a confirmation (elevation). Authelia's default takes a mailed code alone even from an account that has
+        # a second factor; with the code shown on a page one factor reaches (/account/code), a password alone would then add a
+        # factor. So an account with a second factor must elevate with it, and is mailed no code; once it has signed in with it, it
+        # adds another without one. Only an account with no factor yet is confirmed by a code. (reset_password's secret comes from
+        # the environment: env_for_container)
+        'identity_validation': {'elevated_session': {'require_second_factor': True, 'skip_second_factor': True}},
         'storage': store,
         'notifier': notifier(codes),
         # what Authelia trusts besides the system's authorities: the internal certificate, the issuer of the code receiver's
@@ -814,6 +820,16 @@ class Elevation:
         return {'Cookie': f'{COOKIE}={cookie}', 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': u[1] if u else '',
                 'X-Forwarded-URI': '/authelia/', 'X-Forwarded-For': client, 'Origin': self.public,
                 'Content-Type': 'application/json', 'Accept': 'application/json'}
+
+    def user_info(self, cookie: str, client: str) -> dict | None:
+        """What the sign-in service knows of the session's person ({method, has_totp, has_webauthn, has_duo, ...}), or None when it
+        did not say. POST, as its portal does: that also makes the person's preferences row, without which Authelia 4.39 reads every
+        account as having no second factor (LoadUserInfo selects from it) and so does not apply require_second_factor to it."""
+        if not cookie:
+            return None
+        status, answer = self._call('POST', '/api/user/info', cookie, client, None)
+        data = answer.get('data') if status == 200 and answer.get('status') == 'OK' else None
+        return data if isinstance(data, dict) else None
 
     def totp(self, cookie: str, code: str, client: str) -> bool:
         if not cookie or not re.fullmatch(r'\d{6,8}', str(code or '')):

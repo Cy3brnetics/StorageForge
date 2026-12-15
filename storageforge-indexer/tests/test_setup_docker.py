@@ -7,7 +7,9 @@ that is not the sign-in service is refused by the receiver, and no code is in an
 
 And a person's own code (/account/code): ben, signed in at the portal with his password alone, starts adding a second factor; his
 one-factor session reads the code at /api/account/code through the proxy, cara's one-factor session does not get it, a browser with no
-session is sent to the portal (401 for the API), and one factor reaches nothing else.
+session is sent to the portal (401 for the API), and one factor reaches nothing else. Then ben, who has a factor now: (a) with his
+password alone, the code Authelia mails him is held back from his page and Authelia refuses a factor added on one factor; (b) signed in
+with his factor, he adds another with no code. No warm-up: the app finds the proxy, which started after it, at its first sign-in.
 
     STORAGEFORGE_TEST_SETUP_DOCKER=1 PYTHONPATH=$PWD:$PWD/tests python -m unittest test_setup_docker"""
 from __future__ import annotations
@@ -172,6 +174,51 @@ out['totp_finish'] = call(ben, 'POST', '/authelia/api/secondfactor/totp/register
 out['second'] = call(ben, 'POST', '/authelia/api/secondfactor/totp', {'token': totp(secret, now + 1)}) if secret else None
 out['ben_me'] = call(ben, 'GET', '/api/me')
 out['ben_code_two_factors'] = call(ben, 'GET', '/api/account/code')[0]
+used = {now, now + 1}
+
+
+def fresh(secret):
+    # a TOTP code of a step not used yet by this person (Authelia keeps one history of steps per user, whatever the secret), within
+    # its skew of one step either side; when all three are used, the next step
+    while True:
+        cur = int(time.time()) // 30
+        step = next((s for s in (cur, cur - 1, cur + 1) if s not in used), None)
+        if step is not None:
+            used.add(step)
+            return totp(secret, step)
+        time.sleep(31 - time.time() % 30)
+
+
+def new_codes(op, seconds):
+    seen, started = set(), time.time()
+    while time.time() - started < seconds:
+        status, body = call(op, 'GET', '/api/account/code')
+        if status == 200 and isinstance(body, dict) and body.get('code'):
+            seen.add(body['code'])
+        time.sleep(0.5)
+    return sorted(seen - {code})
+
+
+# (a) ben has a second factor now: with his password alone he cannot elevate, and no code is mailed
+again = browser()
+out['a_first'] = call(again, 'POST', '/authelia/api/firstfactor', {'username': 'ben', 'password': os.environ['PW'], 'keepMeLoggedIn': False})
+out['a_state'] = call(again, 'GET', '/authelia/api/user/session/elevation')
+out['a_elevation_start'] = call(again, 'POST', '/authelia/api/user/session/elevation')
+out['a_page'] = call(again, 'GET', '/api/account/code')
+out['a_new_codes'] = new_codes(again, 6)
+out['a_state_after'] = call(again, 'GET', '/authelia/api/user/session/elevation')
+out['a_register'] = call(again, 'PUT', '/authelia/api/secondfactor/totp/register', {'algorithm': 'SHA1', 'length': 6, 'period': 30})
+# (b) with his second factor he adds another without any code
+out['b_second'] = call(again, 'POST', '/authelia/api/secondfactor/totp', {'token': fresh(secret)})
+out['b_state'] = call(again, 'GET', '/authelia/api/user/session/elevation')
+status, body = call(again, 'PUT', '/authelia/api/secondfactor/totp/register', {'algorithm': 'SHA1', 'length': 6, 'period': 30})
+out['b_register_start'] = [status, body if status != 200 else 'secret given']
+secret2 = (body.get('data') or {}).get('base32_secret', '') if isinstance(body, dict) else ''
+out['b_register_finish'] = call(again, 'POST', '/authelia/api/secondfactor/totp/register', {'token': fresh(secret2)}) if secret2 else None
+out['b_new_codes'] = new_codes(again, 3)
+third = browser()
+out['b_signin_first'] = call(third, 'POST', '/authelia/api/firstfactor', {'username': 'ben', 'password': os.environ['PW'], 'keepMeLoggedIn': False})
+out['b_signin_second'] = call(third, 'POST', '/authelia/api/secondfactor/totp', {'token': fresh(secret2)}) if secret2 else None
 print(json.dumps({'out': out, 'code': code}))
 """
 
@@ -249,7 +296,9 @@ class CodeReachesTheInvitePage(unittest.TestCase):
         if r.returncode:
             self.fail(f'client: {r.stdout}{r.stderr}\nauthelia: {self.logs(self.auth)[-3000:]}\napp: {self.logs(self.app)[-3000:]}')
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        why = f'\n{json.dumps(got["out"], indent=1)}\nauthelia: {self.logs(self.auth)[-3000:]}\napp: {self.logs(self.app)[-2000:]}'
+        errors = '\n'.join([line[:400] for line in self.logs(self.auth).splitlines() if 'level=error' in line or 'level=warn' in line][-15:])
+        why = (f'\n{json.dumps(got["out"], indent=1)}\nauthelia errors: {errors}\nauthelia: {self.logs(self.auth)[-3000:]}'
+               f'\napp: {self.logs(self.app)[-2000:]}')
         return got['out'], got['code'], why
 
     def no_code_anywhere(self, code: str, data: Path):
@@ -342,14 +391,6 @@ class CodeReachesTheInvitePage(unittest.TestCase):
         else:
             self.fail('the sign-in service did not start: ' + self.logs(self.auth)[-3000:])
         self.assertIn('codecatch: taking the sign-in service\'s confirmation codes on', self.logs(self.app))
-        # The app learns the proxy's address in the background, set off by a request from it and at most every 5 seconds for an
-        # unknown peer (identity.NamedProxy): the request that sets it off is judged by what was known before. The proxy started after
-        # the app, so two requests through it 6 seconds apart, then a moment for the lookup, before anyone signs in
-        warm = (f'import ssl, urllib.request; urllib.request.urlopen("https://{self.DOMAIN}:{self.PORT}/invite/assets/style.css", '
-                'context=ssl.create_default_context(cafile="/live/proxy.crt"), timeout=10).read()')
-        for pause in (6, 1 + identity.NamedProxy.LOOKUP_SECS):
-            self.docker('exec', self.app, 'python', '-c', warm)
-            time.sleep(pause)
         return live, data, made
 
     def test_the_code_reaches_the_invite_page_and_the_link_is_spent_at_the_sign_in(self):
@@ -413,6 +454,21 @@ class CodeReachesTheInvitePage(unittest.TestCase):
         self.assertEqual((out['totp_start'], out['totp_finish'][0], out['second'][0]), (200, 200, 200), why)
         self.assertEqual((out['ben_me'][0], out['ben_me'][1].get('username')), (200, 'ben'), why)
         self.assertEqual(out['ben_code_two_factors'], 200, why)
+        # (a) ben has a second factor now. With his password alone: Authelia mails a code to whoever asks to elevate, one factor or not
+        # (its POST checks nothing), but his page holds it back, and once the app has asked about him Authelia itself refuses a factor
+        # added on one factor (require_second_factor)
+        self.assertEqual(out['a_first'][0], 200, why)
+        self.assertEqual(out['a_page'], [200, {'code': None, 'second_factor': True}], why)
+        self.assertEqual(out['a_new_codes'], [], 'no code reached /api/account/code' + why)
+        self.assertTrue(out['a_state_after'][1]['data']['require_second_factor'], why)
+        self.assertEqual((out['a_register'][0], out['a_register'][1]['data']), (403, {'elevation': False, 'first_factor': False, 'second_factor': True}),
+                         'no factor added on a password' + why)
+        # (b) with his second factor he adds another, and no code is mailed
+        self.assertEqual(out['b_second'][0], 200, why)
+        self.assertEqual(out['b_register_start'][0], 200, why)
+        self.assertEqual(out['b_register_finish'][0], 200, why)
+        self.assertEqual(out['b_new_codes'], [], why)
+        self.assertEqual(out['b_signin_second'][0], 200, 'the factor he added signs him in' + why)
         # audited once without the code; cara's one-factor visits signed nobody in
         import sqlite3
         db = sqlite3.connect(f'file:{data / "idx.db"}?mode=ro', uri=True)
@@ -421,8 +477,12 @@ class CodeReachesTheInvitePage(unittest.TestCase):
                               'ORDER BY audit_id').fetchall()
         finally:
             db.close()
-        self.assertEqual([r[:3] for r in rows], [('web:ben', 'codes.self_view', 'ok'), ('web:ben', 'web.login', 'ok')], rows)
+        self.assertEqual([r[:3] for r in rows[:2]], [('web:ben', 'codes.self_view', 'ok'), ('web:ben', 'web.login', 'ok')], f'{rows}{why}')
         self.assertEqual(json.loads(rows[0][3]), {'username': 'ben'})
+        # then each code held back from him, once he had a factor (his spent one, and the one (a) had mailed): once each, never the code
+        self.assertTrue(rows[2:], f'{rows}{why}')
+        for r in rows[2:]:
+            self.assertEqual((r[:3], json.loads(r[3])), (('web:ben', 'codes.self_view', 'denied'), {'username': 'ben', 'why': 'has a second factor'}))
         self.no_code_anywhere(code, data)
 
 

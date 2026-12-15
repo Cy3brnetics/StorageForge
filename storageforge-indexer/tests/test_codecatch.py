@@ -397,5 +397,32 @@ class Listen(unittest.TestCase):
         self.assertTrue(codecatch.enabled({'STORAGEFORGE_CODECATCH': '1'}))
 
 
+class Seen(unittest.TestCase):
+    """Which code a person was last shown on their own page, so each is audited once: no copy of the code, and nothing kept past the
+    longest a code lives."""
+
+    def test_each_code_once_and_never_the_code_itself(self):
+        seen = codecatch.Seen()
+        self.assertTrue(seen.first('ana', 'K7Q2M9XA', 100.0))
+        self.assertFalse(seen.first('ana', 'K7Q2M9XA', 101.0), 'the same code again: already audited')
+        self.assertTrue(seen.first('ben', 'K7Q2M9XA', 101.0), 'per person')
+        self.assertTrue(seen.first('ana', 'ZZ3P8W2B', 102.0), 'a new code')
+        held = repr(vars(seen)) + repr(list(vars(seen).values()))
+        self.assertNotIn('K7Q2M9XA', held)
+        self.assertNotIn('ZZ3P8W2B', held)
+        self.assertNotIn(b'K7Q2M9XA', b''.join(d for d, _ in seen._seen.values()))
+
+    def test_nothing_is_held_past_the_life_of_a_code(self):
+        seen = codecatch.Seen()
+        seen.first('ana', 'K7Q2M9XA', 100.0)
+        seen.first('ben', 'ZZ3P8W2B', 150.0)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen.forget(100.0 + codecatch.TTL), 1, 'ana\'s: no code lives TTL after it was first shown')
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen.first('ana', 'K7Q2M9XA', 100.0 + codecatch.TTL), 'forgotten: shown again, audited again')
+        seen.forget(1e9)
+        self.assertEqual(len(seen), 0)
+
+
 if __name__ == '__main__':
     unittest.main()
