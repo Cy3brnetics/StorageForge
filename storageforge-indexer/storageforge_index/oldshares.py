@@ -22,7 +22,8 @@ from .payloads import parse_nfs_exports, parse_smb_conf, share_key
 from .remote import unoctal
 
 KEY = 'share_removals'
-OWN_FILES = ('/etc/exports.d/storageforge.exports', '/etc/samba/storageforge.conf')   # the controller's own: shares.py writes them whole
+OWN_NFS, OWN_SMB = '/etc/exports.d/storageforge.exports', '/etc/samba/storageforge.conf'
+OWN_FILES = (OWN_NFS, OWN_SMB)             # the controller's own: every shares deploy writes them whole, from the design
 ZFS_FILE = '/etc/exports.d/zfs.exports'
 SMB_FILE = '/etc/samba/smb.conf'
 REDACTED = '**removed**'                   # hostconfig.REDACTED: a line the scan keeps without its secret
@@ -120,7 +121,8 @@ def _configs(conn: Conn, srv: dict) -> tuple[dict | None, dict]:
 
 def plan(conn: Conn, srv: dict, share: dict, clients: list[str] | None = None) -> dict:
     """What removing the share takes out of the host's own config: {'edits': [{'file', 'old', 'new'}], 'reason'}. reason says why
-    it cannot be removed this way (and edits is empty), or is ''."""
+    it cannot be removed this way (and edits is empty), or is ''. A share only in the controller's own file (an earlier install
+    wrote it, and this design does not hold it) has no edits and 'own_file': the deploy writes that file again without it."""
     configs, _inv = _configs(conn, srv)
     p, ref = _proto(share), _ref(share)
     no = lambda why: {'edits': [], 'reason': why}                                       # noqa: E731
@@ -133,10 +135,13 @@ def plan(conn: Conn, srv: dict, share: dict, clients: list[str] | None = None) -
         return no('the last scan did not copy the host\'s config files: scan it again over SSH, then remove it')
     files, unreadable = configs.get('files') or {}, configs.get('unreadable') or []
     edits = []
+    own = lambda f: (no(f'it is in the controller\'s own file {f}, which holds whole shares: remove it for every client, or Edit '  # noqa: E731
+                        'to take it over and change its clients') if clients else {'edits': [], 'reason': '', 'own_file': f})
     if p == 'NFS':
         if '\\' in ref.replace('\\040', ''):
             return no('its path has escapes the deploy cannot match exactly: take it out by hand')
         names = sorted(f for f in files if f == '/etc/exports' or f.startswith('/etc/exports.d/'))
+        in_own = False
         for f in names:
             hits = [e for e in nfs_entries(files[f]) if e['path'] == ref]
             if not hits:
@@ -144,6 +149,7 @@ def plan(conn: Conn, srv: dict, share: dict, clients: list[str] | None = None) -
             if f == ZFS_FILE:
                 return no('ZFS exports it from the dataset\'s sharenfs property: run zfs set sharenfs=off on that dataset')
             if f in OWN_FILES:
+                in_own = True
                 continue
             for e in hits:
                 new = _nfs_without(e, set(clients)) if clients else []
@@ -151,6 +157,8 @@ def plan(conn: Conn, srv: dict, share: dict, clients: list[str] | None = None) -
                     continue                                                           # none of those clients on this line
                 edits.append({'file': f, 'old': e['lines'], 'new': new})
         closed = [f for f in unreadable if f == '/etc/exports' or f.startswith('/etc/exports.d/')]
+        if not edits and in_own:
+            return own(OWN_NFS)
         if not edits:
             if clients and any(e['path'] == ref for f in names for e in nfs_entries(files[f])):
                 return no('none of those clients is on its lines in the host\'s exports')
@@ -160,6 +168,8 @@ def plan(conn: Conn, srv: dict, share: dict, clients: list[str] | None = None) -
         where = [f for f, t in files.items() if f.startswith('/etc/samba/') and f not in OWN_FILES
                  and any(s['name'].lower() == ref.lower() for s in smb_sections(t))]
         if SMB_FILE not in where:
+            if OWN_SMB in files and any(s['name'].lower() == ref.lower() for s in smb_sections(files[OWN_SMB])):
+                return own(OWN_SMB)
             if where:
                 return no(f'it is in {where[0]}, which the controller does not edit: take it out there by hand')
             if SMB_FILE in unreadable:
@@ -187,6 +197,14 @@ def _is(r: dict, share: dict) -> bool:
     return share_key(r) == share_key(share)
 
 
+def _designed(bp: dict) -> set:
+    """The keys of the shares the design holds: each under its own key, and a taken-over one under the old share's too (renamed,
+    the old one is still on the host until the deploy; the new one is in the controller's own file after it)."""
+    from .payloads import is_designed
+    ex = [x for x in bp.get('exports') or [] if is_designed(x)]
+    return {share_key(x) for x in ex} | {share_key(x['takeover']) for x in ex if isinstance(x.get('takeover'), dict)}
+
+
 def listing(conn: Conn, host: str) -> dict:
     """The shares in the host's own config the scan found, each with whether it can be removed (and why not), the lines that would
     go, and whether a removal is queued in the design already."""
@@ -196,7 +214,7 @@ def listing(conn: Conn, host: str) -> dict:
     if not srv:
         raise LookupError(f'{host} has not been scanned')
     bp = stored_blueprint(conn, srv['name']) or {}
-    designed = {share_key(x.get('takeover') or x) for x in bp.get('exports') or [] if is_designed(x)}
+    designed = _designed(bp)
     q = queued(bp)
     out = []
     for s in _found(conn, srv):
@@ -204,9 +222,11 @@ def listing(conn: Conn, host: str) -> dict:
             continue                                  # deployed by the controller, or taken over: the design holds it
         r = next((x for x in q if _is(x, s)), None)
         pl = {'edits': r['edits'], 'reason': ''} if r else plan(conn, srv, s)
+        if r and not r['edits']:
+            pl['own_file'] = OWN_SMB if _proto(r) == 'SMB' else OWN_NFS
         out.append({'protocol': s['protocol'], 'name': s['name'], 'path': s['path'], 'clients': s.get('clients') or '',
                     'queued': bool(r), **({'only_clients': r['clients']} if r and r.get('clients') else {}),
-                    'removable': not pl['reason'], 'reason': pl['reason'],
+                    'removable': not pl['reason'], 'reason': pl['reason'], **({'own_file': pl['own_file']} if pl.get('own_file') else {}),
                     'edits': [{'file': e['file'], 'old': _dec(e['old']) if r else e['old'], 'new': _dec(e['new']) if r else e['new']}
                               for e in pl['edits']]})
     return {'host': srv['name'], 'shares': out}
@@ -226,7 +246,7 @@ def queue(db, conn: Conn, host: str, shares_in: list[dict], actor: str) -> dict:
     found = _found(conn, srv)
     bp = graph.stored_blueprint(conn, srv['name']) or blueprint.from_index(conn, srv['name'])
     q = bp.setdefault(KEY, [])
-    designed = {share_key(x.get('takeover') or x) for x in bp.get('exports') or [] if is_designed(x)}
+    designed = _designed(bp)
     added, seen = [], set()
     for want in shares_in:
         if not isinstance(want, dict):
@@ -330,7 +350,10 @@ def script_parts(bp: dict | None) -> tuple[str, list[str]]:
             re_['RE_NEW'].append('\n'.join(_dec(e['new'])))
             files.append(e['file'])
         what = f'{p} {ref}' + (f' for {", ".join(r["clients"])}' if r.get('clients') else '')
-        head.append(f'#   remove {what} from {", ".join(dict.fromkeys(files))} (the host\'s own config)')
+        if files:
+            head.append(f'#   remove {what} from {", ".join(dict.fromkeys(files))} (the host\'s own config)')
+        else:
+            head.append(f'#   remove {what}: {OWN_SMB if p == "SMB" else OWN_NFS} is written again without it')
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in {**rs, **re_}.items())
     return decl + '\n', head
 
@@ -391,6 +414,12 @@ remove_old() {
     edits=0 had=0 fixed=0
     for j in "${!RE_SHARE[@]}"; do [[ ${RE_SHARE[$j]} == "$s" ]] || continue
       f=${SF_CONF_ROOT:-}${RE_FILE[$j]}; edits=$((edits + 1))
+    done
+    if ((edits == 0)); then           # in the controller's own file only (an earlier install's): server_nfs/server_smb write it from the design
+      ok "$what is in the controller's own file only: the server step below writes it again without it"; continue
+    fi
+    for j in "${!RE_SHARE[@]}"; do [[ ${RE_SHARE[$j]} == "$s" ]] || continue
+      f=${SF_CONF_ROOT:-}${RE_FILE[$j]}
       if [[ -f $f ]] && rm_has "$f" "${RE_OLD[$j]}"; then had=$((had + 1))
       elif [[ -n ${RE_NEW[$j]} && -f $f ]] && rm_has "$f" "${RE_NEW[$j]}"; then fixed=$((fixed + 1)); fi
     done
@@ -431,6 +460,11 @@ remove_old() {
       if [[ $p == NFS && ${E_PATH[$i]} == "$k" ]] || [[ $p == SMB && ${E_NAME[$i],,} == "${k,,}" ]]; then mine=1; fi
     done
     ((mine)) && continue
+    if [[ $p == NFS && -f ${SF_CONF_ROOT:-}/etc/exports.d/storageforge.exports ]] && (( $(rm_count NFS "$k" "${SF_CONF_ROOT:-}/etc/exports.d/storageforge.exports") > 0 )); then
+      ok "$k is in the controller's own file too: the server step below writes it again without it"; continue
+    elif [[ $p == SMB && -f ${SF_CONF_ROOT:-}/etc/samba/storageforge.conf ]] && (( $(rm_count SMB "$k" "${SF_CONF_ROOT:-}/etc/samba/storageforge.conf") > 0 )); then
+      ok "[$k] is in the controller's own file too: the server step below writes it again without it"; continue
+    fi
     if [[ $p == NFS ]] && ((RM_NFS)) && command -v exportfs >/dev/null; then
       if exportfs -s 2>/dev/null | P=$k awk '{ p = ENVIRON["P"] } index($0, p) == 1 && (length($0) == length(p) || substr($0, length(p) + 1, 1) ~ /[ \t(]/) { f = 1 } END { exit !f }'; then
         conflict "$k is still exported after exportfs -ra"
