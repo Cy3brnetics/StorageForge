@@ -221,7 +221,7 @@ from .runner import connect_address, scan_via_vault
 from .scanner import Progress, ScanOptions
 from . import pqtls   # noqa: E402  the TLS group the proxy saw, believed only from it
 from .search import SearchQuery, dupes_totals, run_changes, run_dupes, run_search
-from .vault import AuditLog, EnclaveMacKey, SecretBuffer, Vault, VaultError, fingerprint
+from .vault import AuditLog, EnclaveMacKey, SecretBuffer, Vault, VaultError
 
 STATIC = Path(__file__).with_name('static')
 SECURITY_HEADERS = {

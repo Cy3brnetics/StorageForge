@@ -295,6 +295,8 @@ def register(web, ctx):
         if options.get('scan'):
             ctx.need('scans.run')
         if options.get('trust_ca'):
+            if options.get('scan') is not True:      # the plan names hosts by their scanned names: a new host has none until its scan
+                abort(400, description='trusting the SSH authority needs the scan too: a server is planned by the name its scan gives it')
             ctx.need('plans.edit')
         return {o: options.get(o) is True for o in hostbatch.OPTIONS}
 
@@ -385,10 +387,22 @@ def register(web, ctx):
         if got is None:
             return jsonify(error='no such batch: it ended more than a day ago, or the server restarted'), 404
         hosts = body.get('hosts')
-        if not isinstance(hosts, list) or not hosts or not all(isinstance(h, str) for h in hosts):
-            raise ValueError('hosts is a list of the batch\'s hosts to try again')
-        wanted = {h.strip().lower() for h in hosts}
-        rows = [r for r in got['rows'] if r['host'].lower() in wanted]
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError('hosts is a list of the batch\'s hosts to try again: host, host:port or {host, port}')
+        wanted = set()
+        for h in hosts:      # a host alone means each of its ports in the batch; host:port or {host, port} one of them
+            if isinstance(h, dict) and isinstance(h.get('host'), str) and isinstance(h.get('port'), int) and not isinstance(h.get('port'), bool):
+                wanted.add((h['host'].strip().lower().strip('[]'), h['port']))
+            elif isinstance(h, str):
+                name, port = h.strip().lower(), None
+                if m := re.fullmatch(r'\[([^\]]+)\]:(\d+)|([^:]+):(\d+)', name):
+                    name, port = (m[1] or m[3]), int(m[2] or m[4])
+                name = name.strip('[]')
+                matching = {(r['host'].lower(), r['port']) for r in got['rows'] if r['host'].lower() == name and port in (None, r['port'])}
+                wanted |= matching or {(name, port)}
+            else:
+                raise ValueError('hosts is a list of the batch\'s hosts to try again: host, host:port or {host, port}')
+        rows = [r for r in got['rows'] if (r['host'].lower(), r['port']) in wanted]
         if len(rows) != len(wanted):
             raise ValueError('only hosts of this batch can be tried again')
         if got['options']['scan']:

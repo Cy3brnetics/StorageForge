@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
             self.addCleanup(p.stop)
         self.db = Database(f'sqlite:///{self.tmp}/idx.db')
         self.conn = self.db.connect()
-        self.addCleanup(self.conn.close)
+        self.addCleanup(lambda: self.conn.close())       # the connection open at the end: a test may open another
         self.db.migrate(self.conn)
         vault.Vault(self.db, self.conn, SECRET).init()
         users.create(self.conn, 'root', PW, 'admin')
@@ -146,7 +146,7 @@ class Parsing(unittest.TestCase):
     def test_fingerprint_lines(self):
         a, b = key_for('a')['fingerprint'], key_for('b')['fingerprint']
         got = hostbatch.parse_fingerprints(f'256 {a} root@a (ED25519)\nnas-02: {b}\nNAS-03 256 {b} root@x (ED25519)\nno fingerprint here\n')
-        self.assertEqual(got, {'*': {a}, 'nas-02': {b}, 'nas-03': {b}})
+        self.assertEqual(got, {'*': {a}, '@a': {a}, 'nas-02': {b}, 'nas-03': {b}}, 'a comment is a hint only on a line no host starts')
 
     def test_password_csv_is_strict(self):
         got, errors = hostbatch.parse_passwords(f'nas-01,plain\n"nas-02","{HOST_PW.replace(chr(34), chr(34) * 2)}"\n\n')
@@ -162,11 +162,12 @@ class Batches(Base):
         other = key_for('nas-01', 9)['fingerprint']
         got = self.fetch('nas-01 nas-02', f'nas-01 256 {other} root@nas-01 (ED25519)')
         by = {h['host']: h for h in got['hosts']}
-        self.assertEqual((by['nas-01']['match'], by['nas-02']['match']), ('no', 'unknown'))
+        self.assertEqual((by['nas-01']['match'], by['nas-02']['match']), ('no', 'unlisted'), 'nas-02 is in none of what was pasted')
         rows = self.rows(got)
         r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {'scan': True}})
         self.assertEqual(r.status_code, 400)
-        self.assertEqual([x['host'] for x in r.get_json()['refused']], ['nas-01'])
+        self.assertEqual([x['host'] for x in r.get_json()['refused']], ['nas-01', 'nas-02'])
+        self.assertIn('not in the fingerprints you pasted', r.get_json()['refused'][1]['reason'])
         # nor the fingerprint the pasted list named: the host does not present it
         r = self.c.post('/api/setup/servers/connect', json={'rows': [rows[0] | {'fingerprint': other}], 'password': HOST_PW, 'options': {}})
         self.assertEqual(r.status_code, 400)
@@ -176,6 +177,28 @@ class Batches(Base):
         good = key_for('nas-01')['fingerprint']
         got = self.fetch('nas-01', f'nas-01: {good}')
         self.assertEqual(got['hosts'][0]['match'], 'yes')
+
+    def test_plain_ssh_keygen_lines_catch_the_one_host_whose_key_differs(self):
+        """What ssh-keygen -lf prints, as is: no host before it, the machine's own root@name after. One of three hosts presents a key the
+        servers did not print (a machine in the middle): that host alone is refused."""
+        printed = '\n'.join(f'256 {key_for(h)["fingerprint"]} root@{h} (ED25519)' for h in ('nas-01', 'nas-02'))
+        printed += f'\n256 {key_for("nas-03", 7)["fingerprint"]} root@backup-box (ED25519)'      # what nas-03 really prints
+        got = {h['host']: h['match'] for h in self.fetch('nas-01 nas-02 nas-03', printed)['hosts']}
+        self.assertEqual(got, {'nas-01': 'yes', 'nas-02': 'yes', 'nas-03': 'unlisted'})
+        r = self.c.post('/api/setup/servers/connect', json={'rows': self.rows(self.fetch('nas-01 nas-02 nas-03', printed)), 'password': HOST_PW,
+                                                            'options': {}})
+        self.assertEqual((r.status_code, [x['host'] for x in r.get_json()['refused']]), (400, ['nas-03']))
+        # the comment names the host (or its short name): its line is that host's, and another key is a mismatch
+        printed = f'256 {key_for("nas-03", 7)["fingerprint"]} root@nas-03 (ED25519)\n256 {key_for("nas-01.lab")["fingerprint"]} root@nas-01 (ED25519)'
+        got = {h['host']: h['match'] for h in self.fetch('nas-03 nas-01.lab', printed)['hosts']}
+        self.assertEqual(got, {'nas-03': 'no', 'nas-01.lab': 'yes'})
+        # nothing pasted: the person compares by eye, and may confirm
+        got = self.fetch('nas-03')
+        self.assertEqual(got['hosts'][0]['match'], 'unknown')
+        r = self.c.post('/api/setup/servers/connect', json={'rows': self.rows(got), 'password': HOST_PW, 'options': {}})
+        self.assertEqual(r.status_code, 202)
+        self.wait(r.get_json()['batch_id'])
+        self.assertEqual(self.fake.installed, {'nas-03'})
 
     def test_unconfirmed_rows_are_refused(self):
         rows = self.rows(self.fetch('nas-01 nas-02'))
@@ -288,21 +311,106 @@ class Batches(Base):
                                                                          'options': {}}).status_code, 400, 'one or the other')
         self.assertEqual(self.fake.passwords, [])
 
-    def test_trust_the_ssh_authority_saves_a_plan_for_the_scanned_hosts(self):
-        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('nas-01', 'nas-01', 'root', '{}')")
+    def scans_that_end_later(self):
+        """enqueue as the app's: a scan_jobs row, queued; each ends 0.3 s later, naming its host (as a first scan does)."""
+        def enqueue(host, who):
+            c = self.db.connect()
+            try:
+                jid = c.scalar("INSERT INTO scan_jobs (host, requested_by, queued_at) VALUES (:h, :a, 1) RETURNING job_id", {'h': host, 'a': who})
+            finally:
+                c.close()
+
+            def end():
+                time.sleep(0.3)
+                c = self.db.connect()
+                try:
+                    c.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES (:h, :h, 'root', '{}')", {'h': host})
+                    c.execute("UPDATE scan_jobs SET status = 'ok' WHERE job_id = :j", {'j': jid})
+                finally:
+                    c.close()
+            t = threading.Thread(target=end, daemon=True)
+            t.start()
+            self.addCleanup(t.join)          # before the folder goes
+            return jid
+        return mock.patch.object(self.core, 'enqueue', side_effect=enqueue)
+
+    def test_trust_the_ssh_authority_waits_for_the_scans_and_saves_a_plan(self):
         rows = self.rows(self.fetch('nas-01 nas-02'))
-        with mock.patch.object(hostbatch, 'CA_WAIT', 0):
-            r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {'trust_ca': True}})
+        with self.scans_that_end_later(), mock.patch.object(hostbatch, 'SCAN_POLL', 0.05), mock.patch.object(hostbatch, 'CA_WAIT', 10):
+            r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {'trust_ca': True, 'scan': True}})
             view = self.wait(r.get_json()['batch_id'])
         got = {x['host']: x for x in view['rows']}
         self.assertTrue(sshcerts.ca_public(self.conn), 'the authority was made')
-        self.assertEqual(got['nas-01']['ca_trusted'], 'planned')
+        self.assertEqual([(got[h]['ca_trusted'], got[h]['scanned'], got[h]['error']) for h in ('nas-01', 'nas-02')], [('planned', 'ok', None)] * 2)
         self.assertEqual(view['plan_ids'], [got['nas-01']['plan_id']])
-        self.assertEqual((got['nas-02']['ca_trusted'], got['nas-02']['state']), (False, 'done'))
-        self.assertIn('once the host is scanned', got['nas-02']['error'])
         plan = changes.get_plan(self.conn, view['plan_ids'][0])
-        self.assertEqual([(t['type'], t['host'], t['params']['users']) for t in plan['tasks']], [('ssh-ca-trust', 'nas-01', 'root')])
-        self.assertTrue(any(e['action'] == 'host.batch.trust' and e['host'] == 'nas-01' for e in self.audit()))
+        self.assertEqual(sorted((t['type'], t['host'], t['params']['users']) for t in plan['tasks']),
+                         [('ssh-ca-trust', 'nas-01', 'root'), ('ssh-ca-trust', 'nas-02', 'root')])
+        self.assertEqual(sorted(e['host'] for e in self.audit() if e['action'] == 'host.batch.trust'), ['nas-01', 'nas-02'])
+
+    def test_a_host_whose_scan_has_not_ended_is_not_planned(self):
+        rows = self.rows(self.fetch('nas-01'))
+        with self.scans_that_end_later(), mock.patch.object(hostbatch, 'CA_WAIT', 0):     # read when the batch runs: no wait at all
+            r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {'trust_ca': True, 'scan': True}})
+            row = self.wait(r.get_json()['batch_id'])['rows'][0]
+        self.assertEqual((row['ca_trusted'], row['state']), (False, 'done'))
+        self.assertIn('once the host is scanned', row['error'])
+
+    def test_trusting_the_authority_needs_the_scan(self):
+        rows = self.rows(self.fetch('nas-01'))
+        r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {'trust_ca': True}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('needs the scan', r.get_json()['error'])
+        self.assertEqual(self.fake.passwords, [])
+
+    def test_two_first_batches_make_one_key(self):
+        barrier, got, errors = threading.Barrier(2), [], []
+
+        def first():
+            c = self.db.connect()
+            try:
+                barrier.wait()
+                got.append(hostbatch.ensure_key(self.db, c, hostbatch.DEFAULT_KEY))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                c.close()
+        threads = [threading.Thread(target=first) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(g is None for g in got), [False, True], 'one made it, the other used it')
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM ssh_keys WHERE name = :n', {'n': hostbatch.DEFAULT_KEY}), 1)
+        self.assertIsNone(hostbatch.ensure_key(self.db, self.conn, hostbatch.DEFAULT_KEY))
+        with self.assertRaises(vault.VaultError):
+            hostbatch.ensure_key(self.db, self.conn, 'no-such-key')
+
+    def test_retry_tells_two_ports_of_one_host_apart(self):
+        rows = self.rows(self.fetch('nas-01 nas-01:2222'))
+        self.assertEqual([(r['host'], r['port']) for r in rows], [('nas-01', 22), ('nas-01', 2222)])
+        r = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {}})
+        bid = r.get_json()['batch_id']
+        self.wait(bid)
+        def connects():
+            return sorted(e['detail']['port'] for e in self.audit() if e['action'] == 'host.batch.connect')
+        for hosts, ports in ((['nas-01:2222'], [2222]), ([{'host': 'nas-01', 'port': 22}], [22]), (['nas-01'], [22, 2222])):
+            before = connects()
+            r = self.c.post(f'/api/setup/servers/{bid}/retry', json={'hosts': hosts, 'password': HOST_PW})
+            self.assertEqual(r.status_code, 202, (hosts, r.get_json()))
+            self.wait(bid)
+            after = connects()
+            for p in before:
+                after.remove(p)
+            self.assertEqual(after, ports, hosts)
+
+    def test_retry_takes_only_hosts_of_the_batch(self):
+        rows = self.rows(self.fetch('nas-01 nas-01:2222'))
+        bid = self.c.post('/api/setup/servers/connect', json={'rows': rows, 'password': HOST_PW, 'options': {}}).get_json()['batch_id']
+        self.wait(bid)
+        for bad in (['nas-01:2200'], ['nas-09'], [{'host': 'nas-01'}], [7]):
+            self.assertEqual(self.c.post(f'/api/setup/servers/{bid}/retry', json={'hosts': bad, 'password': HOST_PW}).status_code, 400, bad)
 
     def test_the_batch_limit_counts_calls_not_hosts(self):
         rows = self.rows(self.fetch(' '.join(f'srv-{i}' for i in range(30))))

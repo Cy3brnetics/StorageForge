@@ -35,6 +35,7 @@ KEY_WORKERS = 16
 CONNECT_WORKERS = 8
 FETCH_TIMEOUT = 25                  # one host's key fetch, from when a worker takes it (hostkeys.offered gives up after 15 s itself)
 ROW_TIMEOUT = 240                   # one host's connect: fetch, install (60 s at most), two key-login proofs
+SCAN_POLL = 2
 CA_WAIT = 30 * 60                   # how long the authority's plan waits for the batch's scans to name their hosts
 KEEP = 24 * 3600
 MAX_BATCHES = 50                    # ended batches kept for the page, the oldest let go first
@@ -124,18 +125,28 @@ def parse_targets(text: str, default_user: str = 'root') -> tuple[list[dict], li
 GLOBAL = '*'
 
 
+HINT = '@'                          # parse_fingerprints: '@name' holds what ssh-keygen's comment root@name says is name's
+
+
 def parse_fingerprints(text: str) -> dict[str, set[str]]:
-    """What servers printed with ssh-keygen -lf, pasted: {host: {fingerprints}}, and {'*': {...}} for lines that name no host. A line
-    names its host when it starts with one ('nas-01 256 SHA256:... root@nas-01 (ED25519)' or 'nas-01: SHA256:...'); ssh-keygen's own
-    comment (root@name) is the machine's idea of its name, not an address it was reached by, so it names none."""
+    """What servers printed with ssh-keygen -lf, pasted: {host: {fingerprints}} for a line that starts with its host ('nas-01 256
+    SHA256:... root@nas-01 (ED25519)' or 'nas-01: SHA256:...'), else {'*': {...}}. ssh-keygen's own comment (user@name) is kept as a
+    hint, {'@name': {...}}: _match takes it for a host typed as that name or whose short name it is."""
     out: dict[str, set[str]] = {}
     for line in str(text or '').splitlines():
         fps = FP.findall(line)
         if not fps:
             continue
-        first = line.split()[0].rstrip(':,') if line.split() else ''
+        words = line.split()
+        first = words[0].rstrip(':,') if words else ''
         key = GLOBAL if (not first or first.isdigit() or FP.fullmatch(first)) else first.lower().strip('[]')
         out.setdefault(key, set()).update(fps)
+        if key == GLOBAL:
+            after = line.split(fps[-1], 1)[1].split()
+            if after and '@' in after[0]:
+                name = after[0].rpartition('@')[2].lower().strip('[]')
+                if name:
+                    out.setdefault(HINT + name, set()).update(fps)
     return out
 
 
@@ -198,19 +209,34 @@ def _bounded(items: list, fn, workers: int, timeout: float, late) -> list:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+def _short(host: str) -> str:
+    try:
+        ipaddress.ip_address(host.strip('[]'))
+        return host
+    except ValueError:
+        return host.split('.', 1)[0]
+
+
 def _match(host: str, keys: list[dict], fingerprints: dict[str, set[str]]) -> str:
-    """yes: a pasted fingerprint is the host's; no: the list for this host names none of its keys; unknown: nothing pasted for it."""
-    own = fingerprints.get(host.lower())
+    """yes: a pasted fingerprint is the host's. no: the lines for this host (it starts them, or their comment names it or its short name)
+    name none of its keys. unlisted: fingerprints were pasted and none of them is the host's, so a key in their place is not confirmable
+    (refused). unknown: nothing was pasted; the person compares by eye."""
+    h = host.lower().strip('[]')
+    own = set().union(*(fingerprints.get(k, set()) for k in {h, HINT + h, HINT + _short(h)}))
     have = {k['fingerprint'] for k in keys}
     if own:
         return 'yes' if have & own else 'no'
-    return 'yes' if have & fingerprints.get(GLOBAL, set()) else 'unknown'
+    pasted = set().union(*fingerprints.values()) if fingerprints else set()
+    if not pasted:
+        return 'unknown'
+    return 'yes' if have & pasted else 'unlisted'
 
 
 def fetch_keys(targets: list[dict], workers: int = KEY_WORKERS, timeout: float = FETCH_TIMEOUT,
                fingerprints: dict[str, set[str]] | None = None) -> list[dict]:
     """Each target's host key: [{host, port, user, keys: [{type, fingerprint, match}], match, error}], in the order given. A key's match
-    is 'no' when the pasted list for its host names other keys; the row's match is the best of its keys'."""
+    is 'no' when the pasted lines for its host name other keys, 'unlisted' when fingerprints were pasted and none is its; the row's match
+    is the best of its keys'."""
     fingerprints = fingerprints or {}
 
     def one(t):
@@ -254,12 +280,15 @@ def refused(actor: str, host: str, port: int, fingerprint: str) -> str | None:
         return 'this is not a key fetched for this host: fetch the host keys again and confirm the one shown'
     if seen[fingerprint] == 'no':
         return 'this key is not the one the pasted fingerprints name for this host: it cannot be confirmed'
+    if seen[fingerprint] == 'unlisted':
+        return 'this key is not in the fingerprints you pasted: it cannot be confirmed'
     return None
 
 
 # ── batches ─────────────────────────────────────────────────────────
 _batches: dict[str, dict] = {}
 _batches_lock = threading.Lock()
+_key_lock = threading.Lock()
 
 
 def _row(t: dict) -> dict:
@@ -273,13 +302,19 @@ def ensure_key(db, conn, name: str) -> dict | None:
     name must be a key the vault has (VaultError otherwise)."""
     from .vault import Vault
     v = Vault(db, conn)
-    if conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}):
-        v.public_key(name)
+    if name != DEFAULT_KEY or conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}):
+        v.public_key(name)          # a key the vault has, or VaultError saying there is no such key
         return None
-    if name != DEFAULT_KEY:
-        v.public_key(name)          # says there is no such key
-    with v.unlock() as u:
-        made = u.generate_key(name, 'ed25519')
+    with _key_lock:                 # two first batches at once: one makes it, the other uses it
+        if conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}):
+            return None
+        try:
+            with v.unlock() as u:
+                made = u.generate_key(name, 'ed25519')
+        except Exception:
+            if conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}):     # another process made it first
+                return None
+            raise
     return {'name': name, 'type': made['type'], 'fingerprint': made['fingerprint']}
 
 
@@ -420,7 +455,7 @@ def _scan_settled(conn, job_id) -> bool:
     return job_id is None or conn.scalar('SELECT status FROM scan_jobs WHERE job_id = :j', {'j': job_id}) not in ('queued', 'running')
 
 
-def trust(db, core, batch: dict, rows: list[dict], actor: str, wait: float = CA_WAIT) -> None:
+def trust(db, core, batch: dict, rows: list[dict], actor: str, wait: float | None = None) -> None:
     """The SSH authority made if there is none, and a plan saved for the batch's hosts to trust it (one plan for each login user: who a
     certificate may log in as). A host is planned once its scan named it (deploy.known); the plan runs nothing until it is deployed, which
     takes deploy access on each host, as every plan does."""
@@ -430,9 +465,9 @@ def trust(db, core, batch: dict, rows: list[dict], actor: str, wait: float = CA_
         return
     c = db.connect()
     try:
-        until = time.monotonic() + wait
+        until = time.monotonic() + (CA_WAIT if wait is None else wait)
         while time.monotonic() < until and not all(_scan_settled(c, r['scan_job']) for r in rows):
-            time.sleep(2)
+            time.sleep(SCAN_POLL)
         try:
             with Vault(db, c).unlock() as v:
                 made = sshcerts.ensure_ca(v)
