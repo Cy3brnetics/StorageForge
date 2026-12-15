@@ -139,7 +139,8 @@ def init_proxy(secret_file: Path, include_dir: Path) -> None:
 
 
 def config(domain: str, port: int, groups_to_roles: dict[str, str], display_name: str = '', tls_dir: str | None = TLS_IN_CONTAINER) -> dict:
-    cfg = authelia.config(domain, port, groups_to_roles, display_name, tls=bool(tls_dir), own_code=False)   # two factors everywhere
+    # two factors everywhere; the codes to a file: this stack is a project of its own, with no code receiver to mail them to
+    cfg = authelia.config(domain, port, groups_to_roles, display_name, tls=bool(tls_dir), own_code=False, codes='file')
     cfg['session']['name'] = COOKIE
     if tls_dir:
         cfg['server']['tls'] = {'certificate': f'{tls_dir}/internal.crt', 'key': f'{tls_dir}/internal.key'}
