@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.14 — 2026-12-15
 
 ### Fixed
 - **Lockdown no longer counts a direct way in for a pair with both ends behind NAT.** `lockdown.ways()` counted the direct path for every pair, so a host and a controller that were both behind NAT, with one relay or none, could pass the two-ways guard while the host was reachable through that relay alone, or not at all. The direct path now counts only when the pair is not relayed and one end can be called.
