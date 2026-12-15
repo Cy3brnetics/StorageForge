@@ -8,6 +8,7 @@ shown too, but are not alerts.
 """
 from __future__ import annotations
 
+import datetime as dt
 import http.client
 import ipaddress
 import fnmatch
@@ -532,12 +533,21 @@ def backup_problems(conn: Conn) -> dict:
 def cert_problems() -> dict:
     """The HTTPS certificate is near its end: browsers warn, and jobs reporting over https stop being accepted."""
     from cryptography import x509
+    # the certificate served, as the signer last saw it (tlssigner.py: what init-secrets copies for hosts may be the authority)
+    req = os.environ.get('STORAGEFORGE_TLSREQ_DIR')
+    served = None
+    if req:
+        from . import tlssigner
+        served = tlssigner.read_state(req).get('leaf_not_after')
     path = os.environ.get('STORAGEFORGE_REPORT_CA_FILE')
-    if not path:
-        return {}
     try:
-        ends = x509.load_pem_x509_certificate(Path(path).read_bytes()).not_valid_after_utc.timestamp()
-    except (OSError, ValueError):
+        if served:
+            ends = dt.datetime.fromisoformat(served).timestamp()
+        elif path:
+            ends = x509.load_pem_x509_certificate(Path(path).read_bytes()).not_valid_after_utc.timestamp()
+        else:
+            return {}
+    except (OSError, ValueError, TypeError):
         return {}
     days = (ends - time.time()) / 86400
     if days > CERT_WARN_DAYS:

@@ -14,7 +14,7 @@ A containerized storage platform: an encrypted SSH key vault, agentless file ind
 ## Quick start (Docker)
 
 ```bash
-docker compose up -d --build                  # creates the secrets and a self-signed certificate; UI and API on https://<this machine>:8443
+docker compose up -d --build                  # creates the secrets, a web authority and its certificate; UI and API on https://<sign-in name>:8443
 docker compose exec storageforge storageforge-index user add admin              # web UI account (prompts for a password)
 docker compose exec storageforge storageforge-index vault generate --name fleet   # prints the public key
 #   … add that public key to ~scan/.ssh/authorized_keys on your hosts, then:
@@ -483,7 +483,8 @@ Run `storageforge-index prune --vacuum` once to shrink the database file. It rew
 | `docker-compose.yml` | Hardened service, secrets, `sf-data` volume, tmpfs mounts, resource limits; an unprivileged, read-only nginx serves it over TLS on port 8443 |
 | `docker/nginx.conf` | TLS 1.2/1.3, HSTS, http→https redirect, `X-Forwarded-For` replaced (not appended) |
 | `docker/entrypoint.sh` | Refuses root, checks secret lengths, checks volume ownership and that the runtime dir is tmpfs, tightens permissions, migrates, creates or verifies the vault, imports keys from a read-only mount, then `exec`s |
-| `docker/init-volumes.sh` | The one-shot `init-secrets` service: on first deploy, fills the `sf-secrets` and `sf-tls` volumes with the vault secret, session secret, the proxy's secret (and the line nginx includes to send it) and a self-signed certificate for the host's name and address (`STORAGEFORGE_TLS_NAMES` adds more). Never overwrites; takes anything missing from `./secrets` first |
+| `docker/proxy-entrypoint.c` | The proxy's entrypoint (the image has no shell): starts nginx, and reloads it within 30 seconds when the `tls-signer` service replaces the web certificate |
+| `docker/init-volumes.sh` | The one-shot `init-secrets` service: on first deploy, fills the `sf-secrets` and `sf-tls` volumes with the vault secret, session secret, the proxy's secret (and the line nginx includes to send it) and, on a fresh install, a web authority for the host's names and address (`STORAGEFORGE_TLS_NAMES` adds more) with the certificate it signs (`storageforge-index tls init`). Never overwrites; takes anything missing from `./secrets` first |
 | `docker/init-secrets.sh` | Optional, on the host: makes the same files in `./secrets` for `init-secrets` to copy, with every LAN address in the certificate. Also sets up `keys/` for the key import (`STORAGEFORGE_SECRETS_GID`, written to `.env` when your group is not 1000) |
 | `docker/egress-firewall.sh` | Optional, run as root: lets the containers open only SSH and alert ports (`STORAGEFORGE_EGRESS_PORTS`, default `22 443`) out of the `br-sforge` bridge, to other machines and to the Docker host itself (`STORAGEFORGE_BRIDGE` for another bridge, each with its own rules); `--remove` undoes it |
 | `docker/requirements*.lock` | Every Python dependency pinned with hashes; the image installs with `--require-hashes` |

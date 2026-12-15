@@ -1,8 +1,8 @@
 # StorageForge production stack.
 #   echo STORAGEFORGE_AUTH_DOMAIN=sf.home.lan >> .env   # the name browsers use for this machine (with a dot: the sign-in cookie's domain)
-#   docker compose up -d --build        # the first deploy creates the secrets and a self-signed TLS cert (init-secrets below)
+#   docker compose up -d --build        # the first deploy creates the secrets, a web authority and the certificate it signs (init-secrets below)
 #   docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
-#   open https://sf.home.lan:8443       # sign in with that account and register an authenticator app (accept the certificate once)
+#   open https://sf.home.lan:8443       # install the web authority once (https://sf.home.lan:8443/ca), sign in, register an authenticator app
 # Meant for a LAN. Do not publish it on the internet.
 name: storageforge
 
@@ -34,6 +34,8 @@ services:
     volumes:
       - sf-secrets:/secrets/app
       - sf-tls:/secrets/proxy
+      - sf-webca:/secrets/webca     # the web authority, made here on a fresh install; the tls-signer service's from then on
+      - sf-tlsreq:/secrets/tlsreq
       - sf-data:/app/data:ro   # a database with no secret is an error, not a new secret
       - sf-authelia:/secrets/authelia
       - sf-authelia-tls:/secrets/authelia-tls
@@ -71,7 +73,8 @@ services:
       STORAGEFORGE_BACKUP_KEEP: ${STORAGEFORGE_BACKUP_KEEP:-14}
       STORAGEFORGE_BACKUP_FULL_KEEP: ${STORAGEFORGE_BACKUP_FULL_KEEP:-0}  # >0: also a full copy nightly (large)
       STORAGEFORGE_ACCESS_LOG: ${STORAGEFORGE_ACCESS_LOG:-changes}        # all | changes | off
-      STORAGEFORGE_REPORT_CA_FILE: /run/sf-secrets/tls_cert              # deployed jobs trust this certificate for reports
+      STORAGEFORGE_REPORT_CA_FILE: /run/sf-secrets/tls_cert              # deployed jobs trust this certificate (or the web authority) for reports
+      STORAGEFORGE_TLSREQ_DIR: /app/tlsreq                               # the tls-signer's state and the web authority's certificate; no key
       STORAGEFORGE_NETCONSOLE_LISTEN: ${STORAGEFORGE_NETCONSOLE_LISTEN:-}  # kernel messages over UDP, such as 0.0.0.0:6666; publish the port too (docs/deployments.md)
       # The sign-in (docs/security.md, "Accounts and sessions"): the authelia service below, whose files this container writes at each
       # start (docker/entrypoint.sh) for this name. Who signs in comes from the proxy's Remote-User and Remote-Groups, believed only
@@ -88,6 +91,10 @@ services:
       STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
+      # The sign-in service mails the one-time codes that confirm a person to this container (storageforge:2525 on the compose network
+      # only, STARTTLS with TLS 1.3, never published), and the person's invite page shows theirs (storageforge_index/codecatch.py).
+      # 0 writes them to a file in sf-authelia again (storageforge-index authelia codes)
+      STORAGEFORGE_CODECATCH: "${STORAGEFORGE_CODECATCH:-1}"
       # the break-glass copy of the web UI, on a Unix socket and nowhere on a network (docs/operations.md, "Break-glass sign-in")
       STORAGEFORGE_BREAKGLASS_SOCKET: /run/sf-breakglass/breakglass.sock
       STORAGEFORGE_FEATURES: ${STORAGEFORGE_FEATURES:-}                  # the features on until Admin → Features is saved: names, all or none (install.sh --features)
@@ -100,6 +107,7 @@ services:
       - sf-authelia:/app/authelia             # the sign-in service's configuration, secrets and users file
       - sf-authelia-tls:/app/authelia-tls     # its internal certificate
       - sf-breakglass:/run/sf-breakglass      # the break-glass socket: no other container mounts it
+      - sf-tlsreq:/app/tlsreq                 # what the tls-signer publishes, and the requests the app leaves it: no key
       - /etc/localtime:/etc/localtime:ro   # nightly jobs run at the host's local time
       # Optional one-shot key import (file name = key name). Read-only.
       - ${STORAGEFORGE_KEY_IMPORT_DIR:-./keys}:/run/secrets/ssh-import:ro
@@ -151,6 +159,7 @@ services:
       STORAGEFORGE_ARCHIVE_DIR: /app/archive
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
+      STORAGEFORGE_CODECATCH: "${STORAGEFORGE_CODECATCH:-1}"   # as the storageforge service: the sign-in configuration it writes agrees
     group_add: ["${STORAGEFORGE_SECRETS_GID:-1000}"]   # to check ./keys is empty
     volumes:
       - sf-secrets:/run/sf-secrets
@@ -203,8 +212,44 @@ services:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
 
-  # TLS for the LAN: nginx (config built in) with the self-signed certificate from init-secrets, asking the authelia service about
-  # every request (docker/nginx-http.conf)
+  # The only holder of the web authority's key and the web certificate's key (storageforge_index/tlssigner.py): it reissues the
+  # certificate before it ends, when a name the authority covers is missing from it, and when the app asks (Setup: reissue, switch to
+  # an authority, a new authority). No network at all: the host's names are the ones init-secrets saw. The proxy reloads by itself
+  # when the certificate changes.
+  tls-signer:
+    build: *runtime-build
+    image: storageforge:0.6.13
+    depends_on:
+      init-secrets: { condition: service_completed_successfully }
+    restart: unless-stopped
+    user: "101:101"            # nginx's uid: the certificate's files are its own
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    working_dir: /             # the image's /app is the app's uid's alone
+    entrypoint: ["/usr/bin/tini", "--", "storageforge-index", "tls", "signer", "--webca", "/webca", "--tls", "/tls", "--req", "/tlsreq"]
+    environment:
+      STORAGEFORGE_TLS_NAMES: ${STORAGEFORGE_TLS_NAMES:-}
+      STORAGEFORGE_AUTH_DOMAIN: ${STORAGEFORGE_AUTH_DOMAIN:-}
+      STORAGEFORGE_AUTH_DOMAINS: ${STORAGEFORGE_AUTH_DOMAINS:-}
+      STORAGEFORGE_TS_DOMAIN: ${STORAGEFORGE_TS_DOMAIN:-}
+    volumes:
+      - sf-webca:/webca
+      - sf-tls:/tls
+      - sf-tlsreq:/tlsreq
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 96m, pids: 16 }
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  # TLS for the LAN: nginx (config built in) with the certificate the web authority signs (tls-signer above), asking the authelia
+  # service about every request (docker/nginx-http.conf)
   proxy:
     build:
       context: .
@@ -289,6 +334,8 @@ services:
 volumes:
   sf-secrets:
   sf-tls:
+  sf-webca:
+  sf-tlsreq:
   sf-data:
   sf-backups:
   sf-tailscale:

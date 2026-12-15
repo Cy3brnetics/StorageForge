@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
-from storageforge_index import (accessrules, apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, lockdown, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode, ringpath,
+from storageforge_index import (accessrules, codecatch, hostbatch, apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, lockdown, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode, ringpath,
                                 pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, sfnetwork, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -121,6 +121,11 @@ READS = {
        for n in ('parse_version', 'parse_snapshots', 'parse_listing', 'parse_summary', 'parse_retention')},
     # what borgmatic, resticprofile or Kopia printed of an imported backup's snapshots, read for each tool
     'backadopt.parse_snapshots': lambda t: [backadopt.parse_snapshots({'tool': tool}, t) for tool in backuptools.TOOLS],
+    # a mail the sign-in service sent the code receiver, as the bytes DATA carried
+    'codecatch.parse': lambda t: codecatch.parse(t.encode('utf-8', 'surrogatepass')),
+    # what an admin pasted on the Setup page's servers step: each bad line becomes an error of its own, never a refusal of the whole
+    'hostbatch.parse_targets': hostbatch.parse_targets, 'hostbatch.parse_fingerprints': hostbatch.parse_fingerprints,
+    'hostbatch.parse_passwords': hostbatch.parse_passwords,
 }
 SECTIONED_READS = {'netfacts.parse': (netfacts.parse, netfacts.SECTIONS), 'inframeasure.parse': (inframeasure.parse, inframeasure.SECTIONS),
                    'remote.parse_sections': (remote.parse_sections, remote.SECTIONS), 'security.parse_measure': (security.parse_measure, getattr(security, 'SECTIONS', ('end',)))}
@@ -246,7 +251,7 @@ class TheTablesAreComplete(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'storageforge_index'
         # what an operator typed, refused with an error by design; the network language has test_props_netlang; parse_access takes a dict, not text
         validators = {'capacity.parse_size', 'identity.parse_mapping', 'remotes.parse_endpoint', 'scheduler.parse_cron', 'cli.parse_age', 'scansign.parse_switch', 'rostranspiler.parse',
-                      'inframeasure.parse_access', 'desktop.parse_ref', 'steps_edgeexit.parse_udp_ports', 'lockdown.parse_exempt_lines'}
+                      'inframeasure.parse_access', 'desktop.parse_ref', 'steps_edgeexit.parse_udp_ports', 'lockdown.parse_exempt_lines', 'invites.parse_rows'}
         known = set(READS) | set(SECTIONED_READS) | set(REFUSES) | set(SECTIONED_REFUSES) | validators
         found = {f'{p.stem}.{m}' for p in root.glob('*.py') for m in re.findall(r'^def (parse\w*)\(', p.read_text(), re.M)}
         self.assertEqual(sorted(found - known), [], 'give each a contract in test_props_parsers.py (READS, REFUSES, ...) or list it as a validator')

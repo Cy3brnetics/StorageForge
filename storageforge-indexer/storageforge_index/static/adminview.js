@@ -1,5 +1,5 @@
 'use strict';
-/* Keys, bindings, audit log, backups, accounts, invites and roles for the /admin window.
+/* Keys, bindings, audit log, backups, accounts and roles for the /admin window.
    Extracted cleanly from app.js so all administration workflows live in one dedicated workspace. */
 
 function keyMsg(msg, ok) {
@@ -561,7 +561,7 @@ async function loadMaintenance() {
           if (!chosen.length) { rotMsg.textContent = 'Select at least one key to rotate.'; rotMsg.className = 'st-warn small'; return; }
           if (!(await confirmDialog({
             title: `Rotate ${chosen.length} SSH key${chosen.length === 1 ? '' : 's'}?`,
-            body: 'This replaces the selected keys on every bound host, ends every active web session (everyone must sign in again), and revokes unused invites.',
+            body: 'This replaces the selected keys on every bound host, ends every active web session (everyone must sign in again).',
             confirm: 'Rotate', danger: true,
           }))) return;
           if (!rotRunId) rotRunId = `rot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -602,7 +602,7 @@ async function loadMaintenance() {
     };
     cards.push(el('div', { class: 'card stack' },
       text('h3', 'SSH key rotation'),
-      text('p', 'Inspect what key rotation will change on bound hosts and rotate selected SSH keys. Rotating keys ends all web sessions and revokes unused invites. Rotating the vault secret itself stays CLI-only.', 'muted small'),
+      text('p', 'Inspect what key rotation will change on bound hosts and rotate selected SSH keys. Rotating keys ends all web sessions. Rotating the vault secret itself stays CLI-only.', 'muted small'),
       rotBox));
     loadRotation();
   }

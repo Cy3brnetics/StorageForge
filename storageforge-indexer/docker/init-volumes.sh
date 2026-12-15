@@ -3,18 +3,47 @@
 # on the host can deploy the repo as it is. Runs at deploy time, not build time: a secret made in the Dockerfile would
 # be in the image's layers, and the same in every container made from it.
 #   /secrets/app    uid 10001: vault_secret, session_secret, proxy_auth, tls_cert
-#   /secrets/proxy  uid 101:   tls_cert, tls_key, proxy_auth.conf (the line that sends proxy_auth to the app), signin_names.conf,
+#   /secrets/proxy  uid 101:   tls_cert, tls_key (the tls-signer service's to replace), proxy_auth.conf (the line that sends proxy_auth to the app), signin_names.conf,
 #                              signin_tail.conf and signin_else.conf (the names people sign in by on the published listener and on
 #                              the tailscale container's, and where everything else is sent)
+#   /secrets/webca  uid 101:   the web authority (ca.key, ca.crt) and host.json, the tls-signer service's alone
+#   /secrets/tlsreq uid 101:   public/ca.crt and public/state.json for the app, requests/ from it (storageforge_index/tlssigner.py)
 #   /secrets/vault  uid 10001: vault_secret, only with docker-compose.enclave.yml (then it is not in /secrets/app)
 #   /secrets/authelia, /secrets/authelia-tls, /secrets/breakglass  uid 10001: owned here, filled by the app
 # Existing files are never overwritten. A missing one comes from /seed (./secrets, made by docker/init-secrets.sh) when
 # it is there, and is generated otherwise.
 set -eu
 umask 077
-APP=/secrets/app PROXY=/secrets/proxy SEED=/seed
+APP=/secrets/app PROXY=/secrets/proxy SEED=/seed WEBCA=/secrets/webca TLSREQ=/secrets/tlsreq
 
 log() { printf 'init-secrets: %s\n' "$*" >&2; }
+
+# sf-tls, sf-webca and sf-tlsreq are the tls-signer's to write (uid 101), and this runs as root: whatever it finds there that it did
+# not make, a link (which every cp, write, chown and chmod below would follow, to any file of this container), a FIFO, a device or a
+# folder, is removed before anything here touches them. $2...: the folders that belong there
+sweep() {
+  dir=$1; shift
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if [ ! -L "$f" ]; then
+      [ -f "$f" ] && continue
+      if [ -d "$f" ]; then case " $* " in *" ${f##*/} "*) continue ;; esac; fi
+    fi
+    rm -rf -- "$f"; log "warning: removed $f: a link or not a plain file, which nothing here makes"
+  done
+}
+# owner, mode, then paths: each a real file or folder, never through a link
+own() {
+  o=$1 m=$2; shift 2
+  for f; do
+    [ ! -L "$f" ] && [ -e "$f" ] || continue
+    chown -h "$o" "$f" && chmod "$m" "$f"
+  done
+}
+sweep "$PROXY"
+sweep "$WEBCA"
+sweep "$TLSREQ" public requests
+sweep "$TLSREQ/public"
 
 # only with docker-compose.remote.yml: what the app writes and the tunnel reads, and what the tunnel keeps and shows the app
 if [ -d /secrets/tunnel-keys ]; then
@@ -99,42 +128,43 @@ else
   printf 'return 421;\n' > "$PROXY/signin_else.conf"
 fi
 
+# The web certificate. A copy in ./secrets (docker/init-secrets.sh) comes first, as before. Then storageforge_index/tlssigner.py: a
+# fresh install gets a web authority, constrained to exactly the names and addresses this host goes by (never localhost or loopback),
+# and the certificate it signs; a certificate already there is kept byte for byte, and one the authority did not sign stays until
+# someone asks to switch (Setup). The tls-signer service holds the authority's key from here on and reissues the certificate.
 if [ ! -s "$PROXY/tls_cert" ] || [ ! -s "$PROXY/tls_key" ]; then
   if [ -s "$SEED/tls_cert" ] && [ -s "$SEED/tls_key" ]; then
     cp "$SEED/tls_cert" "$SEED/tls_key" "$PROXY/"; log "tls_cert copied from ./secrets"
-  else
-    short=$(hostname -s 2>/dev/null || hostname)          # the host's: this service runs on the host network
-    sans="DNS:localhost,IP:127.0.0.1,IP:::1,DNS:$short,DNS:$short.local,DNS:$short.lan"
-    # the address of the default route; connecting a UDP socket sends nothing
-    addr=$(python -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])' 2>/dev/null || true)
-    # STORAGEFORGE_TLS_NAMES is separated by commas (.env.example, install.sh) or spaces: one name a SAN either way
-    set -f                                             # a name such as *.home.lan is a name, not a pattern of files
-    for n in $addr $(printf '%s' "${STORAGEFORGE_TLS_NAMES:-}" | tr ',' ' ') $signin; do
-      case ",$sans," in *",DNS:$n,"*|*",IP:$n,"*) continue ;; esac     # named already
-      case $n in
-        *:*) sans="$sans,IP:$n" ;;                     # IPv6
-        *[!0-9.]*) sans="$sans,DNS:$n" ;;              # a name
-        *) sans="$sans,IP:$n" ;;                       # IPv4
-      esac
-    done
-    set +f
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
-      -subj "/CN=StorageForge on $short" -addext "subjectAltName=$sans" \
-      -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
-      -keyout "$PROXY/tls_key" -out "$PROXY/tls_cert" 2>/dev/null
-    log "tls_cert created for: $(echo "$sans" | sed 's/DNS://g; s/IP://g; s/,/, /g')"
-    log "add names with STORAGEFORGE_TLS_NAMES, delete the volume's tls_cert and deploy again"
   fi
-  log "$(openssl x509 -in "$PROXY/tls_cert" -noout -fingerprint -sha256)"
 fi
-# a certificate from before a sign-in name was added does not name it: said here, at each deploy, as it is never made again unasked
-for n in $signin; do
-  openssl x509 -in "$PROXY/tls_cert" -noout -checkhost "$n" 2>/dev/null | grep -q 'does match' \
-    || log "warning: tls_cert does not name $n, so browsers warn about it there. For a new certificate: delete the volume's tls_cert and tls_key and deploy again (docs/operations.md, Certificates)"
-done
-cp "$PROXY/tls_cert" "$APP/tls_cert"                      # the public half only; the key stays with the proxy
+short=$(hostname -s 2>/dev/null || hostname)            # the host's: this service runs on the host network
+python -m storageforge_index tls init --webca "$WEBCA" --tls "$PROXY" --req "$TLSREQ" \
+  --hostname "$short" --fqdn "$(hostname -f 2>/dev/null || true)" \
+  || { [ -s "$PROXY/tls_cert" ] && log "warning: the web certificate was kept as it is (above: why the signer could not look at it)"; } \
+  || { log "error: no web certificate could be made (above: why)"; exit 64; }
+# what hosts trust when they post their reports (STORAGEFORGE_REPORT_CA_FILE): the authority, which outlives every reissue, once
+# the certificate is one it signed; else the certificate itself. The public halves only: the keys stay with the signer and the proxy
+sweep "$TLSREQ/public"                                   # as tls init left it; a signer that ran meanwhile could have changed it
+if [ -f "$TLSREQ/public/ca.crt" ] && [ ! -L "$TLSREQ/public/ca.crt" ]; then cp "$TLSREQ/public/ca.crt" "$APP/tls_cert"
+elif [ -f "$PROXY/tls_cert" ] && [ ! -L "$PROXY/tls_cert" ]; then cp "$PROXY/tls_cert" "$APP/tls_cert"; fi
 
+mkdir -p "$WEBCA" "$TLSREQ/requests" "$TLSREQ/public"      # also when tls init could not run: the deploy goes on
 chown -R 10001:10001 "$APP" "$VAULT"
-chown -R 101:101 "$PROXY"
-chmod 0500 "$APP" "$PROXY" "$VAULT"
-chmod 0400 "$APP"/* "$PROXY"/* "$VAULT"/*
+# sf-tls: root's, group 101, sticky (1770). The tls-signer (uid 101) may add files and replace the ones it owns, the certificate and
+# its key, and nothing else: the lines nginx includes are root's (0440, read by nginx through its group), so whoever holds the signer
+# cannot rewrite nginx's configuration. A certificate an install from before left (uid 101) stays the signer's to replace. The proxy
+# mounts the folder read-only.
+sweep "$PROXY"
+sweep "$WEBCA"
+own root:101 1770 "$PROXY"
+own root:101 0440 "$PROXY"/*
+own 101:101 0400 "$PROXY/tls_cert" "$PROXY/tls_key"
+own 101:101 0700 "$WEBCA"
+own 101:101 0600 "$WEBCA/ca.key"
+own 101:101 0644 "$WEBCA/ca.crt" "$WEBCA/host.json"
+# tlsreq: the app (uid 10001) reads public/ and leaves requests in requests/, which it may write to but not list; the signer owns both
+own 101:101 0755 "$TLSREQ" "$TLSREQ/public"
+own 101:101 0644 "$TLSREQ/public"/*
+own 101:10001 0730 "$TLSREQ/requests"
+chmod 0500 "$APP" "$VAULT"
+chmod 0400 "$APP"/* "$VAULT"/*

@@ -210,7 +210,7 @@ from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
 from . import authelia, breakglass, features, identity, routes_features
-from . import routes_filesindex
+from . import codecatch, invites, routes_filesindex, routes_setup
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -221,7 +221,7 @@ from .runner import connect_address, scan_via_vault
 from .scanner import Progress, ScanOptions
 from . import pqtls   # noqa: E402  the TLS group the proxy saw, believed only from it
 from .search import SearchQuery, dupes_totals, run_changes, run_dupes, run_search
-from .vault import AuditLog, EnclaveMacKey, SecretBuffer, Vault, VaultError, fingerprint
+from .vault import AuditLog, EnclaveMacKey, SecretBuffer, Vault, VaultError
 
 STATIC = Path(__file__).with_name('static')
 SECURITY_HEADERS = {
@@ -257,6 +257,8 @@ BODY_LIMITS = {('PUT', '/api/planner/design'): MAX_BLUEPRINT, ('POST', '/api/pla
                ('PUT', '/api/files/ignore'): MAX_IGNORE, ('PUT', '/api/git/ignore'): MAX_IGNORE,
                ('POST', '/api/scheduler/report'): MAX_REPORT, ('POST', '/api/jobs/report'): MAX_JOB_REPORT,
                ('POST', '/api/security/report'): MAX_REPORT,       # a sentinel's path can be 4 KiB, which base64 makes 5.5
+               ('POST', '/api/setup/invites'): 128 << 10,          # 200 people (invites.MAX_ROWS), each a name, an address and a role
+               ('POST', '/api/setup/servers/keys'): 128 << 10, ('POST', '/api/setup/servers/connect'): 256 << 10,   # 256 servers (hostbatch.MAX_TARGETS), fingerprints and passwords
                ('POST', '/api/dsl/compile'): MAX_LONG_TEXT, ('POST', '/api/dsl/whatif'): MAX_LONG_TEXT, ('POST', '/api/dsl/stage'): MAX_LONG_TEXT,
                ('POST', '/api/map/views'): MAX_LONG_TEXT, ('POST', '/api/map/designs'): MAX_LONG_TEXT,
                ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT, ('POST', '/api/cloudinit/render'): MAX_LONG_TEXT,
@@ -661,11 +663,13 @@ class App:
 class _FromProxy(identity.NamedProxy):
     """X-Forwarded-For and -Proto, believed only from the proxy (proxy_host: its name or address). Anything else that
     reaches the app directly, on a Docker network it shares, could claim any client address. The name is looked up
-    again every 30 seconds (a recreated proxy container gets a new address), and at most every 5 for an unknown peer.
+    again every 30 seconds (a recreated proxy container gets a new address), and at most every 5 for an unknown peer;
+    for an unknown peer whose request says who is signed in, before that request is decided (recheck).
 
-    The lookup never runs inside a request: getaddrinfo has no timeout of its own, and where the container's resolver is
-    slow (an mDNS or search-domain timeout) every request that triggered it waited for it, 8 s at a time. One bounded lookup
-    at start, then a background thread refreshes the addresses while requests read the last ones known."""
+    The lookup runs inside a request only for that recheck, bounded: getaddrinfo has no timeout of its own, and where the
+    container's resolver is slow (an mDNS or search-domain timeout) every request that triggered it waited for it, 8 s at a
+    time. One bounded lookup at start, then a background thread refreshes the addresses while requests read the last ones
+    known; the recheck is one lookup of LOOKUP_SECS at most, at most every RECHECK_SECS."""
 
     def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False, loopback_ok: bool = False):
         # Proto from the nearest proxy only: it is the one that terminated TLS
@@ -715,6 +719,12 @@ class _FromProxy(identity.NamedProxy):
     def _is_proxy(self, peer: str) -> bool:
         return super()._is_proxy(peer) and (self.loopback_ok or not identity.is_loopback(peer))
 
+    def _rechecked(self, environ, peer: str) -> bool:
+        """A request that says who is signed in, from an address not known to be the proxy's: the name looked up again before it is
+        refused (identity.NamedProxy.recheck). Only for such a request: any other one is answered the same whoever sent it."""
+        says_who = any(environ.get('HTTP_' + h.upper().replace('-', '_')) for h in identity.HEADERS)
+        return says_who and self.recheck(peer) and (self.loopback_ok or not identity.is_loopback(peer))
+
     def __call__(self, environ, start_response):
         # /healthz uses no forwarded header and needs no lookup: compose starts the proxy only once the app is healthy, so
         # until then the name doesn't exist, and a DNS server that is slow to say so would time out the health check
@@ -724,7 +734,8 @@ class _FromProxy(identity.NamedProxy):
             # X-Forwarded-For is safe from any proxy, which appends to it. The TLS headers are not: with no proxy named, whoever
             # reached the app could have set them, so the group of these requests is not known (pqtls.py)
             return self.fixed(environ, start_response)
-        if self._is_proxy(environ.get('REMOTE_ADDR', '')):
+        peer = environ.get('REMOTE_ADDR', '')
+        if self._is_proxy(peer) or self._rechecked(environ, peer):
             # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
             # and only where it is the proxy that met the client
             environ[pqtls.TRUSTED] = pqtls.RELAYED_HERE if self.trusted and self._from_here(environ) else self.trusted
@@ -888,7 +899,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return None
         why = 'the break-glass socket believes no identity header' if breakglass_mode else identity.refusal(request.environ, trusted)
         if why:
-            errlog.say(f'refused: {why}: from {identity.peer(request.environ)} {request.method} {request.path}')
+            errlog.say(f'refused: {why}: from {identity.peer(request.environ)} {request.method} {routes_setup.log_path(request.path)}')
             return jsonify(error=f'refused: {why}'), 403
         return None
 
@@ -913,7 +924,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return None
         site = authelia.site_of(request.host, signin_names or [])
         if site is None:
-            errlog.say(f'refused: a signed-in request for {authelia.host_name(request.host)[:80]!r}, which is not a sign-in name: {request.method} {request.path}')
+            errlog.say(f'refused: a signed-in request for {authelia.host_name(request.host)[:80]!r}, which is not a sign-in name: {request.method} {routes_setup.log_path(request.path)}')
             return jsonify(error='this address is not one people sign in by here: open the web UI by its sign-in name'), 403
         origin = request.headers.get('Origin')
         if origin and request.method not in ('GET', 'HEAD', 'OPTIONS') and authelia.origin_of(origin, signin_names or []) != site:
@@ -927,6 +938,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if breakglass_mode:
             until = bg_sessions.get(session.get('sid') or '', 0)      # this process's record, not the cookie's word: sign-out ends it
             return breakglass.user(until) if until > time.time() else None
+        if request.path in authelia.ONE_FACTOR_PATHS:
+            return None               # the sign-in service lets one factor through here: no sign-in to the web UI, no link spent (routes_setup.py)
         try:
             who = identity.identity(request.environ, request.headers, trusted)
             if who is None:
@@ -941,6 +954,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             conn().execute('UPDATE users SET last_login_at = :t WHERE user_id = :u', {'t': int(time.time()), 'u': user.user_id})
             core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
                        {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
+            # past the sign-in service means two factors: an invite whose password was set is spent now (its page then says done)
+            try:                      # bookkeeping: it never stands in the way of a sign-in
+                invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
+            except Exception:
+                errlog.trace()
         return user
 
     @login.unauthorized_handler
@@ -1059,6 +1077,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             limit = MAX_LONG_TEXT
         if request.method == 'PUT' and re.fullmatch(r'/api/cloudinit/templates/[^/]+', request.path):     # a template: 64 KiB of fields, which JSON escaping can grow
             limit = MAX_LONG_TEXT
+        if request.method == 'POST' and re.fullmatch(r'/api/setup/servers/[0-9a-f]{32}/retry', request.path):    # a password per server again
+            limit = 256 << 10
         if request.method == 'POST' and re.fullmatch(r'/api/console/sessions/[a-f0-9]{24}/input', request.path):
             limit = MAX_CONSOLE_INPUT
         if limit:
@@ -1071,7 +1091,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Server'] = 'StorageForge'
         if ACCESS_LOG == 'all' or (ACCESS_LOG == 'changes' and (request.method not in ('GET', 'HEAD') or resp.status_code >= 500
                                                                   or resp.status_code == 429)):
-            errlog.say(f'{request.remote_addr} {request.method} {request.path} {resp.status_code}')
+            errlog.say(f'{request.remote_addr} {request.method} {routes_setup.log_path(request.path)} {resp.status_code}')   # never an invite's token
         return resp
 
     @web.errorhandler(Exception)
@@ -1246,7 +1266,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "sfnetdevicesview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js", "mgmtgwview.js"):name>')
+    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "edgewizard.js", "sfnetdevicesview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "setupview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js", "mgmtgwview.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -1412,7 +1432,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     ctx = SimpleNamespace(reauth_limit=REAUTH_LIMIT, second_factor=second_factor, handed_on=handed_on, breakglass_mode=breakglass_mode, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
                           arg_num=arg_num, password_stale=password_stale, password_confirmed=password_confirmed,
-                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download)
+                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download,
+                          proxied=lambda: identity.identity(request.environ, request.headers, trusted), elevation=elevation)
     routes_accounts.register(web, ctx)
     routecode.register(web, ctx, session_secret)
 
@@ -1758,45 +1779,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         password = str(body.get('password', ''))
         port = int(body.get('port') or 22)
         keyinstall.validate(host, user, port)
-        keyinstall.refuse_locked(conn(), host, port)        # under lockdown: its private network address only (lockdown.py)
-        public = Vault(db, conn()).public_key(name)
-        detail = {'key': name, 'user': user, 'port': port}
-        try:
-            # First: even the key-only probe would pin whatever key the host shows, so a person checks it before
-            # anything connects (and the password goes only to that key)
-            hostkeys.require_confirmed(conn(), host, port)
-            if keyinstall.key_login_works(db, conn(), name, host, user, port):   # already installed: no duplicate line
-                res = {'host': host, 'user': user, 'port': port, 'keys_added': 0, 'verified': True}
-            else:
-                res = keyinstall.install_public_key(public, host, user, password, port, subject=pqpolicy.host_named(conn(), host))
-                res['verified'] = keyinstall.key_login_works(db, conn(), name, host, user, port)
+        # what it may be bound for is checked before any password goes anywhere (console takes console.open)
+        wanted = binding_actions({'actions': ['scan'] + (['checksum'] if body.get('checksum') else []) + (['console'] if body.get('console') else [])}) \
+            if body.get('bind') else None
+        try:      # the same install the Setup page's servers in bulk make, host by host (hostbatch.py)
+            return jsonify(keyinstall.install_vault_key(db, conn(), name, host, user, password, port, bind=wanted, actor=actor(),
+                                                        audit=lambda *a: core.audit(conn(), *a)))
         except keyinstall.InstallError as exc:
-            core.audit(conn(), actor(), 'ssh.copy-id', 'failed', host, detail | {'error': str(exc)})
             return jsonify(error=str(exc)), 502
         finally:
             del password
-        core.audit(conn(), actor(), 'ssh.copy-id', 'ok' if res['verified'] else 'failed', host,
-                   detail | {'fingerprint': fingerprint(public), 'keys_added': res['keys_added'], 'verified': res['verified']})
-        if not res['verified']:
-            return jsonify(error='ssh-copy-id finished, but logging in with the key still fails. Check that the host '
-                                 'allows public key login and that ~/.ssh is not group- or world-writable.'), 502
-        if body.get('bind'):
-            v = Vault(db, conn())
-            existing = next((b for b in v.bindings() if b['key'] == name and b['pattern'] == host and b['user'] == user), None)
-            wanted = binding_actions({'actions': ['scan'] + (['checksum'] if body.get('checksum') else []) + (['console'] if body.get('console') else [])})
-            if existing:                                 # installed again with more ticked: the binding gains it, never loses any
-                res['binding_id'] = existing['binding_id']
-                have = existing['actions'].split(',')
-                more = ','.join(have + [a for a in wanted.split(',') if a not in have])
-                if more != existing['actions'] and 'deploy' not in have:
-                    v.set_actions(existing['binding_id'], more)
-                    core.audit(conn(), actor(), 'vault.bind.actions', 'ok', host, detail | {'binding_id': existing['binding_id'], 'was': existing['actions'], 'actions': more})
-                res['actions'] = more
-            else:
-                res['binding_id'] = v.bind(name, host, user, port, wanted)
-                res['actions'] = wanted
-                core.audit(conn(), actor(), 'vault.bind', 'ok', host, detail | {'binding_id': res['binding_id'], 'actions': wanted})
-        return jsonify(res)
 
     @web.post('/api/hostkey/confirm')
     @login_required
@@ -2024,6 +2016,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
     routes_branding.register(web, ctx)     # the operator's own name, logo and favicon (white label), and the licences About shows
     routes_features.register(web, ctx)     # the feature switches of Admin → Features
+    routes_setup.register(web, ctx)        # the setup wizard: invites, the public invite page, the web authority's downloads
 
     # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
     rotation_runs: dict[tuple, dict] = {}
@@ -3823,6 +3816,10 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
               'the TLS group of each session and host report shows as not known', file=sys.stderr)
     web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, trusted=trusted)
     breakglass_listener(web_core)
+    # the sign-in service's confirmation codes, mailed here on the compose network (STORAGEFORGE_CODECATCH=1): before the health check
+    # passes, as the sign-in service starts after it (it does not check its mail server when it starts: were this down, codes would not
+    # arrive, and Setup says so, but sign-in still works)
+    code_receiver = codecatch.start()      # noqa: F841  kept for the life of the process
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731
     try:
