@@ -229,6 +229,9 @@ FRESH_PASSWORD = {
     ('POST', '/api/setup/invites/<name>/renew'),
     ('POST', '/api/setup/invites/<name>/revoke'),
     ('POST', '/api/setup/tls'),                  # a request to the signer: a new certificate, or a new authority devices must install
+    ('POST', '/api/setup/servers/keys'),         # servers in bulk (hostbatch.py): their SSH keys fetched for a person to confirm
+    ('POST', '/api/setup/servers/connect'),      # keys installed with the servers' passwords, host keys confirmed, scans queued
+    ('POST', '/api/setup/servers/<batch_id>/retry'),
 }
 # The invite link's own routes: no sign-in, as the person has no account yet. The token is the key; they are rate-limited per address
 # and audited (invite.view, invite.password, invite.fail). With UNSIGNED_WRITES, the only writes that answer without a sign-in.

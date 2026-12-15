@@ -9,6 +9,13 @@ Admin (signed in; writes take a fresh second factor and are audited):
     GET  /api/setup/codes?user=NAME             {username, code}: the confirmation code the sign-in service just mailed that person, if
                                                 any (codecatch.py); a fresh second factor, audited (codes.view, never the code), limited
     POST /api/setup/tls                         {kind}: a request for the signer (tlssigner.py): reissue, switch, new-authority
+    POST /api/setup/servers/keys                {text, fingerprints, user}: the pasted hosts read (hostbatch.parse_targets) and each
+                                                one's SSH key fetched, matched against the pasted ssh-keygen -lf lines; trusts nothing
+    POST /api/setup/servers/connect             {rows: [{host, port, user, fingerprint}], password | passwords_csv, options, key}: the
+                                                batch, in a thread of its own (hostbatch.start); {batch_id}. A row whose fingerprint
+                                                the fetch did not show this person, or the pasted list contradicts, is refused
+    GET  /api/setup/servers/<batch_id>          the batch: one row per host, its scan's state read now
+    POST /api/setup/servers/<batch_id>/retry    {hosts, password | passwords_csv}: those hosts of the batch again (a password again)
 
 Public (no sign-in: the person has no account yet; the token is the key, and only its hash is stored):
     GET  /invite/<token>                        the page. A link that is unknown, spent, expired or taken back gets the same page with
@@ -61,7 +68,7 @@ from flask_login import current_user, login_required
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-from . import authelia, branding, codecatch, identity, invites, tlssigner, users, webca
+from . import authelia, branding, codecatch, hostbatch, identity, invites, keyinstall, tlssigner, users, webca
 
 STATIC = Path(__file__).with_name('static')
 PUBLIC_LIMIT = '10 per minute'
@@ -89,7 +96,7 @@ def _label(pem: bytes) -> str:
 
 
 def register(web, ctx):
-    core, conn, actor, json_body, limiter = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.limiter
+    core, conn, actor, json_body, limiter, db = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.limiter, ctx.db
     password_confirmed = ctx.password_confirmed
     try:
         names = authelia.sites_from_env()
@@ -257,6 +264,146 @@ def register(web, ctx):
             return jsonify(error='the certificate service has not started yet: try again once the whole stack is up'), 503
         audit('tls.request', {'kind': kind, 'request': rid})
         return jsonify(request=rid, kind=kind), 202
+
+    # ── servers in bulk (hostbatch.py) ──────────────────────────────
+    batch_writes = limiter.shared_limit(hostbatch.BATCH_LIMIT, scope='setup-servers', key_func=lambda: f'setup-servers:{current_user.get_id()}',
+                                        error_message='too many server batches: wait a while')
+    key_fetches = limiter.limit(hostbatch.KEYS_LIMIT, key_func=lambda: f'setup-server-keys:{current_user.get_id()}',
+                                error_message='too many key fetches: wait a while')
+
+    def passwords_from(body: dict):
+        """One password for all (password), or host,password lines (passwords_csv): never both, never kept beyond the batch."""
+        one, csv_text = body.get('password'), body.get('passwords_csv')
+        if bool(one) == bool(csv_text):
+            raise ValueError('give one password for all servers, or one per server as host,password lines: one of the two')
+        if one:
+            if not isinstance(one, str):
+                raise ValueError('password is text')
+            return one
+        got, errors = hostbatch.parse_passwords(str(csv_text))
+        if errors:
+            raise ValueError('passwords: ' + '; '.join(f'line {e["line"]}: {e["reason"]}' for e in errors[:5]))
+        return got
+
+    def batch_options(body: dict) -> dict:
+        options = body.get('options') or {}
+        if not isinstance(options, dict) or set(options) - set(hostbatch.OPTIONS):
+            raise ValueError(f'options are {", ".join(hostbatch.OPTIONS)}')
+        if any(options.get(o) for o in hostbatch.NOT_YET):
+            abort(400, description='installing the agent and joining the storage network from here are not available yet: they need '
+                                   'deploy access on each server first (Deploy, access), then Agents or the storage network page')
+        if options.get('scan'):
+            ctx.need('scans.run')
+        if options.get('trust_ca'):
+            ctx.need('plans.edit')
+        return {o: options.get(o) is True for o in hostbatch.OPTIONS}
+
+    @web.post('/api/setup/servers/keys')
+    @login_required
+    @password_confirmed
+    @key_fetches
+    def api_setup_server_keys():
+        body = json_body()
+        user = str(body.get('user') or 'root').strip()
+        targets, errors = hostbatch.parse_targets(str(body.get('text') or ''), user)
+        if not targets:
+            return jsonify(error='no servers in the list', errors=errors), 400
+        fps = hostbatch.parse_fingerprints(str(body.get('fingerprints') or ''))
+        got = hostbatch.fetch_keys(targets, fingerprints=fps)
+        hostbatch.remember(actor(), got)
+        for r in got:
+            core.audit(conn(), actor(), 'host.batch.fetch', 'failed' if r['error'] else 'ok', r['host'],
+                       {'port': r['port'], 'match': r['match'], 'keys': [k['fingerprint'] for k in r['keys']], 'error': r['error']})
+        return jsonify(hosts=got, errors=errors)
+
+    def checked_rows(raw) -> tuple[list[dict], list[dict]]:
+        if not isinstance(raw, list) or not raw:
+            raise ValueError('rows is a list of {host, port, user, fingerprint}')
+        if len(raw) > hostbatch.MAX_TARGETS:
+            raise ValueError(f'at most {hostbatch.MAX_TARGETS} servers at once')
+        rows, refused, seen = [], [], set()
+        for x in raw:
+            if not isinstance(x, dict):
+                raise ValueError('rows is a list of {host, port, user, fingerprint}')
+            host, user, fp = (str(x.get(k) or '').strip() for k in ('host', 'user', 'fingerprint'))
+            port = x.get('port') or 22
+            if not isinstance(port, int) or isinstance(port, bool):
+                raise ValueError('port is a number')
+            keyinstall.validate(host, user or 'root', port)
+            if (host.lower(), port) in seen:
+                continue
+            seen.add((host.lower(), port))
+            why = hostbatch.refused(actor(), host, port, fp)
+            if why:
+                refused.append({'host': host, 'port': port, 'reason': why})
+            else:
+                rows.append({'host': host, 'port': port, 'user': user or 'root', 'fingerprint': fp})
+        return rows, refused
+
+    @web.post('/api/setup/servers/connect')
+    @login_required
+    @password_confirmed
+    @batch_writes
+    def api_setup_servers_connect():
+        body = json_body()
+        ctx.need('access.manage')                        # it confirms host keys, as Keys -> Confirm does
+        options = batch_options(body)
+        rows, refused = checked_rows(body.get('rows'))
+        if refused:          # nothing starts while one row is not confirmed: the page asks again, with nothing sent anywhere
+            core.audit(conn(), actor(), 'host.batch.start', 'denied', None, {'refused': refused})
+            return jsonify(error='some host keys are not confirmed', refused=refused), 400
+        passwords = passwords_from(body)
+        key = str(body.get('key') or hostbatch.DEFAULT_KEY).strip()
+        made = hostbatch.ensure_key(db, conn(), key)
+        if made:
+            core.audit(conn(), actor(), 'vault.key.generate', 'ok', None, made)
+        try:
+            bid = hostbatch.start(db, core, rows, passwords, options, actor(), key)
+        except hostbatch.BatchError as exc:
+            return jsonify(error=str(exc)), 409
+        finally:
+            del passwords
+        core.audit(conn(), actor(), 'host.batch.start', 'ok', None, {'batch': bid, 'hosts': len(rows), 'key': key, 'options': options})
+        return jsonify(batch_id=bid), 202
+
+    @web.get('/api/setup/servers/<batch_id>')
+    @login_required
+    def api_setup_servers_batch(batch_id):
+        got = hostbatch.view(conn(), batch_id) if re.fullmatch(r'[0-9a-f]{32}', batch_id) else None
+        if got is None:
+            return jsonify(error='no such batch: it ended more than a day ago, or the server restarted'), 404
+        return jsonify(got)
+
+    @web.post('/api/setup/servers/<batch_id>/retry')
+    @login_required
+    @password_confirmed
+    @batch_writes
+    def api_setup_servers_retry(batch_id):
+        body = json_body()
+        ctx.need('access.manage')
+        got = hostbatch.view(conn(), batch_id) if re.fullmatch(r'[0-9a-f]{32}', batch_id) else None
+        if got is None:
+            return jsonify(error='no such batch: it ended more than a day ago, or the server restarted'), 404
+        hosts = body.get('hosts')
+        if not isinstance(hosts, list) or not hosts or not all(isinstance(h, str) for h in hosts):
+            raise ValueError('hosts is a list of the batch\'s hosts to try again')
+        wanted = {h.strip().lower() for h in hosts}
+        rows = [r for r in got['rows'] if r['host'].lower() in wanted]
+        if len(rows) != len(wanted):
+            raise ValueError('only hosts of this batch can be tried again')
+        if got['options']['scan']:
+            ctx.need('scans.run')
+        if got['options']['trust_ca']:
+            ctx.need('plans.edit')
+        passwords = passwords_from(body)
+        try:
+            hostbatch.start(db, core, rows, passwords, got['options'], actor(), got['key'], batch_id=batch_id)
+        except hostbatch.BatchError as exc:
+            return jsonify(error=str(exc)), 409
+        finally:
+            del passwords
+        core.audit(conn(), actor(), 'host.batch.retry', 'ok', None, {'batch': batch_id, 'hosts': [r['host'] for r in rows]})
+        return jsonify(batch_id=batch_id), 202
 
     # ── a person's own code, with one factor ────────────────────────
     def no_store(resp):

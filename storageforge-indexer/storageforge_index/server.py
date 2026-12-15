@@ -258,6 +258,7 @@ BODY_LIMITS = {('PUT', '/api/planner/design'): MAX_BLUEPRINT, ('POST', '/api/pla
                ('POST', '/api/scheduler/report'): MAX_REPORT, ('POST', '/api/jobs/report'): MAX_JOB_REPORT,
                ('POST', '/api/security/report'): MAX_REPORT,       # a sentinel's path can be 4 KiB, which base64 makes 5.5
                ('POST', '/api/setup/invites'): 128 << 10,          # 200 people (invites.MAX_ROWS), each a name, an address and a role
+               ('POST', '/api/setup/servers/keys'): 128 << 10, ('POST', '/api/setup/servers/connect'): 256 << 10,   # 256 servers (hostbatch.MAX_TARGETS), fingerprints and passwords
                ('POST', '/api/dsl/compile'): MAX_LONG_TEXT, ('POST', '/api/dsl/whatif'): MAX_LONG_TEXT, ('POST', '/api/dsl/stage'): MAX_LONG_TEXT,
                ('POST', '/api/map/views'): MAX_LONG_TEXT, ('POST', '/api/map/designs'): MAX_LONG_TEXT,
                ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT, ('POST', '/api/cloudinit/render'): MAX_LONG_TEXT,
@@ -1062,6 +1063,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             limit = MAX_LONG_TEXT
         if request.method == 'PUT' and re.fullmatch(r'/api/cloudinit/templates/[^/]+', request.path):     # a template: 64 KiB of fields, which JSON escaping can grow
             limit = MAX_LONG_TEXT
+        if request.method == 'POST' and re.fullmatch(r'/api/setup/servers/[0-9a-f]{32}/retry', request.path):    # a password per server again
+            limit = 256 << 10
         if request.method == 'POST' and re.fullmatch(r'/api/console/sessions/[a-f0-9]{24}/input', request.path):
             limit = MAX_CONSOLE_INPUT
         if limit:
@@ -1762,45 +1765,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         password = str(body.get('password', ''))
         port = int(body.get('port') or 22)
         keyinstall.validate(host, user, port)
-        keyinstall.refuse_locked(conn(), host, port)        # under lockdown: its private network address only (lockdown.py)
-        public = Vault(db, conn()).public_key(name)
-        detail = {'key': name, 'user': user, 'port': port}
-        try:
-            # First: even the key-only probe would pin whatever key the host shows, so a person checks it before
-            # anything connects (and the password goes only to that key)
-            hostkeys.require_confirmed(conn(), host, port)
-            if keyinstall.key_login_works(db, conn(), name, host, user, port):   # already installed: no duplicate line
-                res = {'host': host, 'user': user, 'port': port, 'keys_added': 0, 'verified': True}
-            else:
-                res = keyinstall.install_public_key(public, host, user, password, port, subject=pqpolicy.host_named(conn(), host))
-                res['verified'] = keyinstall.key_login_works(db, conn(), name, host, user, port)
+        # what it may be bound for is checked before any password goes anywhere (console takes console.open)
+        wanted = binding_actions({'actions': ['scan'] + (['checksum'] if body.get('checksum') else []) + (['console'] if body.get('console') else [])}) \
+            if body.get('bind') else None
+        try:      # the same install the Setup page's servers in bulk make, host by host (hostbatch.py)
+            return jsonify(keyinstall.install_vault_key(db, conn(), name, host, user, password, port, bind=wanted, actor=actor(),
+                                                        audit=lambda *a: core.audit(conn(), *a)))
         except keyinstall.InstallError as exc:
-            core.audit(conn(), actor(), 'ssh.copy-id', 'failed', host, detail | {'error': str(exc)})
             return jsonify(error=str(exc)), 502
         finally:
             del password
-        core.audit(conn(), actor(), 'ssh.copy-id', 'ok' if res['verified'] else 'failed', host,
-                   detail | {'fingerprint': fingerprint(public), 'keys_added': res['keys_added'], 'verified': res['verified']})
-        if not res['verified']:
-            return jsonify(error='ssh-copy-id finished, but logging in with the key still fails. Check that the host '
-                                 'allows public key login and that ~/.ssh is not group- or world-writable.'), 502
-        if body.get('bind'):
-            v = Vault(db, conn())
-            existing = next((b for b in v.bindings() if b['key'] == name and b['pattern'] == host and b['user'] == user), None)
-            wanted = binding_actions({'actions': ['scan'] + (['checksum'] if body.get('checksum') else []) + (['console'] if body.get('console') else [])})
-            if existing:                                 # installed again with more ticked: the binding gains it, never loses any
-                res['binding_id'] = existing['binding_id']
-                have = existing['actions'].split(',')
-                more = ','.join(have + [a for a in wanted.split(',') if a not in have])
-                if more != existing['actions'] and 'deploy' not in have:
-                    v.set_actions(existing['binding_id'], more)
-                    core.audit(conn(), actor(), 'vault.bind.actions', 'ok', host, detail | {'binding_id': existing['binding_id'], 'was': existing['actions'], 'actions': more})
-                res['actions'] = more
-            else:
-                res['binding_id'] = v.bind(name, host, user, port, wanted)
-                res['actions'] = wanted
-                core.audit(conn(), actor(), 'vault.bind', 'ok', host, detail | {'binding_id': res['binding_id'], 'actions': wanted})
-        return jsonify(res)
 
     @web.post('/api/hostkey/confirm')
     @login_required

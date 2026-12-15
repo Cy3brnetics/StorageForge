@@ -108,6 +108,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/setup/codes', 'accounts.manage'),                   # a person's confirmation code, to help them (codecatch.py)
     (READ, r'/api/setup/state', 'settings.manage'),                   # the Setup page: the web authority, people and servers (see _ALSO_ALLOW)
     (('POST',), r'/api/setup/tls', 'settings.manage'),               # a request to the signer: reissue, switch, a new authority (tlssigner.py)
+    (_ANY, r'/api/setup/servers(/.*)?', 'keys.manage'),             # servers in bulk (hostbatch.py): keys installed; the routes also take access.manage, and scans.run or plans.edit for those options
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),
     (('PUT',), r'/api/console/settings', 'settings.manage'),
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
