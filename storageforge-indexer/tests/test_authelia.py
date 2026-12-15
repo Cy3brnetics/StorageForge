@@ -476,10 +476,47 @@ class Mapping(Base):
         r = c.put('/api/roles/groups', json={'groups': {'it-admins': 'admin', 'helpdesk': 'viewer'}})
         self.assertEqual(r.status_code, 200, r.get_json())
         self.assertTrue(r.get_json()['sign_in_config'])
-        rule = yaml.safe_load((self.where / 'configuration.yml').read_text())['access_control']['rules'][0]
-        self.assertEqual(rule['subject'], ['group:helpdesk', 'group:it-admins'])
-        self.assertEqual(rule['policy'], 'two_factor')
+        rules = yaml.safe_load((self.where / 'configuration.yml').read_text())['access_control']['rules']
+        self.assertEqual([(r['policy'], r['subject']) for r in rules], [('one_factor', ['group:helpdesk', 'group:it-admins']),
+                                                                        ('two_factor', ['group:helpdesk', 'group:it-admins'])])
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'role.groups'"), 1)
+
+
+# ── one factor, for a person's own confirmation code ────────────────
+class OwnCodeRule(Base):
+    def test_one_factor_rule_covers_only_account_code(self):
+        """The one rule that lets a single factor through: exactly the two own-code paths, on the sign-in names, for the groups the
+        two-factor rule names. It comes first (Authelia takes the first rule that matches), so it must match nothing else."""
+        groups = {'admins': 'admin', 'helpdesk': 'viewer'}
+        cfg = authelia.config('sf.home.lan', 8443, groups, extra=['nas.example.org'], tailnet='forge.tail1234.ts.net')
+        names = ['sf.home.lan', 'nas.example.org', 'forge.tail1234.ts.net']
+        subject = ['group:admins', 'group:helpdesk']
+        self.assertEqual(cfg['access_control'], {'default_policy': 'deny', 'rules': [
+            {'domain': names, 'policy': 'one_factor', 'subject': subject, 'resources': ['^/account/code$', '^/api/account/code$']},
+            {'domain': names, 'policy': 'two_factor', 'subject': subject}]})
+        one = [re.compile(r) for r in cfg['access_control']['rules'][0]['resources']]
+        for path in ('/account/code', '/api/account/code'):
+            self.assertTrue(any(r.search(path) for r in one), path)
+        for path in ('/', '/api/me', '/account/code/', '/account/codes', '/api/account/code/x', '/x/account/code', '/api/account/code?x=1',
+                     '/api/account/code/../me', '/account/code%2F..%2Fapi%2Fme', '//account/code', '/ACCOUNT/CODE', '/invite/x/code'):
+            self.assertFalse(any(r.search(path) for r in one), path)
+        self.assertEqual(sorted(authelia.ONE_FACTOR_PATHS), ['/account/code', '/api/account/code'])
+
+    def test_the_written_configuration_has_both_rules(self):
+        self.init()
+        rules = yaml.safe_load((self.where / 'configuration.yml').read_text())['access_control']['rules']
+        self.assertEqual([(r['policy'], r.get('resources')) for r in rules],
+                         [('one_factor', ['^/account/code$', '^/api/account/code$']), ('two_factor', None)])
+
+    def test_the_proxy_asks_the_sign_in_service_on_the_own_code_paths(self):
+        text = re.sub(r'#[^\n]*', '', (DOCKER / 'nginx-signin.conf').read_text())
+        for where, unsigned in (('= /api/account/code', 'error_page 401 = @signin_api;'), ('= /account/code', 'error_page 401 =302 $redirection_url;')):
+            body = re.search(rf'location {re.escape(where)} \{{(.*?)\n        \}}', text, re.S)
+            self.assertIsNotNone(body, where)
+            self.assertIn('auth_request /_authz;', body[1], where)
+            self.assertIn(unsigned, body[1], where)
+            self.assertIn('limit_req zone=owncode', body[1], where)
+        self.assertIn('zone=owncode:1m rate=30r/m', (DOCKER / 'nginx-http.conf').read_text())
 
 
 # ── a second factor where the password was asked again ─────────────
@@ -636,7 +673,7 @@ class Init(Base):
         self.assertIn('nobody can sign in yet', out)
         cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
         self.assertEqual(cfg['access_control']['default_policy'], 'deny')
-        self.assertEqual([r['policy'] for r in cfg['access_control']['rules']], ['two_factor'])
+        self.assertEqual([r['policy'] for r in cfg['access_control']['rules']], ['one_factor', 'two_factor'])
         self.assertEqual(cfg['session']['cookies'][0]['domain'], 'sf.home.lan')
         self.assertEqual(cfg['session']['cookies'][0]['authelia_url'], 'https://sf.home.lan:8443/authelia')
         self.assertEqual(cfg['session']['name'], authelia.COOKIE)

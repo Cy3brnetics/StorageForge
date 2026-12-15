@@ -13,8 +13,9 @@ SERVER = (ROOT / 'storageforge_index' / 'server.py').read_text()
 PAGES = ['index.html', 'planner.html', 'manage.html', 'search.html', 'security.html', 'logs.html', 'admin.html', 'datacenter.html']
 SIGN_IN_PAGES = ['login.html']           # the break-glass page: the sign-in itself is the sign-in service's portal
 # the scripts that may call fetch(): the kernel, the session guard that runs before it, and the pages that have no session to lose (the
-# break-glass sign-in, and the invite page, whose person has no account yet)
-MAY_FETCH = {'kernel.js', 'session.js', 'login.js', 'invite.js'}
+# break-glass sign-in, the invite page, whose person has no account yet, and a person's own code, whose page one factor reaches and
+# the kernel does not)
+MAY_FETCH = {'kernel.js', 'session.js', 'login.js', 'invite.js', 'mycode.js'}
 
 
 def code(path):

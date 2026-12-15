@@ -1123,5 +1123,15 @@
   "invite.step": "Step {n} of {total}",
   "invite.slow": "Too many tries from this address: wait a minute, then try again.",
   "invite.failed": "Something went wrong: try again in a moment.",
-  "invite.password.mismatch": "The two passwords are not the same."
+  "invite.password.mismatch": "The two passwords are not the same.",
+  "mycode.title": "Confirmation code",
+  "mycode.heading": "Your confirmation code",
+  "mycode.lede": "When the portal asks you for a confirmation code, it appears here. Go back to the portal's tab and type it there.",
+  "mycode.waiting": "No code yet. Keep this page open: it checks every few seconds.",
+  "mycode.copy": "Copy the code",
+  "mycode.copied": "Copied",
+  "mycode.once": "The code works once, for a few minutes. If it has stopped working, ask the portal for a new one.",
+  "mycode.noscript": "Turn on JavaScript to use this page.",
+  "mycode.slow": "Too many tries: wait a minute, then try again.",
+  "mycode.failed": "Something went wrong: try again in a moment."
 }

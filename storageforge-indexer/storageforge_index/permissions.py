@@ -86,9 +86,10 @@ BUILTIN = {
 }
 
 # Routes every signed-in person may reach: their own session, confirmation, route key and page settings. Signing in is the sign-in
-# service's (identity.py); /api/breakglass exists only on the break-glass socket (breakglass.py).
+# service's (identity.py); /api/breakglass exists only on the break-glass socket (breakglass.py); /api/account/code is a person's own
+# confirmation code, which reads who they are from the proxy itself (routes_setup.py).
 ANYONE = ('/api/logout', '/api/reauth', '/api/reauth/webauthn', '/api/routecode', '/api/me', '/api/version', '/api/breakglass',
-          '/api/branding', '/api/licences')
+          '/api/branding', '/api/licences', '/api/account/code')
 # An account's own hardware keys (the vault's step-up, not a sign-in): any signed-in account lists, enrolls, touches and removes
 # its own. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh confirmation and, once a
 # key is there, a touch on it. What a touch unlocks (holds, the offline key, the airgap) keeps its own permission below.

@@ -152,7 +152,7 @@ class Configuration(Base):
         self.assertEqual(self.cookies(), [{'domain': MAIN, 'authelia_url': 'https://sf.home.lan:8443/authelia',
                                            'default_redirection_url': 'https://sf.home.lan:8443/'}])
         cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
-        self.assertEqual(cfg['access_control']['rules'][0]['domain'], [MAIN])
+        self.assertEqual([r['domain'] for r in cfg['access_control']['rules']], [[MAIN], [MAIN]])
 
     def test_three_names_get_a_cookie_each_with_its_portal_on_that_name(self):
         got = authelia.write(self.where, MAIN, 8443, identity.DEFAULT_GROUPS, extra=f'{ALSO}', tailnet=TAIL)
@@ -172,7 +172,8 @@ class Configuration(Base):
         self.assertEqual(cfg['session']['same_site'], 'strict')
         # the same rule for every name, and nothing else gets through
         self.assertEqual(cfg['access_control']['default_policy'], 'deny')
-        self.assertEqual([(r['domain'], r['policy']) for r in cfg['access_control']['rules']], [([MAIN, ALSO, TAIL], 'two_factor')])
+        self.assertEqual([(r['domain'], r['policy']) for r in cfg['access_control']['rules']], [([MAIN, ALSO, TAIL], 'one_factor'),
+                                                                                              ([MAIN, ALSO, TAIL], 'two_factor')])
         self.assertNotIn('*', json.dumps(cfg['access_control']) + json.dumps(cfg['session']))
         # one set of secrets and users, whatever the number of names
         self.assertEqual(sorted(p.name for p in (self.where / 'secrets').iterdir()), sorted(authelia.SECRETS))

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -19,7 +20,7 @@ from unittest import mock
 
 from storageforge_index import authelia, codecatch, errlog, invites, server, users, webca
 from storageforge_index.db import Database
-from signin import COOKIE_VALUE, confirm, sign_in
+from signin import COOKIE_VALUE, PROXY, confirm, sign_in
 
 PW = 'a long enough password'
 NEW_PW = 'the person chose this one'
@@ -498,6 +499,105 @@ class Codes(Base):
             self.assertNotIn(self.CODE.encode(), wal.read_bytes())
         self.conn = self.db.connect()
         self.addCleanup(self.conn.close)
+
+
+class OwnCode(Base):
+    """A person adding a second factor later reads their own confirmation code: /account/code and /api/account/code, which the sign-in
+    service lets through with one factor. Only with the proxy's identity headers, never on an app session alone; the code mailed to
+    the address the users file has for the person the proxy names, and no one else's; nobody is signed in to the web UI by it."""
+    CODE, BENS = 'K7Q2M9XA', 'B3N5C0DE'
+
+    def setUp(self):
+        super().setUp()
+        codecatch.STORE.clear()
+        self.addCleanup(codecatch.STORE.clear)
+        authelia.add_user(self.where, 'ana', NEW_PW, ['viewers'], email='ana@example.org')
+        authelia.add_user(self.where, 'ben', NEW_PW, ['viewers'], email='ben@example.org')
+
+    def proxied(self, name, groups=('viewers',), web=None):
+        """A browser the sign-in service let through with one factor: the proxy's identity headers, and its secret."""
+        c = (web or self.web).test_client()
+        c.environ_base.update(HTTP_REMOTE_USER=name, HTTP_REMOTE_GROUPS=','.join(groups), **PROXY)
+        return c
+
+    def test_code_only_for_self(self):
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        ben = self.proxied('ben')
+        r = ben.get('/api/account/code')
+        self.assertEqual((r.status_code, r.get_json()), (200, {'code': None}), 'ben never gets ana\'s code')
+        self.assertEqual(r.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.proxied('ana').get('/api/account/code').get_json(), {'code': self.CODE})
+        codecatch.STORE.put('ben@example.org', self.BENS, time.time())
+        self.assertEqual(ben.get('/api/account/code').get_json(), {'code': self.BENS})
+        self.assertEqual(self.proxied('ana').get('/api/account/code').get_json(), {'code': self.CODE})
+        # matched by the users file's address for that name, not by what a header says the address is
+        r = self.proxied('ben').get('/api/account/code', headers={'Remote-Email': 'ana@example.org'})
+        self.assertEqual(r.get_json(), {'code': self.BENS})
+        self.assertEqual(self.proxied('nobody-here').get('/api/account/code').get_json(), {'code': None}, 'no such account: no code')
+
+    def test_identity_headers_only_from_proxy(self):
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        for path in ('/api/account/code', '/account/code'):
+            r = self.public().get(path)
+            self.assertEqual(r.status_code, 401, f'{path}: no identity headers, nobody')
+            self.assertNotIn(self.CODE, r.get_data(as_text=True))
+            spoofed = self.web.test_client()
+            r = spoofed.get(path, headers={'Remote-User': 'ana', 'Remote-Groups': 'viewers'}, environ_base={'REMOTE_ADDR': '192.0.2.5'})
+            self.assertEqual(r.status_code, 403, f'{path}: identity headers from an address that is not the proxy')
+            self.assertNotIn(self.CODE, r.get_data(as_text=True))
+            r = self.web.test_client().get(path, headers={'Remote-User': 'ana', 'Remote-Groups': 'viewers'})
+            self.assertEqual(r.status_code, 403, f'{path}: from the proxy\'s address without its secret')
+        # an app session alone: a person signed in with both factors, whose browser then comes without the proxy's word
+        c = self.web.test_client()
+        self.assertEqual(sign_in(c, 'ana', role='viewer', fresh=False).status_code, 200)
+        for k in ('HTTP_REMOTE_USER', 'HTTP_REMOTE_GROUPS'):
+            c.environ_base.pop(k)
+        self.assertEqual(c.get('/api/account/code').status_code, 401)
+        self.assertEqual(c.get('/account/code').status_code, 401)
+        # a person in no group that gives a role, or turned off here: refused, and said in the audit log
+        self.assertEqual(self.proxied('ana', groups=('nobody',)).get('/api/account/code').status_code, 403)
+        self.conn.execute("UPDATE users SET disabled_at = 1 WHERE username = 'ana'")
+        self.assertEqual(self.proxied('ana').get('/api/account/code').status_code, 403)
+        self.assertEqual([o for a, o, d in self.audit('codes.self_view')], ['denied', 'denied'])
+
+    def test_a_one_factor_request_signs_nobody_in_and_spends_no_link(self):
+        cara, = self.invite('cara')
+        self.assertEqual(self.public().post(f'/invite/{cara}/password', json={'password': NEW_PW}).status_code, 200)
+        for path in ('/api/account/code', '/account/code'):
+            self.assertEqual(self.proxied('cara').get(path).status_code, 200, path)
+        self.assertIsNotNone(invites.check(self.conn, cara), 'one factor: the link is spent only past two')
+        self.assertEqual(self.audit('web.login'), [])
+        self.assertIsNone(self.conn.scalar("SELECT user_id FROM users WHERE username = 'cara'"), 'no account row from one factor')
+
+    def test_shown_audited_once_without_the_code_and_limited_per_person(self):
+        codecatch.STORE.put('ana@example.org', self.CODE, time.time())
+        ana = self.proxied('ana')
+        got = [ana.get('/api/account/code').status_code for _ in range(codecatch.POLL_PER_MINUTE + 1)]
+        self.assertEqual(got, [200] * codecatch.POLL_PER_MINUTE + [429])
+        self.assertEqual(self.proxied('ben').get('/api/account/code').status_code, 200, 'per person, not per address')
+        self.assertEqual(self.audit('codes.self_view'), [('codes.self_view', 'ok', {'username': 'ana'})], 'once for each code')
+        self.assertNotIn(self.CODE, '\n'.join(self.said))
+        self.assertNotIn(self.CODE, json.dumps(self.conn.all('SELECT * FROM audit_log')))
+
+    def test_a_name_in_a_header_not_from_the_proxy_uses_up_no_ones_limit(self):
+        spoofer = self.web.test_client()
+        for _ in range(codecatch.POLL_PER_MINUTE + 1):
+            spoofer.get('/api/account/code', headers={'Remote-User': 'ana', 'Remote-Groups': 'viewers'}, environ_base={'REMOTE_ADDR': '192.0.2.5'})
+        self.assertEqual(self.proxied('ana').get('/api/account/code').status_code, 200)
+
+    def test_the_page_says_what_to_do_and_needs_only_public_assets(self):
+        r = self.proxied('ana').get('/account/code')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers['Cache-Control'], 'no-store')
+        page = r.get_data(as_text=True)
+        self.assertIn('data-i18n="mycode.lede"', page)
+        assets = re.findall(r'(?:src|href)="([^"]+)"', page)
+        self.assertTrue(assets)
+        for path in assets:
+            self.assertTrue(path.startswith('/invite/assets/'), f'{path}: the sign-in service lets one factor through to nothing else')
+            self.assertEqual(self.public().get(path).status_code, 200, path)
+        words = json.loads((Path(server.__file__).with_name('static') / 'locales' / 'en.json').read_text())
+        self.assertIn('portal', words['mycode.lede'])
 
 
 if __name__ == '__main__':

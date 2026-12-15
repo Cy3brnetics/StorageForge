@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="mycode.title">Confirmation code</title>
+<link rel="stylesheet" href="/invite/assets/tokens.css">
+<link rel="stylesheet" href="/invite/assets/style.css">
+</head>
+<body class="loginpage">
+<main id="mycode" class="logincard">
+  <!-- A person's own confirmation code (routes_setup.py, /account/code): the portal let them this far with their password alone, while
+       they add a second factor. Everything this page loads is under /invite/assets/, which needs no sign-in: one factor reaches
+       nothing else. -->
+  <!--sf:brand-->
+  <h1 data-i18n="mycode.heading">Your confirmation code</h1>
+  <p class="small" data-i18n="mycode.lede">When the portal asks you for a confirmation code, it appears here. Go back to the portal's tab and type it there.</p>
+  <p id="mycode-msg" class="st-failed small" hidden></p>
+  <p id="mycode-waiting" class="muted small" data-i18n="mycode.waiting">No code yet. Keep this page open: it checks every few seconds.</p>
+  <div id="mycode-box" class="stack" hidden>
+    <p><code id="mycode-value" class="otc" aria-live="polite"></code></p>
+    <button type="button" id="mycode-copy" class="btn ghost sm" data-i18n="mycode.copy">Copy the code</button>
+    <p class="muted small" data-i18n="mycode.once">The code works once, for a few minutes. If it has stopped working, ask the portal for a new one.</p>
+  </div>
+  <noscript data-i18n="mycode.noscript">Turn on JavaScript to use this page.</noscript>
+</main>
+<script src="/invite/assets/locales.js"></script>
+<script src="/invite/assets/i18n.js"></script>
+<script src="/invite/assets/mycode.js"></script>
+</body>
+</html>

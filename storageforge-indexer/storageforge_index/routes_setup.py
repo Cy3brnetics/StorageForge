@@ -22,6 +22,17 @@ Public (no sign-in: the person has no account yet; the token is the key, and onl
     GET  /invite/assets/<name>                  the page's script, styles and words
     GET  /ca, /ca.crt|cer|mobileconfig          the web authority, for a device to trust (the certificate, public)
 
+A person's own code (the sign-in service lets one factor through to these two paths and no others: authelia.ONE_FACTOR_PATHS):
+    GET  /account/code                          the page: go back to the portal's tab and type the code shown here
+    GET  /api/account/code                      {code}: the code mailed to the person the proxy's Remote-User names (or null); 30 a
+                                                minute per person; audited (codes.self_view) the first time each code is shown, never
+                                                the code. Who it is comes from the proxy's identity headers on that request alone
+                                                (identity.identity, the trusted proxy and its secret): no headers, 401, whatever app
+                                                session the browser has; and no request here signs anyone in to the web UI or spends a
+                                                link (server.py, the request loader). The code is the one mailed to the address the
+                                                users file has for that name, the address the sign-in service mailed it to, not the
+                                                Remote-Email header: one source, the same one codecatch.py matches, and unique there
+
 The link is spent (invites.signed_in) when its person first reaches the web UI past the sign-in service, which takes two factors for
 every name: the portal sends them on to the web UI once they have added a second factor and used it; the page's status then says done.
 
@@ -48,7 +59,7 @@ STATIC = Path(__file__).with_name('static')
 PUBLIC_LIMIT = '10 per minute'
 INVITE_LIMIT = '10 per minute'           # an admin's invite writes (create, renew, revoke together), per account
 TLS_LIMIT = '6 per hour'                 # requests to the signer, per account: each leaves a file for it
-ASSETS = ('invite.js', 'i18n.js', 'locales.js', 'style.css', 'tokens.css')
+ASSETS = ('invite.js', 'mycode.js', 'i18n.js', 'locales.js', 'style.css', 'tokens.css')   # also the own-code page's: one factor reaches no others
 NOT_OPEN = 'this link does not work: it was used, it expired or it was taken back. Ask whoever invited you for a new one'
 _STAND_IN = 'x' * 43                     # looked up in place of a token of the wrong length, so it costs what a real lookup does
 _TOKEN_PATH = re.compile(r'^/invite/(?!assets/)[^/]+')
@@ -88,6 +99,12 @@ def register(web, ctx):
                                       error_message='too many tries from this address: wait a minute')
     code_views = limiter.limit(f'{codecatch.ADMIN_PER_MINUTE} per minute', key_func=lambda: f'setup-codes:{current_user.get_id()}',
                                error_message='too many looks at codes: wait a minute')
+    # a person's own code, asked for as often as the invite page asks: per person (the proxy's Remote-User, believed by then: a request
+    # whose identity headers are not the proxy's was refused before any route), else per address
+    own_polls = limiter.limit(f'{codecatch.POLL_PER_MINUTE} per minute',
+                              key_func=lambda: f'account-code:{(request.headers.get("Remote-User") or "").lower() or request.remote_addr}',
+                              error_message='too many tries: wait a minute')
+    own_shown: dict[str, str] = {}       # username: the code last shown to them here, so each code is audited once (memory only)
 
     def base() -> str:
         """https://<the name this request came by>[:port]: the port is the sign-in name's, as the proxy passes the name without it."""
@@ -230,6 +247,57 @@ def register(web, ctx):
             return jsonify(error='the certificate service has not started yet: try again once the whole stack is up'), 503
         audit('tls.request', {'kind': kind, 'request': rid})
         return jsonify(request=rid, kind=kind), 202
+
+    # ── a person's own code, with one factor ────────────────────────
+    def own_person(at: str):
+        """(the person the proxy names, None), or (None, the answer that refuses): 401 without identity headers, 403 for headers that
+        are not the proxy's, for a person in no group that gives a role, or for one turned off here."""
+        try:
+            who = ctx.proxied()
+        except identity.IdentityError as exc:
+            return None, (jsonify(error=f'refused: {exc}'), 403)
+        if who is None:
+            return None, (jsonify(error='sign in required', signin='/authelia/'), 401)
+        c = conn()
+        why = None
+        if identity.role_for(c, who['groups'], identity.mapping(c)) is None:
+            why = 'your account is in no group that is given a role here'
+        elif c.scalar('SELECT disabled_at FROM users WHERE lower(username) = lower(:n)', {'n': who['username']}) is not None:
+            why = 'this account is turned off here'
+        if why:
+            core.audit(c, f'web:{who["username"]}', 'codes.self_view', 'denied', None, {'username': who['username'], 'at': at, 'why': why})
+            return None, (jsonify(error=why), 403)
+        return who, None
+
+    @web.get('/account/code')
+    def account_code_page():
+        _who, refused = own_person('page')
+        if refused:
+            return refused
+        text = (STATIC / 'mycode.html').read_text(encoding='utf-8')
+        resp = Response(branding.render(text, {**branding.get(conn()), 'logo': None, 'favicon': None}), mimetype='text/html')
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    @web.get('/api/account/code')
+    @own_polls
+    def api_account_code():
+        """The confirmation code the sign-in service mailed this person: by the users file's address for their name, nobody else's."""
+        who, refused = own_person('code')
+        if refused:
+            return refused
+        name = who['username']
+        person = next((u for u in authelia.list_users(authelia.folder()) if u['username'].lower() == name.lower()), None)
+        email = person['email'] if person and not person['disabled'] else ''
+        code = codecatch.STORE.take(email, time.time()) if email else None
+        if code is not None and own_shown.get(name.lower()) != code:
+            if len(own_shown) > 1000:
+                own_shown.clear()
+            own_shown[name.lower()] = code
+            core.audit(conn(), f'web:{name}', 'codes.self_view', 'ok', None, {'username': name})
+        resp = jsonify(code=code)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
 
     # ── public: the invite page ─────────────────────────────────────
     def opened(token: str, at: str):

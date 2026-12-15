@@ -914,6 +914,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if breakglass_mode:
             until = bg_sessions.get(session.get('sid') or '', 0)      # this process's record, not the cookie's word: sign-out ends it
             return breakglass.user(until) if until > time.time() else None
+        if request.path in authelia.ONE_FACTOR_PATHS:
+            return None               # the sign-in service lets one factor through here: no sign-in to the web UI, no link spent (routes_setup.py)
         try:
             who = identity.identity(request.environ, request.headers, trusted)
             if who is None:
@@ -1404,7 +1406,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     ctx = SimpleNamespace(reauth_limit=REAUTH_LIMIT, second_factor=second_factor, handed_on=handed_on, breakglass_mode=breakglass_mode, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
                           arg_num=arg_num, password_stale=password_stale, password_confirmed=password_confirmed,
-                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download)
+                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download,
+                          proxied=lambda: identity.identity(request.environ, request.headers, trusted))
     routes_accounts.register(web, ctx)
     routecode.register(web, ctx, session_secret)
 

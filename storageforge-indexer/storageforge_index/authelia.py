@@ -6,9 +6,10 @@ and icon for its portal, and hands a fresh second factor to it when a route want
                                 authelia container
         configuration.yml       written by `storageforge-index authelia init`, again on each init and when the group mapping changes (it
                                 holds no secret): file users, SQLite or PostgreSQL, default_policy: deny, two_factor for the sign-in
-                                names, and only for the groups that map to a role (identity.py). One session cookie per sign-in name
-                                (sites: STORAGEFORGE_AUTH_DOMAIN, STORAGEFORGE_AUTH_DOMAINS, the tailnet's STORAGEFORGE_TS_DOMAIN), each
-                                with its portal on that name, the same secrets and the same users
+                                names, and only for the groups that map to a role (identity.py); one_factor for those same names and
+                                groups on the two paths of a person's own confirmation code alone (ONE_FACTOR_PATHS). One session
+                                cookie per sign-in name (sites: STORAGEFORGE_AUTH_DOMAIN, STORAGEFORGE_AUTH_DOMAINS, the tailnet's
+                                STORAGEFORGE_TS_DOMAIN), each with its portal on that name, the same secrets and the same users
         users_database.yml      the users, argon2id hashes; `storageforge-index authelia user add|passwd|remove|list` edits it, and
                                 Authelia reads it again when it changes (watch: true)
         secrets/                jwt, session, storage_key (and postgres_password with PostgreSQL): random, 0600, made once
@@ -78,6 +79,9 @@ SMTP_PORT = 2525
 SMTP_DAYS = 397                        # the receiver's certificate, made again 30 days before its end and when its issuer changes
 SMTP_RENEW_DAYS = 30
 CODES_ENV = 'STORAGEFORGE_CODECATCH'
+# The only paths one factor reaches: a person adding a second factor reads the confirmation code the portal mailed them
+# (routes_setup.py). Exact paths, no query: the sign-in service's rule for them comes first, so it must match nothing else.
+ONE_FACTOR_PATHS = ('/account/code', '/api/account/code')
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?')
 # hashes Authelia's file backend reads as they are: argon2id and SHA-512 crypt. Werkzeug's scrypt (what the web UI made) is not one
 CARRIED = re.compile(r'\$argon2id\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+|\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}')
@@ -320,12 +324,13 @@ def notifier(codes: str = 'smtp') -> dict:
 
 
 def config(domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,
-           tls: bool = True, extra=(), tailnet: str = '', codes: str = 'smtp') -> dict:
+           tls: bool = True, extra=(), tailnet: str = '', codes: str = 'smtp', own_code: bool = True) -> dict:
     """Authelia's configuration for the web UI at https://<domain>:<port>/ (and at each extra name on the same port, and the tailnet's
     name on 443), its portal at /authelia on each. groups: the Authelia groups that map to a role (identity.mapping); only they get
     through, with two factors, and everything else is denied. One session cookie per name, each with its own portal URL on that name:
     Authelia picks the one whose domain the request's host is, and sends a browser to that one's portal. codes: where the one-time
-    codes go (notifier)."""
+    codes go (notifier). own_code: one factor reaches the web UI's own-code paths (ONE_FACTOR_PATHS); False for a service that has no
+    such page (SF Files, storageforge_files/authn.py), where every path takes two."""
     names = sites(domain, port, extra, tailnet)
     domain = names[0][0]
     subject = [f'group:{g}' for g in sorted(set(groups))]
@@ -352,7 +357,11 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
             'password_reset': {'disable': True},          # there is no mail server: an admin sets a new password (authelia user passwd)
             'file': {'path': f'{CONTAINER_DIR}/users_database.yml', 'watch': True,
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', **ARGON2}}}},
-        'access_control': {'default_policy': 'deny', 'rules': [{'domain': [n for n, _ in names], 'policy': 'two_factor', 'subject': subject}]},
+        'access_control': {'default_policy': 'deny', 'rules': [
+            # first, as the first rule that matches decides: the two own-code paths, one factor, the same names and groups
+            *([{'domain': [n for n, _ in names], 'policy': 'one_factor', 'subject': subject,
+                'resources': [f'^{re.escape(p)}$' for p in ONE_FACTOR_PATHS]}] if own_code else []),
+            {'domain': [n for n, _ in names], 'policy': 'two_factor', 'subject': subject}]},
         'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict',
                     'cookies': [{'domain': n, 'authelia_url': f'{public_url(n, p)}/authelia', 'default_redirection_url': f'{public_url(n, p)}/'}
                                 for n, p in names]},

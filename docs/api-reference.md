@@ -156,6 +156,15 @@ The link is used up when its person first reaches the web interface past the sig
 | GET | `/invite/assets/<file>` | | the page's script, styles and words |
 | GET | `/ca`, `/ca.crt`, `/ca.cer`, `/ca.mobileconfig` | | the web authority's certificate, for a device to trust: PEM (`/ca` and `.crt`), DER, or an unsigned Apple profile; 404 while there is no authority |
 
+### A person's own code (one factor)
+
+A person who signed in at the portal with their password and is adding a second factor (a first one, or another later) is asked for a code the portal mailed; these two routes show it to them. The sign-in service lets one factor through to these two exact paths and no others, for the same groups and names as everything else (`authelia.ONE_FACTOR_PATHS`). Who it is comes only from the proxy's identity headers on that request: without them 401 (the page itself: the portal, through the proxy), whatever session the browser has. A request here signs nobody in to the web interface and uses up no invite link.
+
+| Method | Path | Body | |
+| :--- | :--- | :--- | :--- |
+| GET | `/account/code` | | the page: the code when there is one, and to go back to the portal's tab and type it there; its script and styles come from `/invite/assets/` |
+| GET | `/api/account/code` | | `{code}`: the one-time code mailed to the address the users file has for the signed-in name, or `null` while none is waiting; never anyone else's. 403 for a person in no group that gives a role, or turned off here. 30 a minute per person (and at the proxy per address). Audited `codes.self_view` the first time each code is shown (never the code), and refusals |
+
 ## Keys, access and audit
 
 | Method | Path | Body | |
