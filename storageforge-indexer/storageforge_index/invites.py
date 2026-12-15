@@ -237,6 +237,39 @@ def revoke(conn, username: str, actor: str, *, where, audit) -> None:
         pass                                   # the account was changed after the check: it stays
 
 
+_OPEN = 'used_at IS NULL AND revoked_at IS NULL'
+
+
+def open_count(conn) -> int:
+    """Links not spent and not taken back (expired ones too: rotation.py counts them as it takes them back)."""
+    return conn.scalar(f'SELECT count(*) FROM account_invites WHERE {_OPEN}') or 0
+
+
+def revoke_all(conn, where) -> dict:
+    """Every open link taken back at once (rotation.py: when something may have leaked), and the account made for each removed while
+    nobody has set its password, as revoke() does. An account whose password was set, through the link or behind it, stays: the users
+    file is checked for the hash it was made with, under its lock. {revoked: rows taken back, removed: the accounts removed}."""
+    now = int(time.time())
+    with conn.tx():
+        rows = conn.dicts(f'SELECT id, username, password_set_at, locked_sha256 FROM account_invites WHERE {_OPEN}')
+        revoked = [r for r in rows
+                   if conn.execute(f'UPDATE account_invites SET revoked_at = :t WHERE id = :i AND {_OPEN}', {'t': now, 'i': r['id']}).rowcount == 1]
+    removed = []
+    unused = [r for r in revoked if not r['password_set_at']]
+    if unused:
+        try:
+            with authelia.lock(where):
+                for r in unused:
+                    try:
+                        authelia.remove_user(where, r['username'], expect_sha256=r['locked_sha256'])
+                        removed.append(r['username'])
+                    except authelia.AutheliaError:
+                        pass                       # changed after the link was made, or already gone: it stays as it is
+        except OSError:
+            pass                                   # no sign-in folder here: the links are taken back all the same
+    return {'revoked': len(revoked), 'removed': sorted(removed)}
+
+
 def _status(row: dict, now: int) -> str:
     if row['used_at']:
         return 'joined'

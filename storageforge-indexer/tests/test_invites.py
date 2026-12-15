@@ -216,6 +216,33 @@ class Links(Base):
         self.assertEqual(self.user('alice')['password'], mine)
         self.assertIsNotNone(invites.check(self.conn, token))
 
+    def test_revoke_all_takes_every_open_link_back_and_removes_only_the_unused_accounts(self):
+        alice, bob, carl = (self.make(n)[0]['token'] for n in ('alice', 'bob', 'carl'))
+        dora = self.make('dora')[0]['token']
+        invites.set_password(self.conn, self.where, bob, PW)                     # bob has a password now: his account is his
+        bobs = self.user('bob')['password']
+        invites.set_password(self.conn, self.where, dora, PW)
+        invites.finish(self.conn, dora)                                         # dora joined: her link is spent, not open
+        authelia.remove_user(self.where, 'carl')
+        authelia.add_user(self.where, 'carl', PW, ['viewers'])                  # carl's account was replaced behind the link
+        carls = self.user('carl')['password']
+        self.assertEqual(invites.open_count(self.conn), 3)
+        got = invites.revoke_all(self.conn, self.where)
+        self.assertEqual(got, {'revoked': 3, 'removed': ['alice']})
+        self.assertEqual(invites.open_count(self.conn), 0)
+        names = [u['username'] for u in authelia.list_users(self.where)]
+        self.assertNotIn('alice', names)
+        self.assertEqual((self.user('bob')['password'], self.user('carl')['password']), (bobs, carls), 'a password set is never removed')
+        self.assertIn('dora', names)
+        for token in (alice, bob, carl):
+            self.assertIsNone(invites.check(self.conn, token))
+        self.assertEqual(invites.revoke_all(self.conn, self.where), {'revoked': 0, 'removed': []})
+
+    def test_revoke_all_with_no_sign_in_folder_still_takes_the_links_back(self):
+        self.make('alice')
+        got = invites.revoke_all(self.conn, self.tmp / 'nowhere')
+        self.assertEqual(got, {'revoked': 1, 'removed': []})
+
     def test_an_account_replaced_behind_an_open_invite_is_left_alone(self):
         token = self.make('alice')[0]['token']
         authelia.remove_user(self.where, 'alice')
