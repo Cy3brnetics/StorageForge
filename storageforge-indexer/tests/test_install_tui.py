@@ -831,7 +831,7 @@ class PlainQuestions(Base):
         self.authelia_release('0.9.0')
         (self.tmp / 'tls-state').write_text(TLS_STATE)
         (self.tmp / 'invite-out').write_text(INVITE_OUT.replace(':9443', ':8443'))
-        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 7', ''), (r'Choose 1 to 2', ''),
                  (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
                  (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
                  (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''),
