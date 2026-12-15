@@ -6,7 +6,7 @@
    3. Servers connected in bulk (/api/setup/servers/...): keys fetched and confirmed in one table, then one result row per server.
    Every word comes from the catalog (setup.*): no product name (white label). */
 
-const SETUP = { built: false, state: null, people: [], links: new Map(), hosts: [], batch: null, timer: null };
+const SETUP = { built: false, state: null, people: [], links: new Map(), hosts: [], batch: null, timer: null, pollFails: 0 };
 const suEl = (id) => document.getElementById(id);
 
 function suSay(id, message, ok = false) {
@@ -470,13 +470,29 @@ async function suConnect() {
   suPoll(0);
 }
 
+/* The batch read again every 2 s while it runs. A failed read (a network blip, the server restarting) is tried again later, waiting
+   longer each time; after SU_POLL_TRIES in a row the page stops and offers Check again: the batch goes on on the server either way. */
+const SU_POLL_TRIES = 5;
+
 function suPoll(ms = 2000) {
   clearTimeout(SETUP.timer);
   SETUP.timer = setTimeout(async () => {
     if (!SETUP.batch || !suEl('setup-servers-results').isConnected) return;
     try {
       SETUP.batch = await getJSON(`/api/setup/servers/${SETUP.batch.batch_id}`);
-    } catch (err) { suSay('setup-servers-msg', err.message); return; }
+    } catch (err) {
+      SETUP.pollFails = (SETUP.pollFails || 0) + 1;
+      if (SETUP.pollFails < SU_POLL_TRIES) {
+        suSay('setup-servers-msg', t('setup.servers.lost'));
+        suPoll(Math.min(2000 * 2 ** SETUP.pollFails, 30000));
+      } else {
+        suSay('setup-servers-msg', err.message);
+        suEl('setup-servers-msg').append(' ', suBtn(t('setup.servers.checkagain'), () => { SETUP.pollFails = 0; suSay('setup-servers-msg', ''); suPoll(0); },
+                                                    'btn ghost sm', 'setup-servers-check'));
+      }
+      return;
+    }
+    if (SETUP.pollFails) { SETUP.pollFails = 0; suSay('setup-servers-msg', ''); }
     suShowResults();
     if (SETUP.batch.state === 'running') suPoll();
     else suRefreshState();

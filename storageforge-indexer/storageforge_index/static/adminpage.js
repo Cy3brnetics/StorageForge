@@ -8,7 +8,7 @@ const AD_SECS = {
   connections: ['Connections', 'Manage SSH access and platform APIs from one place.'],
   enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, host agents, and short-lived SSH certificates.'],
   secrets: ['Secrets', 'Manage vault secrets used by plan steps.'],
-  users: ['User Management', 'Manage user accounts and role permissions.'],
+  users: [t('admin.users.title'), t('admin.users.sub')],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and essentials backups of this server.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
   features: [t('features.title'), t('features.sub')],

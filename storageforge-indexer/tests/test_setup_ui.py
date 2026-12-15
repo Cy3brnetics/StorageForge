@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from storageforge_index import authelia, hostbatch, hostkeys, keyinstall, server, users, vault, webca
+from storageforge_index import authelia, hostbatch, hostkeys, invites, keyinstall, server, users, vault, webca
 from storageforge_index.db import Database
 from signin import sign_in_page
 from test_hostbatch import FakeHosts, key_for
@@ -133,8 +133,9 @@ class BrowserSetup(unittest.TestCase):
         der = x509.load_pem_x509_certificate(self.ca).public_bytes(serialization.Encoding.DER)
         self.assertEqual(Path(got.value.path()).read_bytes(), der)
         self.assertTrue(page.get_attribute('#setup-ca-qr', 'src').startswith('data:image/svg+xml'))
-        # a person meeting the portal's code prompt finds their code page from here
+        # a person meeting the portal's code prompt finds their code page from here, and from the account menu on every page
         self.assertGreaterEqual(page.locator('#ad-sec-setup a[href="/account/code"]').count(), 1)
+        self.assertEqual(page.get_attribute('#sf-account #mycode', 'href'), '/account/code')
 
         page.click('#setup-ca-reissue')
         page.wait_for_selector('#setup-ca-msg.st-ok')
@@ -164,6 +165,10 @@ class BrowserSetup(unittest.TestCase):
         page.click('#setup-people-table tr[data-user="ana"] .setup-copy')
         link = page.evaluate('navigator.clipboard.readText()')
         self.assertRegex(link, r'^https://127\.0\.0\.1:\d+/invite/[A-Za-z0-9_-]{43}$')
+        invite = self.context.new_page()            # the invite page's factor step links the person's own code page
+        invite.goto(self.base + '/invite/' + link.rsplit('/', 1)[1])
+        self.assertEqual(invite.locator('#step-factor a[href="/account/code"]').count(), 1)
+        invite.close()
 
         page.click('#setup-people-table tr[data-user="ana"] .setup-qr')
         page.wait_for_selector('dialog[open] img[src^="data:image/svg+xml"]')
@@ -246,8 +251,7 @@ class BrowserSetup(unittest.TestCase):
         self.addCleanup(later.context.close)
         sign_in_page(later, self.base, 'admin', path='/')
         later.wait_for_selector('.tabs button')
-        later.wait_for_selector('body[data-setup-checked]', state='attached')
-        self.assertTrue(later.url.startswith(self.base + '/#') or later.url == self.base + '/', later.url)
+        self.assertNotIn('/admin', self.landed(later))
 
         page.click('#setup-dismiss')                     # taken back: it opens at sign-in again
         page.wait_for_selector('#setup-dismiss[data-dismissed="false"]')
@@ -256,6 +260,46 @@ class BrowserSetup(unittest.TestCase):
         sign_in_page(again, self.base, 'admin', path='/')
         again.wait_for_url('**/admin#/setup')
         self.assertEqual(self.errors, [])
+
+    def landed(self, page):
+        """The main page once its Setup check ran: where it is then."""
+        page.wait_for_selector('body[data-setup-checked]', state='attached')
+        page.wait_for_timeout(300)                   # a redirect, had there been one, starts right after the mark
+        return page.url
+
+    def test_a_person_who_is_not_an_admin_is_not_sent_to_setup(self):
+        conn = self.db.connect()
+        try:
+            users.create(conn, 'vic', PW, 'viewer')
+        finally:
+            conn.close()
+        page = self.browser.new_context().new_page()
+        self.addCleanup(page.context.close)
+        sign_in_page(page, self.base, 'vic', path='/')
+        self.assertNotIn('/admin', self.landed(page))
+
+    def test_an_admin_whose_setup_is_finished_is_not_sent_to_setup(self):
+        conn = self.db.connect()
+        try:
+            conn.execute(f"INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json, last_scanned_at) "
+                         f"VALUES ('fin-1', '192.0.2.50', 22, 'scan', '{{}}', {self.db.ts(':t')})", {'t': int(time.time())})
+            invites.create(conn, self.where, [{'username': 'fin', 'email': '', 'role': 'viewer'}], 'test', audit=lambda a, d: None)
+        finally:
+            conn.close()
+
+        def undo():
+            c = self.db.connect()
+            try:
+                c.execute("DELETE FROM hosts WHERE hostname = 'fin-1'")
+                invites.revoke(c, 'fin', 'test', where=self.where, audit=lambda a, d: None)
+            finally:
+                c.close()
+        self.addCleanup(undo)
+        page = self.browser.new_context().new_page()
+        self.addCleanup(page.context.close)
+        sign_in_page(page, self.base, 'admin', path='/')
+        self.assertEqual(page.evaluate("fetch('/api/setup/state').then((r) => r.json()).then((s) => [s.finished, s.dismissed])"), [True, False])
+        self.assertNotIn('/admin', self.landed(page))
 
     def test_no_product_name_in_strings(self):
         words = json.loads((STATIC / 'locales' / 'en.json').read_text(encoding='utf-8'))
@@ -313,6 +357,7 @@ class BrowserTrustsTheAuthority(unittest.TestCase):
         cls.port = cls.serve('leaf', leaf, key)
         cls.outside = cls.serve('outside', *_leaf_outside(cls.ca, cls.ca_key, 'other.example'))
         cls.below = cls.serve('below', *_leaf_outside(cls.ca, cls.ca_key, f'www.{NAME}'))
+        cls.control = cls.serve('control', *_leaf_outside(cls.ca, cls.ca_key, NAME))      # the same builder, for the name it covers
         cls.pw = sync_playwright().start()
 
     @classmethod
@@ -363,12 +408,16 @@ class BrowserTrustsTheAuthority(unittest.TestCase):
         self.assertEqual(self.load(page, url), '200 served')
 
     def test_the_same_key_vouches_for_nothing_else(self):
+        """Refused for its name alone: the certificate made the same way for the name the authority covers loads, the one for a name
+        outside it and the one under it do not. Chromium's verifier reports a name-constraint violation as ERR_CERT_INVALID (its
+        CERT_STATUS_INVALID: the chain is found and built, a constraint fails), not as an unknown authority, which a chain it cannot build
+        would give."""
         page = self.chromium(trusted=True)
+        self.assertEqual(self.load(page, f'https://{NAME}:{self.control}/'), '200 served', 'the control: the builder makes a good certificate')
         for host, port in (('other.example', self.outside), (f'www.{NAME}', self.below)):
             with self.subTest(host=host):
                 got = self.load(page, f'https://{host}:{port}/')
-                self.assertRegex(got, r'ERR_CERT_', f'{host}: {got}')
-
+                self.assertRegex(got, r'net::ERR_CERT_INVALID\b', f'{host}: {got}')
 
 if __name__ == '__main__':
     unittest.main()

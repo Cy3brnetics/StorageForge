@@ -1288,5 +1288,11 @@
   "setup.servers.cannot": "Your role cannot connect servers.",
   "chrome.mycode": "My confirmation code",
   "invite.factor.later": "If no code shows here, the same code is on your own code page once you have signed in at the portal:",
-  "invite.factor.later.link": "my confirmation code"
+  "invite.factor.later.link": "my confirmation code",
+  "admin.users.title": "User Management",
+  "admin.users.sub": "Manage user accounts and role permissions.",
+  "admin.users.lede": "Who has used the web UI, and the role their groups in the sign-in service give them. Accounts, passwords and second factors are the sign-in service's: invite people from",
+  "admin.users.off": "Turning a person off here keeps them out of the web UI whatever the sign-in service says.",
+  "setup.servers.lost": "Lost touch with the server while following the batch: it goes on there. Trying again…",
+  "setup.servers.checkagain": "Check again"
 }

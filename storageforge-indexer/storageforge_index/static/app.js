@@ -1285,14 +1285,15 @@ async function showVersion() {
 async function setupFirst() {
   try {
     if (!(can('settings.manage') || can('accounts.manage')) || (SF_ASKED_HASH && SF_ASKED_HASH !== '#')) return false;
-    if (sessionStorage.getItem('sf.setup.opened')) return false;
+    if (sessionStorage.getItem('sf.setup.checked')) return false;
     const st = await getJSON('/api/setup/state');
+    sessionStorage.setItem('sf.setup.checked', '1');        // asked once a browser session, whatever the answer
     if (st.dismissed || st.finished || !st.tls?.mode) return false;
-    sessionStorage.setItem('sf.setup.opened', '1');
     location.assign('/admin#/setup');
     return true;
   } catch { return false; }       // storage blocked or the state unknown: the page as it is
-  finally { document.body.dataset.setupChecked = '1'; }        // for a test: the check ran
+  // only for the tests (test_setup_ui.py): a mark that the check above ran, so a test can wait for it; nothing reads it otherwise
+  finally { document.body.dataset.setupChecked = '1'; }
 }
 
 /* An empty install: three steps, each a link into the panel where it is done, ticked when they can be seen to be done. Gone once dismissed. */
