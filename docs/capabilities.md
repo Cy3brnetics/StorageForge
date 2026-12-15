@@ -988,6 +988,12 @@
   - deep links
   - unsaved work
   - host passwords prompt
+  - setup wizard
+    - web authority
+    - people by invite link
+    - confirmation code in the browser
+    - servers in bulk
+    - first admin by invite link
   - preferences
   - accessibility
   - small screens

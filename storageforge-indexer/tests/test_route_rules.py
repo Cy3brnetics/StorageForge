@@ -225,6 +225,27 @@ FRESH_PASSWORD = {
     ('POST', '/api/security/compliance/init'),
     ('POST', '/api/security/incident/brake'),
     ('POST', '/api/security/incident/clean-room'),
+    ('POST', '/api/setup/invites'),              # new accounts, each with a one-time link (invites.py)
+    ('POST', '/api/setup/invites/<name>/renew'),
+    ('POST', '/api/setup/invites/<name>/revoke'),
+    ('POST', '/api/setup/tls'),                  # a request to the signer: a new certificate, or a new authority devices must install
+    ('POST', '/api/setup/servers/keys'),         # servers in bulk (hostbatch.py): their SSH keys fetched for a person to confirm
+    ('POST', '/api/setup/servers/connect'),      # keys installed with the servers' passwords, host keys confirmed, scans queued
+    ('POST', '/api/setup/servers/<batch_id>/retry'),
+}
+# The invite link's own routes: no sign-in, as the person has no account yet. The token is the key; they are rate-limited per address
+# and audited (invite.view, invite.password, invite.fail). With UNSIGNED_WRITES, the only writes that answer without a sign-in.
+PUBLIC_INVITE = {
+    ('POST', '/invite/<token>/password'),
+}
+# Reads that show a secret for a moment: a fresh second factor, as a write would, a limit and an audit row (never the secret)
+FRESH_READS = {
+    ('GET', '/api/setup/codes'),                 # a person's confirmation code from the sign-in service (codecatch.py)
+}
+# Writes that answered without a sign-in before the invites: a host's report with its own bearer token, SF Files' with its own,
+# and signing out (which ends what session there is, none).
+UNSIGNED_WRITES = {
+    ('POST', '/api/logout'),
 }
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
@@ -354,6 +375,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/logout'),
     ('POST', '/api/copies/sync'),                # saves a Moves plan with one mirror step, as /api/moves does. Deploying it asks
     ('POST', '/api/copies/dismiss'),             # what is suggested, as PUT /api/files/ignore is what is shown: nothing on a host
+    ('POST', '/api/setup/dismiss'),              # whether the Setup page opens for this person at sign-in: their own preference, nothing else
     ('POST', '/api/moves'),
     ('DELETE', '/api/moves/<int:plan_id>'),
     ('PUT', '/api/moves/<int:plan_id>'),
@@ -406,6 +428,9 @@ AUDITED_ELSEWHERE = {
     'api_remote_nodes': 'remotes.add writes remote.add',
     'api_remote_adopt': 'deploy.adopt goes through deploy.run',
     'api_remote_revoke': 'remotes.revoke writes remote.revoke',
+    'api_setup_invites': 'invites.create writes invite.create through the audit it is given, for each person made',
+    'api_setup_invite_renew': 'invites.renew writes invite.renew through the audit it is given',
+    'api_setup_invite_revoke': 'invites.revoke writes invite.revoke through the audit it is given',
 }
 NOT_AUDITED = {
     'api_dsl_compile': 'reads only: text in, text out',
@@ -464,6 +489,19 @@ class RouteRules(unittest.TestCase):
         self.assertEqual((FRESH_PASSWORD | NO_FRESH_PASSWORD) - seen, set(), 'this route is gone: take it out of the table')
         self.assertEqual(FRESH_PASSWORD & NO_FRESH_PASSWORD, set())
 
+    def test_only_the_listed_writes_answer_without_a_sign_in(self):
+        """Every write route, anywhere, called with no sign-in: what does not answer 401 is listed above, and what is listed does not."""
+        c = self.web.test_client()
+        open_ = set()
+        for rule in self.web.url_map.iter_rules():
+            for method in sorted(rule.methods - {'OPTIONS', 'HEAD', 'GET'}):
+                path = re.sub(r'<int:\w+>', '1', rule.rule)
+                path = re.sub(r'<any\(([^)]*)\):\w+>', lambda m: m[1].split(',')[0].strip(' "'), path)
+                path = re.sub(r'<[^>]+>', 'x', path)
+                if c.open(path, method=method, json={}).status_code != 401:
+                    open_.add((method, rule.rule))
+        self.assertEqual(open_, PUBLIC_INVITE | UNSIGNED_WRITES)
+
     def test_the_table_is_what_the_routes_do(self):
         for method, rule in self.writes():
             path = re.sub(r'<int:\w+>', '1', rule.rule)
@@ -476,6 +514,17 @@ class RouteRules(unittest.TestCase):
             r = c.open(path, method=method, json={})
             asked = (r.get_json(silent=True) or {}).get('reauth') is True
             self.assertEqual((method, rule.rule, asked), (method, rule.rule, (method, rule.rule) in FRESH_PASSWORD))
+
+    def test_the_reads_that_show_a_secret_ask_for_a_fresh_second_factor(self):
+        c = self.web.test_client()
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
+        with c.session_transaction() as s:
+            s['auth_at'] = 0
+        for method, path in sorted(FRESH_READS):
+            r = c.open(path, method=method)
+            self.assertEqual((path, r.status_code, (r.get_json(silent=True) or {}).get('reauth')), (path, 403, True))
+            view = self.web.view_functions[self.web.url_map.bind('localhost').match(path, method=method)[0]]
+            self.assertRegex(inspect.getsource(inspect.unwrap(view)), r'audit\(', path)
 
     def test_reading_accounts_asks_no_fresh_password(self):
         """Opening Audit read these lists and asked for the password, and Cancel still showed the panel: reads now pass."""

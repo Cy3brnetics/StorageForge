@@ -152,7 +152,7 @@ class Configuration(Base):
         self.assertEqual(self.cookies(), [{'domain': MAIN, 'authelia_url': 'https://sf.home.lan:8443/authelia',
                                            'default_redirection_url': 'https://sf.home.lan:8443/'}])
         cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
-        self.assertEqual(cfg['access_control']['rules'][0]['domain'], [MAIN])
+        self.assertEqual([r['domain'] for r in cfg['access_control']['rules']], [[MAIN], [MAIN]])
 
     def test_three_names_get_a_cookie_each_with_its_portal_on_that_name(self):
         got = authelia.write(self.where, MAIN, 8443, identity.DEFAULT_GROUPS, extra=f'{ALSO}', tailnet=TAIL)
@@ -172,7 +172,8 @@ class Configuration(Base):
         self.assertEqual(cfg['session']['same_site'], 'strict')
         # the same rule for every name, and nothing else gets through
         self.assertEqual(cfg['access_control']['default_policy'], 'deny')
-        self.assertEqual([(r['domain'], r['policy']) for r in cfg['access_control']['rules']], [([MAIN, ALSO, TAIL], 'two_factor')])
+        self.assertEqual([(r['domain'], r['policy']) for r in cfg['access_control']['rules']], [([MAIN, ALSO, TAIL], 'one_factor'),
+                                                                                              ([MAIN, ALSO, TAIL], 'two_factor')])
         self.assertNotIn('*', json.dumps(cfg['access_control']) + json.dumps(cfg['session']))
         # one set of secrets and users, whatever the number of names
         self.assertEqual(sorted(p.name for p in (self.where / 'secrets').iterdir()), sorted(authelia.SECRETS))
@@ -354,7 +355,8 @@ class InitSecrets(unittest.TestCase):
         for d in self.tmp.glob('secrets/*'):
             d.chmod(0o700)
             for f in d.iterdir():
-                f.chmod(0o600)
+                if not f.is_symlink():            # as root's would be: a link the test plants is left as it is
+                    f.chmod(0o700 if f.is_dir() else 0o600)
         e = {k: v for k, v in os.environ.items() if k not in NAMES_ENV and k != 'STORAGEFORGE_TLS_NAMES'}
         e.update(PATH=f'{self.tmp / "bin"}:{os.environ["PATH"]}', PYTHONPATH=str(ROOT), **env)
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, timeout=120, cwd=str(self.tmp), env=e)
@@ -371,22 +373,120 @@ class InitSecrets(unittest.TestCase):
         self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), f'server_name {TAIL};\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 302 https://sf.home.lan:9443$request_uri;\n')
         for name in ('signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
-            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o440, name)    # root's, nginx's group reads it
         sans = self.sans()
         for name in (MAIN, ALSO, 'forge.office.example'):
             self.assertIn(f'DNS:{name}', sans)
         self.assertIn('IP:10.0.0.9', sans)
         self.assertFalse([s for s in sans if 'ts.net' in s], "the tailnet's name is served with tailscale's certificate, not this one")
+        self.assertFalse([s for s in sans if 'localhost' in s or s in ('IP:127.0.0.1', 'IP:0:0:0:0:0:0:0:1')], 'the web authority vouches for no loopback name')
         self.assertIn(f'people sign in by: {MAIN} {ALSO} forge.office.example, and on the tailnet {TAIL}', r.stderr)
-        self.assertNotIn('does not name', r.stderr)
-        # the next deploy, with one name fewer and one more: the lines follow, the certificate stays, and what it lacks is said
+        self.assertNotIn('does not', r.stderr)
+        self.assertIn('install the authority from Setup or https://sf.home.lan:9443/ca', r.stderr)
+        cert = (self.proxy / 'tls_cert').read_bytes()
+        # the next deploy, with one name fewer and one more: the lines follow, the certificate stays (the authority does not cover the
+        # new name, so devices would need a new authority), and what it lacks is said
         r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN, STORAGEFORGE_AUTH_DOMAINS='new.example.org')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.proxy / 'signin_names.conf').read_text(), f'server_name {MAIN} new.example.org;\n')
         self.assertEqual((self.proxy / 'signin_tail.conf').read_text(), 'server_name no-sign-in-name.invalid;\n')
         self.assertEqual((self.proxy / 'signin_else.conf').read_text(), 'return 302 https://sf.home.lan:8443$request_uri;\n')
-        self.assertIn('warning: tls_cert does not name new.example.org', r.stderr)
-        self.assertNotIn(f'does not name {MAIN}', r.stderr)
+        self.assertIn('warning: the web authority does not cover new.example.org', r.stderr)
+        self.assertNotIn(f'does not cover {MAIN}', r.stderr)
+        self.proxy.joinpath('tls_cert').chmod(0o600)
+        self.assertEqual((self.proxy / 'tls_cert').read_bytes(), cert)
+
+    def test_an_upgrade_keeps_its_certificate_byte_for_byte_and_hosts_trust_the_authority_of_a_new_one(self):
+        """An install from before the web authority: its self-signed certificate (in the volume, or seeded from ./secrets) is kept
+        as it is by every deploy until someone asks to switch, and nothing fails. A fresh one gives hosts the authority to trust."""
+        seed = self.tmp / 'seed'
+        made = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '825',
+                               '-subj', '/CN=old', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:box',
+                               '-keyout', str(seed / 'tls_key'), '-out', str(seed / 'tls_cert')], capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        cert, key = (seed / 'tls_cert').read_bytes(), (seed / 'tls_key').read_bytes()
+        for _ in range(2):
+            r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for f in ('tls_cert', 'tls_key'):
+                (self.proxy / f).chmod(0o600)
+            self.assertEqual(((self.proxy / 'tls_cert').read_bytes(), (self.proxy / 'tls_key').read_bytes()), (cert, key))
+            (self.app / 'tls_cert').chmod(0o600)
+            self.assertEqual((self.app / 'tls_cert').read_bytes(), cert, 'hosts trust the certificate itself, as before')
+            self.assertIn(f'warning: tls_cert does not name {MAIN}', r.stderr)
+            self.assertNotIn('install the authority', r.stderr)
+        self.assertEqual(json.loads((self.tmp / 'secrets' / 'tlsreq' / 'public' / 'state.json').read_text())['mode'], 'self-signed')
+        self.assertFalse((self.tmp / 'secrets' / 'webca' / 'ca.key').exists())
+
+    def test_a_fresh_install_gives_hosts_the_authority_which_outlives_every_reissue(self):
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.app / 'tls_cert').chmod(0o600)
+        self.assertEqual((self.app / 'tls_cert').read_bytes(), (self.tmp / 'secrets' / 'webca' / 'ca.crt').read_bytes())
+        self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'webca' / 'ca.key').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'tlsreq' / 'requests').stat().st_mode), 0o730)
+
+    def test_sf_tls_is_root_s_and_sticky_and_a_failed_tls_init_does_not_fail_an_upgrade(self):
+        """The tls-signer (nginx's uid) may replace the certificate and its key and nothing else in sf-tls: the folder is root's,
+        group 101, sticky; the lines nginx includes are root's 0440. (Owners are the real script's chown lines, a no-op here: the
+        gated RuntimeStack test tries them as uid 101.) And when tls init cannot run at all, an install with a certificate deploys."""
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(self.proxy.stat().st_mode), 0o1770)
+        for name in ('proxy_auth.conf', 'signin_names.conf', 'signin_tail.conf', 'signin_else.conf'):
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o440, name)
+        for name in ('tls_cert', 'tls_key'):
+            self.assertEqual(stat.S_IMODE((self.proxy / name).stat().st_mode), 0o400, name)
+        script = (DOCKER / 'init-volumes.sh').read_text()
+        self.assertIn('own root:101 1770 "$PROXY"\nown root:101 0440 "$PROXY"/*\nown 101:101 0400 "$PROXY/tls_cert" "$PROXY/tls_key"', script)
+        self.assertIn('chown -h "$o" "$f"', script, 'never through a link')
+        # a deploy where tls init fails (here: no Python for it) and nothing it makes exists yet, but a certificate does
+        shutil.rmtree(self.tmp / 'secrets' / 'tlsreq')
+        shutil.rmtree(self.tmp / 'secrets' / 'webca')
+        (self.tmp / 'bin' / 'python').write_text(f'#!/bin/sh\ncase "$*" in *storageforge_index\ tls*) exit 1 ;; esac\nexec {sys.executable} "$@"\n')
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('the web certificate was kept as it is', r.stderr)
+        self.assertTrue((self.tmp / 'secrets' / 'tlsreq' / 'requests').is_dir())
+        self.assertEqual(stat.S_IMODE((self.tmp / 'secrets' / 'tlsreq' / 'requests').stat().st_mode), 0o730)
+
+    def test_links_the_signer_could_plant_are_removed_and_never_followed(self):
+        """sf-tls, sf-webca and sf-tlsreq are writable by the tls-signer's uid; init-volumes.sh runs as root. A link there to a file of
+        the init container (here: one outside the volumes), a dangling tls_cert link (with a seed to copy), a FIFO and a folder are
+        removed and logged before anything is written, copied, chowned or chmodded, and the deploy goes on."""
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        outside = self.tmp / 'outside'
+        outside.write_text('precious')
+        outside.chmod(0o640)
+        made = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '30',
+                               '-subj', '/CN=seed', '-keyout', str(self.tmp / 'seed' / 'tls_key'), '-out', str(self.tmp / 'seed' / 'tls_cert')],
+                              capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        webca_dir, public = self.tmp / 'secrets' / 'webca', self.tmp / 'secrets' / 'tlsreq' / 'public'
+        for f in (self.proxy / 'tls_cert', self.proxy / 'tls_key', self.proxy / 'proxy_auth.conf', public / 'ca.crt', webca_dir / 'ca.crt'):
+            f.chmod(0o600)
+            f.unlink()
+        (self.proxy / 'tls_cert').symlink_to(self.tmp / 'nowhere')            # dangling: the seed copy must not write through it
+        (self.proxy / 'tls_key').symlink_to(outside)
+        (self.proxy / 'proxy_auth.conf').symlink_to(outside)
+        (self.proxy / 'x').symlink_to(outside)
+        os.mkfifo(self.proxy / 'fifo')
+        (self.proxy / 'folder').mkdir()
+        (public / 'ca.crt').symlink_to(outside)
+        (webca_dir / 'ca.crt').symlink_to(outside)
+        r = self.run_init(STORAGEFORGE_AUTH_DOMAIN=MAIN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((outside.read_text(), stat.S_IMODE(outside.stat().st_mode)), ('precious', 0o640), 'the target is untouched')
+        self.assertFalse((self.tmp / 'nowhere').exists(), 'nothing written through the dangling link')
+        for f in (self.proxy / 'x', self.proxy / 'fifo', self.proxy / 'folder'):
+            self.assertFalse(f.exists() or f.is_symlink(), f)
+            self.assertIn(f'warning: removed {f}', r.stderr)
+        for f in (self.proxy / 'tls_cert', self.proxy / 'tls_key', self.proxy / 'proxy_auth.conf', public / 'ca.crt'):
+            self.assertFalse(f.is_symlink(), f)
+        self.assertIn('tls_cert copied from ./secrets', r.stderr)
+        (self.app / 'tls_cert').chmod(0o600)
+        self.assertNotIn('precious', (self.app / 'tls_cert').read_text())
 
     def test_a_name_that_is_not_one_stops_the_deploy(self):
         for env, why in (({'STORAGEFORGE_AUTH_DOMAINS': '*.home.lan'}, 'not a domain name'), ({'STORAGEFORGE_AUTH_DOMAINS': '10.0.0.1'}, 'not a domain name'),

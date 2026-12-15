@@ -86,7 +86,7 @@ StorageForge is developed actively and in the open. It is young: read [Where it 
 
 ## Features
 
-**895 features are built**, and 35 more are planned. [What StorageForge can do](docs/capabilities.md) lists every one of them as one tree. In short:
+**900 features are built**, and 35 more are planned. [What StorageForge can do](docs/capabilities.md) lists every one of them as one tree. In short:
 
 - **Files:** an index of every host over SSH, searched by name, size, age, host or folder from the web UI or the CLI; what changed between scans, duplicate folders, cold data, capacity trends and host logs; Git, Docker and Podman inventory; folder steps (create, move, trash, permissions, secure delete, archive).
 - **Storage:** disks and partitions, formatting, SMART health and secure wipe; mounts and `/etc/fstab`; btrfs, ZFS, LVM, mdadm and LUKS, from creating a pool to replacing a disk; a RAID calculator; a planner that designs a whole host and exports Bash, Ansible, systemd and blueprint files.
@@ -201,13 +201,13 @@ docker compose up -d --build
 docker compose exec storageforge cat /run/sf-secrets/vault_secret
 ```
 
-**3. Make the first admin, then sign in.**
+**3. Make the first admin from an invite link, then sign in.**
 
 ```bash
-docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org
+docker compose exec storageforge storageforge-index setup invite admin --role admin --email you@example.org --qr
 ```
 
-Open `https://storageforge.lan:8443` (the name in `STORAGEFORGE_AUTH_DOMAIN`). The certificate is self-signed: before you accept it, compare its fingerprint with `docker compose logs init-secrets`. Sign in at the portal and register a second factor; the one-time code that confirms it is you is in `docker compose exec storageforge storageforge-index authelia codes`.
+It prints a one-time link, `https://storageforge.lan:8443/invite/…` (the name in `STORAGEFORGE_AUTH_DOMAIN`), and its QR code for a phone. The installer makes this link for you when you name the admin and give no password, and otherwise prints this command in its last steps; if the link is lost or runs out, `setup invite admin --renew --qr` gives a new one. Open the link: the page has you install this server's own web authority, which signs its certificate (compare its fingerprint with `docker compose exec storageforge storageforge-index tls state` first), choose a password, then sign in at the portal and add a second factor. The one-time code the portal asks for to confirm it is you is shown on the invite page. The **Setup** page then opens: invite more people in bulk, and connect your servers in bulk. (`authelia user add` makes an account with a password instead; its code is at `/account/code`.)
 
 **4. Scan a host.** On the host, make an account `scan` with no password. Then generate a key in the vault and put its public half in `~scan/.ssh/authorized_keys` there, or use **Keys → Install on a host**. Then:
 

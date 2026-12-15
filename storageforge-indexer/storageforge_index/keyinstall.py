@@ -172,3 +172,58 @@ def install_public_key(public_line: str, host: str, user: str, password: str, po
         raise InstallError(f'ssh-copy-id failed (exit {p.returncode}): {reason}')
     added = re.search(r'Number of key\(s\) added:\s*(\d+)', out)
     return {'host': host, 'user': user, 'port': port, 'keys_added': int(added.group(1)) if added else None}
+
+
+NOT_VERIFIED = ('ssh-copy-id finished, but logging in with the key still fails. Check that the host allows public key login and that '
+                '~/.ssh is not group- or world-writable.')
+
+
+def install_vault_key(db, conn, key_name: str, host: str, user: str, password: str, port: int = 22, *, bind: str | None, actor: str,
+                      audit) -> dict:
+    """Keys -> Install and the Setup page's servers in bulk (hostbatch.py), one host: the vault key key_name on user@host with the host's
+    password, used once, then the key login proved, then (bind: the actions, such as 'scan' or 'scan,checksum') bound for those. A host
+    whose key already logs in gets no second line. Leaves the host as the one route always did: one restricted line in authorized_keys,
+    its key confirmed (hostkeys.require_confirmed raises HostKeyNeeded before anything connects), one binding gaining the actions asked
+    for and never losing any. audit(actor, action, outcome, host, detail) writes ssh.copy-id, vault.bind and vault.bind.actions, never the
+    password. Raises ValueError for a bad host, user or port or a host under lockdown, InstallError when the install or the proof failed
+    (audited first). Returns {host, user, port, keys_added, verified, binding_id?, actions?}."""
+    from . import hostkeys, pqpolicy
+    from .vault import fingerprint
+    validate(host, user, port)
+    refuse_locked(conn, host, port)             # under lockdown: its private network address only (lockdown.py)
+    v = Vault(db, conn)
+    public = v.public_key(key_name)
+    detail = {'key': key_name, 'user': user, 'port': port}
+    try:
+        # First: even the key-only probe would pin whatever key the host shows, so a person checks it before anything connects (and the
+        # password goes only to that key)
+        hostkeys.require_confirmed(conn, host, port)
+        if key_login_works(db, conn, key_name, host, user, port):      # already installed: no duplicate line
+            res = {'host': host, 'user': user, 'port': port, 'keys_added': 0, 'verified': True}
+        else:
+            res = install_public_key(public, host, user, password, port, subject=pqpolicy.host_named(conn, host))
+            res['verified'] = key_login_works(db, conn, key_name, host, user, port)
+    except InstallError as exc:
+        audit(actor, 'ssh.copy-id', 'failed', host, detail | {'error': str(exc)})
+        raise
+    finally:
+        del password
+    audit(actor, 'ssh.copy-id', 'ok' if res['verified'] else 'failed', host,
+          detail | {'fingerprint': fingerprint(public), 'keys_added': res['keys_added'], 'verified': res['verified']})
+    if not res['verified']:
+        raise InstallError(NOT_VERIFIED)
+    if bind:
+        existing = next((b for b in v.bindings() if b['key'] == key_name and b['pattern'] == host and b['user'] == user), None)
+        if existing:                                 # installed again with more ticked: the binding gains it, never loses any
+            res['binding_id'] = existing['binding_id']
+            have = existing['actions'].split(',')
+            more = ','.join(have + [a for a in bind.split(',') if a not in have])
+            if more != existing['actions'] and 'deploy' not in have:
+                v.set_actions(existing['binding_id'], more)
+                audit(actor, 'vault.bind.actions', 'ok', host, detail | {'binding_id': existing['binding_id'], 'was': existing['actions'], 'actions': more})
+            res['actions'] = more
+        else:
+            res['binding_id'] = v.bind(key_name, host, user, port, bind)
+            res['actions'] = bind
+            audit(actor, 'vault.bind', 'ok', host, detail | {'binding_id': res['binding_id'], 'actions': bind})
+    return res

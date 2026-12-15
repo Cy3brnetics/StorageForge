@@ -40,7 +40,7 @@ class InitVolumes(unittest.TestCase):
     def test_a_wildcard_tls_name_is_a_name_and_not_a_pattern_of_files(self):
         """STORAGEFORGE_TLS_NAMES=*.home.lan went through the shell's globbing: a file x.home.lan in the folder the script ran in became
         the certificate's name instead. Both scripts that make the certificate (init-secrets.sh on the host, init-volumes.sh in the
-        init-secrets service) turn globbing off around the names."""
+        init-secrets service, which hands the names to tlssigner.py) keep them away from the shell's globbing."""
         import os
         import shutil
         import tempfile
@@ -66,7 +66,11 @@ class InitVolumes(unittest.TestCase):
             if not os.access(cert, os.R_OK):
                 cert.chmod(0o600)
             sans = subprocess.run(['openssl', 'x509', '-in', str(cert), '-noout', '-ext', 'subjectAltName'], capture_output=True, text=True).stdout
-            self.assertIn('DNS:*.home.lan', sans, name)
+            # the web authority (init-volumes.sh, tlssigner.py) vouches for exact names only: a wildcard is left off its certificate
+            if name == 'init-volumes.sh':
+                self.assertNotIn('*.home.lan', sans, name)
+            else:
+                self.assertIn('DNS:*.home.lan', sans, name)
             self.assertIn('DNS:nas.home', sans, name)
             self.assertNotIn('x.home.lan', sans, name)
 

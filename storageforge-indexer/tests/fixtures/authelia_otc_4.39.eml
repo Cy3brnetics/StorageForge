@@ -1,0 +1,50 @@
+Date: Tue, 15 Dec 2026 00:29:19 +0000
+MIME-Version: 1.0
+Message-ID: <5343.443622885342.nijppqSbhMJ9XUwLn@localhost.invalid>
+Subject: [Authelia] Confirm your identity
+User-Agent: go-mail v0.8.1 // https://github.com/wneessen/go-mail
+X-Mailer: go-mail v0.8.1 // https://github.com/wneessen/go-mail
+From: "Sign-in" <signin@localhost.invalid>
+To: "ana" <ana@invite.invalid>
+Content-Transfer-Encoding: quoted-printable
+Content-Type: text/plain; charset=UTF-8
+
+A ONE-TIME CODE HAS BEEN GENERATED TO COMPLETE A REQUESTED ACTION
+
+Hi ana,
+
+This notification has been sent to you in order to verify your identity to =
+change security details for your account at sf.cap.test.
+
+Do not share this notification or the content of this notification with any=
+one.
+
+The following one-time code should only be used in the prompt displayed in =
+your browser.
+
+----------------------------------------
+
+CB43VL7N
+
+----------------------------------------
+
+If you did not initiate the process your credentials may have been compromi=
+sed and you should:
+
+ 1. Revoke this code using the provided links below
+ 2. Reset your password or other login credentials
+ 3. Contact an Administrator
+
+To revoke the code, click the link below:
+
+https://sf.cap.test:8443/authelia/revoke/one-time-code?id=3D9bsrSCENRveHVaB=
+8aIMi3g
+
+----------------------------------------
+
+This notification was intended for ana. This one-time code was generated du=
+e to an action from 10.9.9.9. If you do not believe that your actions could=
+ have triggered this event or if you are concerned about your account's saf=
+ety, please follow the explicit directions in this notification.
+
+Powered by Authelia https://www.authelia.com

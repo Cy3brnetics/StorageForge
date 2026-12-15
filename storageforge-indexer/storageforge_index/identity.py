@@ -122,14 +122,18 @@ def role_for(conn, groups, groups_to_roles: dict[str, str]) -> str | None:
 
 # ── trusted proxies ─────────────────────────────────────────────────
 class NamedProxy:
-    """One bounded lookup at startup; refresh outside requests, including after a proxy is recreated."""
+    """One bounded lookup at startup; refresh outside requests, including after a proxy is recreated. And one exception, recheck: a
+    request that says who is signed in, from an address that is not the one known, has the name looked up again before it is refused."""
     LOOKUP_SECS = 2.0
+    RECHECK_SECS = 5.0
 
     def __init__(self, proxy_host: str):
         self.proxy_host = proxy_host
         self.addrs: frozenset[str] = frozenset()
         self.at = 0.0
+        self.checked_at = 0.0
         self._busy = threading.Lock()
+        self._recheck = threading.Lock()
         if proxy_host:
             self._refresh()
 
@@ -146,6 +150,31 @@ class NamedProxy:
 
     def _addresses_changed(self):
         """The web UI also tracks its own addresses toward this proxy for TLS reporting."""
+
+    def recheck(self, peer: str) -> bool:
+        """Whether peer is the proxy, the name looked up again now, inside this request, when it is not an address known. The proxy
+        starts after the app (compose waits for the app's health), so at the app's start its name resolves to nothing, and without this
+        the first signed-in request from it, which sets off the background lookup, was refused. Bounded: one lookup at a time, of
+        LOOKUP_SECS at most, and at most every RECHECK_SECS whoever asks, so a stranger sending identity headers cannot make the app
+        look up names for every request. A peer that still does not match is not the proxy."""
+        if peer in self.addrs:
+            return True
+        if not self.proxy_host or not self._recheck.acquire(timeout=self.LOOKUP_SECS + 1):
+            return False
+        try:
+            if peer in self.addrs:                  # another request looked it up while this one waited
+                return True
+            now = time.time()
+            if now - self.checked_at < self.RECHECK_SECS:
+                return False
+            self.checked_at = now
+            from .vault import resolve_ips
+            self.addrs = frozenset(ip.compressed for ip in resolve_ips(self.proxy_host, timeout=self.LOOKUP_SECS))
+            self._addresses_changed()
+            self.at = time.time()
+        finally:
+            self._recheck.release()
+        return peer in self.addrs
 
     def _is_proxy(self, peer: str) -> bool:
         now = time.time()

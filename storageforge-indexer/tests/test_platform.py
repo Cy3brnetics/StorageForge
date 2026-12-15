@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 import signin
 from signin import confirm, sign_in, sign_out
+from test_route_rules import PUBLIC_INVITE      # the invite link's writes that need no session: one list for both suites
 
 try:
     import dbfactory
@@ -1470,7 +1471,16 @@ class ServerTests(DBCase):
                   ('GET', '/sfnet/directory.json'),       # the signed SFNet directory a roaming peer pulls, and only once it was signed to be published
                   ('GET', '/api/branding'), ('GET', '/branding/<any("logo", "favicon"):kind>'),   # the operator's name and logo: the sign-in page shows them
                   ('GET', '/sign-in/locales/<lang>/<ns>.json'), ('GET', '/sign-in/manifest.json'),   # the sign-in portal's text, before anyone signs in
-                  ('GET', '/<any("login.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')}
+                  ('GET', '/<any("login.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>'),
+                  # an invite link's own routes (routes_setup.py): the person has no account yet, the token is the key; rate-limited per
+                  # address and audited. test_route_rules.PUBLIC_INVITE holds its one write
+                  ('GET', '/invite/<token>'), ('GET', '/invite/<token>/status'), ('GET', '/invite/<token>/code'),
+                  *PUBLIC_INVITE,
+                  ('GET', '/invite/assets/<any("invite.js", "mycode.js", "i18n.js", "locales.js", "style.css", "tokens.css"):name>'),
+                  # the web authority's certificate, for a device to trust before it can reach the sign-in page: public by nature
+                  ('GET', '/ca'), ('GET', '/ca.<any(crt, cer, mobileconfig):ext>')}
+        # /account/code and /api/account/code are not listed: the sign-in service lets one factor through to them, and without the
+        # proxy's identity headers they answer 401 like every other route, which this test checks
         answered = []
         for rule in self.web.url_map.iter_rules():
             path = re.sub(r'<int:\w+>', '1', rule.rule)
@@ -1495,7 +1505,8 @@ class ServerTests(DBCase):
                    '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
                    '/api/cloudinit/render', '/api/cloudinit/from-step', '/api/access-rules/evaluate',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, a packet tried against the access rules, read only
                    '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin',
-                   '/api/security/webauthn/assert/finish', '/api/security/webauthn/<int:key_id>'}    # the account's own hardware keys
+                   '/api/security/webauthn/assert/finish', '/api/security/webauthn/<int:key_id>',    # the account's own hardware keys
+                   *(r for _m, r in PUBLIC_INVITE)}    # an invite link's own write: no session at all, the token is the key (test_route_rules.py)
         wrote = []
         for rule in self.web.url_map.iter_rules():
             path = re.sub(r'<int:\w+>', '1', rule.rule)
