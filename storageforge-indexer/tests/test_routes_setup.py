@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -153,6 +154,14 @@ class AdminRoutes(Base):
         self.assertIn('admin', res['adam']['reason'])
         self.assertTrue(res['tim']['ok'])
         self.assertNotIn('adam', [u['username'] for u in authelia.list_users(self.where)])
+        # the same rule for a link that is already there: an admin's invite is not ina's to renew or take back
+        self.invite('alma', role='admin')
+        for action in ('renew', 'revoke'):
+            r = c.post(f'/api/setup/invites/alma/{action}', json={})
+            self.assertEqual((action, r.status_code), (action, 403))
+            self.assertEqual(r.get_json()['error'], 'the role admin can do things your account cannot')
+        self.assertIn('alma', [u['username'] for u in authelia.list_users(self.where)])
+        self.assertEqual(c.post('/api/setup/invites/tim/renew', json={}).status_code, 200, 'a role within hers is')
 
     def test_renew_and_revoke(self):
         old, = self.invite('ana', 'bob')[:1]
@@ -169,6 +178,20 @@ class AdminRoutes(Base):
         self.assertEqual(c.post('/api/setup/invites/bob/revoke', json={}).status_code, 409)
         self.assertEqual(c.post('/api/setup/invites/nobody/renew', json={}).status_code, 409)
         self.assertEqual([a for a, _o, _d in self.audit('invite.re')], ['invite.renew', 'invite.revoke'])
+
+    def test_the_admin_writes_are_rate_limited_per_account(self):
+        c = self.admin()
+        codes = [c.post('/api/setup/invites', json={'text': f'p{i},,viewer'}).status_code for i in range(8)]
+        codes += [c.post('/api/setup/invites/p0/renew', json={}).status_code, c.post('/api/setup/invites/p1/revoke', json={}).status_code]
+        self.assertEqual(codes, [200] * 10)
+        for path in ('/api/setup/invites', '/api/setup/invites/p2/renew', '/api/setup/invites/p3/revoke'):
+            self.assertEqual((path, c.post(path, json={'text': 'zz,,viewer'}).status_code), (path, 429))
+        self.assertEqual([c.post('/api/setup/tls', json={'kind': 'reissue'}).status_code for _ in range(7)], [202] * 6 + [429])
+        self.assertEqual(len(list((self.req / 'requests').glob('*.json'))), 6)
+        users.create(self.conn, 'rita', PW, 'admin')
+        other = self.web.test_client()
+        self.assertEqual(sign_in(other, 'rita').status_code, 200)
+        self.assertEqual(other.post('/api/setup/invites', json={'text': 'q,,viewer'}).status_code, 200, 'another account counts on its own')
 
     def test_a_refused_length_of_life_is_a_400(self):
         c = self.admin()
@@ -221,7 +244,7 @@ class PublicPage(Base):
         self.assertNotIn(used, json.dumps(rows))
 
     def test_status_says_the_step_and_nothing_else(self):
-        tok, = self.invite('ana', offer_device=True)
+        tok, = self.invite('ana', role='admin', offer_device=True)
         st = self.public().get(f'/invite/{tok}/status').get_json()
         self.assertEqual(st, {'step': 'trust', 'ca_fingerprint': webca.fingerprint(self.ca), 'portal_url': 'https://localhost/authelia/',
                               'device': True})
@@ -231,6 +254,14 @@ class PublicPage(Base):
         invites.finish(self.conn, tok)
         self.assertEqual(self.public().get(f'/invite/{tok}/status').get_json(), {'step': 'done'})
         self.assertEqual(self.public().get(f'/invite/{"y" * 43}/status').status_code, 404)
+
+    def test_the_device_step_only_for_a_role_that_may_enrol_a_device(self):
+        viewer, = self.invite('vic', offer_device=True)                       # offered, but a viewer may not enrol a device
+        admin, = self.invite('ada', role='admin')                             # may, but not offered
+        both, = self.invite('bo', role='admin', offer_device=True)
+        got = {tok: self.public(f'192.0.2.{40 + i}').get(f'/invite/{tok}/status').get_json()['device']
+               for i, tok in enumerate((viewer, admin, both))}
+        self.assertEqual(got, {viewer: False, admin: False, both: True})
 
     def test_the_trust_step_is_skipped_on_the_tailnet_name(self):
         with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTH_DOMAIN': 'sf.test', 'STORAGEFORGE_TS_DOMAIN': 'box.tail1234.ts.net'}):
@@ -263,6 +294,51 @@ class PublicPage(Base):
         self.assertEqual(second.get_json(), self.public('192.0.2.12').post(f'/invite/{"z" * 43}/password', json={'password': NEW_PW}).get_json())
         self.assertTrue(authelia.check_hash(NEW_PW, authelia._users(self.where)['ana']['password']))
         self.assertEqual([a for a, _o, _d in self.audit('invite.password')], ['invite.password'])
+
+    def test_two_password_posts_racing_past_the_check_one_wins(self):
+        """Both requests pass the route's look at the link and set_password's own before either writes: the claim (the conditional
+        UPDATE) decides, and the loser's account write never happens."""
+        tok, = self.invite('ana')
+        real, met, here = invites.check, threading.Barrier(2, timeout=10), threading.local()
+        claims = []
+
+        def check(*a, **k):
+            row = real(*a, **k)
+            here.looks = getattr(here, 'looks', 0) + 1
+            if here.looks <= 2:                                # the route's look, then set_password's: both threads wait for the other
+                met.wait()
+                if here.looks == 2:
+                    claims.append(row is not None and row['password_set_at'] is None)
+            return row
+        pw = {'192.0.2.50': 'the first person typed this', '192.0.2.51': 'the second person typed that'}
+        codes = {}
+
+        def post(addr):
+            codes[addr] = self.public(addr).post(f'/invite/{tok}/password', json={'password': pw[addr]}).status_code
+        with mock.patch.object(invites, 'check', side_effect=check):
+            threads = [threading.Thread(target=post, args=(a,)) for a in pw]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(sorted(codes.values()), [200, 404], codes)
+        self.assertEqual(claims, [True, True], 'both reached the claim with the link still open')
+        winner = next(a for a, c in codes.items() if c == 200)
+        stored = authelia._users(self.where)['ana']['password']
+        self.assertTrue(authelia.check_hash(pw[winner], stored))
+        self.assertFalse(authelia.check_hash(next(p for a, p in pw.items() if a != winner), stored))
+
+    def test_a_users_file_that_cannot_be_written_is_a_503_and_the_link_still_works(self):
+        tok, = self.invite('ana')
+        with mock.patch.object(authelia, 'set_password', side_effect=authelia.AutheliaError('disk full')):
+            r = self.public().post(f'/invite/{tok}/password', json={'password': NEW_PW})
+        self.assertEqual(r.status_code, 503)
+        self.assertIn('still works', r.get_json()['error'])
+        fail = self.audit('invite.fail')[-1]
+        self.assertEqual((fail[1], fail[2]['why']), ('failed', 'the users file could not be written'))
+        self.assertEqual(self.public('192.0.2.11').get(f'/invite/{tok}/status').get_json()['step'], 'trust', 'nothing was set')
+        r = self.public('192.0.2.12').post(f'/invite/{tok}/password', json={'password': NEW_PW})
+        self.assertEqual(r.status_code, 200, 'the link works again')
 
     def test_the_public_routes_are_rate_limited_per_address(self):
         c = self.public('192.0.2.30')

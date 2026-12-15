@@ -39,6 +39,10 @@ class InviteError(Exception):
     pass
 
 
+class InviteWriteError(InviteError):
+    """The link was good, but the sign-in service's users file could not be written: nothing changed, and the link still works."""
+
+
 def _hash(token: str) -> str:
     return hashlib.sha256((token or '').encode()).hexdigest()
 
@@ -293,7 +297,7 @@ def set_password(conn, where, token: str, password: str, now: int | None = None)
         try:
             authelia.set_password(where, row['username'], password, expect_sha256=row['locked_sha256'])
         except authelia.AutheliaError as exc:
-            raise InviteError(f'the account could not be updated: {exc}') from None
+            raise InviteWriteError(f'the account could not be updated: {exc}') from None
     return row['username']
 
 

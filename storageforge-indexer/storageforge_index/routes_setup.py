@@ -38,6 +38,8 @@ from . import authelia, branding, invites, tlssigner, users, webca
 
 STATIC = Path(__file__).with_name('static')
 PUBLIC_LIMIT = '10 per minute'
+INVITE_LIMIT = '10 per minute'           # an admin's invite writes (create, renew, revoke together), per account
+TLS_LIMIT = '6 per hour'                 # requests to the signer, per account: each leaves a file for it
 ASSETS = ('invite.js', 'i18n.js', 'locales.js', 'style.css', 'tokens.css')
 NOT_OPEN = 'this link does not work: it was used, it expired or it was taken back. Ask whoever invited you for a new one'
 _STAND_IN = 'x' * 43                     # looked up in place of a token of the wrong length, so it costs what a real lookup does
@@ -61,7 +63,7 @@ def _label(pem: bytes) -> str:
 
 def register(web, ctx):
     core, conn, actor, json_body, limiter = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.limiter
-    password_confirmed, may_hand_out = ctx.password_confirmed, ctx.may_hand_out
+    password_confirmed = ctx.password_confirmed
     try:
         names = authelia.sites_from_env()
     except authelia.AutheliaError:
@@ -69,11 +71,22 @@ def register(web, ctx):
     tailnet = (os.environ.get('STORAGEFORGE_TS_DOMAIN') or '').strip().lower().rstrip('.')
     per_address = limiter.shared_limit(PUBLIC_LIMIT, scope='invite', error_message='too many tries from this address: wait a minute')
     downloads = limiter.shared_limit(PUBLIC_LIMIT, scope='ca', error_message='too many downloads from this address: wait a minute')
+    invite_writes = limiter.shared_limit(INVITE_LIMIT, scope='setup-invites', key_func=lambda: f'setup-invites:{current_user.get_id()}',
+                                         error_message='too many invite changes: wait a minute')
+    tls_writes = limiter.limit(TLS_LIMIT, key_func=lambda: f'setup-tls:{current_user.get_id()}',
+                               error_message='too many certificate requests: wait a while')
 
     def base() -> str:
         """https://<the name this request came by>[:port]: the port is the sign-in name's, as the proxy passes the name without it."""
         site = authelia.site_of(request.host, names)
         return authelia.public_url(*site) if site else f'https://{request.host}'
+
+    def above_me(role: str) -> str | None:
+        """Why this account may not invite, renew or take back a person of this role (one that can do more than it can), else None.
+        The one rule for all three."""
+        if users.permissions_of(conn(), role) <= current_user.permissions:
+            return None
+        return f'the role {role} can do things your account cannot'
 
     def audit(action: str, detail: dict, outcome: str = 'ok'):
         core.audit(conn(), actor(), action, outcome, None, detail)
@@ -87,16 +100,17 @@ def register(web, ctx):
     @web.post('/api/setup/invites')
     @login_required
     @password_confirmed
+    @invite_writes
     def api_setup_invites():
         body = json_body()
         rows, errors = invites.parse_rows(str(body.get('text') or ''))
         mine, refused = [], {}
         for row in rows:
-            if users.permissions_of(conn(), row['role']) <= current_user.permissions:
+            why = above_me(row['role'])
+            if why is None:
                 mine.append(row)
             else:
-                refused[row['username']] = {'username': row['username'], 'ok': False,
-                                            'reason': f'the role {row["role"]} can do things your account cannot'}
+                refused[row['username']] = {'username': row['username'], 'ok': False, 'reason': why}
         try:
             made = invites.create(conn(), authelia.folder(), mine, current_user.username, body.get('days', invites.DEFAULT_DAYS),
                                   body.get('offer_device') is True, audit=audit)
@@ -117,12 +131,15 @@ def register(web, ctx):
         row = next((p for p in invites.listing(conn()) if p['username'].lower() == name.lower()), None)
         if row is None:
             abort(409, description=f'no invite for {name}')
-        may_hand_out(row['role'])
+        why = above_me(row['role'])
+        if why:
+            abort(403, description=why)
         return row
 
     @web.post('/api/setup/invites/<name>/renew')
     @login_required
     @password_confirmed
+    @invite_writes
     def api_setup_invite_renew(name):
         body = json_body()
         person(name)
@@ -141,6 +158,7 @@ def register(web, ctx):
     @web.post('/api/setup/invites/<name>/revoke')
     @login_required
     @password_confirmed
+    @invite_writes
     def api_setup_invite_revoke(name):
         json_body()
         person(name)
@@ -167,6 +185,7 @@ def register(web, ctx):
     @web.post('/api/setup/tls')
     @login_required
     @password_confirmed
+    @tls_writes
     def api_setup_tls():
         kind = str(json_body().get('kind') or '')
         if kind not in tlssigner.KINDS:
@@ -221,7 +240,7 @@ def register(web, ctx):
             on_tailnet = bool(tailnet) and authelia.host_name(request.host) == tailnet
             step = 'trust' if ca is not None and not on_tailnet else 'password'
         return jsonify(step=step, ca_fingerprint=webca.fingerprint(ca) if ca is not None else None, portal_url=portal(),
-                       device=bool(row['offer_device']))
+                       device=bool(row['offer_device']) and 'sfnet.devices' in users.permissions_of(conn(), row['role']))
 
     @web.post('/invite/<token>/password')
     @per_address
@@ -238,6 +257,10 @@ def register(web, ctx):
             return jsonify(error=str(exc)), 400
         try:
             name = invites.set_password(conn(), authelia.folder(), token, password)
+        except invites.InviteWriteError:
+            audit('invite.fail', {'at': 'password', 'username': row['username'], 'why': 'the users file could not be written'}, 'failed')
+            return jsonify(error='your password could not be saved just now: nothing changed and your link still works. Try again in a '
+                                 'moment'), 503
         except invites.InviteError:
             audit('invite.fail', {'at': 'password', 'username': row['username'], 'why': 'another request set it first'}, 'denied')
             return jsonify(error=NOT_OPEN), 404
