@@ -159,12 +159,19 @@ class AdminRoutes(Base):
         self.assertIn('admin', res['adam']['reason'])
         self.assertTrue(res['tim']['ok'])
         self.assertNotIn('adam', [u['username'] for u in authelia.list_users(self.where)])
+        self.assertIn(('invite.create', 'denied', {'username': 'adam', 'role': 'admin', 'reason': res['adam']['reason']}),
+                      self.audit('invite.create'), 'a refused row is audited as every other refusal is')
+        r = c.post('/api/setup/invites', json={'text': 'tim,,tiny'})
+        self.assertIn(('invite.create', 'denied', {'username': 'tim', 'role': 'tiny', 'reason': r.get_json()['results'][0]['reason']}),
+                      self.audit('invite.create'), 'and so is one the invite itself refuses (an account by that name exists)')
         # the same rule for a link that is already there: an admin's invite is not ina's to renew or take back
         self.invite('alma', role='admin')
         for action in ('renew', 'revoke'):
             r = c.post(f'/api/setup/invites/alma/{action}', json={})
             self.assertEqual((action, r.status_code), (action, 403))
             self.assertEqual(r.get_json()['error'], 'the role admin can do things your account cannot')
+            self.assertIn((f'invite.{action}', 'denied', {'username': 'alma', 'reason': 'the role admin can do things your account cannot'}),
+                          self.audit(f'invite.{action}'))
         self.assertIn('alma', [u['username'] for u in authelia.list_users(self.where)])
         self.assertEqual(c.post('/api/setup/invites/tim/renew', json={}).status_code, 200, 'a role within hers is')
 

@@ -174,18 +174,21 @@ def register(web, ctx):
             got = refused.get(row['username']) or by_name.get(row['username'])
             if got is None:
                 continue
+            if not got['ok']:                          # every refusal is audited: the role above this account's, or the invite's own
+                audit('invite.create', {'username': row['username'], 'role': row['role'], 'reason': got['reason']}, 'denied')
             if got['ok']:
                 url = base() + got['url_path']
                 got = {'username': got['username'], 'ok': True, 'url': url, 'qr_svg': qrsvg.svg(url) or None}
             results.append(got)
         return jsonify(results=results, errors=errors)
 
-    def person(name: str) -> dict:
+    def person(name: str, action: str) -> dict:
         row = next((p for p in invites.listing(conn()) if p['username'].lower() == name.lower()), None)
         if row is None:
             abort(409, description=f'no invite for {name}')
         why = above_me(row['role'])
         if why:
+            audit(f'invite.{action}', {'username': row['username'], 'reason': why}, 'denied')
             abort(403, description=why)
         return row
 
@@ -195,7 +198,7 @@ def register(web, ctx):
     @invite_writes
     def api_setup_invite_renew(name):
         body = json_body()
-        person(name)
+        person(name, 'renew')
         offer, days = body.get('offer_device'), body.get('days', invites.DEFAULT_DAYS)
         try:
             invites._seconds(days)
@@ -215,7 +218,7 @@ def register(web, ctx):
     @invite_writes
     def api_setup_invite_revoke(name):
         json_body()
-        person(name)
+        person(name, 'revoke')
         try:
             invites.revoke(conn(), name, current_user.username, where=authelia.folder(), audit=audit)
         except invites.InviteError as exc:
