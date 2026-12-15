@@ -41,11 +41,21 @@ case "$*" in
   "compose exec -T storageforge storageforge-index site show") echo "(no name)  0123abcd" ;;
   *"storageforge-index user add"*|*"authelia user add"*) cat > "$T/password" ;;
   "compose exec -T storageforge storageforge-index authelia migrate --json") cat "$T/migrate.json" ;;
+  "compose exec -T storageforge storageforge-index tls state") [ -e "$T/tls-state" ] && cat "$T/tls-state" ;;
+  "compose exec -T storageforge storageforge-index setup invite "*) cat "$T/invite-out" ;;
   "compose exec -T storageforge storageforge-index authelia user list --json") if [ -e "$T/authelia-users" ]; then cat "$T/authelia-users"; else echo '[]'; fi ;;
   "compose exec -T storageforge sh -c"*) cat > "$T/logo" ;;
   "info --format"*) [ -z "$DOCKER_ROOT" ] || echo "$DOCKER_ROOT" ;;
 esac
 '''
+# what `tls state` prints on a version with the setup wizard, once init-secrets made the web authority
+CA_FP = ':'.join(['4F', '9A'] * 16)
+TLS_STATE = json.dumps({'mode': 'authority', 'ca_fingerprint': CA_FP, 'leaf_fingerprint': ':'.join(['11'] * 32), 'names': ['sf.home.lan'],
+                        'addresses': ['192.0.2.10'], 'uncovered': [], 'error': None}, indent=2) + '\n'
+# and what `setup invite NAME --role admin --qr` prints: the path, the full link, and the link's QR code in half blocks
+TOKEN = 'Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eHF1dXg'
+INVITE_OUT = (f'invited alice (admin); the link works once, for 7 day(s), and is shown only now\n/invite/{TOKEN}\n'
+              f'https://sf.home.lan:9443/invite/{TOKEN}\n█▀▀▀█ ▄\n█▄▄▄█ ▀\n')
 # a stand-in for hostname: this machine's full name is $FQDN (sf.home.lan unless the test says), its address 192.0.2.10
 FAKE_HOSTNAME = '#!/bin/sh\ncase "$1" in -f) echo "${FQDN-sf.home.lan}" ;; -I) echo "192.0.2.10 " ;; *) echo sf ;; esac\n'
 # a sign-in service release's compose file: what install.sh looks for to know the version signs in there
@@ -344,8 +354,8 @@ class NonInteractive(Base):
         got = self.install('--dir', str(self.dir), '--admin-user', 'alice', '--admin-email', 'alice@example.org',
                            STORAGEFORGE_ADMIN_PASSWORD='correct horse battery')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), ['authelia user add alice --role admin --email alice@example.org --password-stdin'],
-                         'exactly that: no init (the entrypoint runs it) and no local user add')
+        self.assertEqual(self.sf_calls(), ['tls state', 'authelia user add alice --role admin --email alice@example.org --password-stdin'],
+                         'exactly that: no init (the entrypoint runs it) and no local user add, and the web authority\'s state read')
         self.assertEqual((self.tmp / 'password').read_text(), 'correct horse battery\n', 'the password on stdin')
         self.assertNotIn('correct horse', '\n'.join(self.calls()) + got.stdout + got.stderr)
         env = self.dotenv()
@@ -362,10 +372,75 @@ class NonInteractive(Base):
         self.authelia_release('0.8.0')
         got = self.install('--dir', str(self.dir), '--port', '9443')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), [])
+        self.assertEqual(self.sf_calls(), ['tls state'], 'no admin named: no invite')
         self.assertIn('storageforge-index authelia user add admin --role admin --email you@example.org', got.stdout)
         self.assertNotIn('storageforge-index user add', got.stdout, 'the old sign-in is gone in this version')
         self.assertIn('3. Open https://sf.home.lan:9443', got.stdout)
+
+    def test_the_first_admin_without_a_password_starts_from_an_invite_link(self):
+        self.authelia_release('0.9.0')
+        (self.tmp / 'tls-state').write_text(TLS_STATE)
+        (self.tmp / 'invite-out').write_text(INVITE_OUT)
+        got = self.install('--dir', str(self.dir), '--admin-user', 'alice', '--admin-email', 'alice@example.org', '--port', '9443')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['tls state', 'setup invite alice --role admin --email alice@example.org --qr'],
+                         'the locked account and its link, made where `authelia user add` would make the admin: before the sign-in '
+                         'service has its first account')
+        calls = self.calls()
+        self.assertLess(calls.index('compose up -d --build'), calls.index(
+            'compose exec -T storageforge storageforge-index setup invite alice --role admin --email alice@example.org --qr'))
+        out = got.stdout
+        self.assertIn(f'2. Make yourself the first admin, alice, with this invite link.', out)
+        self.assertIn(f'\n     https://sf.home.lan:9443/invite/{TOKEN}\n', out)
+        self.assertIn('\n     █▀▀▀█ ▄\n     █▄▄▄█ ▀\n', out, 'its QR code, as the app drew it')
+        self.assertIn('shown on the invite page', out)
+        self.assertIn('\n     https://sf.home.lan:9443/ca\n', out, 'where each device gets the authority')
+        self.assertIn(f'SHA-256 {CA_FP}', out, "the authority's fingerprint, to compare before trusting it")
+        self.assertNotIn('authelia codes', out, 'no code to read from a file on the way in')
+        self.assertNotIn('authelia user add', out)
+        self.assertNotIn('logs init-secrets', out)
+        self.assertNotIn('make the admin yourself', got.stderr)
+
+    def test_with_a_password_the_last_steps_say_where_the_authority_and_the_code_are(self):
+        self.authelia_release('0.9.0')
+        (self.tmp / 'tls-state').write_text(TLS_STATE)
+        got = self.install('--dir', str(self.dir), '--admin-user', 'alice', STORAGEFORGE_ADMIN_PASSWORD='correct horse battery')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['tls state', 'authelia user add alice --role admin --password-stdin'])
+        out = got.stdout
+        self.assertIn('2. Sign in as alice', out)
+        self.assertIn('register a second factor', out)
+        self.assertIn('https://sf.home.lan:8443/account/code', out)
+        self.assertIn('storageforge-index authelia codes', out, 'the shell, as a fallback')
+        self.assertIn('\n     https://sf.home.lan:8443/ca\n', out)
+        self.assertIn(f'SHA-256 {CA_FP}', out)
+        self.assertNotIn('/invite/', out)
+
+    def test_an_invite_that_cannot_be_made_leaves_the_admin_to_make_by_hand(self):
+        self.authelia_release('0.9.0')
+        (self.tmp / 'tls-state').write_text(TLS_STATE)                 # no invite-out: the stand-in's cat fails
+        got = self.install('--dir', str(self.dir), '--admin-user', 'alice')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('no invite link could be made for alice', got.stderr)
+        self.assertIn('storageforge-index authelia user add alice --role admin', got.stdout)
+        self.assertNotIn('/invite/', got.stdout)
+        # a version before the setup wizard (no `tls state`): no invite asked for, and the steps as they were
+        (self.tmp / 'tls-state').unlink()
+        (self.tmp / 'calls').unlink()
+        got = self.install('--dir', str(self.home / 'other'), '--admin-user', 'bob')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('setup invite bob --role admin --qr', self.sf_calls())
+        self.assertIn('storageforge-index authelia user add bob --role admin', got.stdout)
+        self.assertIn('logs init-secrets | grep -i fingerprint', got.stdout)
+        # an upgrade keeps its accounts: no invite is made on it, whatever --admin-user says
+        (self.tmp / 'tls-state').write_text(TLS_STATE)
+        (self.tmp / 'invite-out').write_text(INVITE_OUT)
+        (self.tmp / 'authelia-users').write_text('[{"username": "admin"}]\n')
+        (self.tmp / 'calls').unlink()
+        got = self.install('--dir', str(self.dir), '--admin-user', 'carol')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual([c for c in self.sf_calls() if c.startswith('setup ')], [])
+        self.assertNotIn('/invite/', got.stdout)
 
     def test_the_auth_domain_option_is_written_and_added_to_the_certificate_s_names(self):
         self.authelia_release('0.8.0')
@@ -410,7 +485,7 @@ class NonInteractive(Base):
         (self.tmp / 'migrate.json').write_text(json.dumps(MIGRATED, indent=2) + '\n')
         got = self.install('--dir', str(self.dir))
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), ['authelia user list --json', 'authelia migrate --json'], 'the sign-in service has no accounts: moved')
+        self.assertEqual(self.sf_calls(), ['authelia user list --json', 'tls state', 'authelia migrate --json'], 'the sign-in service has no accounts: moved')
         calls = self.calls()
         self.assertLess(calls.index('compose up -d --build'), calls.index('compose exec -T storageforge storageforge-index authelia migrate --json'))
         self.assertLess(calls.index('compose exec -T storageforge storageforge-index authelia migrate --json'), calls.index('compose restart authelia'),
@@ -430,7 +505,7 @@ class NonInteractive(Base):
         self.authelia_release('0.8.1')
         got = self.install('--dir', str(self.dir))
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), ['authelia user list --json'])
+        self.assertEqual(self.sf_calls(), ['authelia user list --json', 'tls state'])
         self.assertNotIn('compose restart authelia', self.calls())
         self.assertIn('2. The accounts in the sign-in service are kept.', got.stdout)
         self.assertNotIn('does not name', got.stdout)
@@ -590,6 +665,25 @@ class PlainQuestions(Base):
         self.assertEqual(code, 1, shown)
         self.assertIn('Sign-in name:   nas.home.arpa', shown)
         self.assertIn('--auth-domain nas.home.arpa', shown)
+
+    def test_an_empty_password_gives_the_admin_an_invite_link(self):
+        self.authelia_release('0.9.0')
+        (self.tmp / 'tls-state').write_text(TLS_STATE)
+        (self.tmp / 'invite-out').write_text(INVITE_OUT.replace(':9443', ':8443'))
+        steps = [(r'== Install location ==[\s\S]*Answer', ''), (r'Choose 1 to 6', ''), (r'Choose 1 to 2', ''),
+                 (r'Answer \(Enter for 8443\)', ''), (r'Choose 1 to 2', ''), (r'== Tailscale ==[\s\S]*Choose 1 to 2', ''),
+                 (r'== Display name ==[\s\S]*Answer', ''), (r'== Logo ==[\s\S]*Answer', ''),
+                 (r'== Sign-in name ==[\s\S]*Answer', ''), (r'== More sign-in names ==[\s\S]*Answer', ''),
+                 (r'== First admin ==[\s\S]*Answer', 'alice'), (r'== Email ==[\s\S]*Answer', ''),
+                 (r'== Password ==[\s\S]*leave it empty[\s\S]*not shown as you type\): ', ''),
+                 (r'== Automatic updates ==[\s\S]*Choose 1 to 2', ''),
+                 (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', ''), (r'== Answers file ==[\s\S]*Answer', '')]
+        code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm'), steps)
+        self.assertEqual(code, 0, shown)
+        self.assertIn('First admin:    alice, who chooses a password through an invite link', shown)
+        self.assertNotIn("with the admin's password in STORAGEFORGE_ADMIN_PASSWORD", shown)
+        self.assertEqual(self.sf_calls()[-1], 'setup invite alice --role admin --qr')
+        self.assertIn(f'https://sf.home.lan:8443/invite/{TOKEN}', shown)
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('sh') and os.uname().sysname == 'Linux', 'needs git, sh and Linux')

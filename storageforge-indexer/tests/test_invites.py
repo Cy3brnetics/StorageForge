@@ -296,6 +296,25 @@ class Cli(Base):
         self.assertIsNotNone(invites.check(self.conn, path.rsplit('/', 1)[1]))
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'invite.create'"), 1)
 
+    def test_setup_invite_with_qr_prints_the_link_s_code_after_it(self):
+        from storageforge_index import qrsvg
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan', 'STORAGEFORGE_HTTPS_PORT': '443'}):
+            code, out, err = self.run_cli('setup', 'invite', 'alice', '--role', 'admin', '--qr')
+            self.assertEqual(code, 0, err)
+            lines = out.rstrip('\n').split('\n')
+            at = next(i for i, line in enumerate(lines) if line.startswith('https://'))
+            self.assertRegex(lines[at], r'^https://sf\.home\.lan/invite/[A-Za-z0-9_-]{43}$')
+            self.assertEqual('\n'.join(lines[at + 1:]), qrsvg.terminal(lines[at]), 'the QR code of the full link, last')
+            code, out, err = self.run_cli('setup', 'invite', 'bob', '--role', 'viewer')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.rstrip('\n').split('\n')[-1].startswith('https://'), 'no --qr, no code')
+        with mock.patch.dict(os.environ):
+            os.environ.pop('STORAGEFORGE_AUTH_DOMAIN', None)
+            code, out, err = self.run_cli('setup', 'invite', 'cara', '--role', 'viewer', '--qr')
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('█', out, 'a path alone is no link a phone can open')
+        self.assertIn('no QR code', err)
+
     def test_setup_invite_without_a_domain_prints_the_path_and_errors_say_why(self):
         with mock.patch.dict(os.environ):
             os.environ.pop('STORAGEFORGE_AUTH_DOMAIN', None)

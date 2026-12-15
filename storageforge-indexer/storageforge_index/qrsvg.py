@@ -1,6 +1,7 @@
 """Minimal pure-Python ISO/IEC 18004 QR Code SVG generator (Byte mode, EC Level L, versions 1..14).
 
-Used by the WireGuard Toolbox peer manager to render scannable peer configuration QR codes as inline SVG without external dependencies.
+Used by the WireGuard Toolbox peer manager to render scannable peer configuration QR codes as inline SVG without external dependencies,
+and by `setup invite --qr` (terminal) to show an invite link in the shell.
 """
 from __future__ import annotations
 
@@ -244,3 +245,28 @@ def svg(text: str, border: int = 2) -> str:
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" width="160" height="160" '
             f'shape-rendering="crispEdges" role="img" aria-label="WireGuard peer QR code">'
             f'<rect width="{dim}" height="{dim}" fill="#ffffff"/><g fill="#000000">{body}</g></svg>')
+
+
+# a character's two halves, top and bottom, painted (light) or not
+_HALF_BLOCKS = {(1, 1): '█', (1, 0): '▀', (0, 1): '▄', (0, 0): ' '}
+
+
+def terminal(text: str, border: int = 2) -> str:
+    """Renders text as a QR Code for a terminal: two module rows to a line, in half-block characters. The light modules and the quiet
+    zone are painted and the dark ones left as the terminal's background, so it reads on the usual dark terminal. '' when text is
+    too long for the versions here."""
+    try:
+        ver, codewords = _encode_codewords((text or '').encode('utf-8'))
+    except ValueError:
+        return ''
+    matrix = _build_matrix(ver, codewords, mask=0)
+    size = len(matrix)
+    dim = size + 2 * border
+
+    def light(r: int, c: int) -> int:
+        if r >= dim:
+            return 0                                   # below the code: the terminal's own background
+        inside = border <= r < size + border and border <= c < size + border
+        return 0 if inside and matrix[r - border][c - border] else 1
+
+    return '\n'.join(''.join(_HALF_BLOCKS[light(r, c), light(r + 1, c)] for c in range(dim)) for r in range(0, dim, 2))

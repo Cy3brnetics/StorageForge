@@ -2656,7 +2656,8 @@ def cmd_user(args) -> int:
 
 
 def cmd_setup(args) -> int:
-    """`setup invite NAME --role R [--email E] [--days N]`: a locked account and a one-time link for a new person (invites.py)."""
+    """`setup invite NAME --role R [--email E] [--days N] [--qr]`: a locked account and a one-time link for a new person (invites.py);
+    --qr prints the link's QR code after it, for a phone (install.sh, the first admin)."""
     from . import authelia, invites
     from .vault import actor_name
     db, conn = open_db(args)
@@ -2676,6 +2677,14 @@ def cmd_setup(args) -> int:
     full = invites.full_url(got['token'])
     if full:
         print(full)
+    if args.qr:
+        from . import qrsvg
+        qr = qrsvg.terminal(full) if full else ''
+        if qr:
+            print(qr)
+        else:
+            print('no QR code: ' + ('the link is too long for one' if full else 'STORAGEFORGE_AUTH_DOMAIN names no sign-in name to put before the path'),
+                  file=sys.stderr)
     return 0
 
 
@@ -4113,6 +4122,7 @@ def build_parser() -> argparse.ArgumentParser:
     si.add_argument('--role', required=True)
     si.add_argument('--email', help='where the sign-in service sends their confirmation codes (default NAME@invite.invalid)')
     si.add_argument('--days', type=float, default=7, help='how long the link works: 1 hour to 30 days (default 7)')
+    si.add_argument('--qr', action='store_true', help="print the link's QR code too, for a phone to open")
     st.set_defaults(fn=cmd_setup)
 
     au = sub.add_parser('authelia', help='the sign-in service: its configuration, users, the groups that give each role, and moving the old accounts in')

@@ -85,7 +85,8 @@ Usage: install.sh [options]
   --logo FILE          an SVG or PNG logo for the web UI, at most 256 KiB
   --site-name NAME     the site's own name (default: the display name), set with the display name and logo
   --admin-user NAME    make the first admin with this name; the password is read from $STORAGEFORGE_ADMIN_PASSWORD
-                       (12 characters or more), or asked for when the installer asks questions
+                       (12 characters or more), or asked for when the installer asks questions. Without one, the
+                       last steps give an invite link (and its QR code) where the admin chooses it
   --admin-email EMAIL  the first admin's email, for the sign-in service when this version has one
   --tailscale-authkey-file FILE
                        join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
@@ -275,7 +276,7 @@ main() {
             unwritable) die "$loc_why" ;;
         esac
         [ -z "$loc_low" ] || warn "$loc_low"
-        [ -n "$admin_user" ] && [ -z "$admin_pw" ] && warn "--admin-user without STORAGEFORGE_ADMIN_PASSWORD: make the admin yourself after (the last steps say how)"
+        [ -n "$admin_user" ] && [ -z "$admin_pw" ] && warn "--admin-user without STORAGEFORGE_ADMIN_PASSWORD: the last steps give an invite link where the admin sets one (or, on a version without invites, say how to make the admin)"
         if [ "$ts_yes" -eq 1 ] && [ "$ts" != join ] && ! ts_joined "$dir/storageforge-indexer/.env"; then
             die "tailscale=yes needs the key: tailscale_authkey_file=FILE in the answers, --tailscale-authkey-file FILE or STORAGEFORGE_TS_AUTHKEY"
         fi
@@ -485,6 +486,7 @@ main() {
         moved_in=1
     fi
     open_step="3. Open $url"
+    wizard=0; ca_fp=''; invited=0
     if [ "$needs_auth" -eq 1 ]; then
         suffix=''; [ "$https_port" = 443 ] || suffix=":$https_port"
         url="https://$auth_domain$suffix"
@@ -499,12 +501,11 @@ main() {
         [ -z "$also" ] || also="$also
    Each address has its own sign-in session, with the same accounts: signing in at one does not sign you in at another."
         open_step="3. Open $url$also
-   Your DNS, or the hosts file of each computer you browse from, must point $auth_domain$also_names at this machine${addr:+ ($addr)}.
-   Sign in, then register a second factor: an authenticator app or a security key. The portal asks for a one-time code
-   to confirm it is you, which it writes on this machine. Read it with:
-
-     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia codes
-"
+   Your DNS, or the hosts file of each computer you browse from, must point $auth_domain$also_names at this machine${addr:+ ($addr)}."
+        # the web authority's state (tlssigner.py), on a version with the setup wizard: its fingerprint, and invites for the admin
+        tls_state=$(sfx tls state 2>/dev/null || true)
+        case $tls_state in '{'*) wizard=1 ;; esac
+        ca_fp=$(printf '%s\n' "$tls_state" | sed -n 's/^ *"ca_fingerprint": *"\([0-9A-F:]*\)".*/\1/p' | head -n 1)
         # names the certificate lacks: on a move into the sign-in service every one (it was made before any), else the extra names
         # given now that .env did not have before (init-secrets names the ones it had when it made the certificate, and says at each
         # deploy which ones it lacks)
@@ -519,9 +520,10 @@ main() {
                 esac
             done
         fi
+        cert_note=''
         if [ -n "$cert_names" ]; then
             cert_names=$(printf '%s' "$cert_names" | sed 's/,/, /g')
-            open_step="$open_step
+            cert_note="
    The certificate was made before and does not name $cert_names, so browsers warn about the name. For one that
    does, ask for a web authority that covers it (Setup does the same); each device then installs the authority once
    (docs/operations.md, Certificates):
@@ -545,6 +547,30 @@ main() {
     fi
     first_run
     [ "$moved_in" -eq 0 ] || move_accounts
+    if [ "$needs_auth" -eq 1 ]; then
+        # the second factor: on the invite page for an admin made by invite, else the code the portal asks for is on /account/code
+        if [ "$invited" -eq 1 ]; then
+            open_step="$open_step
+   Once the invite is done, sign in there as $admin_user.
+"
+        elif [ "$wizard" -eq 1 ]; then
+            open_step="$open_step
+   Sign in, then register a second factor: an authenticator app or a security key. The portal asks for a one-time code
+   to confirm it is you, shown at $url/account/code (open it in another tab).
+   Or read it on this machine with:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia codes
+"
+        else
+            open_step="$open_step
+   Sign in, then register a second factor: an authenticator app or a security key. The portal asks for a one-time code
+   to confirm it is you, which it writes on this machine. Read it with:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia codes
+"
+        fi
+        open_step="$open_step$cert_note"
+    fi
     tailnet_step=''
     if [ "$ts_signin" -eq 1 ]; then
         tailnet_step="
@@ -575,6 +601,21 @@ main() {
    It is not on your tailnet yet. The reason is in: cd $app && ${sudo_prefix}docker compose logs tailscale"
     fi
 
+    if [ -n "$ca_fp" ]; then
+        cert_step="   Browsers warn until they trust the certificate, which this server's own web authority signs. Install the authority
+   on each device once, from the invite page, from Setup, or from (docs/operations.md, Certificates):
+
+     $url/ca
+
+   Before you trust it, check that its fingerprint is:
+
+     SHA-256 $ca_fp$tailnet_step"
+    else
+        cert_step="   Browsers warn until they trust the certificate: a new install's is signed by a web authority of its own, which each
+   device installs once (docs/operations.md, Certificates). Before you install or accept either, compare its fingerprint with:
+
+     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step"
+    fi
     cat <<EOF
 
 StorageForge $target is running in $app. From here to the first working connection:
@@ -587,10 +628,7 @@ StorageForge $target is running in $app. From here to the first working connecti
 $admin_step
 
 $open_step
-   Browsers warn until they trust the certificate: a new install's is signed by a web authority of its own, which each
-   device installs once (docs/operations.md, Certificates). Before you install or accept either, compare its fingerprint with:
-
-     cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step
+$cert_step
 
 4. Add your first host: put a key on it (Keys, Install on a host), then scan it (Scans). Add a host on your tailnet
    by its Tailscale (100.x) address: tailnet names are not looked up inside the stack. docs/install.md, section 3.
@@ -1447,6 +1485,8 @@ first_run() {
     [ -z "$display_name$logo" ] || brand_site
     [ -z "$admin_user" ] && return 0
     if [ -z "$admin_pw" ]; then
+        # a new installation with the setup wizard: an invite link (an upgrade keeps its accounts and gets the steps as before)
+        [ "$needs_auth" -eq 0 ] || [ "$wizard" -eq 0 ] || [ "$upgrading" -eq 1 ] || ! admin_invite || return 0
         if [ "$needs_auth" -eq 1 ]; then
             admin_step="2. Make the first admin, in the sign-in service:
 
@@ -1484,6 +1524,38 @@ authelia_hook() {
     else
         warn "the admin $admin_user could not be made in the sign-in service (is there one already?)"
     fi
+}
+
+# admin_invite: the first admin without a password starts from a one-time invite link (setup invite, invites.py): an account in the
+# sign-in service's users file that cannot sign in until the password is set through the link, made here where `authelia user add`
+# would make the admin, so the service's first start finds an account. The link sets the password, then shows the confirmation code
+# the portal asks for when the admin adds a second factor: nothing to read on this machine. The link and its QR code are shown here
+# only; the app keeps a hash of it. False when no link was made (the steps then say how to make the admin by hand).
+admin_invite() {
+    set -- "$admin_user" --role admin
+    [ -z "$admin_email" ] || set -- "$@" --email "$admin_email"
+    say "Making the first admin, $admin_user, with an invite link"
+    if ! got=$(sfx setup invite "$@" --qr 2>&1); then
+        warn "no invite link could be made for $admin_user: $(printf '%s\n' "$got" | tail -n 1)"
+        return 1
+    fi
+    invite_url=$(printf '%s\n' "$got" | sed -n '/^https:\/\/[^ ]*\/invite\//{p;q;}')
+    if [ -z "$invite_url" ]; then
+        warn "no invite link could be made for $admin_user: the app named no address for it"
+        return 1
+    fi
+    invite_qr=$(printf '%s\n' "$got" | sed '1,/^https:\/\/[^ ]*\/invite\//d; s/^/     /')
+    admin_step="2. Make yourself the first admin, $admin_user, with this invite link. It works once, for 7 days, and is shown only now:
+
+     $invite_url
+
+$invite_qr
+
+   Open it on this computer, or scan the code with your phone, once the name in step 3 reaches this machine. The page
+   has you trust this server's authority (step 3 has its fingerprint), choose your password, then sign in and add a
+   second factor (an authenticator app or a security key).
+   The confirmation code the portal asks for is shown on the invite page: nothing to read on this machine."
+    invited=1
 }
 
 # move_accounts: an upgrade from a version with the web UI's own sign-in moves its accounts into the sign-in service (authelia
@@ -2042,8 +2114,9 @@ step_signin() {
     done
     [ -z "$admin_pw" ] || return 0
     while :; do
-        ask_secret 'Password' "The password of $admin_user: 12 characters or more."
+        ask_secret 'Password' "The password of $admin_user: 12 characters or more. Or leave it empty: the last steps then give an invite link where $admin_user chooses it."
         pw=$ans
+        if [ -z "$pw" ]; then admin_pw=''; return 0; fi
         if ! err=$(password_check "$pw" 2>&1); then tell 'Password' "${err#error: }"; continue; fi
         ask_secret 'Password' 'The same password again.'
         if [ "$pw" = "$ans" ]; then admin_pw=$pw; pw=''; ans=''; return 0; fi
@@ -2127,6 +2200,7 @@ summary() {
     admin=${admin_user:-'none now: you make it after'}
     [ -z "$upgrade_dir" ] || admin='the accounts there are kept'
     [ -z "$admin_email" ] || admin="$admin ($admin_email)"
+    [ -z "$admin_user" ] || [ -n "$admin_pw" ] || [ -n "$upgrade_dir" ] || admin="$admin, who chooses a password through an invite link"
     what=Install; [ -z "$upgrade_dir" ] || what=Upgrade
     tsn=no
     case $ts in
@@ -2137,7 +2211,7 @@ summary() {
     case ${auth_domains:-} in ''|none) ;; *) more_names=", and $(printf '%s' "$auth_domains" | sed 's/,/, /g')" ;; esac
     case $ts in join|kept) [ -z "$auth_domain" ] || more_names="$more_names, and the name on your tailnet (with a version that signs in there)" ;; esac
     pwnote=''
-    [ -z "$admin_user" ] || pwnote="
+    [ -z "$admin_user" ] || [ -z "$admin_pw" ] || pwnote="
 (with the admin's password in STORAGEFORGE_ADMIN_PASSWORD: it is never shown here)"
     [ "$ts" != join ] || [ -n "$ts_keyfile" ] || pwnote="$pwnote
 (with the Tailscale key in STORAGEFORGE_TS_AUTHKEY or --tailscale-authkey-file FILE: it is never shown here)"
