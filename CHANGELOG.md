@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.14 — 2026-12-15
 
 ### Fixed
 - **An exit starts again with Docker Compose 5.8.** Compose now refuses a secret taken from the environment for a read-only service ("`file` is the sole supported option"), so the exit's CrowdSec key stopped it from starting, from the `edge-exit` step and from `docker/edge-exit/compose.yml` alike. The key is now also a file only root reads: `crowdsec-key` beside the step's `env` (made from it on the next run, and removed with the exit), and `crowdsec-bouncer.key` in the steps of [the exit](docs/edge-exit.md#install).

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
 # StorageForge: multi-stage build, non-root minimal runtime on Wolfi.
-#   docker build -t storageforge:0.6.13 .
-#   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.13 .   # PostgreSQL: psycopg and the PostgreSQL client
-#   docker build --build-arg EXTRAS=mcp -t storageforge:0.6.13 .           # with the MCP server (docs/mcp.md); postgres-mcp for both
+#   docker build -t storageforge:0.6.14 .
+#   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.14 .   # PostgreSQL: psycopg and the PostgreSQL client
+#   docker build --build-arg EXTRAS=mcp -t storageforge:0.6.14 .           # with the MCP server (docs/mcp.md); postgres-mcp for both
 # The base images are pinned by digest and every Python package by hash (docker/requirements*.lock). Wolfi packages
 # are not: a rebuild picks up the latest security updates. README "Updating dependencies" has the commands that refresh the pins.
 # Wolfi, not Debian: it ships fixes as upstream releases them and publishes a security feed Trivy and Grype both read, so
@@ -608,7 +608,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-edge-worker"]
 # SSH with certificates of minutes from its own CA. The same Python and package as the runtime and the ssh client built above (no
 # Kerberos, PKCS#11 or security keys): no nmap, no enclave, no agent.
 FROM ${BASE_IMAGE} AS files
-ARG VERSION=0.6.13
+ARG VERSION=0.6.14
 LABEL org.opencontainers.image.title="StorageForge SF Files" \
       org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
       org.opencontainers.image.version="${VERSION}"
@@ -691,7 +691,7 @@ ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
 # kept equal to the package and the compose image tags by tests/test_bughunt_rest_a.py
-ARG VERSION=0.6.13
+ARG VERSION=0.6.14
 # postgres: the PostgreSQL client too, for backups, restore, archive and reset (pg_dump, pg_restore, psql). Its major version
 # must be at least the server's: pg_dump refuses a newer server. 17 dumps docker-compose.postgres.yml's 16 and older ones.
 ARG EXTRAS=""
