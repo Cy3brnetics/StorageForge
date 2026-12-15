@@ -154,7 +154,13 @@ It does not run `authelia init`: the container's entrypoint does at each start, 
 docker compose exec -T storageforge storageforge-index setup invite NAME --role admin --email ADDR --qr
 ```
 
-That is an account that cannot sign in until a password is set through the link. The last steps print the link, `https://<sign-in name>:<port>/invite/<token>`, with its QR code for a phone, and the web authority's fingerprint and download address (`tls state`, `/ca`). The link works once, for 7 days, and is shown only there. On it the admin installs the authority, chooses a password, then signs in and adds a second factor: the confirmation code the portal asks for is shown on the invite page, with nothing to read at the shell. If no link can be made (a release from before invites, or an account of that name already there), the last steps say how to make the admin by hand, as above.
+That is an account that cannot sign in until a password is set through the link. The last steps print the link, `https://<sign-in name>:<port>/invite/<token>`, with its QR code for a phone, and the web authority's fingerprint and download address (`tls state`, `/ca`). The link works once, for 7 days, and is shown only there. On it the admin installs the authority, chooses a password, then signs in and adds a second factor: the confirmation code the portal asks for is shown on the invite page, with nothing to read at the shell. The steps also give the command for a new link, should this one be lost or run out before it is used (the old one then stops working):
+
+```bash
+docker compose exec storageforge storageforge-index setup invite NAME --renew --qr
+```
+
+It works only for an account an invite made whose person has not set a password yet; it refuses any other account. If no link can be made, the steps say instead: with an account of that name already there from an invite, that `--renew` command; on a release from before invites, `authelia user add` as above. Without `--admin-user` at all, the last steps give the `setup invite admin --role admin --qr` command to run.
 
 **An upgrade into the sign-in service** (run the installer again over an installation from before it) does the rest of [Moving to the sign-in service](operations.md#moving-to-the-sign-in-service) for you: it asks for the sign-in name (or takes `--auth-domain`, `.env`'s or the machine's), writes it, starts the new release, runs `authelia migrate` and then `docker compose restart authelia`. The last steps list the accounts that moved, those whose passwords could not carry over (the web UI kept scrypt hashes, which the sign-in service cannot read) with the command that gives each a new one, `authelia user passwd NAME`, and any not moved for want of a group. Security keys registered with the old sign-in cannot move: everyone registers a second factor again at their first sign-in. The certificate was made before and does not name the sign-in name, so they also show how to make a new one. It moves them whenever the sign-in service has no accounts yet, so a run that stopped half way is caught up by the next; an upgrade where it has some moves nothing.
 
@@ -276,7 +282,7 @@ Accounts are the sign-in service's. Make the first one, in the group that gives 
 docker compose exec storageforge storageforge-index setup invite admin --role admin --email you@example.org --qr
 ```
 
-It prints a one-time link (and with `--qr` its QR code, for a phone): open it, and the page walks you through trusting the web authority, choosing a password and adding a second factor. The link works once, for 7 days (`--days`, 1 hour to 30 days); it is shown only now, and only its hash is kept. Or make the account with a password straight away:
+It prints a one-time link (and with `--qr` its QR code, for a phone): open it, and the page walks you through trusting the web authority, choosing a password and adding a second factor. The link works once, for 7 days (`--days`, 1 hour to 30 days); it is shown only now, and only its hash is kept. Lost it, or it ran out? `setup invite admin --renew --qr` gives a new one and ends the old one; it works only while the account is still an unused invite. Or make the account with a password straight away:
 
 ```bash
 docker compose exec storageforge storageforge-index authelia user add admin --role admin --email you@example.org

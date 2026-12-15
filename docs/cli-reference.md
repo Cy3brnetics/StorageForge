@@ -227,7 +227,7 @@ See [Remote nodes](remote-nodes.md).
 | `user disable NAME`, `user enable NAME` | block or allow sign-in (disable ends sessions) |
 | `user signout NAME` | end every web session of an account |
 | `user remove NAME`, `user list` | |
-| `setup invite NAME --role ROLE [--email ADDR] [--days N] [--qr]` | a new person's account, locked until they set a password through the one-time link it prints (1 hour to 30 days, default 7; shown only now); `--qr` prints the link's QR code too, in the terminal. With the sign-in service; see [Install](install.md#make-the-first-admin) |
+| `setup invite NAME --role ROLE [--email ADDR] [--days N] [--qr]`, `setup invite NAME --renew [--days N] [--qr]` | a new person's account, locked until they set a password through the one-time link it prints (1 hour to 30 days, default 7; shown only now); `--qr` prints the link's QR code too, in the terminal. `--renew`: a new link for a person whose invite is unused (lost or run out), the old one ending; refused for any account an invite did not make or whose person set a password. With the sign-in service; see [Install](install.md#make-the-first-admin) |
 
 ## Task scheduler
 

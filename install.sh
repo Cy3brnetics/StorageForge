@@ -540,6 +540,8 @@ main() {
      cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index user add admin"
     elif [ "$upgrading" -eq 1 ] && [ "$moved_in" -eq 0 ]; then
         admin_step="2. The accounts in the sign-in service are kept."
+    elif [ "$wizard" -eq 1 ] && [ "$upgrading" -eq 0 ]; then
+        invite_step admin
     else
         admin_step="2. Make the first admin, in the sign-in service:
 
@@ -551,7 +553,7 @@ main() {
         # the second factor: on the invite page for an admin made by invite, else the code the portal asks for is on /account/code
         if [ "$invited" -eq 1 ]; then
             open_step="$open_step
-   Once the invite is done, sign in there as $admin_user.
+   Once the invite is done, sign in there as ${admin_user:-admin}.
 "
         elif [ "$wizard" -eq 1 ]; then
             open_step="$open_step
@@ -1484,10 +1486,13 @@ first_run() {
     fi
     [ -z "$display_name$logo" ] || brand_site
     [ -z "$admin_user" ] && return 0
+    invited=0                                  # the steps' own invite for "admin" is replaced by this admin's
     if [ -z "$admin_pw" ]; then
         # a new installation with the setup wizard: an invite link (an upgrade keeps its accounts and gets the steps as before)
         [ "$needs_auth" -eq 0 ] || [ "$wizard" -eq 0 ] || [ "$upgrading" -eq 1 ] || ! admin_invite || return 0
-        if [ "$needs_auth" -eq 1 ]; then
+        if [ "$needs_auth" -eq 1 ] && [ "$wizard" -eq 1 ] && [ "$upgrading" -eq 0 ]; then
+            invite_step "$admin_user"
+        elif [ "$needs_auth" -eq 1 ]; then
             admin_step="2. Make the first admin, in the sign-in service:
 
      cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index authelia user add $admin_user --role admin${admin_email:+ --email $admin_email}"
@@ -1532,19 +1537,30 @@ authelia_hook() {
 # the portal asks for when the admin adds a second factor: nothing to read on this machine. The link and its QR code are shown here
 # only; the app keeps a hash of it. False when no link was made (the steps then say how to make the admin by hand).
 admin_invite() {
-    set -- "$admin_user" --role admin
+    set -- "$admin_user" --role admin --days 7
     [ -z "$admin_email" ] || set -- "$@" --email "$admin_email"
     say "Making the first admin, $admin_user, with an invite link"
-    if ! got=$(sfx setup invite "$@" --qr 2>&1); then
-        warn "no invite link could be made for $admin_user: $(printf '%s\n' "$got" | tail -n 1)"
+    errf=$(mktemp)
+    if ! got=$(sfx setup invite "$@" --qr 2>"$errf"); then
+        warn "no invite link could be made for $admin_user: $(tail -n 1 "$errf")"
+        rm -f "$errf"
         return 1
     fi
+    rm -f "$errf"
     invite_url=$(printf '%s\n' "$got" | sed -n '/^https:\/\/[^ ]*\/invite\//{p;q;}')
-    if [ -z "$invite_url" ]; then
-        warn "no invite link could be made for $admin_user: the app named no address for it"
-        return 1
+    if [ -n "$invite_url" ]; then
+        invite_qr=$(printf '%s\n' "$got" | sed '1,/^https:\/\/[^ ]*\/invite\//d; s/^/     /')
+    else
+        # the account and its link were made, but the app named no address: the path it gave, on the sign-in name
+        invite_path=$(printf '%s\n' "$got" | sed -n '/^\/invite\//{p;q;}')
+        if [ -z "$invite_path" ]; then
+            warn "no invite link could be made for $admin_user: the app gave no link"
+            return 1
+        fi
+        warn "the app named no address for the invite link of $admin_user: it is shown on the sign-in name, without a QR code"
+        invite_url=$url$invite_path
+        invite_qr="     (no QR code: for one, get a new link with the --renew command below)"
     fi
-    invite_qr=$(printf '%s\n' "$got" | sed '1,/^https:\/\/[^ ]*\/invite\//d; s/^/     /')
     admin_step="2. Make yourself the first admin, $admin_user, with this invite link. It works once, for 7 days, and is shown only now:
 
      $invite_url
@@ -1554,7 +1570,27 @@ $invite_qr
    Open it on this computer, or scan the code with your phone, once the name in step 3 reaches this machine. The page
    has you trust this server's authority (step 3 has its fingerprint), choose your password, then sign in and add a
    second factor (an authenticator app or a security key).
-   The confirmation code the portal asks for is shown on the invite page: nothing to read on this machine."
+   The confirmation code the portal asks for is shown on the invite page: nothing to read on this machine.
+   Lost the link, or it ran out before you used it? A new one (the old one stops working):
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index setup invite $admin_user --renew --qr"
+    invited=1
+}
+
+# invite_step NAME: step 2 on a version with invites when the installer made none: the command that makes the admin's link, and the
+# one that gives a new link to an account an invite made before (a link lost, or run out before it was used)
+invite_step() {
+    admin_step="2. Make the first admin from an invite link: it prints a link (and a QR code for your phone) that works once, for
+   7 days, where you choose your password:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index setup invite $1 --role admin --qr
+
+   If $1 is there already from an invite whose link was lost or ran out, get a new link instead:
+
+     cd $app && ${sudo_prefix}docker compose exec storageforge storageforge-index setup invite $1 --renew --qr
+
+   The page has you trust this server's authority (step 3 has its fingerprint), choose your password, then sign in and add
+   a second factor: the confirmation code the portal asks for is shown on the invite page."
     invited=1
 }
 
@@ -2200,7 +2236,7 @@ summary() {
     admin=${admin_user:-'none now: you make it after'}
     [ -z "$upgrade_dir" ] || admin='the accounts there are kept'
     [ -z "$admin_email" ] || admin="$admin ($admin_email)"
-    [ -z "$admin_user" ] || [ -n "$admin_pw" ] || [ -n "$upgrade_dir" ] || admin="$admin, who chooses a password through an invite link"
+    [ -z "$admin_user" ] || [ -n "$admin_pw" ] || [ -n "$upgrade_dir" ] || admin="$admin, who chooses a password through an invite link (on a version with invites; else the last steps say how to make it)"
     what=Install; [ -z "$upgrade_dir" ] || what=Upgrade
     tsn=no
     case $ts in

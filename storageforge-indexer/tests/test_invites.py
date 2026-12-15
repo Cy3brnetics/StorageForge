@@ -315,6 +315,37 @@ class Cli(Base):
         self.assertNotIn('█', out, 'a path alone is no link a phone can open')
         self.assertIn('no QR code', err)
 
+    def test_setup_invite_renew_gives_a_lost_or_run_out_link_back_and_nothing_else(self):
+        from storageforge_index import qrsvg
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AUTH_DOMAIN': 'sf.home.lan', 'STORAGEFORGE_HTTPS_PORT': '8443'}):
+            code, out, err = self.run_cli('setup', 'invite', 'alice', '--role', 'admin', '--days', '0.05')
+            self.assertEqual(code, 0, err)
+            old = next(w for w in out.split() if w.startswith('/invite/')).rsplit('/', 1)[1]
+            self.conn.execute('UPDATE account_invites SET expires_at = 1 WHERE username = :u', {'u': 'alice'})   # run out
+            code, out, err = self.run_cli('setup', 'invite', 'alice', '--renew', '--qr', '--days', '3')
+            self.assertEqual(code, 0, err)
+            self.assertIn('the old one no longer works', out)
+            lines = out.rstrip('\n').split('\n')
+            at = next(i for i, line in enumerate(lines) if line.startswith('https://'))
+            self.assertRegex(lines[at], r'^https://sf\.home\.lan:8443/invite/[A-Za-z0-9_-]{43}$')
+            self.assertEqual('\n'.join(lines[at + 1:]), qrsvg.terminal(lines[at]))
+            new = lines[at].rsplit('/', 1)[1]
+            self.assertIsNone(invites.check(self.conn, old), 'the lost link stays dead')
+            self.assertIsNotNone(invites.check(self.conn, new))
+            self.assertEqual(self.user('alice')['groups'], ['admins'], 'the role it was made with')
+            self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'invite.renew'"), 1)
+            # a real account, one never invited, and a person who set a password are refused, and nothing changes for them
+            authelia.add_user(self.where, 'bob', PW, ['viewers'])
+            code, out, err = self.run_cli('setup', 'invite', 'bob', '--renew')
+            self.assertEqual((code, out), (2, ''))
+            self.assertIn('no invite for bob', err)
+            invites.set_password(self.conn, self.where, new, PW)
+            code, out, err = self.run_cli('setup', 'invite', 'alice', '--renew')
+            self.assertEqual((code, out), (2, ''))
+            self.assertIn('already joined', err)
+            self.assertEqual(self.run_cli('setup', 'invite', 'alice', '--renew', '--role', 'viewer')[0], 2)
+            self.assertEqual(self.run_cli('setup', 'invite', 'carol')[0], 2, 'a new invite needs a role')
+
     def test_setup_invite_without_a_domain_prints_the_path_and_errors_say_why(self):
         with mock.patch.dict(os.environ):
             os.environ.pop('STORAGEFORGE_AUTH_DOMAIN', None)

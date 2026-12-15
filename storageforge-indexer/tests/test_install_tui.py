@@ -383,12 +383,12 @@ class NonInteractive(Base):
         (self.tmp / 'invite-out').write_text(INVITE_OUT)
         got = self.install('--dir', str(self.dir), '--admin-user', 'alice', '--admin-email', 'alice@example.org', '--port', '9443')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(self.sf_calls(), ['tls state', 'setup invite alice --role admin --email alice@example.org --qr'],
+        self.assertEqual(self.sf_calls(), ['tls state', 'setup invite alice --role admin --days 7 --email alice@example.org --qr'],
                          'the locked account and its link, made where `authelia user add` would make the admin: before the sign-in '
                          'service has its first account')
         calls = self.calls()
         self.assertLess(calls.index('compose up -d --build'), calls.index(
-            'compose exec -T storageforge storageforge-index setup invite alice --role admin --email alice@example.org --qr'))
+            'compose exec -T storageforge storageforge-index setup invite alice --role admin --days 7 --email alice@example.org --qr'))
         out = got.stdout
         self.assertIn(f'2. Make yourself the first admin, alice, with this invite link.', out)
         self.assertIn(f'\n     https://sf.home.lan:9443/invite/{TOKEN}\n', out)
@@ -400,6 +400,29 @@ class NonInteractive(Base):
         self.assertNotIn('authelia user add', out)
         self.assertNotIn('logs init-secrets', out)
         self.assertNotIn('make the admin yourself', got.stderr)
+        self.assertIn('storageforge-index setup invite alice --renew --qr', out, 'a lost or run-out link has a way back')
+        # the app named no address: the path it gave, on the sign-in name, and still the way back
+        (self.tmp / 'invite-out').write_text(INVITE_OUT.replace(f'https://sf.home.lan:9443/invite/{TOKEN}\n', ''))
+        got = self.install('--dir', str(self.home / 'other'), '--admin-user', 'alice', '--port', '9443')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn(f'\n     https://sf.home.lan:9443/invite/{TOKEN}\n', got.stdout)
+        self.assertIn('no QR code', got.stdout)
+        self.assertIn('setup invite alice --renew --qr', got.stdout)
+        self.assertIn('named no address', got.stderr)
+
+    def test_without_an_admin_named_the_steps_make_one_from_an_invite_link(self):
+        self.authelia_release('0.9.0')
+        (self.tmp / 'tls-state').write_text(TLS_STATE)
+        got = self.install('--dir', str(self.dir))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.sf_calls(), ['tls state'], 'nothing made without a name: the steps say how')
+        out = got.stdout
+        self.assertIn('2. Make the first admin from an invite link', out)
+        self.assertIn('docker compose exec storageforge storageforge-index setup invite admin --role admin --qr\n', out)
+        self.assertIn('setup invite admin --renew --qr', out)
+        self.assertNotIn('authelia user add', out)
+        self.assertNotIn('authelia codes', out)
+        self.assertIn('Once the invite is done, sign in there as admin.', out)
 
     def test_with_a_password_the_last_steps_say_where_the_authority_and_the_code_are(self):
         self.authelia_release('0.9.0')
@@ -422,8 +445,9 @@ class NonInteractive(Base):
         got = self.install('--dir', str(self.dir), '--admin-user', 'alice')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         self.assertIn('no invite link could be made for alice', got.stderr)
-        self.assertIn('storageforge-index authelia user add alice --role admin', got.stdout)
-        self.assertNotIn('/invite/', got.stdout)
+        self.assertIn('storageforge-index setup invite alice --role admin --qr', got.stdout, 'an invite made by hand instead')
+        self.assertIn('storageforge-index setup invite alice --renew --qr', got.stdout, 'or a new link, when the account is an invite already')
+        self.assertNotIn('authelia user add', got.stdout, 'it would fail for an account an invite made')
         # a version before the setup wizard (no `tls state`): no invite asked for, and the steps as they were
         (self.tmp / 'tls-state').unlink()
         (self.tmp / 'calls').unlink()
@@ -680,9 +704,9 @@ class PlainQuestions(Base):
                  (r'press Enter to keep these: ', ''), (r'== Summary ==[\s\S]*Choose 1 to 3', ''), (r'== Answers file ==[\s\S]*Answer', '')]
         code, shown = drive([shutil.which('sh'), str(INSTALL), '--interactive', '--plain'], self.env(TERM='xterm'), steps)
         self.assertEqual(code, 0, shown)
-        self.assertIn('First admin:    alice, who chooses a password through an invite link', shown)
+        self.assertIn('First admin:    alice, who chooses a password through an invite link (on a version with invites', shown)
         self.assertNotIn("with the admin's password in STORAGEFORGE_ADMIN_PASSWORD", shown)
-        self.assertEqual(self.sf_calls()[-1], 'setup invite alice --role admin --qr')
+        self.assertEqual(self.sf_calls()[-1], 'setup invite alice --role admin --days 7 --qr')
         self.assertIn(f'https://sf.home.lan:8443/invite/{TOKEN}', shown)
 
 

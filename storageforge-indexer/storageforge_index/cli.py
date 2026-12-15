@@ -2657,13 +2657,25 @@ def cmd_user(args) -> int:
 
 def cmd_setup(args) -> int:
     """`setup invite NAME --role R [--email E] [--days N] [--qr]`: a locked account and a one-time link for a new person (invites.py);
-    --qr prints the link's QR code after it, for a phone (install.sh, the first admin)."""
+    --qr prints the link's QR code after it, for a phone (install.sh, the first admin). `setup invite NAME --renew [--days N] [--qr]`:
+    a new link for a person whose invite is still unused (lost or run out; the old link stops working), never for an account that
+    was not made by an invite or whose person already set a password."""
     from . import authelia, invites
     from .vault import actor_name
+    if args.renew and (args.role or args.email):
+        print('error: --renew keeps the role and email the invite was made with', file=sys.stderr)
+        return 2
+    if not args.renew and not args.role:
+        print('error: --role is needed for a new invite', file=sys.stderr)
+        return 2
     db, conn = open_db(args)
+    audit = lambda action, detail: _audit_any(db, conn, action, **detail)       # noqa: E731
     try:
-        got = invites.create(conn, authelia.folder(), [{'username': args.name, 'email': args.email or '', 'role': args.role}], actor_name(),
-                             args.days, audit=lambda action, detail: _audit_any(db, conn, action, **detail))[0]
+        if args.renew:
+            got = {'ok': True, **invites.renew(conn, args.name, actor_name(), args.days, where=authelia.folder(), audit=audit)}
+        else:
+            got = invites.create(conn, authelia.folder(), [{'username': args.name, 'email': args.email or '', 'role': args.role}], actor_name(),
+                                 args.days, audit=audit)[0]
     except invites.InviteError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
@@ -2672,7 +2684,10 @@ def cmd_setup(args) -> int:
     if not got['ok']:
         print(f'error: {got["reason"]}', file=sys.stderr)
         return 2
-    print(f'invited {args.name} ({args.role}); the link works once, for {args.days:g} day(s), and is shown only now')
+    if args.renew:
+        print(f'a new link for {args.name}; the old one no longer works; this one works once, for {args.days:g} day(s), and is shown only now')
+    else:
+        print(f'invited {args.name} ({args.role}); the link works once, for {args.days:g} day(s), and is shown only now')
     print(got['url_path'])
     full = invites.full_url(got['token'])
     if full:
@@ -4119,10 +4134,11 @@ def build_parser() -> argparse.ArgumentParser:
     sts = st.add_subparsers(dest='setup_cmd', required=True)
     si = sts.add_parser('invite', help='a one-time link for a new person (their account stays locked until they set a password)')
     si.add_argument('name')
-    si.add_argument('--role', required=True)
+    si.add_argument('--role', help='the role a new invite gives (needed unless --renew)')
     si.add_argument('--email', help='where the sign-in service sends their confirmation codes (default NAME@invite.invalid)')
     si.add_argument('--days', type=float, default=7, help='how long the link works: 1 hour to 30 days (default 7)')
     si.add_argument('--qr', action='store_true', help="print the link's QR code too, for a phone to open")
+    si.add_argument('--renew', action='store_true', help='a new link for a person whose invite is unused (lost or run out): the old one stops working')
     st.set_defaults(fn=cmd_setup)
 
     au = sub.add_parser('authelia', help='the sign-in service: its configuration, users, the groups that give each role, and moving the old accounts in')
