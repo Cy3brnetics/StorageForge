@@ -10,6 +10,7 @@ const SM = { dlg: null, req: 0, checks: new Map(), pending: new Set(), error: ''
 const swWas = (e) => (e ? { protocol: e.protocol || e.proto, name: e.name, path: e.path } : null);
 
 async function openShareWizard({ host = '', path = '', index = null, share = null, takeover = false } = {}) {
+  SW.oldFor = null; SW.oldLoading = null;            // ask again whether its old shares can go (swRemoveOldButton)
   let hostsList = [];
   try { hostsList = (await getJSON('/api/hosts')).indexed; } catch (err) { notify(err.message, 'error'); return false; }
   if (host && !hostsList.some((h) => h.hostname === host)) return false;      // a planned host: nothing to browse
@@ -439,7 +440,14 @@ function swRemoveOldButton() {
     if (await smRemoveOld(s.host, [{ doc, i: SW.scanIndex, e }])) closeShareWizard();
   }, 'btn ghost sm danger');
   const info = smOld(s.host, e);
-  const why = !/^(NFS|SMB|CIFS)/i.test(proto) ? 'Only NFS exports and SMB shares can be removed from a host\'s own config here.'
+  const nfsOrSmb = /^(NFS|SMB|CIFS)/i.test(proto);
+  // not offered before the controller has said whether it can go: a click would only answer with why not
+  if (nfsOrSmb && !SM.old.has(s.host) && SW.oldFor !== s.host) {        // once per host: a failed load leaves the button to try on a click
+    const h = s.host; SW.oldFor = h; SW.oldLoading = h;
+    smLoadOld([h]).then(() => { if (SW.oldLoading === h) SW.oldLoading = null; if (SW.dlg && SW.s === s) swRender(); });
+  }
+  const why = !nfsOrSmb ? 'Only NFS exports and SMB shares can be removed from a host\'s own config here.'
+    : SW.oldLoading === s.host && !info ? 'Checking whether it can be removed…'
     : info && !info.removable ? info.reason : info && info.queued ? 'Already removed from the design: deploy the host\'s shares.' : '';
   if (why) { b.disabled = true; b.title = why; }
   return b;
@@ -560,10 +568,11 @@ async function smRemoveOld(host, picks) {
   const body = picks.map(({ doc, i, e }) => {
     const info = smOld(host, e) || {};
     const by = doc && i != null ? smMountedBy(doc, i, e) : [];
-    const where = (info.edits || []).map((x) => `${x.file}: ${x.old.join(' ⏎ ')}`).join('; ');
+    const where = info.own_file ? `${info.own_file}, the controller’s own file from an earlier setup: the deploy writes it again without it`
+      : (info.edits || []).map((x) => `${x.file}: ${x.old.join(' ⏎ ')}`).join('; ');
     return `${smLabel(e)}${where ? `, from ${where}` : ''}. ${by.length ? `Mounted on ${by.join(', ')}: those mounts stop working.` : 'No client the controller knows of mounts it.'}`;
   });
-  body.push(`It takes effect when ${host}’s shares are deployed: each file is backed up first, and the deploy refuses a file that changed since the last scan.`);
+  body.push(`It takes effect when ${host}’s shares are deployed: each file is backed up first${picks.every(({ e }) => (smOld(host, e) || {}).own_file) ? '' : ', and the deploy refuses a file of the host’s own that changed since the last scan'}.`);
   const proto = one ? String(one.e.protocol || one.e.proto || '') : '';
   const clients = one && /^NFS/i.test(proto) ? [...new Set(String((smOld(host, one.e) || one.e).clients || '').split(/\s+/).filter(Boolean))] : [];
   const fields = clients.length > 1 ? clients.map((c, j) => ({ name: `c${j}`, label: `Remove for ${c}`, type: 'checkbox', value: true })) : [];
@@ -612,7 +621,8 @@ function smRow(doc, i, e, chk) {
           : smRemoveOldAct(doc, i, e, old, act)),
     el('dl', { class: 'smfacts' }, text('dt', 'Folder'), text('dd', e.path || '?', 'mono'), text('dt', 'Access'), text('dd', smAccess(e), 'mono'),
       text('dt', 'Mounted on'), text('dd', by.length ? by.join(', ') : 'no client', by.length ? 'mono' : 'muted')),
-    scanOnly && old && old.queued ? text('p', `Removed from the design. Deploying ${doc.host}’s shares takes ${old.edits.map((x) => x.file).filter((f, j, a) => a.indexOf(f) === j).join(', ') || 'it'} out of the host’s own config, after a backup.`, 'muted small')
+    scanOnly && old && old.queued ? text('p', old.own_file ? `Removed from the design. Deploying ${doc.host}’s shares writes ${old.own_file} again without it, after a backup.`
+      : `Removed from the design. Deploying ${doc.host}’s shares takes it out of ${old.edits.map((x) => x.file).filter((f, j, a) => a.indexOf(f) === j).join(', ') || 'the host’s own config'}, after a backup.`, 'muted small')
       : scanOnly ? el('div', { class: 'row' }, old && old.removable ? check('Select', sel.has(smKey(e)), (v) => { if (v) sel.add(smKey(e)); else sel.delete(smKey(e)); SM.sel.set(doc.host, sel); smRender(); }) : null,
         text('p', 'In the host\'s own config. Edit takes it over: deploying moves it into the controller\'s own file. Remove takes it out of the host\'s config on the next deploy.', 'muted small')) : null,
     items.length ? el('ul', { class: 'mvcheck' }, ...items.map((x) => text('li', x.text, `lv-${x.level}`))) : null);
