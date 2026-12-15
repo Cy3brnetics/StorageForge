@@ -14,10 +14,17 @@ and icon for its portal, and hands a fresh second factor to it when a route want
         secrets/                jwt, session, storage_key (and postgres_password with PostgreSQL): random, 0600, made once
         assets/                 logo.png and favicon.ico for the portal (server.asset_path): the operator's, or transparent ones
         db.sqlite3              Authelia's own: the users' TOTP and WebAuthn registrations (SQLite installs)
-        notification.txt        where Authelia writes the one-time codes that confirm a person's identity (there is no mail server)
+        notification.txt        where Authelia writes the one-time codes that confirm a person's identity, where the app does not
+                                catch them (STORAGEFORGE_CODECATCH unset: no receiver, so no mail)
     <authelia-tls>/             $STORAGEFORGE_AUTHELIA_TLS_DIR: authelia.crt (0644) and authelia.key (0600), the internal certificate
                                 Authelia listens with. The proxy and the app trust it and nothing else for that hop, whose key exchange is
-                                hybrid (Go's TLS offers X25519MLKEM768 first; the proxy offers the hybrid groups first)
+                                hybrid (Go's TLS offers X25519MLKEM768 first; the proxy offers the hybrid groups first). smtp.crt (0644)
+                                and smtp.key (0600): the certificate of the app's code receiver (codecatch.py), for the name storageforge,
+                                signed by authelia.key; Authelia trusts authelia.crt as its issuer (certificates_directory: /tls)
+
+**The codes.** With STORAGEFORGE_CODECATCH=1 (the compose stack) Authelia's notifier mails the one-time code that confirms a person's
+identity to the app's receiver on the compose network, over STARTTLS with TLS 1.3, checked against the internal certificate by the
+name storageforge; the code then shows on the person's invite page (and to an admin on Setup). Nothing is mailed anywhere else.
 
 **The re-confirm.** Authelia's forward-auth answer carries no time of authentication, so it cannot say "this person proved it is them a
 moment ago". Where the web UI asked for the password again, it now asks for a fresh second factor, a TOTP code or a security key's
@@ -66,6 +73,11 @@ TAILNET_PORT = 443                     # tailscale serve answers the tailnet on 
 TAILNET_SUFFIX = 'ts.net'
 MAX_NAMES = 16
 ELEVATE_TIMEOUT = 10
+SMTP_NAME = 'storageforge'             # the app's service name on the compose network: where Authelia mails its codes (codecatch.py)
+SMTP_PORT = 2525
+SMTP_DAYS = 397                        # the receiver's certificate, made again 30 days before its end and when its issuer changes
+SMTP_RENEW_DAYS = 30
+CODES_ENV = 'STORAGEFORGE_CODECATCH'
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?')
 # hashes Authelia's file backend reads as they are: argon2id and SHA-512 crypt. Werkzeug's scrypt (what the web UI made) is not one
 CARRIED = re.compile(r'\$argon2id\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+|\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}')
@@ -289,12 +301,31 @@ def public_url(domain: str, port: int) -> str:
     return f'https://{domain}' + ('' if int(port) == 443 else f':{int(port)}')
 
 
+def codes_from_env(env=None) -> str:
+    """Where Authelia's codes go: 'smtp' (the app's receiver) where it runs (STORAGEFORGE_CODECATCH=1), else 'file'. Authelia checks
+    its mail server when it starts and does not start without it, so the two always go together."""
+    env = os.environ if env is None else env
+    return 'smtp' if (env.get(CODES_ENV) or '').strip() == '1' else 'file'
+
+
+def notifier(codes: str = 'smtp') -> dict:
+    """Authelia's notifier: mail to the app's receiver over STARTTLS, TLS 1.3, its certificate checked for the name storageforge
+    against certificates_directory (the internal one); plain text, from an address that is no one's. Or the file of old."""
+    if codes == 'file':
+        return {'filesystem': {'filename': f'{CONTAINER_DIR}/notification.txt'}}
+    if codes != 'smtp':
+        raise AutheliaError('codes go to smtp or file')
+    return {'smtp': {'address': f'submission://{SMTP_NAME}:{SMTP_PORT}', 'sender': 'Sign-in <signin@localhost.invalid>',
+                     'tls': {'server_name': SMTP_NAME, 'minimum_version': 'TLS1.3'}, 'disable_html_emails': True}}
+
+
 def config(domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,
-           tls: bool = True, extra=(), tailnet: str = '') -> dict:
+           tls: bool = True, extra=(), tailnet: str = '', codes: str = 'smtp') -> dict:
     """Authelia's configuration for the web UI at https://<domain>:<port>/ (and at each extra name on the same port, and the tailnet's
     name on 443), its portal at /authelia on each. groups: the Authelia groups that map to a role (identity.mapping); only they get
     through, with two factors, and everything else is denied. One session cookie per name, each with its own portal URL on that name:
-    Authelia picks the one whose domain the request's host is, and sends a browser to that one's portal."""
+    Authelia picks the one whose domain the request's host is, and sends a browser to that one's portal. codes: where the one-time
+    codes go (notifier)."""
     names = sites(domain, port, extra, tailnet)
     domain = names[0][0]
     subject = [f'group:{g}' for g in sorted(set(groups))]
@@ -327,7 +358,9 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
                                 for n, p in names]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': store,
-        'notifier': {'filesystem': {'filename': f'{CONTAINER_DIR}/notification.txt'}},
+        'notifier': notifier(codes),
+        # what Authelia trusts besides the system's authorities: the internal certificate, the issuer of the code receiver's
+        **({'certificates_directory': CONTAINER_TLS} if codes == 'smtp' else {}),
     }
 
 
@@ -367,12 +400,49 @@ def internal_certificate(tls_dir: Path) -> bool:
     return True
 
 
+def smtp_certificate(tls_dir: Path, now: datetime.datetime | None = None) -> bool:
+    """smtp.crt and smtp.key: the code receiver's certificate (codecatch.py), for the name storageforge alone, server use only, signed
+    by authelia.key, so Authelia (certificates_directory) trusts it through authelia.crt and nothing else does. Made again when it is
+    missing, when it was not signed by the internal certificate there now, or SMTP_RENEW_DAYS before its end. True when made now.
+    Classical, as the internal certificate is (cryptoinventory.py, authelia-hop); the key exchange is the hop's, hybrid."""
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    tls_dir = Path(tls_dir)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    ca = x509.load_pem_x509_certificate((tls_dir / 'authelia.crt').read_bytes())
+    try:
+        have = x509.load_pem_x509_certificate((tls_dir / 'smtp.crt').read_bytes())
+        ca.public_key().verify(have.signature, have.tbs_certificate_bytes, ec.ECDSA(have.signature_hash_algorithm))
+        if (tls_dir / 'smtp.key').exists() and have.issuer == ca.subject and have.not_valid_after_utc - now > datetime.timedelta(days=SMTP_RENEW_DAYS):
+            return False
+    except (OSError, ValueError, InvalidSignature, TypeError):
+        pass
+    ca_key = serialization.load_pem_private_key(keyfiles.read_private(tls_dir / 'authelia.key', 65536), None)
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, SMTP_NAME)])).issuer_name(ca.subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=SMTP_DAYS))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(SMTP_NAME)]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca.public_key()), critical=False)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    _private(tls_dir / 'smtp.key', key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    _private(tls_dir / 'smtp.crt', cert.public_bytes(serialization.Encoding.PEM), 0o644)
+    return True
+
+
 def write(where, domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,
           tls_dir=None, pg_password: str | None = None, extra=(), tailnet: str = '') -> dict:
     """configuration.yml (again), and what is missing: the secrets, an empty users file and the internal certificate. Returns what was
     made, and the web UI's address on each sign-in name (urls; url is the first)."""
     where = Path(where)
-    cfg = config(domain, port, groups, display_name, storage, pg, extra=extra, tailnet=tailnet)   # checked before anything is written
+    cfg = config(domain, port, groups, display_name, storage, pg, extra=extra, tailnet=tailnet,      # checked before anything is written
+                 codes=codes_from_env())
     names = sites(domain, port, extra, tailnet)
     where.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(where, 0o700)
@@ -391,6 +461,8 @@ def write(where, domain: str, port: int, groups, display_name: str = '', storage
         made.append('users_database.yml')
     if internal_certificate(tls_dir or tls_folder(where)):
         made.append('tls/authelia.crt')
+    if smtp_certificate(tls_dir or tls_folder(where)):
+        made.append('tls/smtp.crt')
     body = ('# Written by storageforge-index authelia init: change its settings there, not here.\n'
             + yaml.safe_dump(cfg, sort_keys=False))
     _private(where / 'configuration.yml', body.encode())
@@ -433,7 +505,7 @@ def rewrite(where, groups, display_name: str = '') -> bool:
     if not s or not (Path(where) / 'configuration.yml').exists():
         return False
     cfg = config(s['domain'], s['port'], groups, display_name, s.get('storage', 'sqlite'), s.get('pg'), extra=s.get('extra') or (),
-                 tailnet=s.get('tailnet') or '')
+                 tailnet=s.get('tailnet') or '', codes=codes_from_env())
     _private(Path(where) / 'configuration.yml', ('# Written by storageforge-index authelia init: change its settings there, not here.\n'
                                                  + yaml.safe_dump(cfg, sort_keys=False)).encode())
     return True
@@ -595,6 +667,15 @@ def remove_user(where, username: str, expect_sha256: str | None = None) -> None:
             raise AutheliaError(f'{username} is not the account that was made for this link any more')
         users.pop(name)
         _save_users(where, users)
+
+
+def mailed(where) -> str:
+    """The notifier the written configuration has ('smtp', 'filesystem'), or '' before init."""
+    try:
+        cfg = yaml.safe_load((Path(where) / 'configuration.yml').read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return ''
+    return ','.join(sorted((cfg.get('notifier') or {}).keys()))
 
 
 def codes(where, lines: int = 40) -> str:

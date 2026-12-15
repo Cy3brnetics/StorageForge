@@ -6,6 +6,8 @@ Admin (signed in; writes take a fresh second factor and are audited):
                                                 this answer and nowhere else, ever
     POST /api/setup/invites/<name>/renew|revoke a new link (the old one stops working), or the link and its unused account taken back
     GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away
+    GET  /api/setup/codes?user=NAME             {username, code}: the confirmation code the sign-in service just mailed that person, if
+                                                any (codecatch.py); a fresh second factor, audited (codes.view, never the code), limited
     POST /api/setup/tls                         {kind}: a request for the signer (tlssigner.py): reissue, switch, new-authority
 
 Public (no sign-in: the person has no account yet; the token is the key, and only its hash is stored):
@@ -15,8 +17,13 @@ Public (no sign-in: the person has no account yet; the token is the key, and onl
     GET  /invite/<token>/status                 {step, ca_fingerprint, portal_url, device}: trust, password or factor; done (and
                                                 nothing else) once the invite went all the way through
     POST /invite/<token>/password               {password}: once; of two posts one wins
+    GET  /invite/<token>/code                   {code}: the confirmation code mailed to this account (or null), once its password was set
+                                                through the link and while the link is open; a limit of its own, as the page asks often
     GET  /invite/assets/<name>                  the page's script, styles and words
     GET  /ca, /ca.crt|cer|mobileconfig          the web authority, for a device to trust (the certificate, public)
+
+The link is spent (invites.signed_in) when its person first reaches the web UI past the sign-in service, which takes two factors for
+every name: the portal sends them on to the web UI once they have added a second factor and used it; the page's status then says done.
 
 Each public route is limited per client address, as the proxy reports it (server._FromProxy), here and at the proxy (limit_req). The
 token is in no log: the app writes the path of an invite route as /invite/… (log_path), and the proxy keeps no access log and writes
@@ -27,6 +34,7 @@ import collections
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from flask import Response, abort, jsonify, request, send_from_directory
@@ -34,7 +42,7 @@ from flask_login import current_user, login_required
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-from . import authelia, branding, invites, tlssigner, users, webca
+from . import authelia, branding, codecatch, identity, invites, tlssigner, users, webca
 
 STATIC = Path(__file__).with_name('static')
 PUBLIC_LIMIT = '10 per minute'
@@ -75,6 +83,11 @@ def register(web, ctx):
                                          error_message='too many invite changes: wait a minute')
     tls_writes = limiter.limit(TLS_LIMIT, key_func=lambda: f'setup-tls:{current_user.get_id()}',
                                error_message='too many certificate requests: wait a while')
+    # the invite page asks for its code every few seconds: a limit of its own, so it never uses up the page's
+    code_polls = limiter.shared_limit(f'{codecatch.POLL_PER_MINUTE} per minute', scope='invite-code',
+                                      error_message='too many tries from this address: wait a minute')
+    code_views = limiter.limit(f'{codecatch.ADMIN_PER_MINUTE} per minute', key_func=lambda: f'setup-codes:{current_user.get_id()}',
+                               error_message='too many looks at codes: wait a minute')
 
     def base() -> str:
         """https://<the name this request came by>[:port]: the port is the sign-in name's, as the proxy passes the name without it."""
@@ -182,6 +195,27 @@ def register(web, ctx):
                                 'scanned': conn().scalar('SELECT count(*) FROM hosts WHERE last_scanned_at IS NOT NULL') or 0},
                        dismissed=isinstance(dismissed, list) and current_user.username in dismissed)
 
+    @web.get('/api/setup/codes')
+    @login_required
+    @password_confirmed
+    @code_views
+    def api_setup_codes():
+        """The code the sign-in service just mailed a person, for an admin helping them: of a role no wider than this account's."""
+        name = str(request.args.get('user') or '').strip()[:64]
+        if not name:
+            return jsonify(error='say whose: ?user=NAME'), 400
+        person = next((u for u in authelia.list_users(authelia.folder()) if u['username'].lower() == name.lower()), None)
+        role = identity.role_for(conn(), person['groups'], identity.mapping(conn())) if person else None
+        why = None if person is None else (above_me(role) if role else 'this account is in no group that is given a role here')
+        if person is None or why:
+            audit('codes.view', {'username': name, 'shown': False}, 'denied')
+            return (jsonify(error=f'no account {name}'), 404) if person is None else (jsonify(error=why), 403)
+        code = codecatch.STORE.take(person['email'], time.time()) if person['email'] else None
+        audit('codes.view', {'username': person['username'], 'shown': code is not None})
+        resp = jsonify(username=person['username'], code=code)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
     @web.post('/api/setup/tls')
     @login_required
     @password_confirmed
@@ -266,6 +300,22 @@ def register(web, ctx):
             return jsonify(error=NOT_OPEN), 404
         audit('invite.password', {'username': name})
         return jsonify(step='factor', portal_url=portal())
+
+    @web.get('/invite/<token>/code')
+    @code_polls
+    def invite_code(token):
+        """The code for this link's account, only once its password was set through the link, and while the link is open."""
+        row = invites.check(conn(), token if 20 <= len(token) <= 200 else _STAND_IN)
+        if row is None:
+            audit('invite.fail', {'at': 'code'}, 'denied')
+        if row is None or not row['password_set_at']:
+            return jsonify(error=NOT_OPEN), 404
+        code, first = codecatch.STORE.take_with_first(row['email'] or '', time.time())
+        if first:
+            audit('invite.code', {'username': row['username']})
+        resp = jsonify(code=code)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
 
     @web.get('/invite/assets/<any(' + ', '.join(f'"{a}"' for a in ASSETS) + '):name>')
     def invite_asset(name):

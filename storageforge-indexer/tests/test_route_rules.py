@@ -235,6 +235,10 @@ FRESH_PASSWORD = {
 PUBLIC_INVITE = {
     ('POST', '/invite/<token>/password'),
 }
+# Reads that show a secret for a moment: a fresh second factor, as a write would, a limit and an audit row (never the secret)
+FRESH_READS = {
+    ('GET', '/api/setup/codes'),                 # a person's confirmation code from the sign-in service (codecatch.py)
+}
 # Writes that answered without a sign-in before the invites: a host's report with its own bearer token, SF Files' with its own,
 # and signing out (which ends what session there is, none).
 UNSIGNED_WRITES = {
@@ -506,6 +510,17 @@ class RouteRules(unittest.TestCase):
             r = c.open(path, method=method, json={})
             asked = (r.get_json(silent=True) or {}).get('reauth') is True
             self.assertEqual((method, rule.rule, asked), (method, rule.rule, (method, rule.rule) in FRESH_PASSWORD))
+
+    def test_the_reads_that_show_a_secret_ask_for_a_fresh_second_factor(self):
+        c = self.web.test_client()
+        self.assertEqual(sign_in(c, 'root').status_code, 200)
+        with c.session_transaction() as s:
+            s['auth_at'] = 0
+        for method, path in sorted(FRESH_READS):
+            r = c.open(path, method=method)
+            self.assertEqual((path, r.status_code, (r.get_json(silent=True) or {}).get('reauth')), (path, 403, True))
+            view = self.web.view_functions[self.web.url_map.bind('localhost').match(path, method=method)[0]]
+            self.assertRegex(inspect.getsource(inspect.unwrap(view)), r'audit\(', path)
 
     def test_reading_accounts_asks_no_fresh_password(self):
         """Opening Audit read these lists and asked for the password, and Cancel still showed the panel: reads now pass."""

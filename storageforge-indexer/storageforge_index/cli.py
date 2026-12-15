@@ -2796,7 +2796,7 @@ def cmd_authelia(args) -> int:
             if u == 'add':
                 authelia.add_user(where, args.name, _sign_in_password(args), groups, args.email or '', args.display_name or '')
                 print(f'added {args.name} ({", ".join(groups)}). They register a second factor (an authenticator app or a security key) at '
-                      'their first sign-in; the one-time code that confirms it is them is in: storageforge-index authelia codes')
+                      'their first sign-in; the one-time code that confirms it is them: storageforge-index authelia codes')
             elif u == 'passwd':
                 authelia.set_password(where, args.name, _sign_in_password(args))
                 print(f'new password for {args.name}')
@@ -2860,7 +2860,24 @@ def cmd_authelia(args) -> int:
                 print(u + ('   (on the tailnet)' if n == s.get('tailnet') else ''))
             return 0
         elif a == 'codes':
-            print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
+            if 'smtp' in authelia.mailed(where):
+                # mailed to the running server, which keeps them in memory: asked over its socket (codecatch.Local)
+                from . import codecatch
+                try:
+                    live = codecatch.local_codes()
+                except OSError:
+                    print('the sign-in service mails its codes to the running server, and none answers here: run this inside the '
+                          'storageforge container (docker compose exec storageforge storageforge-index authelia codes). A person with an '
+                          'invite link sees theirs on its page', file=sys.stderr)
+                    return 1
+                by_address = {u['email'].lower(): u['username'] for u in authelia.list_users(where) if u['email']}
+                for c in live:
+                    print(f'{by_address.get(c["address"], c["address"])}  {c["code"]}  ({c["age"]} s ago)')
+                if not live:
+                    print('no codes now: one comes when a person asks to register a second factor, and lasts 5 minutes')
+                _pq_audit(db, conn, 'codes.view', None, {'via': 'shell', 'usernames': sorted(by_address.get(c['address'], '?') for c in live)})
+            else:
+                print(authelia.codes(where) or 'no codes yet: the sign-in service writes one when a person registers a second factor')
         elif a == 'assets':
             got = authelia.write_assets(where, conn)
             print(f'portal logo: {got["logo"]}, icon: {got["favicon"]}')
@@ -4133,7 +4150,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--dry-run', action='store_true')
     x.add_argument('--json', action='store_true')
     aus.add_parser('names', help='the addresses people sign in at: the main name, the extra ones and the tailnet\'s').add_argument('--json', action='store_true')
-    aus.add_parser('codes', help='the one-time codes the sign-in service wrote (to confirm a person registering a second factor)')
+    aus.add_parser('codes', help='the one-time codes that confirm a person registering a second factor, from the running server (or the file)')
     aus.add_parser('assets', help='write the portal\'s logo and icon again from the name and logo settings')
     au.set_defaults(fn=cmd_authelia)
 

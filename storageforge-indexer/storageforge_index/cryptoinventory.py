@@ -54,7 +54,9 @@ AUTHELIA_HOP_EXCEPTION = ('Exception recorded on 2026-12-12, when Authelia becam
                           'internal certificate that hop checks is ECDSA on P-256, made by storageforge-index authelia init and trusted '
                           'by name on that one hop alone, because Authelia\'s TLS (Go) has no post-quantum signature for a certificate yet. '
                           'Until it has: the hop never leaves the compose network, and a forged certificate would need the key in the '
-                          'sf-authelia-tls volume.')
+                          'sf-authelia-tls volume. The same holds for the hop back, where the sign-in service mails its confirmation codes '
+                          'to the app (codecatch.py, STARTTLS, TLS 1.3, OpenSSL\'s hybrid groups first): the app\'s certificate there, '
+                          'smtp.crt, is ECDSA P-256 too, signed by the internal one, and checked against it alone.')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange the controller allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -786,7 +788,7 @@ def _other(conn) -> list[dict]:
     return [
         row('webauthn', 'Accounts', 'Hardware keys (WebAuthn, FIDO2)', 'ES256: ECDSA on P-256', 'classical-no-pq',
             f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
-        row('authelia-hop', 'Accounts', 'The proxy to the sign-in service', 'TLS 1.3, hybrid key exchange; an internal ECDSA P-256 certificate',
+        row('authelia-hop', 'Accounts', 'The proxy to the sign-in service, and its codes to the app', 'TLS 1.3, hybrid key exchange; internal ECDSA P-256 certificates',
             'classical-exception', AUTHELIA_HOP_EXCEPTION),
         row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
             f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s){rot_note} in the vault.'),

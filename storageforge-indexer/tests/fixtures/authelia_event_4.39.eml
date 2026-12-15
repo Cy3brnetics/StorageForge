@@ -1,0 +1,38 @@
+Date: Tue, 15 Dec 2026 00:29:37 +0000
+MIME-Version: 1.0
+Message-ID: <9079.34969529078.xXLlBx7OxqB4RPjvJ@localhost.invalid>
+Subject: [Authelia] Second Factor Method Added
+User-Agent: go-mail v0.8.1 // https://github.com/wneessen/go-mail
+X-Mailer: go-mail v0.8.1 // https://github.com/wneessen/go-mail
+From: "Sign-in" <signin@localhost.invalid>
+To: "ana" <ana@invite.invalid>
+Content-Transfer-Encoding: quoted-printable
+Content-Type: text/plain; charset=UTF-8
+
+Second Factor Method Added
+
+Hi ana,
+
+This notification has been sent to you in order to notify you that a Second=
+ Factor Method was added to your account.
+
+----------------------------------------
+
+Event Details:
+
+Action: Second Factor Method Added
+
+
+
+Category: One-Time Password
+
+
+
+----------------------------------------
+
+This notification was intended for ana. This event notification was generat=
+ed due to an action from 10.9.9.9. If you do not believe that your actions =
+could have triggered this event or if you are concerned about your account'=
+s safety, please change your password and reach out to an administrator.
+
+Powered by Authelia https://www.authelia.com

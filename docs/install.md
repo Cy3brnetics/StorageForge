@@ -279,7 +279,7 @@ Open `https://<STORAGEFORGE_AUTH_DOMAIN>:8443`. The browser warns about the cert
 docker compose logs init-secrets | grep -i fingerprint
 ```
 
-You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server, so the one-time code that confirms it is you is written to a file instead:
+You are sent to the sign-in portal. Sign in as `admin`, then register a second factor when it asks: an authenticator app (TOTP) or a security key. There is no mail server: the sign-in service mails the one-time code that confirms it is you to the storageforge container itself, on the compose network, which keeps it in memory for a few minutes. A person with an invite link sees theirs on its page; for an account made with `authelia user add`, ask the running server:
 
 ```bash
 docker compose exec storageforge storageforge-index authelia codes

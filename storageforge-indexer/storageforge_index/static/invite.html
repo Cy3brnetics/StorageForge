@@ -46,7 +46,13 @@
     <h2 data-i18n="invite.factor.heading">Sign in and add your second factor</h2>
     <p class="small" data-i18n="invite.factor.lede">Sign in at the portal with your name and the password you chose. It then asks you to add a second factor: an authenticator app or a security key.</p>
     <a id="portal" class="btn pri" href="/authelia/" target="_blank" rel="noopener" data-i18n="invite.factor.portal">Sign in at the portal</a>
-    <p class="muted small" data-i18n="invite.factor.wait">Keep this page open: it moves on by itself once your second factor is added.</p>
+    <p id="code-waiting" class="muted small" data-i18n="invite.factor.codewait">When the portal asks for a confirmation code, it appears here.</p>
+    <div id="code-box" class="stack" hidden>
+      <p class="small" data-i18n="invite.factor.code">Your confirmation code: type it where the portal asks for it.</p>
+      <p><code id="code-value" class="otc" aria-live="polite"></code></p>
+      <button type="button" id="code-copy" class="btn ghost sm" data-i18n="invite.factor.copy">Copy the code</button>
+    </div>
+    <p class="muted small" data-i18n="invite.factor.wait">Keep this page open: it moves on by itself once you have signed in with your second factor.</p>
     <button type="button" id="factor-check" class="btn ghost sm" data-i18n="invite.factor.check">Check again</button>
   </section>
 

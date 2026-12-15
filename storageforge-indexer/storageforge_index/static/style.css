@@ -646,6 +646,7 @@ body.loginpage { min-height: 100vh; align-items: center; justify-content: center
 .logincard h1 { margin: 0; font-size: 18px; }
 .logincard h2 { margin: 0; font-size: 15px; }                       /* a step of the invite page (invite.html) */
 .logincard ul { margin: 0; padding-left: 20px; }
+.logincard .otc { font: 600 24px/1.2 var(--mono); letter-spacing: 0.15em; user-select: all; }   /* the invite page's confirmation code */
 .logincard .brand { display: flex; align-items: center; gap: 8px; }
 .logincard .brand .brand-logo { max-height: 32px; max-width: 160px; object-fit: contain; }
 .logincard .btn.pri { align-self: stretch; padding: 8px 12px; }

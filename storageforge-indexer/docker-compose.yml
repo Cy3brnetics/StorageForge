@@ -91,6 +91,10 @@ services:
       STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
+      # The sign-in service mails the one-time codes that confirm a person to this container (storageforge:2525 on the compose network
+      # only, STARTTLS with TLS 1.3, never published), and the person's invite page shows theirs (storageforge_index/codecatch.py).
+      # 0 writes them to a file in sf-authelia again (storageforge-index authelia codes)
+      STORAGEFORGE_CODECATCH: "${STORAGEFORGE_CODECATCH:-1}"
       # the break-glass copy of the web UI, on a Unix socket and nowhere on a network (docs/operations.md, "Break-glass sign-in")
       STORAGEFORGE_BREAKGLASS_SOCKET: /run/sf-breakglass/breakglass.sock
       STORAGEFORGE_FEATURES: ${STORAGEFORGE_FEATURES:-}                  # the features on until Admin → Features is saved: names, all or none (install.sh --features)
@@ -155,6 +159,7 @@ services:
       STORAGEFORGE_ARCHIVE_DIR: /app/archive
       STORAGEFORGE_AUTHELIA_DIR: /app/authelia
       STORAGEFORGE_AUTHELIA_TLS_DIR: /app/authelia-tls
+      STORAGEFORGE_CODECATCH: "${STORAGEFORGE_CODECATCH:-1}"   # as the storageforge service: the sign-in configuration it writes agrees
     group_add: ["${STORAGEFORGE_SECRETS_GID:-1000}"]   # to check ./keys is empty
     volumes:
       - sf-secrets:/run/sf-secrets

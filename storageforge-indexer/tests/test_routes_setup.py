@@ -1,8 +1,10 @@
 """The setup routes (routes_setup.py): invites made, listed, renewed and revoked by an admin with a fresh second factor; the public invite
 page and its link's routes, which need no sign-in and say nothing about a link beyond what the page needs; the web authority's downloads;
-the Setup page's state and its request to the signer. What must hold: a full link appears only in the answer that made it; a bad link,
-spent, expired or revoked, looks the same as an unknown one; of two password posts one wins; the public routes are rate-limited per
-client address; and no log line carries a token."""
+the Setup page's state and its request to the signer; the confirmation codes the receiver caught (codecatch.py), on the person's page and
+to an admin. What must hold: a full link appears only in the answer that made it; a bad link, spent, expired or revoked, looks the same
+as an unknown one; of two password posts one wins; the public routes are rate-limited per client address; a code shows only on the page
+of a link whose password was set, or to an admin with a fresh second factor; the link is spent once its person signs in with two
+factors; and no log line, audit row or table carries a token or a code."""
 from __future__ import annotations
 
 import json
@@ -10,11 +12,12 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import authelia, errlog, invites, server, users, webca
+from storageforge_index import authelia, codecatch, errlog, invites, server, users, webca
 from storageforge_index.db import Database
 from signin import COOKIE_VALUE, confirm, sign_in
 
@@ -397,3 +400,94 @@ class NoAuthority(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Codes(Base):
+    """The confirmation codes: on the invite page of that account once its password is set through the link, and to an admin."""
+    CODE = 'K7Q2M9XA'
+
+    def setUp(self):
+        super().setUp()
+        codecatch.STORE.clear()
+        self.addCleanup(codecatch.STORE.clear)
+
+    def caught(self, name, code=None):
+        codecatch.STORE.put(f'{name}@invite.invalid', code or self.CODE, time.time())
+
+    def test_code_shown_only_after_password_set(self):
+        ana, bob = self.invite('ana', 'bob')
+        c = self.public()
+        self.caught('ana')
+        r = c.get(f'/invite/{ana}/code')
+        self.assertEqual(r.status_code, 404, 'no password set through the link yet: not even that there is a code')
+        self.assertNotIn(self.CODE, r.get_data(as_text=True))
+        self.assertEqual(c.post(f'/invite/{ana}/password', json={'password': NEW_PW}).status_code, 200)
+        self.assertEqual(c.get(f'/invite/{ana}/code').get_json(), {'code': self.CODE})
+        self.assertEqual(c.get(f'/invite/{ana}/code').get_json(), {'code': self.CODE}, 'a reload shows it again')
+        self.assertEqual(c.post(f'/invite/{bob}/password', json={'password': NEW_PW}).status_code, 200)
+        self.assertEqual(c.get(f'/invite/{bob}/code').get_json(), {'code': None}, 'only the code sent to that account')
+        self.assertEqual(c.get(f'/invite/{"q" * 43}/code').status_code, 404)
+        self.assertEqual(c.get('/invite/short/code').status_code, 404)
+        self.assertEqual([d for a, o, d in self.audit('invite.code')], [{'username': 'ana'}], 'once, the first time it is shown')
+        invites.finish(self.conn, ana)
+        self.assertEqual(c.get(f'/invite/{ana}/code').status_code, 404, 'a spent link shows nothing')
+        self.assertIsNone(invites.check(self.conn, ana))
+
+    def test_the_code_route_has_a_limit_of_its_own(self):
+        ana, = self.invite('ana')
+        c = self.public('192.0.2.40')
+        self.assertEqual(c.post(f'/invite/{ana}/password', json={'password': NEW_PW}).status_code, 200)
+        got = [c.get(f'/invite/{ana}/code').status_code for _ in range(codecatch.POLL_PER_MINUTE + 1)]
+        self.assertEqual(got, [200] * codecatch.POLL_PER_MINUTE + [429])
+        self.assertEqual(c.get(f'/invite/{ana}/status').status_code, 200, 'polling for the code never locks the page itself')
+        other = self.public('192.0.2.41')
+        self.assertEqual(other.get(f'/invite/{ana}/code').status_code, 200, 'per address')
+
+    def test_the_admin_view_takes_a_fresh_second_factor_and_is_audited(self):
+        self.invite('ana')
+        self.caught('ana')
+        stale = self.admin(fresh=False)
+        r = stale.get('/api/setup/codes?user=ana')
+        self.assertEqual((r.status_code, r.get_json().get('reauth')), (403, True))
+        self.assertNotIn(self.CODE, r.get_data(as_text=True))
+        c = self.admin()
+        self.assertEqual(c.get('/api/setup/codes?user=ana').get_json(), {'username': 'ana', 'code': self.CODE})
+        self.assertEqual(c.get('/api/setup/codes?user=nobody').status_code, 404)
+        self.assertEqual(c.get('/api/setup/codes').status_code, 400)
+        self.assertEqual([(o, d) for a, o, d in self.audit('codes.view')], [('ok', {'username': 'ana', 'shown': True}),
+                                                                            ('denied', {'username': 'nobody', 'shown': False})])
+        viewer = self.web.test_client()
+        self.assertEqual(sign_in(viewer, 'vera').status_code, 200)
+        self.assertEqual(viewer.get('/api/setup/codes?user=ana').status_code, 403)
+        got = [c.get('/api/setup/codes?user=ana').status_code for _ in range(codecatch.ADMIN_PER_MINUTE)]
+        self.assertEqual(got[-1], 429, 'rate-limited')
+
+    def test_the_link_is_spent_once_its_person_signs_in_with_two_factors(self):
+        ana, = self.invite('ana', role='viewer')
+        c = self.public()
+        person = self.web.test_client()
+        self.assertEqual(sign_in(person, 'ana', role='viewer', fresh=False).status_code, 200)
+        self.assertIsNotNone(invites.check(self.conn, ana), 'no password set through the link: a sign-in does not spend it')
+        self.assertEqual(c.post(f'/invite/{ana}/password', json={'password': NEW_PW}).status_code, 200)
+        self.assertEqual(c.get(f'/invite/{ana}/status').get_json()['step'], 'factor')
+        person = self.web.test_client()
+        self.assertEqual(sign_in(person, 'ana', role='viewer', fresh=False).status_code, 200)
+        self.assertEqual(person.get('/api/me').status_code, 200)
+        self.assertIsNone(invites.check(self.conn, ana))
+        self.assertEqual(c.get(f'/invite/{ana}/status').get_json(), {'step': 'done'})
+        self.assertEqual([d for a, o, d in self.audit('invite.finish')], [{'username': 'ana'}])
+
+    def test_codes_are_in_no_log_audit_row_or_table(self):
+        ana, = self.invite('ana')
+        c = self.public()
+        self.assertEqual(c.post(f'/invite/{ana}/password', json={'password': NEW_PW}).status_code, 200)
+        self.caught('ana')
+        self.assertEqual(c.get(f'/invite/{ana}/code').get_json()['code'], self.CODE)
+        self.assertEqual(self.admin().get('/api/setup/codes?user=ana').get_json()['code'], self.CODE)
+        self.assertNotIn(self.CODE, '\n'.join(self.said))
+        self.conn.close()
+        self.assertNotIn(self.CODE.encode(), (self.tmp / 'idx.db').read_bytes())
+        for wal in self.tmp.glob('idx.db-*'):
+            self.assertNotIn(self.CODE.encode(), wal.read_bytes())
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)

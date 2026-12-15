@@ -210,7 +210,7 @@ from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
 from . import authelia, breakglass, features, identity, routes_features
-from . import routes_filesindex, routes_setup
+from . import codecatch, invites, routes_filesindex, routes_setup
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -928,6 +928,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             conn().execute('UPDATE users SET last_login_at = :t WHERE user_id = :u', {'t': int(time.time()), 'u': user.user_id})
             core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
                        {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
+            # past the sign-in service means two factors: an invite whose password was set is spent now (its page then says done)
+            invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
         return user
 
     @login.unauthorized_handler
@@ -3810,6 +3812,9 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
               'the TLS group of each session and host report shows as not known', file=sys.stderr)
     web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, trusted=trusted)
     breakglass_listener(web_core)
+    # the sign-in service's confirmation codes, mailed here on the compose network (STORAGEFORGE_CODECATCH=1): before the health check
+    # passes, as the sign-in service starts after it and checks its mail server when it starts
+    code_receiver = codecatch.start()      # noqa: F841  kept for the life of the process
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731
     try:

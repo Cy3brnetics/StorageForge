@@ -469,7 +469,7 @@ Where the web UI asked for the password again, it now asks for a **fresh second 
 
 ### Sign-in limits
 
-Authelia limits sign-ins (`regulation`: 5 failures in 2 minutes ban the account for 15 minutes) and writes them to its own log. The one-time codes it sends to confirm a person registering a second factor go to a file, since there is no mail server (`authelia codes` shows them). Key install, access grant and deploy access are limited to 10 attempts per minute per user, re-confirmation as above, and the break-glass code to 10 per minute.
+Authelia limits sign-ins (`regulation`: 5 failures in 2 minutes ban the account for 15 minutes) and writes them to its own log. The one-time codes it sends to confirm a person registering a second factor are mailed to the app itself, since there is no mail server: a small receiver in the storageforge container (`codecatch.py`) listens on its compose-network address only (never a published port, never the tailnet), takes mail only from the authelia container's address, only after STARTTLS with TLS 1.3 against a certificate the internal one signed, at most 64 KB a message, and keeps each code in memory for Authelia's 5 minutes (10 at most after it was first shown). A code shows on that person's invite page once their password is set through the link, to an admin with a fresh second factor (`GET /api/setup/codes`, audited), and to `authelia codes` in the container; it is never logged, audited or stored. `STORAGEFORGE_CODECATCH=0` writes them to a file again. Key install, access grant and deploy access are limited to 10 attempts per minute per user, re-confirmation as above, and the break-glass code to 10 per minute.
 
 ### The hop to Authelia
 

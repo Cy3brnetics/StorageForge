@@ -9,6 +9,7 @@ new accounts only.
     create(conn, where, rows, actor)  one account and one invite per row; a row that fails leaves nothing behind
     renew / revoke / listing          a new link, taking a link back, and the people with their state (never a token)
     check / set_password / finish     the link as the public page uses it: valid or not, the password (exactly one wins), the end
+    signed_in                         the end, when the person signs in with two factors (server.py, at the start of a session)
     finished                          whether a link went all the way through
 
 The role becomes a sign-in group as everywhere else (identity.groups_of_role). An account with no address gets <name>@invite.invalid: the
@@ -308,3 +309,15 @@ def finish(conn, token: str, now: int | None = None) -> bool:
         got = conn.execute('UPDATE account_invites SET used_at = :t WHERE token_sha256 = :h AND used_at IS NULL AND revoked_at IS NULL '
                            'AND password_set_at IS NOT NULL', {'t': now, 'h': _hash(token)})
         return got.rowcount == 1
+
+
+def signed_in(conn, username: str, *, audit, now: int | None = None) -> bool:
+    """The person reached the web UI past the sign-in service, so with a password and a second factor (its policy for every name is
+    two_factor): their invite is spent, when its password was set through it. True when one was. audit(action, detail) writes it."""
+    now = int(time.time()) if now is None else now
+    with conn.tx():
+        got = conn.execute('UPDATE account_invites SET used_at = :t WHERE lower(username) = :u AND used_at IS NULL AND revoked_at IS NULL '
+                           'AND password_set_at IS NOT NULL', {'t': now, 'u': (username or '').lower()})
+        if got.rowcount:
+            _audit(audit, 'invite.finish', {'username': username})
+    return bool(got.rowcount)

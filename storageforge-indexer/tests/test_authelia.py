@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -33,7 +34,7 @@ import yaml
 import dbfactory
 import signin
 from signin import CODE, COOKIE_VALUE, KEY_ID, confirm, sign_in
-from storageforge_index import authelia, branding, breakglass, cli, identity, permissions, server, users
+from storageforge_index import authelia, branding, breakglass, cli, codecatch, identity, permissions, server, users
 from storageforge_index.db import Database
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -146,6 +147,16 @@ class Spoofing(Base):
         self.assertEqual(limited, {'= /ca', '^~ /invite/', '~ ^/ca\\.(crt|cer|mobileconfig)$'})
         self.assertIn('error_log /dev/stderr crit;', dict(reaching)['^~ /invite/'])
         self.assertIn('limit_req_zone $binary_remote_addr zone=invite:1m rate=10r/m;', text)
+        # inside it, the link's code: asked for every few seconds, in a zone of its own, and the same as the rest of the location
+        code = re.search(r'location ~ \^/invite/\[\^/\]\+/code\$ \{(.*?)\n            \}', dict(reaching)['^~ /invite/'], re.S)
+        self.assertIsNotNone(code, 'the code location sits inside the invite location')
+        self.assertIn('limit_req zone=invitecode burst=10 nodelay;', code[1])
+        self.assertNotIn('zone=invite ', code[1])
+        self.assertIn('error_log /dev/stderr crit;', code[1])
+        self.assertIn('include nginx-app-hop.conf;', code[1])
+        for h in ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email'):
+            self.assertIn(f'proxy_set_header {h} "";', code[1])
+        self.assertIn('limit_req_zone $binary_remote_addr zone=invitecode:1m rate=30r/m;', text)
         self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
         # and the proxy's secret: set on every request to the app by the hop every such location includes, whatever the client sent;
         # never passed to Authelia; set nowhere else
@@ -538,6 +549,83 @@ class Reconfirm(Base):
         self.assertEqual(headers['X-Forwarded-For'], '10.0.0.5')
         self.assertFalse(el.totp('', '123456', '10.0.0.5'), 'no session there: nothing is sent')
         self.assertEqual(len(seen), 1)
+
+
+# ── the confirmation codes: mail to the app's receiver (codecatch.py) ─
+class CodeMail(Base):
+    SMTP = {'address': 'submission://storageforge:2525', 'sender': 'Sign-in <signin@localhost.invalid>',
+            'tls': {'server_name': 'storageforge', 'minimum_version': 'TLS1.3'}, 'disable_html_emails': True}
+
+    def test_authelia_config_uses_smtp_with_tls(self):
+        cfg = authelia.config('sf.home.lan', 8443, ['admins'])
+        self.assertEqual(cfg['notifier'], {'smtp': self.SMTP})
+        self.assertEqual(cfg['certificates_directory'], '/tls', 'where the internal certificate, the receiver\'s issuer, is')
+        old = authelia.config('sf.home.lan', 8443, ['admins'], codes='file')
+        self.assertEqual(old['notifier'], {'filesystem': {'filename': '/config/notification.txt'}})
+        self.assertNotIn('certificates_directory', old)
+
+    def test_init_points_the_codes_at_the_receiver_only_where_it_runs(self):
+        self.init()
+        cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+        self.assertIn('filesystem', cfg['notifier'], 'without STORAGEFORGE_CODECATCH=1 nothing listens: Authelia would not start')
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_CODECATCH': '1'}):
+            self.init()
+            cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
+            self.assertEqual(cfg['notifier'], {'smtp': self.SMTP})
+            self.assertTrue(authelia.rewrite(self.where, ['admins']))
+            self.assertEqual(yaml.safe_load((self.where / 'configuration.yml').read_text())['notifier'], {'smtp': self.SMTP})
+            code, out, err = self.cli('authelia', 'codes')
+            self.assertEqual(code, 1, 'no server here to ask')
+            self.assertIn('invite link', err)
+            tmp = Path(tempfile.mkdtemp(prefix='sfcodesock-'))
+            self.addCleanup(shutil.rmtree, tmp, True)
+            tmp.chmod(0o700)
+            store = codecatch.CodeStore()
+            local = codecatch.Local(tmp / 'codes.sock', store).start()
+            self.addCleanup(local.stop)
+            authelia.add_user(self.where, 'ana', PW, ['admins'], email='ana@example.org')
+            store.put('ana@example.org', 'K7Q2M9XA', time.time())
+            with mock.patch.dict(os.environ, {'STORAGEFORGE_CODECATCH_SOCKET': str(tmp / 'codes.sock')}):
+                code, out, err = self.cli('authelia', 'codes')
+            self.assertEqual(code, 0, err)
+            self.assertRegex(out, r'^ana  K7Q2M9XA  \(\d+ s ago\)')
+            row = self.conn.one("SELECT action, detail_json FROM audit_log WHERE action = 'codes.view'")
+            self.assertEqual(json.loads(row['detail_json']), {'via': 'shell', 'usernames': ['ana']})
+
+    def test_the_receivers_certificate_is_signed_by_the_internal_one(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID
+        self.init()
+        tls = authelia.tls_folder(self.where)
+        ca = x509.load_pem_x509_certificate((tls / 'authelia.crt').read_bytes())
+        leaf = x509.load_pem_x509_certificate((tls / 'smtp.crt').read_bytes())
+        self.assertEqual(leaf.issuer, ca.subject)
+        ca.public_key().verify(leaf.signature, leaf.tbs_certificate_bytes, ec.ECDSA(leaf.signature_hash_algorithm))
+        self.assertEqual(leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName),
+                         ['storageforge'])
+        self.assertFalse(leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+        self.assertEqual(list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value), [ExtendedKeyUsageOID.SERVER_AUTH])
+        self.assertLessEqual((leaf.not_valid_after_utc - leaf.not_valid_before_utc).days, 398)
+        self.assertEqual(stat.S_IMODE((tls / 'smtp.key').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((tls / 'smtp.crt').stat().st_mode), 0o644)
+        before = (tls / 'smtp.crt').read_bytes()
+        self.init()
+        self.assertEqual((tls / 'smtp.crt').read_bytes(), before, 'kept while it is good')
+        for name in ('authelia.crt', 'authelia.key'):
+            (tls / name).unlink()
+        self.init()
+        after = x509.load_pem_x509_certificate((tls / 'smtp.crt').read_bytes())
+        self.assertEqual(after.issuer, x509.load_pem_x509_certificate((tls / 'authelia.crt').read_bytes()).subject)
+        self.assertNotEqual((tls / 'smtp.crt').read_bytes(), before, 'a new internal certificate: a new one signed by it')
+
+    def test_a_certificate_near_its_end_is_made_again(self):
+        self.init()
+        tls = authelia.tls_folder(self.where)
+        before = (tls / 'smtp.crt').read_bytes()
+        later = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=authelia.SMTP_DAYS - 29)
+        self.assertTrue(authelia.smtp_certificate(tls, now=later))
+        self.assertNotEqual((tls / 'smtp.crt').read_bytes(), before)
 
 
 # ── init, users, groups ─────────────────────────────────────────────
@@ -998,6 +1086,12 @@ class AutheliaChecksTheConfiguration(Base):
     def test_validate_config_takes_what_init_writes(self):
         self.init()
         authelia.add_user(self.where, 'alice', PW, ['admins'])
+        self.validate()
+
+    def test_validate_config_takes_the_code_receiver(self):
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_CODECATCH': '1'}):
+            self.init()
+        self.assertIn('smtp', (self.where / 'configuration.yml').read_text())
         self.validate()
 
     def test_validate_the_separate_files_configuration(self):
