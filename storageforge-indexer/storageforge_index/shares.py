@@ -349,9 +349,21 @@ def check(conn: Conn, host: str) -> dict:
                           'text': f'{raw.get("protocol") or raw.get("proto") or "unknown"} {raw.get("name") or raw.get("path") or ""}: protocol is not deployable'})
     for r in oldshares.queued(bp):
         files = ', '.join(dict.fromkeys(e['file'] for e in r.get('edits') or []))
+        where = f'from the host\'s own {files}' if files else \
+            f': the deploy writes the controller\'s own {oldshares.OWN_SMB if r["protocol"] == "SMB" else oldshares.OWN_NFS} again without it'
         items.append({'export': -1, 'level': 'note', 'text': f'deploying removes the old share {r["protocol"]} '
-                      f'{r["name"] if r["protocol"] == "SMB" else r["path"]}{" for " + ", ".join(r["clients"]) if r.get("clients") else ""} '
-                      f'from the host\'s own {files} (after a backup)'})
+                      f'{r["name"] if r["protocol"] == "SMB" else r["path"]}{" for " + ", ".join(r["clients"]) if r.get("clients") else ""}'
+                      f'{" " if files else ""}{where} (after a backup)'})
+    try:                                                          # a share in the controller's own file this design does not hold
+        old = oldshares.listing(conn, srv['name'])['shares']
+    except Exception:                                             # noqa: BLE001 - a warning, never a reason the check fails
+        old = []
+    for x in old:
+        if x.get('own_file') and not x['queued']:
+            items.append({'export': -1, 'level': 'warn', 'text': f'{x["protocol"]} {x["name"] if x["protocol"] == "SMB" else x["path"]} '
+                          f'is in the controller\'s own {x["own_file"]} but not in this design (an earlier setup wrote it, or it was '
+                          f'taken out of the design since): deploying {srv["name"]}\'s shares removes it. Edit it to take it over and '
+                          f'keep it, or Remove it'})
     return {'host': srv['name'], 'address': srv['ssh_host'], 'exports': exports, 'items': items,
             'crit': sum(1 for x in items if x['level'] == 'crit'), 'warn': sum(1 for x in items if x['level'] == 'warn')}
 

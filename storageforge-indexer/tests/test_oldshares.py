@@ -197,6 +197,79 @@ class Queue(Old):
         self.assertEqual(merged['share_removals'], self.design()['share_removals'])
 
 
+class EarlierInstall(Old):
+    """A share in the controller's own file that this controller's design does not hold: written by an earlier install (the owner's
+    rpi01docker, 2026-12-15: "it is not in /etc/exports or /etc/exports.d" for both of its shares). Every shares deploy writes that
+    file whole from the design, so removing it means queuing it, and the deploy writes the file again without it."""
+
+    OWN = '# StorageForge NFS exports for nas. Written by shares-nas.sh; edit the design, not this file.\n"/srv/prev" 10.0.0.0/24(rw,sync)\n'
+    OWN_SMB = '# StorageForge Samba shares for nas.\n[Prev]\n   path = /srv/prev\n'
+
+    def setUp(self):
+        super().setUp()
+        inv = json.loads(json.dumps(INVENTORY))
+        inv['nfs'] += '/srv/prev\t10.0.0.0/24(rw,sync,wdelay,root_squash)\n'
+        inv['smb'] += '[Prev]\n\tpath = /srv/prev\n'
+        inv['configs']['files']['/etc/exports.d/storageforge.exports'] = self.OWN
+        inv['configs']['files']['/etc/samba/storageforge.conf'] = self.OWN_SMB
+        self.inventory(inv)
+
+    def test_it_can_be_removed_and_says_from_where(self):
+        got = {(x['protocol'], x['name']): x for x in oldshares.listing(self.conn, 'nas')['shares']}
+        nfs, smb = got[('NFS', '/srv/prev')], got[('SMB', 'Prev')]
+        self.assertTrue(nfs['removable'], nfs['reason'])
+        self.assertEqual(nfs['edits'], [])
+        self.assertEqual(nfs['own_file'], '/etc/exports.d/storageforge.exports')
+        self.assertTrue(smb['removable'], smb['reason'])
+        self.assertEqual(smb['own_file'], '/etc/samba/storageforge.conf')
+        self.assertNotIn('own_file', got[('NFS', '/srv/old')])           # one in the host's own /etc/exports is edited as before
+
+    def test_queued_the_deploy_writes_the_file_again_without_it(self):
+        before = shares.design_hash(self.conn, 'nas')
+        self.queue({'protocol': 'NFS', 'name': '/srv/prev', 'path': '/srv/prev'}, {'protocol': 'SMB', 'name': 'Prev', 'path': '/srv/prev'})
+        [nfs, smb] = self.design()['share_removals']
+        self.assertEqual((nfs['edits'], smb['edits']), ([], []))
+        self.assertNotEqual(shares.design_hash(self.conn, 'nas'), before)
+        self.assertIn('nas', shares.designed_hosts(self.conn))
+        listed = {x['name']: x for x in oldshares.listing(self.conn, 'nas')['shares']}
+        self.assertTrue(listed['/srv/prev']['queued'])
+        self.assertEqual(listed['/srv/prev']['own_file'], '/etc/exports.d/storageforge.exports')
+        notes = [x['text'] for x in shares.check(self.conn, 'nas')['items'] if x['level'] == 'note']
+        self.assertIn('deploying removes the old share NFS /srv/prev: the deploy writes the controller\'s own '
+                      '/etc/exports.d/storageforge.exports again without it (after a backup)', notes)
+        text = shares.script(self.conn, 'nas')
+        self.assertIn('#   remove NFS /srv/prev: /etc/exports.d/storageforge.exports is written again without it', text)
+        self.assertIn('#   remove SMB Prev: /etc/samba/storageforge.conf is written again without it', text)
+        check = subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_the_check_warns_a_deploy_would_take_it_away(self):
+        self.queue(SMB_OLD)                                                          # a saved design, for something else
+        warns = [x['text'] for x in shares.check(self.conn, 'nas')['items'] if x['level'] == 'warn']
+        self.assertIn('NFS /srv/prev is in the controller\'s own /etc/exports.d/storageforge.exports but not in this design (an earlier '
+                      'setup wrote it, or it was taken out of the design since): deploying nas\'s shares removes it. Edit it to take '
+                      'it over and keep it, or Remove it', warns)
+        self.assertTrue(any(w.startswith('SMB Prev is in the controller\'s own /etc/samba/storageforge.conf') for w in warns))
+        self.queue({'protocol': 'NFS', 'name': '/srv/prev', 'path': '/srv/prev'})
+        warns = [x['text'] for x in shares.check(self.conn, 'nas')['items'] if x['level'] == 'warn']
+        self.assertFalse(any('/srv/prev' in w for w in warns))                       # removing it is what was asked
+
+    def test_a_share_taken_over_and_renamed_is_the_designs(self):
+        shares.save_export(self.db, self.conn, 'nas', {'protocol': 'NFSv4.2', 'path': '/srv/prev', 'rules': [{'clients': '*', 'options': 'ro'}]},
+                           None, 'test', NFS_OLD, takeover=True)           # /srv/old taken over as /srv/prev, now in the own file
+        got = {x['name']: x for x in oldshares.listing(self.conn, 'nas')['shares']}
+        self.assertNotIn('/srv/prev', got)
+        self.assertNotIn('/srv/old', got)
+        warns = [x['text'] for x in shares.check(self.conn, 'nas')['items'] if x['level'] == 'warn']
+        self.assertFalse(any(w.startswith('NFS /srv/prev is in the controller') for w in warns), warns)
+        with self.assertRaises(ValueError):
+            self.queue({'protocol': 'NFS', 'name': '/srv/prev', 'path': '/srv/prev'})
+
+    def test_only_some_clients_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'controller\'s own file'):
+            self.queue({'protocol': 'NFS', 'name': '/srv/prev', 'path': '/srv/prev', 'clients': ['10.0.0.0/24']})
+
+
 class Routes(Old):
     def setUp(self):
         super().setUp()
@@ -374,6 +447,24 @@ class Script(unittest.TestCase):
         out = self.run_it(bp)
         self.assertIn('those clients are not in the host\'s exports any more', out)
         self.assertIn('problems 0', out)
+
+
+    def test_in_the_hosts_exports_and_the_own_file_too_the_server_step_finishes_it(self):
+        (self.root / 'etc' / 'exports.d' / 'storageforge.exports').write_text('"/srv/old" *(rw)\n')
+        (self.dir / 'etab').write_text('/srv/old\t*(rw)\n')                 # still exported, from the own file
+        out = self.run_it(self.bp(NFS_OLD))
+        self.assertIn('problems 0', out)
+        self.assertIn('ok /srv/old is in the controller\'s own file too: the server step below writes it again without it', out)
+        self.assertNotIn('/srv/old', self.exports())
+
+    def test_a_share_only_in_the_controllers_own_file_is_left_to_the_server_step(self):
+        own = self.root / 'etc' / 'exports.d' / 'storageforge.exports'
+        own.write_text('"/srv/prev" *(rw)\n')
+        out = self.run_it({'share_removals': [{'protocol': 'NFS', 'name': '/srv/prev', 'path': '/srv/prev', 'edits': []}]})
+        self.assertIn('problems 0', out)
+        self.assertIn('ok NFS /srv/prev is in the controller\'s own file only: the server step below writes it again without it', out)
+        self.assertEqual(own.read_text(), '"/srv/prev" *(rw)\n')        # server_nfs writes it, not remove_old
+        self.assertEqual(self.exports(), EXPORTS)
 
 
 if __name__ == '__main__':
