@@ -118,6 +118,16 @@ class Receiver(unittest.TestCase):
         s.quit()
         self.assertEqual(self.store.take(TO, time.time()), CODE)
 
+    def test_the_setup_page_can_tell_whether_it_runs(self):
+        on = {'STORAGEFORGE_CODECATCH': '1'}
+        self.assertEqual(codecatch.status({}), 'off', 'not asked for: nothing to say')
+        with mock.patch.object(codecatch, 'RUNNING', None):
+            self.assertEqual(codecatch.status(on), 'down', 'asked for, and it did not start')
+        with mock.patch.object(codecatch, 'RUNNING', self.server):
+            self.assertEqual(codecatch.status(on), 'running')
+            self.server.stop()
+            self.assertEqual(codecatch.status(on), 'down', 'it stopped')
+
     def test_the_certificate_is_the_internal_ones_for_the_name_storageforge(self):
         s = self.smtp()
         s.ehlo('localhost')

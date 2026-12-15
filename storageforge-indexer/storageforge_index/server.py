@@ -3802,7 +3802,8 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers, trusted=trusted)
     breakglass_listener(web_core)
     # the sign-in service's confirmation codes, mailed here on the compose network (STORAGEFORGE_CODECATCH=1): before the health check
-    # passes, as the sign-in service starts after it and checks its mail server when it starts
+    # passes, as the sign-in service starts after it (it does not check its mail server when it starts: were this down, codes would not
+    # arrive, and Setup says so, but sign-in still works)
     code_receiver = codecatch.start()      # noqa: F841  kept for the life of the process
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731

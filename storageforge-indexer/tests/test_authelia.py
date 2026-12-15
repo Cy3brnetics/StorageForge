@@ -653,7 +653,8 @@ class CodeMail(Base):
 
     def test_authelia_config_uses_smtp_with_tls(self):
         cfg = authelia.config('sf.home.lan', 8443, ['admins'])
-        self.assertEqual(cfg['notifier'], {'smtp': self.SMTP})
+        self.assertEqual(cfg['notifier'], {'smtp': self.SMTP, 'disable_startup_check': True},
+                         'a receiver that is down must not keep Authelia, and every sign-in, from starting')
         self.assertEqual(cfg['certificates_directory'], '/tls', 'where the internal certificate, the receiver\'s issuer, is')
         old = authelia.config('sf.home.lan', 8443, ['admins'], codes='file')
         self.assertEqual(old['notifier'], {'filesystem': {'filename': '/config/notification.txt'}})
@@ -666,9 +667,9 @@ class CodeMail(Base):
         with mock.patch.dict(os.environ, {'STORAGEFORGE_CODECATCH': '1'}):
             self.init()
             cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
-            self.assertEqual(cfg['notifier'], {'smtp': self.SMTP})
+            self.assertEqual(cfg['notifier'], {'smtp': self.SMTP, 'disable_startup_check': True})
             self.assertTrue(authelia.rewrite(self.where, ['admins']))
-            self.assertEqual(yaml.safe_load((self.where / 'configuration.yml').read_text())['notifier'], {'smtp': self.SMTP})
+            self.assertEqual(yaml.safe_load((self.where / 'configuration.yml').read_text())['notifier'], {'smtp': self.SMTP, 'disable_startup_check': True})
             code, out, err = self.cli('authelia', 'codes')
             self.assertEqual(code, 1, 'no server here to ask')
             self.assertIn('invite link', err)

@@ -176,6 +176,7 @@ function suBuildPeople() {
     sfNode('p', { id: 'setup-people-msg', class: 'small', role: 'status', hidden: true }),
     sfNode('ul', { id: 'setup-people-errors', class: 'small' }),
     sfNode('p', { class: 'muted small' }, t('setup.people.code'), ' ', codeLink),
+    sfNode('p', { id: 'setup-people-receiver', class: 'st-warn small', role: 'status', hidden: true }, t('setup.people.receiverdown')),
     sfNode('div', { class: 'row wrap' }, suBtn(t('setup.people.print'), suPrint, 'btn sm', 'setup-people-print')),
     sfNode('div', { class: 'mw-table-wrap' }, sfNode('table', { id: 'setup-people-table', class: 'mw-table' },
       sfNode('thead', {}, sfNode('tr', {}, ['name', 'role', 'status', 'actions'].map((c) => sfNode('th', { scope: 'col' }, t(`setup.people.col.${c}`))))),
@@ -190,6 +191,8 @@ async function suLoadPeople() {
 }
 
 function suShowPeople() {
+  const down = suEl('setup-people-receiver');
+  if (down) down.hidden = SETUP.state?.codes !== 'down';
   const body = suEl('setup-people-table').tBodies[0];
   body.replaceChildren(...SETUP.people.map(suPersonRow));
   suEl('setup-people-print').disabled = !SETUP.links.size;

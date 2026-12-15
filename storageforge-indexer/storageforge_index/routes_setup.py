@@ -6,6 +6,7 @@ Admin (signed in; writes take a fresh second factor and are audited):
                                                 QR code of it) is in this answer and nowhere else, ever
     POST /api/setup/invites/<name>/renew|revoke a new link (the old one stops working), or the link and its unused account taken back
     GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away,
+                                                whether the code receiver runs (codes: off, running or down),
                                                 and where a phone downloads the authority (its address and a QR code of it)
     POST /api/setup/dismiss                     {dismissed}: this person puts the Setup page away (it no longer opens at sign-in), or
                                                 takes it back; their own account only, audited, limited
@@ -242,6 +243,7 @@ def register(web, ctx):
         ca_url = base() + '/ca.crt'
         resp = jsonify(tls=tls, people={s: people.get(s, 0) for s in ('invited', 'joined', 'expired', 'revoked')}, servers=servers,
                        done=done, finished=all(done.values()), dismissed=current_user.username in dismissed_list(conn()),
+                       codes=codecatch.status(),
                        ca_url=ca_url, ca_qr_svg=(qrsvg.svg(ca_url) or None) if authority() is not None else None)
         resp.headers['Cache-Control'] = 'no-store'
         return resp

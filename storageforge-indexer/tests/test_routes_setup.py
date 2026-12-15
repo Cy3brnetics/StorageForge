@@ -217,6 +217,9 @@ class AdminRoutes(Base):
         self.assertEqual(st['people']['invited'], 2)
         self.assertEqual(st['servers'], {'total': 0, 'scanned': 0})
         self.assertIs(st['dismissed'], False)
+        self.assertEqual(st['codes'], 'off', 'no code receiver asked for here')
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_CODECATCH': '1'}), mock.patch.object(codecatch, 'RUNNING', None):
+            self.assertEqual(c.get('/api/setup/state').get_json()['codes'], 'down', 'asked for and not running: Setup says so')
         r = c.post('/api/setup/tls', json={'kind': 'reissue'})
         self.assertEqual(r.status_code, 202, r.get_data(as_text=True))
         files = list((self.req / 'requests').glob('*.json'))

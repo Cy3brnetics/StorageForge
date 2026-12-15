@@ -306,21 +306,24 @@ def public_url(domain: str, port: int) -> str:
 
 
 def codes_from_env(env=None) -> str:
-    """Where Authelia's codes go: 'smtp' (the app's receiver) where it runs (STORAGEFORGE_CODECATCH=1), else 'file'. Authelia checks
-    its mail server when it starts and does not start without it, so the two always go together."""
+    """Where Authelia's codes go: 'smtp' (the app's receiver) where it runs (STORAGEFORGE_CODECATCH=1), else 'file'. Where nothing
+    receives the mail the codes would be lost, so the two always go together."""
     env = os.environ if env is None else env
     return 'smtp' if (env.get(CODES_ENV) or '').strip() == '1' else 'file'
 
 
 def notifier(codes: str = 'smtp') -> dict:
     """Authelia's notifier: mail to the app's receiver over STARTTLS, TLS 1.3, its certificate checked for the name storageforge
-    against certificates_directory (the internal one); plain text, from an address that is no one's. Or the file of old."""
+    against certificates_directory (the internal one); plain text, from an address that is no one's. Or the file of old. Authelia
+    does not check the receiver when it starts: were it down, codes would not arrive for a while, but sign-in itself (every
+    account that has a second factor) still works, instead of Authelia refusing to start."""
     if codes == 'file':
         return {'filesystem': {'filename': f'{CONTAINER_DIR}/notification.txt'}}
     if codes != 'smtp':
         raise AutheliaError('codes go to smtp or file')
     return {'smtp': {'address': f'submission://{SMTP_NAME}:{SMTP_PORT}', 'sender': 'Sign-in <signin@localhost.invalid>',
-                     'tls': {'server_name': SMTP_NAME, 'minimum_version': 'TLS1.3'}, 'disable_html_emails': True}}
+                     'tls': {'server_name': SMTP_NAME, 'minimum_version': 'TLS1.3'}, 'disable_html_emails': True},
+            'disable_startup_check': True}
 
 
 def config(domain: str, port: int, groups, display_name: str = '', storage: str = 'sqlite', pg: dict | None = None,

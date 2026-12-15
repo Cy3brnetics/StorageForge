@@ -1197,6 +1197,7 @@
   "setup.people.refused": "{name}: {reason}",
   "setup.people.code": "When the sign-in portal asks someone for a confirmation code, it appears on their invite page, or, once they are signed in at the portal, on their own code page:",
   "setup.people.codepage": "the confirmation code page",
+  "setup.people.receiverdown": "Confirmation codes are not being received: the part of this server that takes them is not running, so nobody can add a second factor until it does. Signing in still works. Restart the server and check its log.",
   "setup.people.print": "Print all",
   "setup.people.popup": "The browser blocked the new window: allow pop-ups for this page and try again.",
   "setup.people.col.name": "Name",

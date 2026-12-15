@@ -259,6 +259,9 @@ class Server:
         self._thread.start()
         return self
 
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
     def stop(self) -> None:
         self._stop.set()
         if self._sock is not None:
@@ -571,6 +574,17 @@ def listen_address(env=None) -> str | None:
     return None
 
 
+RUNNING: Server | None = None       # the one start() started in this process, for status()
+
+
+def status(env=None) -> str:
+    """For the Setup page: 'off' (not asked for), 'running', or 'down' (asked for, and not taking mail: codes do not arrive, though
+    sign-in itself works, as the sign-in service does not check its mail server when it starts)."""
+    if not enabled(env):
+        return 'off'
+    return 'running' if RUNNING is not None and RUNNING.alive() else 'down'
+
+
 def start(store: CodeStore | None = None, env=None) -> Server | None:
     """The receiver, when STORAGEFORGE_CODECATCH=1, with the certificate `authelia init` made for it (smtp.crt, smtp.key). None, said
     once, when it is off or cannot start: the sign-in service then cannot mail its codes, and says so in its own log."""
@@ -591,6 +605,8 @@ def start(store: CodeStore | None = None, env=None) -> Server | None:
         errlog.say(f'codecatch: not started ({exc.__class__.__name__}: {getattr(exc, "strerror", None) or "see storageforge-index authelia init"}): '
                    'confirmation codes are not caught')
         return None
+    global RUNNING
+    RUNNING = server
     errlog.say(f'codecatch: taking the sign-in service\'s confirmation codes on {host}:{server.port}')
     try:
         server.local = Local(env.get(SOCKET_ENV) or SOCKET, server.store).start()
