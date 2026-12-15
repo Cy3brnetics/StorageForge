@@ -188,6 +188,12 @@ def read_state(req_dir) -> dict:
     return state if isinstance(state, dict) else {}
 
 
+def read_ca(req_dir) -> bytes | None:
+    """The web authority's certificate as the signer published it (public/ca.crt), None while there is none or it is not a certificate."""
+    pem = _read(Path(req_dir) / 'public' / 'ca.crt')
+    return pem if _cert(pem) is not None else None
+
+
 def request(req_dir, kind: str, by: str, label: str | None = None) -> str:
     """Leave a request for the signer (the app's side). Returns its id, which state.json's last_request names when it is done."""
     if kind not in KINDS:

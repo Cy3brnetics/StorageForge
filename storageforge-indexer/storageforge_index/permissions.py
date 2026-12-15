@@ -66,6 +66,7 @@ CATALOG = (
     ('Administration', (
         ('users.manage', 'See who has used the web UI, and turn a person off here', False),
         ('roles.manage', 'Create and change custom roles, and say which sign-in groups give which role', False),
+        ('accounts.manage', 'Invite new people: make their sign-in accounts, each with a one-time link, renew and take back the links', True),
         ('settings.manage', 'Change report URL, alert channels and the example host', True),
         ('backups.view', 'See backups', False),
         ('backups.manage', 'Make backups and set where they are copied', True),)),
@@ -102,6 +103,9 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_ANY, r'/api/users(/.*)?', 'users.manage'),
     (READ, r'/api/roles', 'users.manage'),                             # who manages users or roles needs to list them (see _ALSO_ALLOW below)
     (_ANY, r'/api/roles(/.*)?', 'roles.manage'),
+    (_ANY, r'/api/setup/invites(/[^/]+/(renew|revoke))?', 'accounts.manage'),     # invites (invites.py): new accounts and their one-time links
+    (READ, r'/api/setup/state', 'settings.manage'),                   # the Setup page: the web authority, people and servers (see _ALSO_ALLOW)
+    (('POST',), r'/api/setup/tls', 'settings.manage'),               # a request to the signer: reissue, switch, a new authority (tlssigner.py)
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),
     (('PUT',), r'/api/console/settings', 'settings.manage'),
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
@@ -334,6 +338,8 @@ def required(method: str, path: str) -> str | None:
 _ALSO_ALLOW = {
     ('GET', '/api/roles'): ('roles.manage',),
     ('HEAD', '/api/roles'): ('roles.manage',),
+    ('GET', '/api/setup/state'): ('accounts.manage',),
+    ('HEAD', '/api/setup/state'): ('accounts.manage',),
 }
 
 

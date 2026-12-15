@@ -136,10 +136,16 @@ class Spoofing(Base):
             if '""' not in body:
                 self.assertIn('auth_request /_authz;', body, where)
         open_ones = sorted(w for w, b in reaching if 'auth_request' not in b)
-        self.assertEqual(open_ones, ['= /authelia/manifest.json', '~ ^/(healthz|sfnet/directory\\.json)$',
+        self.assertEqual(open_ones, ['= /authelia/manifest.json', '= /ca', '^~ /invite/', '^~ /invite/assets/', '~ ^/(healthz|sfnet/directory\\.json)$',
                                      '~ ^/api/(jobs/report|jobs/state|scheduler/report|security/report|files-index/v1/(hosts|listing|search|duplicates|managed|refresh))$',
-                                     '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$'],
-                         'only the bearer reports, the health check, the signed directory and the portal\'s text go past the sign-in')
+                                     '~ ^/authelia/locales/([A-Za-z0-9-]+)/(consent|portal|settings)\\.json$', '~ ^/ca\\.(crt|cer|mobileconfig)$'],
+                         'only the bearer reports, the health check, the signed directory, the portal\'s text, the invite link\'s routes and '
+                         'the web authority go past the sign-in')
+        # the invite link's routes and the authority's downloads are limited per address; the token is in no error line
+        limited = {w for w, b in reaching if 'limit_req zone=invite burst=5 nodelay;' in b}
+        self.assertEqual(limited, {'= /ca', '^~ /invite/', '~ ^/ca\\.(crt|cer|mobileconfig)$'})
+        self.assertIn('error_log /dev/stderr crit;', dict(reaching)['^~ /invite/'])
+        self.assertIn('limit_req_zone $binary_remote_addr zone=invite:1m rate=10r/m;', text)
         self.assertNotIn('Remote-', (DOCKER / 'nginx-app-hop.conf').read_text(), 'each location sets them itself')
         # and the proxy's secret: set on every request to the app by the hop every such location includes, whatever the client sent;
         # never passed to Authelia; set nowhere else

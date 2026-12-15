@@ -225,6 +225,20 @@ FRESH_PASSWORD = {
     ('POST', '/api/security/compliance/init'),
     ('POST', '/api/security/incident/brake'),
     ('POST', '/api/security/incident/clean-room'),
+    ('POST', '/api/setup/invites'),              # new accounts, each with a one-time link (invites.py)
+    ('POST', '/api/setup/invites/<name>/renew'),
+    ('POST', '/api/setup/invites/<name>/revoke'),
+    ('POST', '/api/setup/tls'),                  # a request to the signer: a new certificate, or a new authority devices must install
+}
+# The invite link's own routes: no sign-in, as the person has no account yet. The token is the key; they are rate-limited per address
+# and audited (invite.view, invite.password, invite.fail). With UNSIGNED_WRITES, the only writes that answer without a sign-in.
+PUBLIC_INVITE = {
+    ('POST', '/invite/<token>/password'),
+}
+# Writes that answered without a sign-in before the invites: a host's report with its own bearer token, SF Files' with its own,
+# and signing out (which ends what session there is, none).
+UNSIGNED_WRITES = {
+    ('POST', '/api/logout'),
 }
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
@@ -406,6 +420,9 @@ AUDITED_ELSEWHERE = {
     'api_remote_nodes': 'remotes.add writes remote.add',
     'api_remote_adopt': 'deploy.adopt goes through deploy.run',
     'api_remote_revoke': 'remotes.revoke writes remote.revoke',
+    'api_setup_invites': 'invites.create writes invite.create through the audit it is given, for each person made',
+    'api_setup_invite_renew': 'invites.renew writes invite.renew through the audit it is given',
+    'api_setup_invite_revoke': 'invites.revoke writes invite.revoke through the audit it is given',
 }
 NOT_AUDITED = {
     'api_dsl_compile': 'reads only: text in, text out',
@@ -463,6 +480,19 @@ class RouteRules(unittest.TestCase):
         self.assertEqual(seen - FRESH_PASSWORD - NO_FRESH_PASSWORD, set(), 'say whether a new route needs a fresh password')
         self.assertEqual((FRESH_PASSWORD | NO_FRESH_PASSWORD) - seen, set(), 'this route is gone: take it out of the table')
         self.assertEqual(FRESH_PASSWORD & NO_FRESH_PASSWORD, set())
+
+    def test_only_the_listed_writes_answer_without_a_sign_in(self):
+        """Every write route, anywhere, called with no sign-in: what does not answer 401 is listed above, and what is listed does not."""
+        c = self.web.test_client()
+        open_ = set()
+        for rule in self.web.url_map.iter_rules():
+            for method in sorted(rule.methods - {'OPTIONS', 'HEAD', 'GET'}):
+                path = re.sub(r'<int:\w+>', '1', rule.rule)
+                path = re.sub(r'<any\(([^)]*)\):\w+>', lambda m: m[1].split(',')[0].strip(' "'), path)
+                path = re.sub(r'<[^>]+>', 'x', path)
+                if c.open(path, method=method, json={}).status_code != 401:
+                    open_.add((method, rule.rule))
+        self.assertEqual(open_, PUBLIC_INVITE | UNSIGNED_WRITES)
 
     def test_the_table_is_what_the_routes_do(self):
         for method, rule in self.writes():

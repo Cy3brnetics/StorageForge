@@ -1,0 +1,264 @@
+"""Web routes of the setup wizard: invites (invites.py), the public invite page, the web authority's downloads and the Setup page's state.
+
+Admin (signed in; writes take a fresh second factor and are audited):
+    GET  /api/setup/invites                     each person's latest invite and where it stands, never a token or a link
+    POST /api/setup/invites                     {text, days, offer_device}: one account and link per pasted line; the full link is in
+                                                this answer and nowhere else, ever
+    POST /api/setup/invites/<name>/renew|revoke a new link (the old one stops working), or the link and its unused account taken back
+    GET  /api/setup/state                       the signer's state.json, people and servers counted, whether this person put Setup away
+    POST /api/setup/tls                         {kind}: a request for the signer (tlssigner.py): reissue, switch, new-authority
+
+Public (no sign-in: the person has no account yet; the token is the key, and only its hash is stored):
+    GET  /invite/<token>                        the page. A link that is unknown, spent, expired or taken back gets the same page with
+                                                a 404 after the same work (one lookup, one audit row), so neither the answer nor its
+                                                time tells them apart; the page learns its step from status
+    GET  /invite/<token>/status                 {step, ca_fingerprint, portal_url, device}: trust, password or factor; done (and
+                                                nothing else) once the invite went all the way through
+    POST /invite/<token>/password               {password}: once; of two posts one wins
+    GET  /invite/assets/<name>                  the page's script, styles and words
+    GET  /ca, /ca.crt|cer|mobileconfig          the web authority, for a device to trust (the certificate, public)
+
+Each public route is limited per client address, as the proxy reports it (server._FromProxy), here and at the proxy (limit_req). The
+token is in no log: the app writes the path of an invite route as /invite/… (log_path), and the proxy keeps no access log and writes
+no error line for those routes."""
+from __future__ import annotations
+
+import collections
+import json
+import os
+import re
+from pathlib import Path
+
+from flask import Response, abort, jsonify, request, send_from_directory
+from flask_login import current_user, login_required
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+
+from . import authelia, branding, invites, tlssigner, users, webca
+
+STATIC = Path(__file__).with_name('static')
+PUBLIC_LIMIT = '10 per minute'
+ASSETS = ('invite.js', 'i18n.js', 'locales.js', 'style.css', 'tokens.css')
+NOT_OPEN = 'this link does not work: it was used, it expired or it was taken back. Ask whoever invited you for a new one'
+_STAND_IN = 'x' * 43                     # looked up in place of a token of the wrong length, so it costs what a real lookup does
+_TOKEN_PATH = re.compile(r'^/invite/(?!assets/)[^/]+')
+DISMISSED_KEY = 'setup.dismissed'        # settings: the accounts that put the Setup page away
+
+
+def log_path(path: str) -> str:
+    """A request's path as a log may hold it: an invite link's token is left out."""
+    return _TOKEN_PATH.sub('/invite/…', path or '')
+
+
+def req_dir() -> Path:
+    return Path(os.environ.get('STORAGEFORGE_TLSREQ_DIR') or tlssigner.TLSREQ_DIR)
+
+
+def _label(pem: bytes) -> str:
+    cn = x509.load_pem_x509_certificate(pem).subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return str(cn[0].value) if cn else 'web'
+
+
+def register(web, ctx):
+    core, conn, actor, json_body, limiter = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.limiter
+    password_confirmed, may_hand_out = ctx.password_confirmed, ctx.may_hand_out
+    try:
+        names = authelia.sites_from_env()
+    except authelia.AutheliaError:
+        names = []                       # server.py says so at start; a link then names the address it was asked by
+    tailnet = (os.environ.get('STORAGEFORGE_TS_DOMAIN') or '').strip().lower().rstrip('.')
+    per_address = limiter.shared_limit(PUBLIC_LIMIT, scope='invite', error_message='too many tries from this address: wait a minute')
+    downloads = limiter.shared_limit(PUBLIC_LIMIT, scope='ca', error_message='too many downloads from this address: wait a minute')
+
+    def base() -> str:
+        """https://<the name this request came by>[:port]: the port is the sign-in name's, as the proxy passes the name without it."""
+        site = authelia.site_of(request.host, names)
+        return authelia.public_url(*site) if site else f'https://{request.host}'
+
+    def audit(action: str, detail: dict, outcome: str = 'ok'):
+        core.audit(conn(), actor(), action, outcome, None, detail)
+
+    # ── admin ───────────────────────────────────────────────────────
+    @web.get('/api/setup/invites')
+    @login_required
+    def api_setup_invites_list():
+        return jsonify(people=invites.listing(conn()))
+
+    @web.post('/api/setup/invites')
+    @login_required
+    @password_confirmed
+    def api_setup_invites():
+        body = json_body()
+        rows, errors = invites.parse_rows(str(body.get('text') or ''))
+        mine, refused = [], {}
+        for row in rows:
+            if users.permissions_of(conn(), row['role']) <= current_user.permissions:
+                mine.append(row)
+            else:
+                refused[row['username']] = {'username': row['username'], 'ok': False,
+                                            'reason': f'the role {row["role"]} can do things your account cannot'}
+        try:
+            made = invites.create(conn(), authelia.folder(), mine, current_user.username, body.get('days', invites.DEFAULT_DAYS),
+                                  body.get('offer_device') is True, audit=audit)
+        except invites.InviteError as exc:
+            return jsonify(error=str(exc)), 400
+        by_name = {m['username']: m for m in made}
+        results = []
+        for row in rows:
+            got = refused.get(row['username']) or by_name.get(row['username'])
+            if got is None:
+                continue
+            if got['ok']:
+                got = {'username': got['username'], 'ok': True, 'url': base() + got['url_path']}
+            results.append(got)
+        return jsonify(results=results, errors=errors)
+
+    def person(name: str) -> dict:
+        row = next((p for p in invites.listing(conn()) if p['username'].lower() == name.lower()), None)
+        if row is None:
+            abort(409, description=f'no invite for {name}')
+        may_hand_out(row['role'])
+        return row
+
+    @web.post('/api/setup/invites/<name>/renew')
+    @login_required
+    @password_confirmed
+    def api_setup_invite_renew(name):
+        body = json_body()
+        person(name)
+        offer, days = body.get('offer_device'), body.get('days', invites.DEFAULT_DAYS)
+        try:
+            invites._seconds(days)
+        except invites.InviteError as exc:
+            return jsonify(error=str(exc)), 400
+        try:
+            got = invites.renew(conn(), name, current_user.username, days, where=authelia.folder(),
+                                audit=audit, offer_device=offer if isinstance(offer, bool) else None)
+        except invites.InviteError as exc:
+            return jsonify(error=str(exc)), 409
+        return jsonify(username=got['username'], url=base() + got['url_path'])
+
+    @web.post('/api/setup/invites/<name>/revoke')
+    @login_required
+    @password_confirmed
+    def api_setup_invite_revoke(name):
+        json_body()
+        person(name)
+        try:
+            invites.revoke(conn(), name, current_user.username, where=authelia.folder(), audit=audit)
+        except invites.InviteError as exc:
+            return jsonify(error=str(exc)), 409
+        return jsonify(revoked=name)
+
+    @web.get('/api/setup/state')
+    @login_required
+    def api_setup_state():
+        people = collections.Counter(p['status'] for p in invites.listing(conn()))
+        try:
+            dismissed = json.loads(conn().scalar('SELECT value_json FROM settings WHERE key = :k', {'k': DISMISSED_KEY}) or '[]')
+        except ValueError:
+            dismissed = []
+        return jsonify(tls=tlssigner.read_state(req_dir()),
+                       people={s: people.get(s, 0) for s in ('invited', 'joined', 'expired', 'revoked')},
+                       servers={'total': conn().scalar('SELECT count(*) FROM hosts') or 0,
+                                'scanned': conn().scalar('SELECT count(*) FROM hosts WHERE last_scanned_at IS NOT NULL') or 0},
+                       dismissed=isinstance(dismissed, list) and current_user.username in dismissed)
+
+    @web.post('/api/setup/tls')
+    @login_required
+    @password_confirmed
+    def api_setup_tls():
+        kind = str(json_body().get('kind') or '')
+        if kind not in tlssigner.KINDS:
+            return jsonify(error=f'kind is one of {", ".join(tlssigner.KINDS)}'), 400
+        try:
+            rid = tlssigner.request(req_dir(), kind, current_user.username)
+        except OSError:
+            return jsonify(error='the certificate service has not started yet: try again once the whole stack is up'), 503
+        audit('tls.request', {'kind': kind, 'request': rid})
+        return jsonify(request=rid, kind=kind), 202
+
+    # ── public: the invite page ─────────────────────────────────────
+    def opened(token: str, at: str):
+        """The open invite the token is for, with its view or failure audited; None for every kind of bad link alike."""
+        row = invites.check(conn(), token if 20 <= len(token) <= 200 else _STAND_IN)
+        if row is None:
+            audit('invite.fail', {'at': at}, 'denied')
+        return row
+
+    def authority() -> bytes | None:
+        return tlssigner.read_ca(req_dir())
+
+    def portal() -> str:
+        return base() + '/authelia/'
+
+    @web.get('/invite/<token>')
+    @per_address
+    def invite_page(token):
+        row = opened(token, 'page')
+        if row is not None:
+            audit('invite.view', {'username': row['username']})
+        # the operator's name, never a logo or icon: those are behind the sign-in at the proxy
+        text = (STATIC / 'invite.html').read_text(encoding='utf-8')
+        resp = Response(branding.render(text, {**branding.get(conn()), 'logo': None, 'favicon': None}), mimetype='text/html',
+                        status=200 if row is not None else 404)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    @web.get('/invite/<token>/status')
+    @per_address
+    def invite_status(token):
+        row = invites.check(conn(), token if 20 <= len(token) <= 200 else _STAND_IN)
+        if row is None:
+            if invites.finished(conn(), token):
+                return jsonify(step='done')
+            audit('invite.fail', {'at': 'status'}, 'denied')
+            return jsonify(error=NOT_OPEN), 404
+        ca = authority()
+        if row['password_set_at']:
+            step = 'factor'
+        else:
+            on_tailnet = bool(tailnet) and authelia.host_name(request.host) == tailnet
+            step = 'trust' if ca is not None and not on_tailnet else 'password'
+        return jsonify(step=step, ca_fingerprint=webca.fingerprint(ca) if ca is not None else None, portal_url=portal(),
+                       device=bool(row['offer_device']))
+
+    @web.post('/invite/<token>/password')
+    @per_address
+    def invite_password(token):
+        row = opened(token, 'password')
+        if row is None or row['password_set_at']:
+            if row is not None:
+                audit('invite.fail', {'at': 'password', 'username': row['username'], 'why': 'already set'}, 'denied')
+            return jsonify(error=NOT_OPEN), 404
+        password = json_body().get('password')
+        try:
+            authelia.check_password(password)
+        except authelia.AutheliaError as exc:
+            return jsonify(error=str(exc)), 400
+        try:
+            name = invites.set_password(conn(), authelia.folder(), token, password)
+        except invites.InviteError:
+            audit('invite.fail', {'at': 'password', 'username': row['username'], 'why': 'another request set it first'}, 'denied')
+            return jsonify(error=NOT_OPEN), 404
+        audit('invite.password', {'username': name})
+        return jsonify(step='factor', portal_url=portal())
+
+    @web.get('/invite/assets/<any(' + ', '.join(f'"{a}"' for a in ASSETS) + '):name>')
+    def invite_asset(name):
+        resp = send_from_directory(STATIC, name, max_age=0)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
+    # ── public: the web authority ───────────────────────────────────
+    @web.get('/ca')
+    @web.get('/ca.<any(crt, cer, mobileconfig):ext>')
+    @downloads
+    def ca_download(ext='crt'):
+        pem = authority()
+        if pem is None:
+            abort(404, description='this server has no web authority yet')
+        label = _label(pem)
+        mime, data = webca.exports(pem, label)[ext]
+        filename = (re.sub(r'[^A-Za-z0-9._-]+', '-', label).strip('-.') or 'authority') + '.' + ext
+        return Response(data, mimetype=mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})

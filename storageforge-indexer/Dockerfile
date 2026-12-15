@@ -86,7 +86,8 @@ RUN apk add --no-cache build-base linux-headers \
  && install -d /out/usr/share/nmap \
  && install -m 0644 nmap-services nmap-protocols nmap-rpc nmap-mac-prefixes /out/usr/share/nmap/
 
-# ── nginx: built from source, with the modules docker/nginx.conf uses and no others (auth_request: the sign-in, nginx-http.conf). Wolfi's nginx-mainline was at 1.31.8
+# ── nginx: built from source, with the modules docker/nginx.conf uses and no others (auth_request: the sign-in, nginx-http.conf;
+# limit_req: the invite routes, nginx-signin.conf). Wolfi's nginx-mainline was at 1.31.8
 # on the day 1.31.9 fixed CVE-2026-123007 and CVE-2026-123633 (memory corruption in HTTP/2, reachable before any login),
 # and its package carries forty modules this proxy never loads (mail, stream, perl, xslt, image filter, HTTP/3 …).
 # Position-independent with full RELRO, so the address space is randomized: what those two bugs need is to know it.
@@ -110,7 +111,7 @@ RUN sed -i 's/=.*//' /etc/apk/world \
                 --without-http_geo_module --without-http_map_module --without-http_split_clients_module \
                 --without-http_referer_module --without-http_fastcgi_module --without-http_uwsgi_module \
                 --without-http_scgi_module --without-http_grpc_module --without-http_memcached_module \
-                --without-http_limit_conn_module --without-http_limit_req_module --without-http_empty_gif_module \
+                --without-http_limit_conn_module --without-http_empty_gif_module \
                 --without-http_browser_module --without-http_charset_module --without-http_upstream_hash_module \
                 --without-http_upstream_ip_hash_module --without-http_upstream_least_conn_module \
                 --without-http_upstream_random_module --without-http_upstream_keepalive_module \

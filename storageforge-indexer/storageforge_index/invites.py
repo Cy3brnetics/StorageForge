@@ -9,6 +9,7 @@ new accounts only.
     create(conn, where, rows, actor)  one account and one invite per row; a row that fails leaves nothing behind
     renew / revoke / listing          a new link, taking a link back, and the people with their state (never a token)
     check / set_password / finish     the link as the public page uses it: valid or not, the password (exactly one wins), the end
+    finished                          whether a link went all the way through
 
 The role becomes a sign-in group as everywhere else (identity.groups_of_role). An account with no address gets <name>@invite.invalid: the
 sign-in service mails its confirmation codes to the account's address, and the code receiver matches them to the person by it, so an
@@ -263,6 +264,14 @@ def check(conn, token: str, now: int | None = None) -> dict | None:
     if not row or row['used_at'] or row['revoked_at'] or row['expires_at'] <= now:
         return None
     return row
+
+
+def finished(conn, token: str) -> bool:
+    """Whether the token's invite went all the way through (finish): the public page then says done and nothing more."""
+    if not isinstance(token, str) or not 20 <= len(token) <= 200:
+        return False
+    return bool(conn.scalar('SELECT 1 FROM account_invites WHERE token_sha256 = :h AND used_at IS NOT NULL AND revoked_at IS NULL',
+                            {'h': _hash(token)}))
 
 
 def set_password(conn, where, token: str, password: str, now: int | None = None) -> str:

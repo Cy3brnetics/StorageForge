@@ -210,7 +210,7 @@ from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
 from . import authelia, breakglass, features, identity, routes_features
-from . import routes_filesindex
+from . import routes_filesindex, routes_setup
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -257,6 +257,7 @@ BODY_LIMITS = {('PUT', '/api/planner/design'): MAX_BLUEPRINT, ('POST', '/api/pla
                ('PUT', '/api/files/ignore'): MAX_IGNORE, ('PUT', '/api/git/ignore'): MAX_IGNORE,
                ('POST', '/api/scheduler/report'): MAX_REPORT, ('POST', '/api/jobs/report'): MAX_JOB_REPORT,
                ('POST', '/api/security/report'): MAX_REPORT,       # a sentinel's path can be 4 KiB, which base64 makes 5.5
+               ('POST', '/api/setup/invites'): 128 << 10,          # 200 people (invites.MAX_ROWS), each a name, an address and a role
                ('POST', '/api/dsl/compile'): MAX_LONG_TEXT, ('POST', '/api/dsl/whatif'): MAX_LONG_TEXT, ('POST', '/api/dsl/stage'): MAX_LONG_TEXT,
                ('POST', '/api/map/views'): MAX_LONG_TEXT, ('POST', '/api/map/designs'): MAX_LONG_TEXT,
                ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT, ('POST', '/api/cloudinit/render'): MAX_LONG_TEXT,
@@ -874,7 +875,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return None
         why = 'the break-glass socket believes no identity header' if breakglass_mode else identity.refusal(request.environ, trusted)
         if why:
-            errlog.say(f'refused: {why}: from {identity.peer(request.environ)} {request.method} {request.path}')
+            errlog.say(f'refused: {why}: from {identity.peer(request.environ)} {request.method} {routes_setup.log_path(request.path)}')
             return jsonify(error=f'refused: {why}'), 403
         return None
 
@@ -899,7 +900,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return None
         site = authelia.site_of(request.host, signin_names or [])
         if site is None:
-            errlog.say(f'refused: a signed-in request for {authelia.host_name(request.host)[:80]!r}, which is not a sign-in name: {request.method} {request.path}')
+            errlog.say(f'refused: a signed-in request for {authelia.host_name(request.host)[:80]!r}, which is not a sign-in name: {request.method} {routes_setup.log_path(request.path)}')
             return jsonify(error='this address is not one people sign in by here: open the web UI by its sign-in name'), 403
         origin = request.headers.get('Origin')
         if origin and request.method not in ('GET', 'HEAD', 'OPTIONS') and authelia.origin_of(origin, signin_names or []) != site:
@@ -1057,7 +1058,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Server'] = 'StorageForge'
         if ACCESS_LOG == 'all' or (ACCESS_LOG == 'changes' and (request.method not in ('GET', 'HEAD') or resp.status_code >= 500
                                                                   or resp.status_code == 429)):
-            errlog.say(f'{request.remote_addr} {request.method} {request.path} {resp.status_code}')
+            errlog.say(f'{request.remote_addr} {request.method} {routes_setup.log_path(request.path)} {resp.status_code}')   # never an invite's token
         return resp
 
     @web.errorhandler(Exception)
@@ -2009,6 +2010,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
     routes_branding.register(web, ctx)     # the operator's own name, logo and favicon (white label), and the licences About shows
     routes_features.register(web, ctx)     # the feature switches of Admin → Features
+    routes_setup.register(web, ctx)        # the setup wizard: invites, the public invite page, the web authority's downloads
 
     # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
     rotation_runs: dict[tuple, dict] = {}

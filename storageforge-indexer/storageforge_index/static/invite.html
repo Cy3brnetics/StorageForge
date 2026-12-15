@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="invite.title">Join</title>
+<link rel="stylesheet" href="/invite/assets/tokens.css">
+<link rel="stylesheet" href="/invite/assets/style.css">
+</head>
+<body class="loginpage">
+<main id="invite" class="logincard">
+  <!-- The invite page (routes_setup.py): no sign-in. The same page answers every link, good or not; it learns its step from
+       /invite/<token>/status and says nothing else about the link. -->
+  <!--sf:brand-->
+  <h1 data-i18n="invite.heading">You are invited</h1>
+  <p id="invite-step" class="muted small" hidden></p>
+  <p id="invite-loading" class="muted small" data-i18n="invite.loading">Checking your link…</p>
+  <p id="invite-msg" class="st-failed small" hidden></p>
+
+  <section id="step-bad" class="stack" hidden>
+    <p data-i18n="invite.bad">This link does not work: it was used, it expired or it was taken back. Ask whoever invited you for a new one.</p>
+  </section>
+
+  <section id="step-trust" class="stack" hidden>
+    <h2 data-i18n="invite.trust.heading">Trust this server</h2>
+    <p class="small" data-i18n="invite.trust.lede">Your device does not know this server's certificate authority yet. Download it for your device and install it as trusted: it vouches for this server's own names and for nothing else.</p>
+    <p class="small"><span data-i18n="invite.trust.fingerprint">Before you install it, check that its fingerprint is this one:</span> <code id="ca-fp"></code></p>
+    <ul class="small">
+      <li><a href="/ca.crt" download data-i18n="invite.trust.crt">Windows, Android, Linux and Firefox (.crt)</a></li>
+      <li><a href="/ca.mobileconfig" download data-i18n="invite.trust.apple">iPhone, iPad and Mac (a profile)</a></li>
+      <li><a href="/ca.cer" download data-i18n="invite.trust.cer">Other systems (.cer)</a></li>
+    </ul>
+    <p class="muted small" data-i18n="invite.trust.reload">Once it is installed, open your link again: the browser shows no warning any more.</p>
+    <button type="button" id="trust-next" class="btn pri" data-i18n="invite.trust.next">Continue</button>
+  </section>
+
+  <form id="step-password" class="stack" hidden>
+    <h2 data-i18n="invite.password.heading">Choose your password</h2>
+    <p class="muted small" data-i18n="invite.password.lede">At least 12 characters. A few words you can remember make a good one.</p>
+    <label class="field col"><span data-i18n="invite.password.label">Password</span><input id="pw1" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+    <label class="field col"><span data-i18n="invite.password.again">The same password again</span><input id="pw2" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+    <button type="submit" id="pw-submit" class="btn pri" data-i18n="invite.password.submit">Set my password</button>
+  </form>
+
+  <section id="step-factor" class="stack" hidden>
+    <h2 data-i18n="invite.factor.heading">Sign in and add your second factor</h2>
+    <p class="small" data-i18n="invite.factor.lede">Sign in at the portal with your name and the password you chose. It then asks you to add a second factor: an authenticator app or a security key.</p>
+    <a id="portal" class="btn pri" href="/authelia/" target="_blank" rel="noopener" data-i18n="invite.factor.portal">Sign in at the portal</a>
+    <p class="muted small" data-i18n="invite.factor.wait">Keep this page open: it moves on by itself once your second factor is added.</p>
+    <button type="button" id="factor-check" class="btn ghost sm" data-i18n="invite.factor.check">Check again</button>
+  </section>
+
+  <section id="step-device" class="stack" hidden>
+    <h2 data-i18n="invite.device.heading">Set up this device on the storage network</h2>
+    <p class="small" data-i18n="invite.device.lede">Optional. Whoever invited you offers this device a place on the private storage network. Setting it up takes a few minutes and can be done later.</p>
+    <a class="btn pri" href="/#/topo/infra?sub=sfnet" data-i18n="invite.device.open">Open device setup</a>
+    <button type="button" id="device-skip" class="btn ghost sm" data-i18n="invite.device.skip">Not now</button>
+  </section>
+
+  <section id="step-done" class="stack" hidden>
+    <h2 data-i18n="invite.done.heading">You are all set</h2>
+    <p class="small" data-i18n="invite.done.lede">Your link is used up. From now on, sign in with your name, your password and your second factor.</p>
+    <a class="btn pri" href="/" data-i18n="invite.done.open">Open the web interface</a>
+  </section>
+
+  <noscript data-i18n="invite.noscript">Turn on JavaScript to use this page.</noscript>
+</main>
+<script src="/invite/assets/locales.js"></script>
+<script src="/invite/assets/i18n.js"></script>
+<script src="/invite/assets/invite.js"></script>
+</body>
+</html>

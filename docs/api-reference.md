@@ -4,7 +4,7 @@ The web UI is built on this API; anything it does can be scripted.
 
 ## Conventions
 
-- **Session.** Every `/api/*` route except the bearer-token reports (`/api/jobs/report`, `/api/jobs/state`, `/api/scheduler/report`, `/api/security/report`) needs a session at the [sign-in service](security.md#accounts-and-sessions): the proxy asks it about each request and tells the app who it is. A script signs in at the sign-in service's own API with a cookie jar, a password and a TOTP code (below). Without a session an API call answers 401 `{"error", "signin": "/authelia/"}`.
+- **Session.** Every `/api/*` route except the bearer-token reports (`/api/jobs/report`, `/api/jobs/state`, `/api/scheduler/report`, `/api/security/report`) needs a session at the [sign-in service](security.md#accounts-and-sessions): the proxy asks it about each request and tells the app who it is. A script signs in at the sign-in service's own API with a cookie jar, a password and a TOTP code (below). Without a session an API call answers 401 `{"error", "signin": "/authelia/"}`. The invite link's routes (`/invite/…`, `/ca`) need none ([below](#the-invite-link-no-session)).
 - **Bodies** are JSON objects sent with `Content-Type: application/json`; anything else is refused with 400. Bodies are capped at 4 KiB, except a design (2 MiB).
 - **Re-confirmation.** Routes marked 🔑 need a fresh second factor taken within the last 5 minutes. Without it they answer `403 {"error", "reauth": true}`; call `POST /api/reauth` with a TOTP code (or a security key's answer) and retry.
 - **Route codes.** A session that confirms with `"route_code": true` (`POST /api/reauth`), as the web UI does at its first confirmation, gets `route_key` and `now` in the answer and must send a code with every `POST`, `PUT` and `DELETE` under `/api/keys`, `/api/bindings`, `/api/enclave`, `/api/deploy`, `/api/console`, `/api/access` and `/api/security/webauthn`: the first 8 hex digits of `HMAC-SHA256(route_key as bytes, "METHOD /api/path|" + floor(server time / 30))`, in the path (`POST /api/~1a2b3c4d/keys`) or in an `X-SF-Code` header. Without it they answer `403 {"error", "routecode": true, "now"}`. A client that never asks is not asked for codes. See [security](security.md#layers).
@@ -128,6 +128,29 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/hostlogs/rules` | `{"name", "host"?, "unit"?, "program"?, "min_level"?, "text"?, "threshold"?, "window_secs"?, "level"?, "enabled"?, "note"?}`: a new rule. Patterns are text with `*` for anything and `\|` between alternatives, never a regular expression. Refused when it would match every line; takes `hostlogs.rules`; audited |
 | PUT, DELETE | `/api/hostlogs/rules/<id>` | change or delete a rule. On a built-in rule only `enabled`, `threshold`, `window_secs`, `level` and `note` change, and it is turned off, not deleted |
 | GET | `/api/hostlogs/export?format=csv\|json\|text` | the same lines as a file, up to 20,000; audited |
+
+## Setup and invites
+
+| Method | Path | Body | |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/setup/invites` | | each invited person's latest invite: `people: [{username, role, email, status, created_by, created_at, expires_at, password_set, offer_device}]`, `status` one of `invited`, `joined`, `expired`, `revoked`; never a token or a link (`accounts.manage`) |
+| POST 🔑 | `/api/setup/invites` | `{"text", "days"?, "offer_device"?}` | one new account and one-time link per line of `text` (`name, email, role`, the email may be empty, or a CSV with that header; at most 200; up to 128 KiB of body). Answers `results: [{username, ok, url}]` or `{username, ok: false, reason}`, and `errors: [{line, text, reason}]` for lines that were not read. `url` is the full link, `https://<sign-in name>[:port]/invite/<token>`: this answer is the only place it is ever shown. `days`: 1 hour to 30, default 7. A role that can do more than your own is refused for that line. `accounts.manage`, audited `invite.create` |
+| POST 🔑 | `/api/setup/invites/<name>/renew` | `{"days"?, "offer_device"?}` | a new link for a person who has not set a password yet; the old link stops working. Answers `{username, url}`; 409 when there is no open invite (`accounts.manage`, audited `invite.renew`) |
+| POST 🔑 | `/api/setup/invites/<name>/revoke` | `{}` | takes the link back and removes the account made for it, while its person has set no password; 409 otherwise (`accounts.manage`, audited `invite.revoke`) |
+| GET | `/api/setup/state` | | the Setup page: `tls` (the certificate service's state: `mode` `authority` or `self-signed`, `ca_fingerprint`, `names`, `addresses`, `uncovered`, `leaf_not_after`, `error`, `last_request`), `people` (invites counted by status), `servers` (`total`, `scanned`), `dismissed` (`settings.manage` or `accounts.manage`) |
+| POST 🔑 | `/api/setup/tls` | `{"kind"}` | a request to the certificate service: `reissue` the web certificate, `switch` from a self-signed one to the web authority, or make a `new-authority` (devices then install it again). 202 `{request, kind}`; `state.last_request` names it once done; 503 before the service has started (`settings.manage`, audited `tls.request`) |
+
+### The invite link (no session)
+
+The person has no account yet: these routes need none, and the proxy passes no identity header to them. Each is limited to 10 requests a minute per client address (at the proxy and in the app; 429 after that). A link that is unknown, used, expired or taken back gets the same answer. The token is written to no log.
+
+| Method | Path | Body | |
+| :--- | :--- | :--- | :--- |
+| GET | `/invite/<token>` | | the invite page; the same page with 404 for a link that does not work. Audited `invite.view` or `invite.fail` |
+| GET | `/invite/<token>/status` | | `{step, ca_fingerprint, portal_url, device}`: `step` is `trust` (install the web authority first; never on the tailnet name), `password` or `factor` (sign in at `portal_url` and add a second factor); `device` says the invite offers a storage-network device. `{"step": "done"}` and nothing else once the invite went all the way through. 404 `{"error"}` for a link that does not work |
+| POST | `/invite/<token>/password` | `{"password"}` | the person's password, once: 12 to 1024 characters (400 with the reason otherwise). Of two requests one wins; the other, and any link that does not work, gets 404. Answers `{step: "factor", portal_url}`. Audited `invite.password` or `invite.fail` |
+| GET | `/invite/assets/<file>` | | the page's script, styles and words |
+| GET | `/ca`, `/ca.crt`, `/ca.cer`, `/ca.mobileconfig` | | the web authority's certificate, for a device to trust: PEM (`/ca` and `.crt`), DER, or an unsigned Apple profile; 404 while there is no authority |
 
 ## Keys, access and audit
 
