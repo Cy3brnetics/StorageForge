@@ -2144,8 +2144,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             if request.method == 'DELETE':
                 host, idx = request.args.get('host', ''), int(request.args.get('index', -1))
                 was = {k: request.args[k] for k in ('protocol', 'name', 'path') if k in request.args} or None
-                res = shares.remove_export(db, conn(), host, idx, was)
-                core.audit(conn(), actor(), 'shares.remove', 'ok', host, {'index': idx})
+                res = shares.remove_export(db, conn(), host, idx, was, actor())
+                core.audit(conn(), actor(), 'shares.remove', 'ok', host, {'index': idx, **({'queued': res['queued']} if res['queued'] else {})})
                 return jsonify(res)
             body = json_body()
             idx = body.get('index')
