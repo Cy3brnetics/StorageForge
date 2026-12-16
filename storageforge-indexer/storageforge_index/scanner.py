@@ -19,6 +19,7 @@ import posixpath
 import queue
 import re
 import select
+import subprocess
 import sys
 import threading
 import time
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 
 from .capacity import fmt_bin
 from .db import Database, DiffStats
-from .remote import (DEFAULT_EXCLUDE_NAMES, DEFAULT_EXCLUDE_PATHS, NETWORK_FS, PSEUDO_FS, TMP_FS,
+from .remote import (Deadline, DEFAULT_EXCLUDE_NAMES, DEFAULT_EXCLUDE_PATHS, NETWORK_FS, PSEUDO_FS, TMP_FS,
                      MountInfo, RemoteError, StderrTail, Transport, checksum_command, collect_inventory,
                      find_command, is_under)
 from .scansign import HashingReader
@@ -365,6 +366,9 @@ def _raw_names(path: str) -> list[bytes]:
     return [raw, undone] if undone != raw and decode(undone) == path else [raw]
 
 
+
+CHECKSUM_STALL = 1800     # seconds the checksum pass may send nothing: one huge file on a slow disk, not a host that hangs
+
 def checksum_pass(db: Database, conn, t: Transport, host_id: int, min_size: int, nice: bool = True, like_host: int | None = None) -> int:
     """Hash only files whose size collides with another file: the only possible duplicates."""
     cands = db.checksum_candidates(conn, host_id, min_size, like_host)
@@ -376,6 +380,7 @@ def checksum_pass(db: Database, conn, t: Transport, host_id: int, min_size: int,
     fed = [(raw, fid) for path, fid in by_path.items() for raw in _raw_names(path)]
     at = {raw: i for i, (raw, _) in enumerate(fed)}
     proc = t.stream(checksum_command(nice), stdin=True)
+    deadline = Deadline(t, proc, None)            # no wall limit: hashing big files is slow; a host that stops sending is stopped
 
     def feed():
         try:
@@ -392,20 +397,30 @@ def checksum_pass(db: Database, conn, t: Transport, host_id: int, min_size: int,
     threading.Thread(target=feed, daemon=True).start()
     err = StderrTail(proc.stderr)
     reader = HashingReader(proc.stdout.raw)
+    guard = StallGuard(reader, deadline.stop, CHECKSUM_STALL)
     updates = []                                  # kept until the payload is checked: nothing is written on the word of a bad one
     nxt = 0                                       # where the next line's name is among those fed
-    for (rec,) in iter_fields(io.BufferedReader(reader, 1 << 20), nfields=1):
-        digest, name = decode(rec[:64]), rec[66:]
-        i = at.get(name)
-        if i is None and b'\xef\xbf\xbd' in name:
-            i = next((j for j in range(nxt, len(fed)) if fed[j][0].decode('utf-8', 'replace').encode() == name), None)
-        if i is not None:
-            updates.append((digest, fed[i][1]))
-            nxt = i + 1
-    proc.wait()
-    err.join(5)
-    proc.stdout.close()
-    proc.stderr.close()
+    expired = False
+    try:
+        for (rec,) in iter_fields(io.BufferedReader(guard, 1 << 20), nfields=1):
+            digest, name = decode(rec[:64]), rec[66:]
+            i = at.get(name)
+            if i is None and b'\xef\xbf\xbd' in name:
+                i = next((j for j in range(nxt, len(fed)) if fed[j][0].decode('utf-8', 'replace').encode() == name), None)
+            if i is not None:
+                updates.append((digest, fed[i][1]))
+                nxt = i + 1
+        proc.wait()
+        expired = deadline.expired.is_set()          # before the closes: a limit reached while closing is not a stall
+    finally:
+        err.join(5)
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        deadline.done()
+    deadline.raise_if(expired, f'the checksum pass (nothing for {CHECKSUM_STALL} s)', CHECKSUM_STALL)
     t.check_stream(proc, reader.digest(), err.tail, 'the checksum pass')
     done = 0
     for i in range(0, len(updates), 5000):
@@ -584,8 +599,11 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
                 log(f'  network survey failed: {exc}')
         if opts.checksum:
             at_stage(opts, 'checksums')
-            hashed = checksum_pass(db, conn, t, host_id, opts.checksum_min_size, opts.nice)
-            log(f'  checksummed {hashed:,} size-collision candidates')
+            try:
+                hashed = checksum_pass(db, conn, t, host_id, opts.checksum_min_size, opts.nice)
+                log(f'  checksummed {hashed:,} size-collision candidates')
+            except subprocess.TimeoutExpired as exc:      # a stalled pass leaves the checksums as they were, never the scan unfinished
+                log(f'  checksum pass stopped: {exc}')
         at_stage(opts, 'finishing')
         status = 'ok' if not tot['failed'] else ('failed' if tot['failed'] == len(results) else 'partial')
         db.finish_scan(conn, scan_id, host_id, tot, status, time.time() - started)
