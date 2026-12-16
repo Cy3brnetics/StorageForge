@@ -2,7 +2,8 @@
 
     RulesInNginx    access rules compiled for a resource and served by the image's nginx, asked by clients at addresses of their own:
                     the first rule that matches decides, no rule matching is deny, a close is no answer at all; the WAF blocks; a
-                    target that is down is passed over; no log holds a request body
+                    target that is down is passed over; no log holds a request body; with GeoIP databases, rules by country and
+                    network decide, and an address the databases do not know is denied by a deny
     AutheliaTakes   the access_control the controller writes for an exit, read by the pinned Authelia's validate-config
     Pebble          acme.sh in the image getting a certificate from Pebble (Let's Encrypt's test authority) over HTTP-01 through
                     the exit's own nginx
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from storageforge_edge import compile_nginx as cn
 from storageforge_edge import exit as ex
+from storageforge_edge import samplemmdb
 
 IMAGE = os.environ.get('STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
 AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
@@ -65,6 +67,8 @@ import pathlib, subprocess, sys
 from storageforge_edge import exit as e
 state = pathlib.Path('/var/lib/storageforge-edge-exit')
 files = e.read_set(pathlib.Path('/set'))
+for db in pathlib.Path('/set/geoip').glob('*.mmdb'):
+    e._write(state / 'geoip' / db.name, db.read_bytes(), 0o600)
 e.put_live(files, state)
 e.AuditSink()
 sys.exit(subprocess.call(['/usr/bin/nginx', '-e', 'stderr', '-c', str(e.live_conf() / 'nginx.conf'), '-g', 'daemon off;']))
@@ -125,11 +129,13 @@ class DockerCase(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
 class RulesInNginx(DockerCase):
-    def serve(self, files: dict) -> str:
+    def serve(self, files: dict, databases: dict | None = None) -> str:
         folder = self.tmp / 'set' / 'exit'
         for rel, text in files.items():
             ex._write(folder / rel, text, 0o644)
-        for d in [self.tmp / 'set', *[p for p in folder.rglob('*') if p.is_dir()], folder]:
+        for name, data in (databases or {}).items():
+            ex._write(self.tmp / 'set' / 'geoip' / name, data, 0o644)
+        for d in [self.tmp / 'set', *[p for p in (self.tmp / 'set').rglob('*') if p.is_dir()]]:
             os.chmod(d, 0o755)
         name = self.run_container('exit', 2, '--read-only', '--tmpfs', '/tmp', '--tmpfs', '/run/storageforge-edge-exit:mode=0711',
                                   '--tmpfs', '/var/lib/storageforge-edge-exit:mode=0700', '--tmpfs', '/etc/storageforge-edge',
@@ -204,6 +210,38 @@ class RulesInNginx(DockerCase):
         self.assertEqual(verdicts[('25', '/', 403)], ('deny', 'default'))
         self.assertEqual(verdicts[('24', '/api/x', 200)], ('allow', '5'))
         self.assertEqual({l['group'] for l in lines if l['tls']} - {'X25519MLKEM768'}, set(), 'curl here speaks the hybrid group')
+
+    def test_rules_by_country_and_network_with_the_databases(self):
+        P = self.prefix
+        self.run_container('t1', 10, '--read-only', '--entrypoint', PY, IMAGE, '-c', TARGET, 't1')
+        anyone = {'action': 'allow', 'match': {'source': ['any']}}
+        rules = {'nocountry': [{'action': 'deny', 'match': {'country': ['RU']}}, anyone],
+                 'noasn': [{'action': 'deny', 'match': {'asn': [64512]}}, anyone],
+                 'nosource': [{'action': 'deny', 'match': {'source': ['@blocked']}}, anyone],
+                 'onlyde': [{'action': 'allow', 'match': {'source': ['@home']}}]}
+        lists, now = {'blocked': ['country:RU'], 'home': ['country:DE']}, int(time.time())
+        files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(''),
+                 'certs.json': json.dumps({'domains': [{'domain': f'{n}.example.test'} for n in rules]})}
+        for name, rows in rules.items():
+            res = {'name': name, 'domain': f'{name}.example.test', 'protocol': 'http', 'waf_mode': 'block', 'paranoia': 1, 'login': 'none',
+                   'rules': rows, 'targets': [{'address': f'{P}.10', 'port': 8080, 'site': 'a'}]}
+            files[f'http/{name}.conf'], files[f'modsec/{name}.conf'] = cn.http_conf(res, lists, now), cn.modsec_conf(res, now)
+        files['stream/tcp.conf'] = cn.stream_conf({'name': 'tcp', 'protocol': 'tcp', 'port': 2222, 'rules': rules['nocountry'],
+                                                   'targets': [{'address': f'{P}.10', 'port': 8080, 'site': 'a'}]}, lists)
+        exit_ = self.serve(files, {'country.mmdb': samplemmdb.country({f'{P}.21/32': 'DE', f'{P}.22/32': 'RU'}),
+                                   'asn.mmdb': samplemmdb.asn({f'{P}.21/32': (64500, 'Sample One'), f'{P}.22/32': (64512, 'Sample Two')})})
+        # .23 is in neither database
+        want = {21: ['200', '200', '200', '200'], 22: ['403', '403', '403', '403'], 23: ['403', '403', '403', '403']}
+        for ip, codes in want.items():
+            self.assertEqual(self.ask(ip, [[f'{n}.example.test', 'GET', '/', ''] for n in rules], 2), codes, f'{list(rules)} from .{ip}')
+        for ip, answers in ((21, True), (22, False), (23, False)):
+            got = docker('run', '--rm', '--name', f'{self.net}-tcp{ip}', '--network', self.net, '--ip', f'{P}.{ip}', '--entrypoint', 'curl', IMAGE,
+                         '-s', '--max-time', '10', f'http://{P}.2:2222/', check=False).stdout
+            self.assertEqual(got.startswith('target t1'), answers, f'TCP from .{ip}: {got!r}')
+        for log in ('access.json', 'stream.json'):
+            lines = [json.loads(l) for l in docker('exec', exit_, 'cat', f'/var/log/storageforge-edge-exit/{log}').stdout.splitlines() if l]
+            self.assertEqual({(l['client'].rsplit('.', 1)[1], l['country'], l['asn'], l['asn_org']) for l in lines},
+                             {('21', 'DE', '64500', 'Sample One'), ('22', 'RU', '64512', 'Sample Two'), ('23', '', '', '')}, log)
 
 
 @unittest.skipUnless(shutil.which('docker'), 'needs docker')

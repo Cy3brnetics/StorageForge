@@ -180,15 +180,17 @@ def clock_conf(today: dt.date, days_back: int = 7, days_ahead: int = 400) -> str
 
 def geoip_conf(country_db: str | None, asn_db: str | None, stream: bool = False) -> str:
     """$sfe_country, $sfe_asn and $sfe_asn_org (the network's name, for the visitors' table) from the exit's DB-IP Lite databases, or
-    "" for each when it has none yet (the exit fetches them)."""
+    "" for each when it has none yet (the exit fetches them). An address a database does not know is "" too, the module's own default,
+    which a deny by country or ASN counts on (_rule_flag). default= is never written: the module refuses it empty, and default="" is
+    two quote characters to nginx, which no map's "" matches, so such a deny would let the address in."""
     lines = ['# GeoIP2 from DB-IP Lite (CC BY 4.0, db-ip.com): written by the exit when it has the databases']
     if country_db:
-        lines += [f'geoip2 {q(country_db)} {{', '    $sfe_country default= country iso_code;', '}']
+        lines += [f'geoip2 {q(country_db)} {{', '    $sfe_country country iso_code;', '}']
     else:
         lines += ['map $remote_addr $sfe_country { default ""; }']
     if asn_db:
-        lines += [f'geoip2 {q(asn_db)} {{', '    $sfe_asn default= autonomous_system_number;',
-                  '    $sfe_asn_org default= autonomous_system_organization;', '}']
+        lines += [f'geoip2 {q(asn_db)} {{', '    $sfe_asn autonomous_system_number;',
+                  '    $sfe_asn_org autonomous_system_organization;', '}']
     else:
         lines += ['map $remote_addr $sfe_asn { default ""; }', 'map $remote_addr $sfe_asn_org { default ""; }']
     return '\n'.join(lines) + '\n'
