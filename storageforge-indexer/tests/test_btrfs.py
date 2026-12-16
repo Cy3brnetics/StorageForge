@@ -213,6 +213,7 @@ class Scripts(unittest.TestCase):
 ok() { echo "ok: $*"; }; info() { echo "info: $*"; }; conflict() { echo "conflict: $*"; }; later() { echo "later: $*"; }
 try() { "$@"; }; need() { :; }; act() { ((APPLY)) || { echo "would: $*"; return 1; }; }
 dev_guard() { :; }; mountpoint() { [[ -e $MOUNTED ]]; }; stat() { echo btrfs; }; blkid() { :; }
+mounted() { [[ -e $MOUNTED ]]; }; mount_fs() { [[ -e $MOUNTED ]] && echo btrfs; }
 """
     BTRFS = r"""#!/bin/bash
 echo "btrfs $*" >>"$LOG"
