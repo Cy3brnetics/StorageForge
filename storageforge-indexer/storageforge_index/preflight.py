@@ -110,7 +110,7 @@ exit 0"""
 
 def recheck(db, conn, host: str, facts: dict, timeout: int = 30) -> dict:
     """facts with what LIVE says now in place of the scan's: bash, sudo, the init system and OpenSSH's version. Raises when the host
-    cannot be asked (no scan key bound to it, ssh fails)."""
+    cannot be asked (no scan key bound to it, or ssh failed)."""
     from .gitrepos import open_host_transport
     with open_host_transport(db, conn, host, 'scan') as t:
         out = t.run(LIVE, timeout=timeout)
