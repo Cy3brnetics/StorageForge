@@ -141,6 +141,7 @@ MEDIUM = {
     'test_wave_tlstruth.NothingComesBack',  # an API connection removed while its check runs, one removal held open for 1 s
     'test_wave_hostinput.MeasureRoute',     # the app and its sign-in per test, posting alias bombs, deep nesting and bad shapes to /api/infra/measure
     'test_wave_hostinput.Numbers',          # the app and its sign-in per test, posting non-finite and oversized numbers through the measure routes
+    'test_ssh_timeout.RealSshd',            # an sshd on 127.0.0.1: a command that hangs on the host ends at its timeout, over the master too
     'test_wave_devicesecrets.RealSshd',     # an sshd on 127.0.0.1 per class: the command each exec request carried, with every process's command line watched
     'test_wave_pg.RealPg',           # pg_dump, pg_restore and psql against the STORAGEFORGE_TEST_PG server: a restore takes it seconds
     'test_wave_pg.RealPgSite',       # archive and reset of a site there, each with a restore of the archive's dump

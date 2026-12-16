@@ -141,6 +141,9 @@ def parse_survey(text: str) -> tuple[list[dict], bool]:
     return repos, True
 
 
+
+SURVEY_TIMEOUT = 3600     # seconds for the whole git survey of a host: a backstop, each git and du call there has its own 20 s
+
 def survey(db, conn: Conn, t, host_id: int, scan_id: int) -> dict:
     """Ask the host's git about every repository the index knows on it, and replace this host's rows."""
     paths, working = candidates(conn, host_id)
@@ -148,6 +151,8 @@ def survey(db, conn: Conn, t, host_id: int, scan_id: int) -> dict:
         conn.execute('DELETE FROM git_repos WHERE host_id = :h', {'h': host_id})
         return {'repos': 0}
     proc = t.stream(SURVEY, stdin=True)
+    from .remote import Deadline
+    deadline = Deadline(t, proc, SURVEY_TIMEOUT)    # a git stuck on a dead mount must not hold the scan forever
 
     def feed():
         try:
@@ -165,12 +170,21 @@ def survey(db, conn: Conn, t, host_id: int, scan_id: int) -> dict:
     from .remote import StderrTail
     err = StderrTail(proc.stderr)
     from .remote import read_capped
-    raw = read_capped(proc, 'git survey')
+    expired = False
+    try:
+        raw = read_capped(proc, 'git survey')
+        proc.wait()
+        expired = deadline.expired.is_set()          # before the closes: a limit reached while closing is not a timeout
+    finally:
+        err.join(5)
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        deadline.done()
+    deadline.raise_if(expired, 'the git survey', SURVEY_TIMEOUT)
     out = decode(raw)                                    # as the index writes names, so a path comes back as asked
-    proc.wait()
-    err.join(5)
-    proc.stdout.close()
-    proc.stderr.close()
     import hashlib
     t.check_stream(proc, hashlib.sha256(raw).hexdigest(), err.tail, 'the git survey')      # signed on the host (scansign.py)
     repos, have_git = parse_survey(out)
