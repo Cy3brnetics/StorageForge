@@ -56,12 +56,13 @@ DEV_PIN = re.compile(r'^EDGE-ADMIN-DEVICE client=(\S+) exit=(\S+) address=(\S+) 
                      re.M)
 CTL_DIR = '/etc/storageforge-edge'
 PIN = re.compile(r'^EDGE-CONTROLLER-PIN url=(\S+) EDGE-IDENT fingerprint=([0-9a-f]{64}) tls=([0-9a-f]{64}) port=([0-9]*)\s*$', re.M)
+FIRST_ADMIN = re.compile(r'^EDGE-FIRST-ADMIN name=([a-z0-9][a-z0-9._-]{0,63})\s*$', re.M)
 WAIT = 300
 
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
 # ── the edge controller, as a compose service ───────────────────────
-t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} guard64=${10:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind ep cep tok f line way
+t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} guard64=${10:-} admin=${11:-} email=${12:-} asecret=${13:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind ep cep tok f line way
   compose=$d/compose.yml
   if ! command -v docker >/dev/null; then
     if [[ $state == absent ]]; then ok "Docker is not installed, so no edge controller runs here from it"; return 0; fi
@@ -119,9 +120,37 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
     edge_ui_guard "$port" "$guard64" "$e" || return 0
     line=$($e ident) || { conflict "the edge controller did not say who it is"; return 0; }
     echo "EDGE-CONTROLLER-PIN url=$url $line"
+    edge_first_admin "$e" "$admin" "$email" "$asecret" "$compose"
   else
     missing "would: trust this controller as its admin client, make the edge network on udp ${wgport:-its port} when there is none, wait for its link to join it, and a token for each node on this host"
     [[ -n $guard64 ]] && missing "would: refuse tcp $port on this host to everything but the network of $bind, the edge network and the remote devices"
+    [[ -n $admin ]] && missing "would: make $admin the first admin of its sign-in service, unless a user of that name is there already"
+  fi
+  return 0
+}
+
+# the first admin of the sign-in service: made once, its password from the secrets folder on stdin (never a command line), the file
+# removed once the user exists. A user of that name that is there already is left as it is
+edge_first_admin() { local e=$1 name=$2 email=$3 secret=$4 compose=$5 f line
+  [[ -n $name ]] || return 0
+  [[ -n $secret ]] && f=$(tun_secret_file "$secret")
+  if $e authelia user list --json 2>/dev/null | grep -qF "\"username\": \"$name\""; then
+    ok "$name is a user of the sign-in service already: left as it is"
+    [[ -n $f ]] && rm -f -- "$f"
+    echo "EDGE-FIRST-ADMIN name=$name"
+    return 0
+  fi
+  if [[ -z $f || ! -r $f ]]; then
+    conflict "the password of the first admin $name is not here: make the user on this host with docker compose -p sf-edge -f $compose exec edge storageforge-edge authelia user add $name --role admin, or save the edge plan again with a password and apply it"
+    return 0
+  fi
+  act "make $name the first admin of the sign-in service, the password from the vault on standard input" || return 0
+  if line=$($e authelia user add "$name" --role admin ${email:+--email "$email"} --password-stdin <"$f" 2>&1); then
+    rm -f -- "$f"
+    ok "$name is the first admin of the sign-in service: sign in on the page and register a second factor (its one-time code: authelia codes, on this host)"
+    echo "EDGE-FIRST-ADMIN name=$name"
+  else
+    conflict "the first admin $name was not made: $(printf "%s" "$line" | tail -n 2 | tr "\n" " " | head -c 300)"
   fi
   return 0
 }
@@ -251,9 +280,12 @@ def local_nodes(p: dict) -> list[tuple[str, str]]:
 
 
 def _ctl_args(conn, t) -> list[str]:
+    """The words after CTL_ARGS: the compose file, this controller's key and the guard (base64), then the first admin's name, email and
+    vault secret (empty when none is made). Every way out gives as many words."""
     p = t.get('params') or {}
+    admin = _admin_words(p)
     if p.get('state') == 'absent':
-        return ['', '', '']
+        return ['', '', '', '', '', '']
     image, proxy, link = _images(conn)
     try:
         text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '', link,
@@ -261,10 +293,28 @@ def _ctl_args(conn, t) -> list[str]:
         nets = guard_nets(p)
         guard = ui_guard_ruleset(int(p['port']), nets) if nets else ''
     except (KeyError, ValueError, TypeError):
-        return ['', '', '']
+        return ['', '', ''] + admin
     key = edgeconnection.admin_public(conn) if conn is not None else None
     return [base64.b64encode(text.encode()).decode(), edgeconnection.admin_public_text(key) if key else '',
-            base64.b64encode(guard.encode()).decode() if guard else '']
+            base64.b64encode(guard.encode()).decode() if guard else ''] + admin
+
+
+def _admin_words(p: dict) -> list[str]:
+    from .edgedeploy import ADMIN_EMAIL, ADMIN_USER
+    name, email, secret = (str(p.get(k) or '') for k in ('admin_user', 'admin_email', 'admin_secret'))
+    if not ADMIN_USER.fullmatch(name) or (email and not ADMIN_EMAIL.fullmatch(email)) or not NAME.fullmatch(secret):
+        return ['', '', '']
+    return [name, email, secret]
+
+
+def _ctl_secrets(conn, t) -> list[tuple[str, str]]:
+    """The first admin's password, delivered as a file while the vault holds it: once the user exists it is taken out, and a rerun
+    of the plan finds the user and needs none."""
+    p = t.get('params') or {}
+    name = _admin_words(p)[2]
+    if not name or p.get('state') == 'absent' or conn is None or not edgeconnection.has_secret(conn, name):
+        return []
+    return [(name, 'file')]
 
 
 def guard_nets(p: dict) -> list[str]:
@@ -358,10 +408,19 @@ def _check_ctl(conn, c, h, p, say):
     except ValueError as exc:
         say('crit', f'the guard of its page: {exc}')
     say('note', 'it trusts this controller\'s public key as its admin client (signed requests, no token) and prints its fingerprint and certificate\'s '
-                'SHA-256, which this controller pins. Its own admins are users of its sign-in service: make the first with `authelia user add` there')
+                'SHA-256, which this controller pins')
+    if p.get('admin_user'):
+        if _admin_words(p)[0] != p['admin_user']:
+            say('crit', 'the first admin is a name of lower-case letters, digits, dots, dashes and underscores, with an email such as alice@example.org')
+        else:
+            say('note', f'then makes {p["admin_user"]} the first admin of its sign-in service, unless a user of that name is there already: the password '
+                        f'comes from the vault ({p.get("admin_secret")}) on standard input, and leaves the vault once the user exists')
+    else:
+        say('note', 'its own admins are users of its sign-in service: make the first with `authelia user add` there')
 
 
 def _on_ctl_output(db, host: str, tasks: list[dict], output: str) -> None:
+    _on_first_admin(db, output)
     m = None
     for m in PIN.finditer(output or ''):
         pass
@@ -374,6 +433,20 @@ def _on_ctl_output(db, host: str, tasks: list[dict], output: str) -> None:
         if m[4]:
             row['network_port'] = int(m[4])
             edgeconnection._save(c, row, 'system')
+
+
+def _on_first_admin(db, output: str) -> None:
+    """The step said the first admin exists (made now, or there already): its password leaves the vault, and the setup checklist
+    knows. Only on that line: a run that failed before it keeps the password for the next."""
+    m = None
+    for m in FIRST_ADMIN.finditer(output or ''):
+        pass
+    if not m:
+        return
+    from . import deploy
+    with deploy.hook_conn(db) as c:
+        c.execute('DELETE FROM device_credentials WHERE name = :n', {'n': edgeconnection.ADMIN_SECRET})
+        edgeconnection.alerts.set_setting(c, edgeconnection.FIRST_ADMIN_KEY, {'name': m[1], 'at': int(time.time())}, 'system')
 
 
 def _check_device(conn, h, p, say):
@@ -696,6 +769,8 @@ def _no_ansible(t, conn=None):
 
 
 changes.CHECKS['edgerule'] = re.compile(r'none|public|addresses')
+changes.CHECKS['edgeuser'] = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+changes.CHECKS['edgeemail'] = re.compile(r'[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}')
 changes.register('edge-controller', {'group': 'Network', 'label': 'Run the edge controller (not lab-tested)', 'fields': [
     F('domain', 'text', 'The name browsers use', required=True, placeholder='edge.example.net'),
     F('bind', 'ipv4', 'Published on (address: the host\'s LAN address, or 127.0.0.1)', required=True, default='127.0.0.1', placeholder='192.168.1.20'),
@@ -710,13 +785,17 @@ changes.register('edge-controller', {'group': 'Network', 'label': 'Run the edge 
     F('guard', 'text', 'On a host that runs an exit too: the networks its port stays open to (CIDR, space-separated)', placeholder='192.168.1.0/24',
       added=True),
     F('admin', 'choice', 'How this controller reaches it: at its address, or over the edge network', options=['direct', 'edge'], default='direct',
-      added=True)],
+      added=True),
+    F('admin_user', 'edgeuser', 'The first admin of its sign-in service (made once; empty: none)', placeholder='alice', added=True),
+    F('admin_email', 'edgeemail', 'The first admin\'s email', placeholder='alice@example.org', added=True),
+    F('admin_secret', 'name', 'Vault secret of the first admin\'s password', placeholder=edgeconnection.ADMIN_SECRET, added=True)],
     'help': 'Runs the edge controller, its sign-in service and its proxy as a compose service, trusts this controller as its admin client and '
             'pins it here. Its page is published on the address given only: a public one is refused unless you say it is meant. '
             'Removing it keeps its volumes.'},
     CTL_ARGS, lambda p: 'Stop the edge controller' if p['state'] == 'absent' else f'Run the edge controller for {p.get("url") or "its nodes"}',
     _check_ctl, _ansible('t_edge_controller', CTL_ARGS, _ctl_args), args_of=_ctl_args)
 changes.EXTRA['edge-controller']['on_output'] = _on_ctl_output
+changes.SECRETS_OF['edge-controller'] = _ctl_secrets
 
 DEV_ARGS = ('client', 'exit', 'public', 'secret', 'wait')
 changes.register('edge-admin-device', {'group': 'Network', 'label': 'This controller as a device of an edge exit (not lab-tested)', 'fields': [

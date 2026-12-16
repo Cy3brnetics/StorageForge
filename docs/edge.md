@@ -28,23 +28,39 @@ phone ──WireGuard──┘          ▲
 **Infrastructure → Edge → Set up…** opens the wizard. It reads what StorageForge already knows about every scanned host and asks, one
 step at a time:
 
-1. **Placement**: where the edge controller runs. On an exit (the default: the management survives the loss of every site), on a site
-   host (it stays inside the network it serves), or beside the main controller (both are lost together with that machine). Its page
-   is published on the host's LAN address, or on 127.0.0.1 when it has none: never on the internet unless you tick **I want my
-   management page on the internet** (see [Its own page](#its-own-page-not-on-the-internet)). **This controller runs on** names the
-   host StorageForge itself runs on, so the wizard can tell whether it reaches that address.
-2. **Exits**: only hosts that can be one are selectable; the others are greyed with the reason (not scanned, its network not read,
-   no public IPv4, 80/tcp, 443/tcp or the edge network's port in use, an unsupported distribution, an appliance, no way to install
-   Docker). Each exit can take remote devices on a port of its own; a resource can be on several exits, each with a role
-   (step 4). A Proxmox VE host with one public address offers two ways in: an existing guest behind
-   it, or a new Debian 13 LXC container or VM made by the plan; the step shows the forwards it will add on the Proxmox host.
-3. **Sites**: each with its allow list (`address:port`, `/udp` for UDP). A host with no container runtime gets the Toolbox's Docker
-   install in the same plan.
-   A site on the edge controller's own host is set up by the second plan, once an exit has joined: a site enrols through one.
-4. **The first resource**, optional: its name, domain, its exits with a role each (active, standby, drain or not on it; every exit
-   active by default: it is in DNS at each healthy one), a target on a site, and a first rule (none, open to everyone, or from some
-   addresses). With no rule it serves nobody. See [several exits](edge-exit.md#several-exits).
-5. **Review**: what the plan will do, then **Save the plan**.
+- **Placement**: where the edge controller runs. On an exit (the default: the management survives the loss of every site), on a site
+  host (it stays inside the network it serves), or beside the main controller (both are lost together with that machine). Its page
+  is published on the host's LAN address, or on 127.0.0.1 when it has none: never on the internet unless you tick **I want my
+  management page on the internet** (see [Its own page](#its-own-page-not-on-the-internet)). **This controller runs on** names the
+  host StorageForge itself runs on, so the wizard can tell whether it reaches that address. When it cannot (a host with no LAN
+  address, such as an exit with a public address only), StorageForge reaches the edge controller over the edge network, and then
+  this host has to be named, and be another host than the edge controller's: the step asks for it there and then, with the same
+  rule Save the plan applies (the candidates list says, for each host, whether it is needed and which hosts work).
+- **Your sign-in**: the first admin of the edge controller's own sign-in service: a name (lower-case letters, digits, `.`, `_`, `-`),
+  an email, and a password typed twice (12 characters or more, one line). The password goes into the vault only, released to the
+  edge controller's step on its host only: never into the plan, its script, a log or the audit log. Once the edge controller is
+  healthy, its step makes that user with the password on standard input (`authelia user add NAME --role admin --password-stdin`),
+  and takes the password out of the vault and off the host once the user exists. A user of that name that is there already is left
+  as it is, so applying the plan again changes nothing. There is no such step for an adopted edge controller (its users are whoever
+  installed it's), nor in **Add hosts…** and **Move…** once the edge controller runs.
+- **Exits**: only hosts that can be one are selectable; the others are greyed with the reason (not scanned, its network not read,
+  no public IPv4, 80/tcp, 443/tcp or the edge network's port in use, an unsupported distribution, an appliance, no way to install
+  Docker). Each exit lists its public addresses; when its host has more than one IPv4 address, you pick the one the exit is reached
+  at (the first, when none is picked, as plans saved before did). That address is the one everything names: the exit's enrolment,
+  the address the edge controller gives sites and DNS for it, its nameserver glue, the forwards of a Proxmox VE host. An address the
+  host does not have, an IPv6 address (listed for information: exits are reached over IPv4) and one address for two exits are
+  refused. A panel lists every public address of every host and what it is for: used by an exit, free, or why its host cannot be
+  an exit. Each exit can take remote devices on a port of its own; a resource can be on several exits, each with a role. A Proxmox
+  VE host offers two ways in: an existing guest behind it, or a new Debian 13 LXC container or VM made by the plan; its public
+  address is picked among the host's, and the step shows the forwards it will add on the Proxmox host.
+- **Sites**: each with its allow list (`address:port`, `/udp` for UDP). A host with no container runtime gets the Toolbox's Docker
+  install in the same plan. A site on the edge controller's own host is set up by the last plan, once an exit has joined: a site
+  enrols through one.
+- **Domains**: each domain external (its nameservers are exits, or its DNS is kept by hand) or internal (private networks only).
+- **The first resource**, optional: its name, domain, its exits with a role each (active, standby, drain or not on it; every exit
+  active by default: it is in DNS at each healthy one), a target on a site, and a first rule (none, open to everyone, or from some
+  addresses). With no rule it serves nobody. See [several exits](edge-exit.md#several-exits).
+- **Review**: what the plan will do, then **Save the plan**.
 
 The answers become ordinary plans, checked against the index like any plan and installing nothing until it is
 applied: the edge controller's container (with Docker first when the host has none), the enrolment of each node in the controller
@@ -58,6 +74,34 @@ them. The edge controller's step waits for its link to join the edge network bef
 ever given the controller's address. A second plan (**Edge: the rest, once the exits have joined**) asks the exit for its
 certificate, checks that it serves the resource, and sets up a site on the controller's own host. A new Proxmox VE guest takes a plan of its
 own first: apply it, add the guest as a host and scan it, then run the wizard again and pick it.
+
+### Finish setup
+
+After **Save the plan**, the wizard shows a **Finish setup** list, and the Edge tab keeps showing it until everything on it is done.
+Each item follows what StorageForge sees, by itself, while it is on screen:
+
+- **The plans, in the order to apply them**: not applied, running, done or failed, each with **Open in Changes**. Plans are applied
+  in Changes, as any plan is; the list never applies one. A plan saved again with other tasks is a plan to apply again.
+- **The exits join**: from the nodes the edge controller last reported.
+- **At the registrar**, for each domain whose nameservers are exits: its NS records and their glue with the exits' real addresses
+  (`ns1.<domain>` is the first nameserver exit's address, and so on), each with a copy button; and its DS records once the edge
+  controller reports them (after DNSSEC is turned on for the domain on its page).
+- **DNS records to add by hand**, for a resource whose domain's DNS is kept by hand (its name to its active exits' addresses), and
+  the edge controller's name on the LAN when its page is published on a LAN address.
+- **The edge controller's page**: its address, the SHA-256 of its certificate to compare with what the browser shows, the first
+  admin to sign in as, and the second factor to register. The one-time code that registration asks for is written on the edge
+  controller's host, and the edge controller's admin API does not hand it out: read it there with
+  `docker compose -p sf-edge -f /etc/storageforge-edge/compose.yml exec edge storageforge-edge authelia codes`
+  ([The first admin](edge-standalone.md#the-first-admin)).
+- **Edge: the rest, once the exits have joined**: the last plan. It waits until the plans before it are applied and every exit has
+  joined: applied earlier, its certificate and route steps fail.
+- **The first resource answers**: **Check now** asks `https://<its domain>/` once from StorageForge (any answer below 500 counts: a
+  sign-in page is the resource answering). A network that does not loop its own public addresses back gives no answer from inside
+  it: check from outside too.
+
+What StorageForge cannot see (the registrar, DNS kept elsewhere, the page and the second factor) you mark done yourself, once it no
+longer waits on a plan; a done item keeps its records under **Details**. A later save (**Add hosts…**, **Move…**) keeps those marks
+for the items it leaves as they were, and clears the others. Items whose data is not there yet say what they wait for. The list is the edge plans' own: removing the edge takes it away.
 
 **Add hosts…**, **Move…** and **Remove…** use the same wizard from where things stand. Remove takes every node's container (its keys
 too, when destructive steps are allowed), the Proxmox forwards and the edge controller away, after one last backup, which stays on the

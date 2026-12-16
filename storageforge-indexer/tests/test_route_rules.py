@@ -261,6 +261,9 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/edge/plan'),                   # likewise: the edge deploy wizard's plan
     ('POST', '/api/edge/refresh'),                # one signed read of the edge controller's status
     ('POST', '/api/edge/offered'),                # the certificate an address presents, with nothing sent but the handshake
+    ('POST', '/api/edge/check'),                  # the wizard's answers checked: reads only, saves nothing
+    ('POST', '/api/edge/setup-status/mark'),      # a checklist item ticked: a setting, nothing run
+    ('POST', '/api/edge/setup-status/check'),     # one HTTPS request to the first resource's own name
     ('POST', '/api/sfnet/directory/plan'),        # likewise
     ('POST', '/api/sfnet/rules/plan'),            # likewise: the default deny on each member, loaded when the plan is deployed
     ('POST', '/api/access-rules/evaluate'),             # a what-if against the rules: reads only
@@ -440,6 +443,7 @@ AUDITED_ELSEWHERE = {
 NOT_AUDITED = {
     'api_dsl_compile': 'reads only: text in, text out',
     'api_edge_offered': 'reads only: the certificate an address presents, nothing sent but the handshake',
+    'api_edge_check': 'reads only: the wizard\'s answers checked against the index, nothing saved',
     'api_netmap_layout': 'moving a card on the network map: saved as it is dragged, a row each time would bury the log',
     'api_desktop_render': 'reads only: a profile in, the text of a configuration out',
     'api_dsl_whatif': 'reads only: rules against a copy of the facts',
