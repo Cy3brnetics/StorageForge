@@ -569,6 +569,10 @@ _USERS_LOCK = threading.RLock()
 _held = threading.local()
 
 
+def _not_set_up(where) -> AutheliaError:
+    return AutheliaError(f'{Path(where) / "users_database.yml"} is not there: run storageforge-index authelia init first')
+
+
 @contextlib.contextmanager
 def lock(where):
     """Every read-modify-write of the users file happens under this: a lock for this process's threads and flock on a file beside the users
@@ -582,7 +586,10 @@ def lock(where):
             finally:
                 _held.depth -= 1
             return
-        fd = os.open(Path(where) / '.users_database.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fd = os.open(Path(where) / '.users_database.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        except FileNotFoundError:                # no folder yet: what _users says when the file is missing
+            raise _not_set_up(where) from None
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             _held.depth = 1
@@ -599,7 +606,7 @@ def _users(where) -> dict:
     try:
         data = yaml.safe_load(keyfiles.read_private(path, 4 * 1024 * 1024)) or {}
     except FileNotFoundError:
-        raise AutheliaError(f'{path} is not there: run storageforge-index authelia init first') from None
+        raise _not_set_up(where) from None
     return data.get('users') or {}
 
 
