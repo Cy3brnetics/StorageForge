@@ -113,6 +113,7 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_changes_mounts.Script',       # bash running the unmount task against a mount table of its own and a umount that never answers
     'test_tlssigner.ProxyEntrypoint',   # the proxy's entrypoint, compiled with cc, in front of a stand-in nginx for a few seconds
     'test_tlssigner.Init',              # the CLI in a subprocess
     'test_files_editor.EditingInNode',   # the editor engine and its input model in node (skips without it)
