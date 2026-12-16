@@ -387,6 +387,7 @@ MEDIUM = {
     'test_edge_exit_steps.ExitStep',        # the edge-exit, edge-route and edge-cert steps' bash, against a stand-in docker
     'test_edge_exit_steps.DnatOnAHost',     # the edge-dnat step and storageforge-fwrules through the kernel's nft, in a namespace of the test's own
     'test_edge_deploy.ControllerScript',    # the edge-controller step's bash, against a stand-in docker
+    'test_edge_setup.FirstAdminScript',     # the edge-controller step's first admin, against the same stand-in docker
     'test_edge_connection.Pinning',         # the pinned client against a real TLS server on loopback
 }
 

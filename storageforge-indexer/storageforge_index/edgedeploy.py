@@ -62,10 +62,17 @@ PLACEMENTS = {
               'the host\'s LAN address; it calls out to the exits too: nothing has to be forwarded to it.',
 }
 ADMIN_PATHS = ('auto', 'direct', 'edge')
+FOLLOWUP = 'Edge: the rest, once the exits have joined'
 PORT_RANGE = (50000, 59999)
 ROLLBACK = '10'
 TEMPLATE_CT = 'debian-13-standard_13.1-2_amd64.tar.zst'
 EXIT_IMAGE = 'storageforge-edgeexit:{version}'
+# the first admin of the edge controller's sign-in service (its users file): the name as the sign-in service takes it
+# (storageforge_edge/authelia.USER), an address for its mails, and a password of 12 to 1024 characters on one line (the step hands it
+# to `authelia user add --password-stdin`, which reads one line)
+ADMIN_USER = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+ADMIN_EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}')
+ADMIN_PASSWORD = (12, 1024)
 SITE_IMAGE = 'storageforge-edgesite:{version}'
 
 
@@ -207,22 +214,72 @@ def network_port(conn) -> int:
 
 
 def candidates(conn) -> dict:
-    """Every scanned host as an exit, a site and a place for the edge controller: selectable or not, and why."""
+    """Every scanned host as an exit, a site and a place for the edge controller: selectable or not, and why. Each exit's public IPv4
+    addresses (public) are the ones it can be reached at, the first by default; addresses lists every public address of every host and
+    what it is used for. Each controller host's way_in says, for each host this controller may run on ('' for none named), whether it
+    reaches the edge controller there directly or over the edge network, and why that cannot work (way_in())."""
     port = network_port(conn)
+    state = current(conn)
     exits, sites, ctl, pves = [], [], [], []
-    for h in _host_names(conn):
-        f = facts(conn, h, port)
+    every = [(h, facts(conn, h, port)) for h in _host_names(conn)]
+    planned = {e.get('host') for e in (state.get('answers') or {}).get('exits') or [] if isinstance(e, dict)}
+    for h, f in every:
         why = _exit_reasons(f, port)
         exits.append({**f, 'ok': not why, 'why': why, 'needs_docker': not f['docker']})
         swhy = _site_reasons(f)
         sites.append({'host': h, 'node': f['node'], 'ok': not swhy, 'why': swhy, 'needs_docker': not f['docker'], 'docker': f['docker'],
                       'private': f['private']})
+        bind = default_bind(f)
+        # an exit can run there (or does, in the answers saved): else a way in over the edge network has nothing to go through, as
+        # Save the plan would say (way_in's "no exit runs there"), so Placement says so too rather than send the person to the Exits step
+        local_exit = not why or h in planned
+        ways = {m: _way(way_in(f, h, bind, 8470, False, 'auto', m or None, mf['networks'] if m else None, local_exit))
+                for m, mf in [('', f)] + every}
         ctl.append({'host': h, 'node': f['node'], 'ok': not swhy, 'why': swhy, 'public': f['public'], 'private': f['private'],
-                    'bind': default_bind(f)})
+                    'bind': bind, 'networks': f['networks'], 'needs_main_host': ways['']['path'] == 'edge' and local_exit,
+                    'local_exit': local_exit, 'way_in': ways})
         if f['proxmox'] and f['public']:
             pves.append({'host': h, 'public': f['public'], 'guests': f['guests']})
     return {'wg_port': port, 'exits': exits, 'sites': sites, 'controller': ctl, 'proxmox': pves, 'placements': PLACEMENTS,
-            'state': current(conn)}
+            'addresses': address_uses(every, {x['host']: x for x in exits}, state.get('answers')), 'state': state}
+
+
+def _way(w: dict) -> dict:
+    return {'path': w['path'], 'error': w['error']}
+
+
+def address_uses(every: list[tuple[str, dict]], exits: dict, answers: dict | None) -> list[dict]:
+    """Every public address of every host, and what it is used for in the last answers saved: [{address, version, host, state, exit,
+    text}]. state: used (by exit exit), free, unusable (the host cannot be an exit: text says why) or ipv6 (listed only: an exit is
+    reached at an IPv4 address)."""
+    uses: dict[tuple[str, str], tuple[str, str | None]] = {}
+    for e in (answers or {}).get('exits') or []:
+        if not isinstance(e, dict) or not e.get('host'):
+            continue
+        if e.get('pve') and e.get('public'):
+            uses[(e['pve'], e['public'])] = (e.get('name') or node_name(e['host']), e['host'])
+        elif e.get('address'):
+            uses[(e['host'], e['address'])] = (e.get('name') or node_name(e['host']), None)
+    out = []
+    for h, f in every:
+        why = (exits.get(h) or {}).get('why') or []
+        for a in f['public']:
+            used = uses.get((h, a))
+            if used:
+                text = f'used by exit {used[0]}' + (f', in a guest ({used[1]}) of this Proxmox VE host' if used[1] else '')
+                out.append({'address': a, 'version': 4, 'host': h, 'state': 'used', 'exit': used[0], 'text': text})
+            elif f['proxmox']:
+                out.append({'address': a, 'version': 4, 'host': h, 'state': 'free', 'exit': None,
+                            'text': 'free: an exit in a guest of this Proxmox VE host can use it'})
+            elif why:
+                out.append({'address': a, 'version': 4, 'host': h, 'state': 'unusable', 'exit': None,
+                            'text': 'this host cannot be an exit: ' + '; '.join(why)})
+            else:
+                out.append({'address': a, 'version': 4, 'host': h, 'state': 'free', 'exit': None, 'text': 'free: an exit on this host can use it'})
+        for a in f['public6']:
+            out.append({'address': a, 'version': 6, 'host': h, 'state': 'ipv6', 'exit': None,
+                        'text': 'IPv6: listed only, as an exit is reached at one of its IPv4 addresses'})
+    return out
 
 
 def current(conn) -> dict:
@@ -281,44 +338,92 @@ def _check_controller(conn, c: dict) -> dict:
     if admin not in ADMIN_PATHS:
         raise DeployError(f'how this controller reaches it is one of {", ".join(ADMIN_PATHS)}')
     return {'host': ctl_host, 'domain': domain, 'port': cport, 'bind': bind, 'url': f'https://{domain}' + ('' if cport == 443 else f':{cport}'),
-            'adopted': False, 'public_ok': public_ok, 'exposed': why, 'main_host': main, 'admin': admin, 'admin_url': None, 'guard': ''}
+            'adopted': False, 'public_ok': public_ok, 'exposed': why, 'main_host': main, 'admin': admin, 'admin_url': None, 'guard': '',
+            'first_admin': _check_first_admin(c.get('first_admin'))}
+
+
+def check_admin_password(pw, again=None) -> None:
+    """The first admin's password, as the sign-in service takes it. The errors never hold it."""
+    if not isinstance(pw, str) or not ADMIN_PASSWORD[0] <= len(pw) <= ADMIN_PASSWORD[1]:
+        raise DeployError(f'the first admin\'s password is {ADMIN_PASSWORD[0]} to {ADMIN_PASSWORD[1]} characters')
+    if any(ch in pw for ch in '\r\n\0'):
+        raise DeployError('the first admin\'s password is one line: no line breaks')
+    if again not in (None, '') and again != pw:
+        raise DeployError('the two passwords of the first admin are not the same')
+
+
+def _check_first_admin(fa) -> dict | None:
+    """{name, email} of the first admin of the edge controller's sign-in service, or None when none is asked for. Its password is
+    checked here and never kept: stage() puts it in the vault, for the edge-controller step on that host only."""
+    if fa in (None, '', {}):
+        return None
+    if not isinstance(fa, dict):
+        raise DeployError('the first admin is {name, email, password}')
+    name = str(fa.get('name') or '').strip().lower()
+    if not name:
+        if fa.get('password'):
+            raise DeployError('the first admin needs a name')
+        return None
+    if not ADMIN_USER.fullmatch(name):
+        raise DeployError('the first admin\'s name is lower-case letters, digits, dots, dashes and underscores (up to 64), and starts with a '
+                          'letter or a digit')
+    email = str(fa.get('email') or '').strip()
+    if email and (len(email) > 254 or not ADMIN_EMAIL.fullmatch(email)):
+        raise DeployError('the first admin\'s email is an address such as alice@example.org')
+    if fa.get('password') not in (None, ''):
+        check_admin_password(fa.get('password'), fa.get('password_again'))
+    return {'name': name, 'email': email}
 
 
 def _url(addr: str, port: int) -> str:
     return f'https://{f"[{addr}]" if ":" in addr else addr}' + ('' if port == 443 else f':{port}')
 
 
-def _admin_path(conn, ctl: dict, local_exits: list[dict], wg: int) -> None:
-    """How this controller reaches the edge controller, into ctl: at an address of its host (direct: the LAN address it is published on,
-    which this controller's host shares a network with, or the public one a person chose), else over the edge network, as a device of
-    the exit on that host (edge). And the guard of the page's port when an exit runs there too."""
-    f = facts(conn, ctl['host'])
-    ip = ipaddress.ip_address(ctl['bind'])
+def way_in(f: dict, host: str, bind: str, port: int, public_ok: bool, admin: str, main_host: str | None, main_nets: list[str] | None,
+           local_exit: bool) -> dict:
+    """How this controller reaches the edge controller on host (its facts f), published on bind: {'path': 'direct'|'edge', 'url', 'error'}.
+    direct: at an address of that host (the LAN address it is published on, which main_host's networks main_nets share, or the
+    public one a person chose); edge: over the edge network, as a device of the exit on that host. error: why it cannot work, for a
+    person (None when it can). Pure: check() raises the error, and candidates() gives the wizard's Placement step the same answer."""
+    ip = ipaddress.ip_address(bind)
     if ip.is_unspecified:
-        reach = list(f['private']) + (list(f['public']) if ctl['public_ok'] else [])
+        reach = list(f['private']) + (list(f['public']) if public_ok else [])
     elif ip.is_loopback:
         reach = []
     else:
-        reach = [ctl['bind']]
-    if ctl['main_host'] and ctl['main_host'] != ctl['host'] and reach:
-        from . import netfacts
-        mine = [ipaddress.ip_interface(n).network for n in _private_nets(netfacts.reading(conn, ctl['main_host']))]
+        reach = [bind]
+    if main_host and main_host != host and reach:
+        mine = [ipaddress.ip_interface(n).network for n in main_nets or []]
         reach = [r for r in reach if ipaddress.ip_address(r).is_global or any(ipaddress.ip_address(r) in n for n in mine)]
-    want = ctl['admin']
-    if want == 'direct' or (want == 'auto' and reach):
+    if admin == 'direct' or (admin == 'auto' and reach):
         if not reach:
-            raise DeployError(f'this controller has no address to reach the edge controller at: it is published on {ctl["bind"]} on {ctl["host"]}. '
-                              'Publish it on an address this controller reaches, or let this controller reach it over the edge network')
-        ctl.update(admin='direct', admin_url=_url(reach[0], ctl['port']))
+            return {'path': 'direct', 'url': None,
+                    'error': f'this controller has no address to reach the edge controller at: it is published on {bind} on {host}. '
+                             'Publish it on an address this controller reaches, or let this controller reach it over the edge network'}
+        return {'path': 'direct', 'url': _url(reach[0], port), 'error': None}
+    why = None
+    if not local_exit:
+        why = (f'this controller cannot reach the edge controller at {bind} on {host}, and no exit runs there to reach it through: put an '
+               'exit on that host, or publish the page on an address this controller reaches (its LAN address)')
+    elif not main_host:
+        why = 'say which host this controller runs on: it reaches the edge controller over the edge network, and its tunnel is set up on that host'
+    elif main_host == host:
+        why = 'this controller runs on the edge controller\'s host: publish the page on that host\'s LAN address'
+    return {'path': 'edge', 'url': None, 'error': why}
+
+
+def _admin_path(conn, ctl: dict, local_exits: list[dict], wg: int) -> None:
+    """How this controller reaches the edge controller, into ctl (way_in), and the guard of the page's port when an exit runs there too."""
+    from . import netfacts
+    f = facts(conn, ctl['host'])
+    main = ctl['main_host']
+    nets = _private_nets(netfacts.reading(conn, main)) if main and main != ctl['host'] else None
+    w = way_in(f, ctl['host'], ctl['bind'], ctl['port'], ctl['public_ok'], ctl['admin'], main, nets, bool(local_exits))
+    if w['error']:
+        raise DeployError(w['error'])
+    if w['path'] == 'direct':
+        ctl.update(admin='direct', admin_url=w['url'])
     else:
-        if not local_exits:
-            raise DeployError(f'this controller cannot reach the edge controller at {ctl["bind"]} on {ctl["host"]}, and no exit runs there to reach '
-                              'it through: put an exit on that host, or publish the page on an address this controller reaches (its LAN address)')
-        if not ctl['main_host']:
-            raise DeployError('say which host this controller runs on: it reaches the edge controller over the edge network, and its tunnel is '
-                              'set up on that host')
-        if ctl['main_host'] == ctl['host']:
-            raise DeployError('this controller runs on the edge controller\'s host: publish the page on that host\'s LAN address')
         ex = local_exits[0]
         if not ex.get('devices_port'):
             ex['devices_port'] = wg + 1
@@ -366,19 +471,26 @@ def check(conn, a: dict) -> dict:
             raise DeployError(f'{host} and {names[name]} would both be node {name}')
         names[name] = host
         item = {'host': host, 'name': name, 'standby_of': e.get('standby_of') or None, 'needs_docker': not f['docker'],
-                'devices_port': int(e['devices_port']) if e.get('devices_port') else None, 'address': (f['public'] or [None])[0]}
+                'devices_port': int(e['devices_port']) if e.get('devices_port') else None,
+                'address': None if via else _chosen(host, f, e.get('address'))}
         if via:
             pve = _need_host(conn, via.get('pve'), 'the Proxmox VE host')
             pf = facts(conn, pve, port)
             if not pf['proxmox']:
                 raise DeployError(f'{pve} is not a Proxmox VE host')
-            public = str(via.get('public') or (pf['public'] or [''])[0])
+            public = _chosen(pve, pf, via.get('public')) or ''
             guest = str(via.get('guest') or (f['private'] or [''])[0])
             if not public or not guest:
                 raise DeployError(f'{host} behind {pve}: its public address and the guest\'s address are needed')
             item.update({'pve': pve, 'iface': str(via.get('iface') or 'vmbr0'), 'public': public, 'guest': guest, 'address': public})
         exits.append(item)
     real = [e for e in exits if 'new' not in e]
+    used: dict[str, str] = {}
+    for e in real:                      # one public address is one exit: DNS hands it out, and a Proxmox VE host forwards it to one guest
+        if e.get('address') and e['address'] in used:
+            raise DeployError(f'exits {used[e["address"]]} and {e["name"]} would both use {e["address"]}: pick another public address for one of them')
+        if e.get('address'):
+            used[e['address']] = e['name']
     for e in real:                      # answers saved before several exits: a standby of an exit here
         if e['standby_of'] and e['standby_of'] not in names:
             raise DeployError(f'{e["name"]} is a standby of {e["standby_of"]}, which is not an exit here')
@@ -433,6 +545,26 @@ def check(conn, a: dict) -> dict:
 
 DOMAIN_HOSTINGS = ('exits', 'manual')
 EXIT_ROLES = ('active', 'standby', 'drain')
+
+
+def _chosen(host: str, f: dict, want) -> str | None:
+    """The public address an exit on host is reached at: the one picked, which must be one of the host's public IPv4 addresses, or its
+    first when none was (answers saved before the choice). None when it has none."""
+    pub = list(f.get('public') or [])
+    text = str(want or '').strip()
+    if not text:
+        return pub[0] if pub else None
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        raise DeployError(f'{host}: {text[:64]} is not an IP address') from None
+    if ip.version == 6:
+        raise DeployError(f'{host}: {ip} is an IPv6 address: an exit is reached at one of its public IPv4 addresses'
+                          + (f' ({", ".join(pub)})' if pub else ''))
+    if str(ip) not in pub:
+        raise DeployError(f'{host} has no public address {ip}: ' + (f'pick one of {", ".join(pub)}' if pub else 'it has no public IPv4 address')
+                          + ' (scan it again if its addresses changed)')
+    return str(ip)
 
 
 def _resource_exits(r: dict, real: list[dict]) -> list[dict]:
@@ -579,6 +711,7 @@ def plan_tasks(conn, answers: dict) -> dict:
         # address: the host's forwards match its public interface only, so its public address does not loop back
         return ':'.join([n['name'], n['kind'], n.get('address') or '', n.get('guest') or '']).rstrip(':')
 
+    first_admin = _first_admin_of(conn, ctl, answers)
     tasks = []
     if not ctl['adopted'] and not facts(conn, ctl['host'])['docker']:
         tasks.append(_docker(ctl['host']))
@@ -586,7 +719,9 @@ def plan_tasks(conn, answers: dict) -> dict:
     if not ctl['adopted']:
         tasks.append(_task('edge-controller', ctl['host'], domain=ctl['domain'], bind=ctl['bind'], port=str(ctl['port']),
                            url=ctl.get('admin_url') or url, wg_port=str(wg), nodes=' '.join(local_word(n) for n in local), state='present',
-                           public_ok=bool(ctl.get('public_ok')), guard=ctl.get('guard') or '', admin=ctl.get('admin') or 'direct'))
+                           public_ok=bool(ctl.get('public_ok')), guard=ctl.get('guard') or '', admin=ctl.get('admin') or 'direct',
+                           admin_user=first_admin['name'] if first_admin else '', admin_email=first_admin['email'] if first_admin else '',
+                           admin_secret=edgeconnection.ADMIN_SECRET if first_admin else ''))
         tasks += [node_task(n) for n in local]
     first = []
     if edge_way:
@@ -633,7 +768,7 @@ def plan_tasks(conn, answers: dict) -> dict:
         plans += [('Edge: set up the edge controller', first),
                   ('Edge: this controller\'s tunnel to it', [_task('edge-admin-link', ctl['main_host'], state='present', key=edgeconnection.WG_KEY_SECRET,
                                                                      secret=edgeconnection.WG_PSK_SECRET)])]
-    plans += [('Edge: set up', tasks), ('Edge: the rest, once the exits have joined', followup)]
+    plans += [('Edge: set up', tasks), (FOLLOWUP, followup)]
     plans = [(n, ts) for n, ts in plans if ts]
     notes = [PLACEMENTS[a['placement']]]
     if ctl['adopted']:
@@ -670,10 +805,47 @@ def plan_tasks(conn, answers: dict) -> dict:
             notes.append(f'{d["name"]}: its DNS stays where it is; the edge controller keeps its records and exports them as a zone file.')
         else:
             notes.append(f'{d["name"]}: internal, answered on private networks only (remote devices by their exit, the LAN by the edge controller).')
+    if first_admin:
+        notes.append(f'Once the edge controller runs, its plan makes {first_admin["name"]} the first admin of its sign-in service (a user of that '
+                     'name that is there already is left as it is). The password is in the vault, released to that step on '
+                     f'{ctl["host"]} only, and taken out of the vault once the user exists. Then sign in on its page and register a second '
+                     f'factor: the one-time code it asks for is read on {ctl["host"]}, with `authelia codes` in the edge controller\'s container '
+                     '(Finish setup gives the whole command).')
+    elif ctl.get('first_admin') and not ctl['adopted']:
+        notes.append(f'{ctl["first_admin"]["name"]} is the first admin of the edge controller\'s sign-in service already: nothing is asked for it.')
     if late:
         notes.append(f'Site {", ".join(n["name"] for n in late)} runs on the edge controller\'s host: it is set up by the second plan, once an exit '
                      'has joined (a site enrols through one).')
     return {'stage': 'deploy', 'tasks': first + tasks, 'followup': followup, 'plans': plans, 'answers': a, 'notes': notes}
+
+
+CODES_COMMAND = 'docker compose -p sf-edge -f /etc/storageforge-edge/compose.yml exec edge storageforge-edge authelia codes'
+
+
+def raw_password(answers) -> str | None:
+    """The first admin's password as the wizard sent it, or None. Never kept: stage() puts it in the vault."""
+    c = answers.get('controller') if isinstance(answers, dict) else None
+    fa = c.get('first_admin') if isinstance(c, dict) else None
+    pw = fa.get('password') if isinstance(fa, dict) else None
+    return pw if isinstance(pw, str) and pw else None
+
+
+def _first_admin_of(conn, ctl: dict, answers: dict) -> dict | None:
+    """The first admin the edge-controller step makes, or None: none was asked for, the controller is adopted, or it is made already
+    (its step said so) or the controller runs already and no new password was given (Add hosts, Move). A first admin of a controller
+    that does not run yet needs its password, now or in the vault from an earlier save."""
+    fa = ctl.get('first_admin')
+    if not fa or ctl['adopted']:
+        return None
+    made = alerts.get_setting(conn, edgeconnection.FIRST_ADMIN_KEY)
+    given = raw_password(answers) is not None
+    if not given and isinstance(made, dict) and made.get('name') == fa['name']:
+        return None
+    if given or edgeconnection.has_secret(conn, edgeconnection.ADMIN_SECRET):
+        return fa
+    if edgeconnection.get(conn):
+        return None
+    raise DeployError(f'the first admin {fa["name"]} needs a password ({ADMIN_PASSWORD[0]} characters or more)')
 
 
 def removal_tasks(conn) -> list[dict]:
@@ -745,8 +917,31 @@ def stage(conn, answers: dict | None, actor: str, remove: bool = False, db=None)
         except VaultError as exc:
             raise DeployError(f'this controller\'s WireGuard key for its way in could not be made: {exc}') from None
     made = plan_tasks(conn, answers)
+    pw = raw_password(answers)
+    stored = False
+    if pw and made['stage'] == 'deploy' and any(t['type'] == 'edge-controller' and t['params'].get('admin_secret') for t in made['tasks']):
+        if db is None:
+            raise DeployError('the first admin\'s password goes into the vault, which this needs')
+        import time
+        from .vault import Vault, VaultError
+        try:
+            with Vault(db, conn).unlock() as v:
+                v.store_credential(edgeconnection.ADMIN_SECRET, 'secret', pw, policy={'hosts': [ctl['host']], 'steps': ['edge-controller']},
+                                   made={'origin': 'given', 'created_at': int(time.time())})
+            stored = True
+        except VaultError as exc:
+            raise DeployError(f'the first admin\'s password could not be put in the vault: {exc}') from None
+        finally:
+            pw = None
+    kept = []
     if made['stage'] == 'deploy':
+        from . import edgesetup
+        kept = edgesetup.kept_marks(conn, made['answers'])        # read before the new answers replace the old
         alerts.set_setting(conn, DEPLOY_KEY, made['answers'], actor)
     plans = [{'id': changes.stage(conn, name, ts, actor), 'name': name} for name, ts in made['plans']]
+    if made['stage'] == 'deploy':
+        import time
+        alerts.set_setting(conn, edgeconnection.SETUP_KEY, {'plans': plans, 'followup': next((p['id'] for p in plans if p['name'] == FOLLOWUP), None),
+                                                           'saved_at': int(time.time()), 'saved_by': actor, 'done': kept}, actor)
     return {'plan_id': plans[0]['id'], 'followup_id': plans[-1]['id'] if len(plans) > 1 else None, 'plans': plans, 'stage': made['stage'],
-            'tasks': len(made['tasks']), 'notes': made['notes']}
+            'tasks': len(made['tasks']), 'notes': made['notes'], 'password_stored': stored}
