@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.2 — 2026-12-15
 
 ### Fixed
 - **A change plan no longer hangs on a network mount whose server is gone, and sees such a mount at all.** Every task that asked whether a path is mounted ran `mountpoint`, which looks at the path: on an NFS mount whose server no longer answers that never returns, so a report sat at its unmount task for good (and a GlusterFS mount that could not be looked at was reported "not mounted"). The script now reads the kernel's mount table instead, resolving the parent of the path as `mountpoint` did (`/mnt` → `/var/mnt`), never the mount itself. Unmounting a network mount whose `umount` is still waiting after 30 s detaches it (`umount -f -l`) and says so; one that refuses because it is busy is a problem as before, never forced, and a `umount` left waiting holds neither the run nor the plan's lock. A task that repeats the one just before it on its host is flagged by the plan's check ("the same as task N") and done once; `--task N` on such a task says to run the other.
