@@ -407,7 +407,9 @@ class BrowserSmoke(unittest.TestCase):
             self.page.click(f'#mgnav button[data-v="{view}"]')
             self.page.wait_for_timeout(400)
             self.assertEqual(self.errors, [], view)
-            self.assertEqual(self.page.locator('#mgview p.bad').count(), 0, view)
+            # the vault of this server is locked, which Devices says where the stored credentials would be, and nothing else is wrong
+            locked = ['Stored device credentials: Set STORAGEFORGE_VAULT_SECRET (or STORAGEFORGE_VAULT_SECRET_FILE) to unlock the vault']
+            self.assertEqual(self.page.locator('#mgview p.bad').all_inner_texts(), locked if view == 'devices' else [], view)
         self.page.click('#mgnav button[data-v="compose"]')
         self.page.wait_for_selector('textarea')
         self.page.fill('textarea', '/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept')
@@ -1042,7 +1044,9 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_selector('dialog.sf-dialog input')
         self.assertEqual(self.page.get_by_label('Keep saved storage design? (yes or no)').input_value(), 'no')
         self.page.get_by_label('Type ghost to confirm').fill('ghos')
-        self.assertTrue(self.page.locator('dialog.sf-dialog .sf-btn.danger').is_disabled())
+        self.page.click('dialog.sf-dialog .sf-btn.danger')
+        self.assertEqual(self.page.inner_text('dialog.sf-dialog .sf-err'), 'Type ghost exactly')
+        self.assertEqual(seen, [], 'another name removes nothing')
         self.page.get_by_label('Type ghost to confirm').fill('ghost')
         self.page.click('dialog.sf-dialog .sf-btn.danger')
         self.page.wait_for_selector('dialog.sf-dialog h2:has-text("ghost is retired")')      # api() gave a Response, so this never showed before
@@ -1247,7 +1251,8 @@ class BrowserSmoke(unittest.TestCase):
             self.assertTrue(self.page.inner_text('.sf-chrome .threat').startswith('Security: '), path)
             self.assertIn('measured in the last day', self.page.inner_text('.sf-chrome .threat-detail'))
             self.assertEqual(self.page.eval_on_selector_all('.sf-chrome nav a', 'as => as.map((a) => a.textContent)'),
-                             ['Topology', 'Datacenter', 'Planner', 'Network', 'Security', 'Workloads', 'Host logs', 'Admin & vault', 'Changes', 'Moves', 'Schedule'])
+                             ['Topology', 'Datacenter', 'Planner', 'Network', 'Security', 'Workloads', 'Host logs', 'Admin & vault',
+                              *([] if path == '/' else ['Changes', 'Moves', 'Schedule'])], path)        # on the main page these three are its tabs
             self.assertEqual(self.page.get_attribute('.sf-chrome nav a[aria-current="page"]', 'href'), here)
             self.assertIn('admin', self.page.inner_text('.sf-user'))
             before = self.page.evaluate('[document.querySelector("#sf-pages").getBoundingClientRect().top, document.querySelector(".sf-context").getBoundingClientRect().top]')

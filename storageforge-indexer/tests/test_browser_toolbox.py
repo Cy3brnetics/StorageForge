@@ -2,15 +2,17 @@
 before anything is saved; staging saves a change plan and says nothing ran; a cancelled action or removal dialog sends nothing and does
 not redraw the page; the WireGuard peer manager's action saves a wg-peer step; the custom entry editor checks an entry and shows the
 command that signs it on the operator's own machine."""
+import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 try:
     from test_toolbox import CUSTOM, Base
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_toolbox import CUSTOM, Base
-from storageforge_index import security, server, toolbox, users
+from storageforge_index import security, server, toolbox, users, vault
 from signin import sign_in_page
 
 try:
@@ -25,6 +27,11 @@ PW = 'a long enough password'
 class BrowserToolbox(Base):
     def test_deep_link_plan_cancel_and_editor(self):
         from werkzeug.serving import make_server
+        # a peer is added with a preshared key, which is made and kept in the vault
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': 'v' * 48})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, b'v' * 48).init()
         self.host('box', 'apt', ['podman', 'wg'])
         security._save_measurement(self.conn, 'box', 'infra', int(time.time()), 'measure',
                                    {'tools': ['podman', 'wg'], 'access': {'wireguard': [{'name': 'wg0', 'public_key': 'A' * 43 + '=', 'listen_port': 51820, 'peers': []}]}})
@@ -84,6 +91,7 @@ class BrowserToolbox(Base):
         page.click('dialog[open] button[type=submit]')
         page.wait_for_selector('#toolboxmsg:has-text("Add a peer: saved as the change plan")')
         self.assertEqual(self.conn.scalar('SELECT COUNT(*) FROM change_plans'), plans + 1)
+        self.assertIn('PresharedKey = ', page.inner_text('#toolboxmsg .tbpsk pre'), 'shown this once')
         self.assertIn('wg-peer', self.conn.scalar('SELECT body_json FROM change_plans ORDER BY plan_id DESC LIMIT 1'))
         # the editor: checked, with the command that signs it where the key is
         page.click('#tbcustom summary')

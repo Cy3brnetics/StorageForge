@@ -723,6 +723,7 @@ class InTheBrowser(Base):
         sign_in_page(page, base, 'gabe')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
+        page.wait_for_load_state('load')                     # lockdownview.js is one of the last scripts
         text = page.evaluate("""async () => {
             const box = document.createElement('div'); document.body.append(box);
             await lockdownTab(box);
