@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15 — 2026-12-15
 
 ### Added
 - **The edge wizard walks the whole setup, not just the plans.** It shows every public address it found on the scanned hosts (used by which exit, free, or why not), and an exit on a host with several public IPv4 addresses is reached at the one you pick; a Proxmox VE host's public address is picked from its own. A new **Your sign-in** step makes the edge controller's first admin (name, email, password twice): the password goes into the vault, reaches the edge controller's host on standard input only, and leaves the vault once the user exists, so the page can be signed in to as soon as its plan has run. **This controller runs on** is asked and checked on the first step whenever it is needed, instead of at Save. After **Save the plan**, a **Finish setup** list, in the wizard and on the Edge tab until it is all done, follows by itself: each plan in the order to apply it (with **Open in Changes**), the exits joining, the registrar's nameserver and glue records with the real addresses and copy buttons, the DNS records to add by hand, the edge controller's page with its certificate to compare and the command that reads the second factor's one-time code, the follow-up plan, and a check that the first resource answers. [Edge](docs/edge.md#setting-it-up-from-storageforge)
