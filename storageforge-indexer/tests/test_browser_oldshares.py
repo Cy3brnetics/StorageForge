@@ -40,6 +40,7 @@ class BrowserOldShares(unittest.TestCase):
                          VALUES ('nas', 'nas', 'scan', :i, {cls.db.ts(':t')})""", {'i': json.dumps(INVENTORY), 't': 1600000000})
         conn.execute(f"""INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json, last_scanned_at)
                          VALUES ('pi', 'pi', 'scan', :i, {cls.db.ts(':t')})""", {'i': json.dumps(PI), 't': 1600000000})
+        conn.execute(f"INSERT INTO deploy_access (host, state, updated_at) VALUES ('nas', 'ready', {cls.db.ts(':t')})", {'t': 1600000000})  # pi has none
         conn.close()
         cls.http = make_server('127.0.0.1', 0, server.create_app(server.App(cls.db), 's' * 48), threaded=True)
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
@@ -152,6 +153,54 @@ class BrowserOldShares(unittest.TestCase):
         finally:
             c.close()
         self.assertEqual((r['path'], r['edits']), ('/mnt/ssd/backups', []))
+        self.assertEqual(self.errors, [])
+
+    def test_remove_a_taken_over_share_in_one_step(self):
+        c = self.db.connect()
+        try:
+            from storageforge_index import shares
+            shares.save_export(self.db, c, 'nas', {'protocol': 'NFSv4.2', 'path': '/srv/old', 'rules': [{'clients': '*', 'options': 'ro'}]},
+                               None, 'test', {'protocol': 'NFS', 'name': '/srv/old', 'path': '/srv/old'}, takeover=True)
+        finally:
+            c.close()
+        self.page.reload()
+        self.page.wait_for_selector('html[data-route-ready]', state='attached')
+        self.page.click('#viewmode button[data-mode="topo"]')
+        self.until("typeof T !== 'undefined' && T.docs.get('nas') && T.docs.get('nas').bp && T.docs.get('nas').bp.exports.some((e) => e.takeover)")
+        self.open_manager()
+        row = self.row('old')         # the design's name for it
+        self.assertEqual(row.locator('.pill').inner_text(), 'taking over')       # not "deployed": nothing was deployed yet
+        row.locator('button:has-text("Remove")').click()
+        dlg = self.page.locator('dialog.sf-dialog[open]')
+        dlg.wait_for()
+        self.assertIn('that deploy takes it off the host', dlg.inner_text())
+        self.assertNotIn('no deploy access', dlg.inner_text())
+        dlg.locator('button.danger, button[type=submit]').last.click()
+        self.page.wait_for_selector('.smrow .pill:has-text("removing")')          # one Remove: out of the design and queued off the host
+        self.assertEqual([r['path'] for r in self.removals()], ['/srv/old'])
+        self.assertTrue(self.page.locator('.smdlg button:has-text("Deploy (report first)…")').first.is_enabled())
+        self.assertEqual(self.errors, [])
+
+    def test_a_host_without_deploy_access_says_so_and_offers_to_set_it_up(self):
+        self.until("T.docs.get('pi') && T.docs.get('pi').bp && T.docs.get('pi').bp.exports.length")
+        self.open_manager()
+        self.until("SM.old.has('pi') && !!SM.access")
+        head = self.page.locator('.smdlg section', has=self.page.locator('h3', has_text=re.compile('^pi$')))
+        self.assertEqual(head.locator('.pill:has-text("no deploy access")').count(), 1)
+        self.assertEqual(self.page.locator('.smdlg section', has=self.page.locator('h3', has_text=re.compile('^nas$'))).locator('.pill:has-text("no deploy access")').count(), 0)
+        self.row('/mnt/ssd/backups').locator('button:has-text("Remove…")').click()
+        dlg = self.page.locator('dialog.sf-dialog[open]')
+        dlg.wait_for()
+        self.assertIn('pi has no deploy access yet: set it up first', dlg.inner_text())
+        self.assertEqual(dlg.locator('input[type=checkbox]').count(), 0)          # no "deploy now" it could not do
+        dlg.locator('button[type=submit]').click()
+        self.page.wait_for_selector('.smrow .pill:has-text("removing")')
+        deploy = head.locator('button:has-text("Deploy (report first)…")')
+        self.assertTrue(deploy.is_disabled())
+        self.assertIn('no deploy access', deploy.get_attribute('title'))
+        head.locator('button:has-text("Set up deploy access…")').click()
+        self.page.wait_for_selector('.smdlg', state='detached')
+        self.page.wait_for_selector('#dpsetup form')
         self.assertEqual(self.errors, [])
 
     def test_the_wizard_waits_for_the_check_before_offering_it(self):

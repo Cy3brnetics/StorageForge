@@ -5,7 +5,7 @@
 
 const SW = { dlg: null, timer: 0, req: 0 };
 const SW_STEPS = ['Folder', 'Access', 'Clients', 'Review'];
-const SM = { dlg: null, req: 0, checks: new Map(), pending: new Set(), error: '', old: new Map(), sel: new Map() };
+const SM = { dlg: null, req: 0, checks: new Map(), pending: new Set(), error: '', old: new Map(), sel: new Map(), access: null };
 // the share itself, not its place in a list: the topology's list is the scan merged with the design
 const swWas = (e) => (e ? { protocol: e.protocol || e.proto, name: e.name, path: e.path } : null);
 
@@ -466,7 +466,7 @@ async function swDownload(host) {
    out of that config on the next deploy (oldshares.py). */
 function smDelete(host, e) {
   const q = new URLSearchParams({ host, ...swWas(e) });
-  return api(`/api/shares?${q}`, { method: 'DELETE' }).then(() => { smReload(host); if (typeof loadGraph === 'function') loadGraph(); });
+  return api(`/api/shares?${q}`, { method: 'DELETE' }).then((r) => r.json()).then((r) => { smReload(host); if (typeof loadGraph === 'function') loadGraph(); return r; });
 }
 function smReload(host) {          // the saved design changed under the topology: fetch it again unless edits are open
   if (typeof T === 'undefined' || !T.docs.has(host) || T.docs.get(host).dirty) return;
@@ -502,6 +502,7 @@ async function smLoad() {          // the checks and what is not deployed yet; t
   if (n !== SM.req || !SM.dlg) return;
   SM.checks = new Map(checks.filter(Boolean));
   SM.pending = new Set(deployed ? deployed.drift.filter((x) => x.kind === 'pending').map((x) => x.ref) : []);
+  SM.access = deployed && deployed.access ? new Map(deployed.access.map((a) => [a.host, a.state])) : null;
   smRender();
 }
 /* The shares in a host's own config, as /api/shares/old lists them: can each be removed (and why not), the lines that would go, and
@@ -511,13 +512,16 @@ async function smLoadOld(hostsList) {
     .then((r) => SM.old.set(h, new Map((r.shares || []).map((x) => [smKey(x), x]))))
     .catch(() => SM.old.delete(h))));
 }
+// false only when the controller said so: a deploy to this host cannot start until its deploy access is set up
+const smCanDeploy = (host) => !SM.access || !SM.access.has(host) || SM.access.get(host) === 'ready';
+const smNoAccess = (host) => `${host} has no deploy access yet: set it up first (Deploy → Deploy access), then deploy its shares.`;
 const smOld = (host, e) => (SM.old.get(host) || new Map()).get(smKey(e)) || null;
 // something for the shares deploy to do: a designed share, or an old one to take out of the host's own config
 const smDeployable = (doc) => designedShares(doc).length || ((doc.bp || {}).share_removals || []).length;
 function smState(doc, e) {
   if (!e.designed && e.fromScan && (smOld(doc.host, e) || {}).queued) return ['removing', 'local-only', 'Removed from the design: deploying the host\'s shares takes it out of the host\'s own config, after a backup.'];
   if (!e.designed && e.fromScan) return ['on the host only', 'unknown', 'Found by the scan in the host\'s own config. This server did not deploy it and does not change it.'];
-  if (e.takeover && SM.pending.has(doc.host)) return ['taking over', 'local-only', 'In the design: deploy to move it out of the host\'s own config into the controller\'s own file.'];
+  if (e.takeover && (SM.pending.has(doc.host) || !doc.sharesDeployed)) return ['taking over', 'local-only', 'In the design: deploy to move it out of the host\'s own config into the controller\'s own file.'];
   if (e.fromScan) return ['deployed', 'protected', 'In the design and found on the host by the last scan.'];
   if (doc.sharesDeployed) return ['deployed', 'protected', 'Deployed from this design. The next scan of the host confirms it.'];
   return ['planned', 'local-only', 'In the design, not found on the host yet: deploy it, or scan again if it is already there.'];
@@ -548,8 +552,9 @@ async function smEdit(doc, i, e, takeover = false) {
 async function smRemove(doc, i, e) {
   const [state] = smState(doc, e);
   const label = `${e.protocol || e.proto} ${e.name || e.path}`;
-  if (!(await confirmDialog({ title: `Remove ${label} from ${doc.host}’s design?`, confirm: 'Remove share', danger: true,
-    body: state === 'deployed' ? `It stays on the host and its clients until you deploy ${doc.host}’s shares again, which takes it down.` : '' }))) return;
+  const onHost = doc.source === 'scan' && (state === 'deployed' || state === 'taking over' || e.fromScan);
+  if (!(await confirmDialog({ title: `Remove ${label} from ${doc.host}?`, confirm: 'Remove share', danger: true,
+    body: onHost ? `It stays on the host and its clients until ${doc.host}’s shares are deployed: that deploy takes it off the host, after a backup.${smCanDeploy(doc.host) ? '' : ' ' + smNoAccess(doc.host)}` : '' }))) return;
   SM.error = '';
   if (doc.source !== 'scan') {                    // a planned host's design: an unsaved edit like any other
     doc.bp.exports.splice(i, 1);
@@ -558,7 +563,12 @@ async function smRemove(doc, i, e) {
     smRender();
     return;
   }
-  try { await smDelete(doc.host, e); } catch (err) { SM.error = err.message; smRender(); }
+  let r;
+  try { r = await smDelete(doc.host, e); } catch (err) { SM.error = err.message; smRender(); return; }
+  if (r && r.note) notify(`Removed from the design, but ${r.note}`, 'error');
+  else if (r && r.queued && r.queued.length) toast(`Removed: deploy ${doc.host}’s shares to take it off the host`);
+  else toast('Removed from the design');
+  if (SM.dlg) smLoad();
 }
 const smLabel = (e) => `${e.protocol || e.proto} ${/^(SMB|CIFS)/i.test(e.protocol || e.proto || '') ? e.name : e.path}`;
 /* Remove old shares from the host's own config: confirm, naming who mounts each, then queue it in the design. picks: [{doc, i, e}],
@@ -576,7 +586,8 @@ async function smRemoveOld(host, picks) {
   const proto = one ? String(one.e.protocol || one.e.proto || '') : '';
   const clients = one && /^NFS/i.test(proto) ? [...new Set(String((smOld(host, one.e) || one.e).clients || '').split(/\s+/).filter(Boolean))] : [];
   const fields = clients.length > 1 ? clients.map((c, j) => ({ name: `c${j}`, label: `Remove for ${c}`, type: 'checkbox', value: true })) : [];
-  fields.push({ name: 'deploy', label: `Deploy ${host}’s shares now (a read-only report first)`, type: 'checkbox', value: false });
+  if (smCanDeploy(host)) fields.push({ name: 'deploy', label: `Deploy ${host}’s shares now (a read-only report first)`, type: 'checkbox', value: false });
+  else body.push(smNoAccess(host));
   const v = await formDialog({ title: one ? `Remove ${smLabel(one.e)} from ${host}?` : `Remove ${picks.length} old shares from ${host}?`,
     body: body.join('\n\n'), fields, confirm: one ? 'Remove share' : 'Remove shares' });
   if (!v) return false;
@@ -649,17 +660,21 @@ function smRender() {
     const picked = [...(SM.sel.get(host) || [])].map((k) => (doc.bp.exports || []).findIndex((e) => !e.designed && e.fromScan && smKey(e) === k))
       .filter((i) => i >= 0 && (smOld(host, doc.bp.exports[i]) || {}).removable).map((i) => ({ doc, i, e: doc.bp.exports[i] }));
     const blocked = (b) => { if (doc.dirty) { b.disabled = true; b.title = `Save or discard the edits on ${host} first`; } return b; };
+    const noAccess = (b) => { if (!b.disabled && !smCanDeploy(host)) { b.disabled = true; b.title = smNoAccess(host); } return b; };
     groups.push(el('section', { class: 'stack' },
       el('div', { class: 'row wrap' }, text('h3', host, 'mono'),
         doc.dirty ? text('span', 'unsaved edits', 'dirty') : null,
         SM.pending.has(host) ? text('span', 'design changed, not deployed', 'pill local-only') : null,
+        doc.source === 'scan' && !smCanDeploy(host) ? Object.assign(text('span', 'no deploy access', 'pill unknown'), { title: smNoAccess(host) }) : null,
         chk && chk.crit ? text('span', `${chk.crit} to fix`, 'st-failed') : null,
         el('span', { class: 'grow' }),
         picked.length ? blocked(button(`Remove selected (${picked.length})…`, () => smRemoveOld(host, picked), 'btn ghost sm danger')) : null,
         blocked(button('+ Share here', () => openShareWizard({ host }).then((ok) => { if (!ok) { closeSharesManager(); addExport(doc); } }), 'btn ghost sm')),
         designed ? blocked(button('Checks & script', () => { closeSharesManager(); deployShares(doc); }, 'btn ghost sm')) : null,
         designed && doc.source === 'scan' ? blocked(button('Fix perms…', () => { closeSharesManager(); startDeploy('shares', host, 'report', `fix share permissions for ${host}`, { fix_perms: true }); }, 'btn ghost sm')) : null,
-        designed && doc.source === 'scan' ? blocked(button('Deploy (report first)…', () => { closeSharesManager(); startDeploy('shares', host, 'report', `shares of ${host}`); }, 'btn sm')) : null),
+        doc.source === 'scan' && !smCanDeploy(host) && typeof setupForm === 'function' && (can('access.manage') || can('deploy.setup'))
+          ? button('Set up deploy access…', () => { closeSharesManager(); setupForm(host); }, 'btn sm') : null,
+        designed && doc.source === 'scan' ? noAccess(blocked(button('Deploy (report first)…', () => { closeSharesManager(); startDeploy('shares', host, 'report', `shares of ${host}`); }, 'btn sm'))) : null),
       el('ul', { class: 'smshares' }, ...rows.map(([i, e]) => smRow(doc, i, e, chk)))));
   }
   const any = T.order.some((h) => ((T.docs.get(h) || {}).bp || {}).exports && T.docs.get(h).bp.exports.length);
