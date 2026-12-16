@@ -1473,8 +1473,51 @@ automount_own() { local u where; u=$(automount_unit "$1"); [[ -n $u ]] || return
   where=$(systemctl show -p FragmentPath --value -- "$u" 2>/dev/null) || return 0
   case $where in ''|/run/systemd/generator*|/run/systemd/transient*) ;; *) printf '%s' "$where" ;; esac; return 0; }
 mount_fs() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); fs = $(i + 1) } END { print fs }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
-# Unmount. A network mount whose umount is still waiting after 30 s (its server gone) is detached instead; one that refuses (busy) is a
-# problem as before, never forced
+# What holds a mount open, one line each: the processes with their folder, root, program, a file or a mapped file in it, from the
+# links in /proc, which name the path without looking at it (readlink; a stat would hang on a dead server). Then those stuck on any
+# network server (D state, waiting in rpc or nfs/cifs/fuse): a process stuck in a stat of the path holds it with no file open in
+# it, and the kernel does not say which mount it waits on. Run through in_time: reading a stuck process's maps can wait too
+holders() { set +e; local r proc=${SF_PROC:-/proc} p pid l seen=' ' links
+  r=$(real_path "$1")
+  holder() { local p=$proc/$1 k v rest st= uid= cmd who stuck=
+    while read -r k v rest; do case $k in State:) st=$v ;; Uid:) uid=$v ;; esac; done 2>/dev/null <"$p/status"
+    cmd=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline"); cmd=${cmd% }; [[ -n $cmd ]] || cmd="[$(cat "$p/comm" 2>/dev/null)]"
+    who=$(id -nu "$uid" 2>/dev/null) || who=$uid; [[ $st == D ]] && stuck=', stuck (D state)'
+    printf 'pid %s %s: %s%s%s\n' "$1" "${who:-?}" "$cmd" "$stuck" "${2:+, $2}"; seen+="$1 "; }
+  for p in "$proc"/[0-9]*; do
+    pid=${p##*/}
+    # GNU readlink takes them all at once; busybox's takes one, and says nothing on stdout when given more
+    links=$(readlink -- "$p/cwd" "$p/root" "$p/exe" "$p"/fd/* 2>/dev/null)
+    [[ -n $links ]] || links=$(for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do readlink -- "$l" 2>/dev/null; done)
+    while IFS= read -r l; do [[ $l == "$r" || $l == "$r"/* ]] && { holder "$pid"; break; }; done <<<"$links"
+  done
+  for pid in $(SF_R="$r" awk '{ s = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", s) }
+                              s == ENVIRON["SF_R"] || index(s, ENVIRON["SF_R"] "/") == 1 { n = split(FILENAME, a, "/"); print a[n - 1] }' \
+                 "$proc"/[0-9]*/maps 2>/dev/null | sort -un); do
+    [[ $seen == *" $pid "* ]] || holder "$pid"
+  done
+  for pid in $(awk '{ s = $0; sub(/.*\) /, "", s); split(s, f, " ") } f[1] == "D" { n = split(FILENAME, a, "/"); print a[n - 1] }' "$proc"/[0-9]*/stat 2>/dev/null); do
+    [[ $seen == *" $pid "* ]] && continue
+    l=; read -r l 2>/dev/null <"$proc/$pid/wchan" || true
+    [[ $l == *rpc* || $l == *nfs* || $l == *cifs* || $l == *smb* || $l == *fuse* || $l == request_wait_answer ]] && holder "$pid" "waiting on a network server, maybe this one"
+  done; return 0
+}
+# the first ten as info lines, the rest counted
+show_holders() { local out rc=0 n=0 line
+  out=$(in_time "${SF_PROBE_WAIT:-10}" holders "$1") || rc=$?
+  if [[ -z $out ]] && ((rc)); then info "  (reading /proc did not finish in ${SF_PROBE_WAIT:-10} s)"; return 0; fi
+  if [[ -z $out ]]; then info "  no process has a file or folder open in it (one stuck looking at it holds it too)"; return 0; fi
+  while IFS= read -r line; do ((++n <= 10)) && info "  $line"; done <<<"$out"
+  ((n <= 10)) || info "  and $((n - 10)) more"
+  ((rc == 0)) || info "  (reading /proc did not finish in ${SF_PROBE_WAIT:-10} s: there may be more)"
+  return 0
+}
+# Whether the server of a network mount answers: stat -f asks it (statfs is not cached). Given SF_PROBE_WAIT (10) s, then killed.
+# --apply only: unmount_now runs after act, so a report never looks
+server_answers() { in_time "${SF_PROBE_WAIT:-10}" stat -f -- "$1" >/dev/null; (($? != 124)); }
+# Unmount. A network mount whose umount is still waiting after 30 s (its server gone) is detached instead. One that refuses (busy) is a
+# problem, and never forced while its server answers: whoever holds it may still write to it. When its server does not answer either,
+# it is gone and nothing more can reach it: what holds it stays stuck until a reboot, and only a lazy detach lets the run go on
 unmount_now() { local tgt=$1 fs pid i
   fs=$(mount_fs "$tgt")
   case $fs in nfs|nfs4|cifs|smb3|9p|ceph|glusterfs|fuse.glusterfs|fuse.sshfs|fuse.rclone|davfs|fuse.davfs2) ;; *) try umount -- "$tgt"; return ;; esac
@@ -1484,7 +1527,13 @@ unmount_now() { local tgt=$1 fs pid i
   if ! kill -0 "$pid" 2>/dev/null; then              # it answered: done, or refused and says why
     wait "$pid" 2>/dev/null && return 0
     mounted_real "$tgt" || return 0
-    try umount -c -- "$tgt"; return
+    if server_answers "$tgt"; then
+      try umount -c -- "$tgt" && return 0
+      info "something uses $tgt: stop it, then rerun. What holds it:"; show_holders "$tgt"; return 1
+    fi
+    info "$tgt ($fs) is in use and its server did not answer in ${SF_PROBE_WAIT:-10} s: it is gone, nothing more can be written to it, so it is detached (umount -f -l). What holds it stays stuck until the server is back or a reboot:"
+    show_holders "$tgt"
+    try umount -f -l -c -- "$tgt"; return
   fi
   mounted_real "$tgt" || return 0
   info "$tgt ($fs) did not answer in ${SF_UMOUNT_WAIT:-30} s, its server gone: detaching it (umount -f -l)"
@@ -1498,19 +1547,31 @@ fstab_line() { SF_T="$(esc "$1")" awk '!/^[[:space:]]*#/ && $2 == ENVIRON["SF_T"
 # were already there are reported and left alone.
 fstab_backup() { FSTAB_BAK=/etc/fstab.storageforge-$STAMP; [[ -e $FSTAB_BAK ]] || cp -a /etc/fstab "$FSTAB_BAK"
   FSTAB_PREV=$(mktemp); cp -a /etc/fstab "$FSTAB_PREV"; FSTAB_ERRS=$(fstab_errors); }
-fstab_verify() { local now added line
-  now=$(fstab_errors)
-  added=$(comm -13 <(printf '%s\n' "$FSTAB_ERRS") <(printf '%s\n' "$now") | sed '/^$/d')
-  if [[ -n $added ]]; then
+# fstab_verify [comment]: comment, the edit only made lines comments. When a mount that does not answer keeps findmnt from checking
+# even the other lines, such an edit is kept (it cannot add an error); any other is put back, as findmnt could not pass it
+fstab_verify() { local line
+  fstab_judge "$FSTAB_PREV" "$FSTAB_ERRS"
+  if [[ $FSTAB_CHECK == none ]]; then
+    if [[ ${1:-} == comment ]]; then
+      rm -f "$FSTAB_PREV"
+      info "/etc/fstab could not be checked: findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in it does not answer. The edit only comments a line out, which adds no error: kept"
+      reload_systemd 2>/dev/null || true; return 0
+    fi
+    cat "$FSTAB_PREV" >/etc/fstab; rm -f "$FSTAB_PREV"
+    conflict "findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in /etc/fstab does not answer: the edit could not be checked, so /etc/fstab was put back as it was before this step (the run's first backup is $FSTAB_BAK). Unmount what does not answer, then rerun"
+    return 1
+  fi
+  [[ $FSTAB_CHECK == full ]] || info "findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in /etc/fstab does not answer: the lines of what is mounted from the network were left out of the check"
+  if [[ -n $FSTAB_ADDED ]]; then
     cat "$FSTAB_PREV" >/etc/fstab; rm -f "$FSTAB_PREV"
     conflict "findmnt --verify rejected the edited /etc/fstab, so it was put back as it was before this step (the run's first backup is $FSTAB_BAK):"
-    while IFS= read -r line; do info "  $line"; done <<<"$added"
+    while IFS= read -r line; do info "  $line"; done <<<"$FSTAB_ADDED"
     return 1
   fi
   rm -f "$FSTAB_PREV"
-  if [[ -n $FSTAB_ERRS ]]; then
+  if [[ -n $FSTAB_BEFORE ]]; then
     info "findmnt --verify already complained about other lines of /etc/fstab (left alone):"
-    while IFS= read -r line; do info "  $line"; done <<<"$FSTAB_ERRS"
+    while IFS= read -r line; do info "  $line"; done <<<"$FSTAB_BEFORE"
   fi
   reload_systemd 2>/dev/null || true; return 0
 }
@@ -1838,7 +1899,7 @@ t_unmount() { local tgt=$1 have inner auto own reload=
     fstab_backup
     SF_T="$(esc "$tgt")" awk -v tag="# storageforge-disabled $TODAY: " '!/^[[:space:]]*#/ && $2 == ENVIRON["SF_T"] {print tag $0; next} {print}' \
       /etc/fstab >"/etc/fstab.sf-new"; cat "/etc/fstab.sf-new" >/etc/fstab; rm -f "/etc/fstab.sf-new"
-    fstab_verify || return 0
+    fstab_verify comment || return 0
     ok "fstab line commented out"
     if [[ -n $reload ]]; then try systemctl daemon-reload && ok "systemd reloaded: no unit is made from that line any more"; fi
   fi

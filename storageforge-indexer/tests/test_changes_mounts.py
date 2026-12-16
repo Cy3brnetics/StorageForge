@@ -11,11 +11,12 @@ from pathlib import Path
 from test_indexer import bash_fn
 from test_tasks import Fleet
 
-from storageforge_index import changes
+from storageforge_index import changes, scriptkit
 
 SRC = Path(changes.__file__).read_text()
 HELPERS = SRC[SRC.index('real_path() {'):SRC.index('# Unmount. A network mount')]
 ONE_LINERS = ''.join(line + '\n' for line in SRC.splitlines() if line.startswith(('esc() {', 'fstab_line() {')))
+FSTAB_FNS = SRC[SRC.index('fstab_backup() {'):SRC.index('fs_top() {')]
 PRELUDE = r"""
 ok() { echo "ok: $*"; }; info() { echo "info: $*"; }; conflict() { echo "conflict: $*"; }; later() { echo "later: $*"; }
 try() { "$@" || { echo "conflict: failed: $*"; return 1; }; }; act() { ((APPLY)) || { echo "would: $*"; return 1; }; }
@@ -54,6 +55,22 @@ case $1 in
 esac
 """
 AUTO = 'mnt-net-data01\\x2dtr01.automount'
+# stat -f asks the server: it answers at once, or (DEAD) never; killed as a process stuck on a gone server is, by SIGKILL
+STAT = r"""#!/bin/bash
+echo "stat $*" >>"$T/stat.log"
+[[ -z ${DEAD:-} ]] || exec sleep 30
+"""
+# findmnt --verify stats every target in the tab file: it hangs while one of them is on a dead mount (HANG: a pattern of such lines; HANG=all:
+# always). An error for a line marked sfbad, as findmnt gives it. Other uses (the inner mounts of t_unmount) find nothing
+FINDMNT = r"""#!/bin/bash
+[[ $1 == --verify ]] || exit 0
+echo "findmnt $*" >>"$T/findmnt.log"
+tab=${@: -1}
+[[ ${HANG:-} == all ]] && exec sleep 30
+[[ -n ${HANG:-} ]] && grep -v '^#' "$tab" | grep -q -- "$HANG" && exec sleep 30
+grep -v '^#' "$tab" | grep -q sfbad && { printf '/mnt/c\n   [E] unreachable on boot required target\n'; exit 1; }
+exit 0
+"""
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
@@ -67,10 +84,16 @@ class Script(unittest.TestCase):
         (self.t / 'systemctl').write_text(SYSTEMCTL)
         (self.t / 'systemctl').chmod(0o755)
         (self.t / 'fstab').write_text('')
+        for name, text in (('stat', STAT), ('findmnt', FINDMNT)):    # used once a test unsets the guard of its name
+            (self.t / name).write_text(text)
+            (self.t / name).chmod(0o755)
         self.log = self.t / 'log'
 
-    def bash(self, code, apply=False, stderr='', **env):
-        fn = (bash_fn(SRC, 'unmount_now') + bash_fn(SRC, 't_unmount')).replace('/etc/fstab', str(self.t / 'fstab'))   # never this machine's
+    def bash(self, code, apply=False, stderr='', real_fstab=False, **env):
+        fn = bash_fn(SRC, 'unmount_now') + bash_fn(SRC, 't_unmount') + scriptkit.FSTAB_ERRORS
+        if real_fstab:     # the fstab edit checked by the fake findmnt (on PATH), not stubbed
+            fn += 'unset -f findmnt; reload_systemd() { :; }; STAMP=t\n' + FSTAB_FNS
+        fn = fn.replace('/etc/fstab', str(self.t / 'fstab'))   # never this machine's
         body = PRELUDE.replace('fstab_line() { :; }; ', '') + HELPERS + ONE_LINERS.replace('/etc/fstab', str(self.t / 'fstab')) + fn + code
         r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=20, env={
             **os.environ, 'PATH': f'{self.t}:{os.environ["PATH"]}', 'LOG': str(self.log), 'SF_MOUNTINFO': str(self.t / 'mountinfo'),
@@ -103,12 +126,121 @@ class Script(unittest.TestCase):
         self.assertNotIn('data01-tr01', (self.t / 'mountinfo').read_text())
         self.assertLess(time.monotonic() - start, 4, 'the umount left hanging (5 s here) holds nothing of the script open')
 
-    def test_a_busy_network_mount_is_a_problem_and_never_forced(self):
-        out = self.bash('t_unmount /mnt/net/data01-tr01', apply=True, BUSY='1', stderr='umount: /mnt/net/data01-tr01: target is busy.\n')  # why, as before
+    def proc(self, *procs):
+        """A /proc of these processes: (pid, uid, state, wchan, cmdline, {link: target}, maps path or ''). Links are made, never followed."""
+        root = self.t / 'proc'
+        for pid, uid, state, wchan, cmd, links, mapped in procs:
+            d = root / str(pid)
+            (d / 'fd').mkdir(parents=True)
+            (d / 'status').write_text(f'Name:\t{cmd.split()[0]}\nState:\t{state} (x)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+            (d / 'stat').write_text(f'{pid} ({cmd.split()[0]}) {state} 1 1 1\n')
+            (d / 'cmdline').write_text(cmd.replace(' ', '\0') + '\0')
+            (d / 'comm').write_text(cmd.split()[0] + '\n')
+            (d / 'wchan').write_text(wchan)          # no newline, as the kernel writes it
+            (d / 'maps').write_text('7f00-7f01 r--p 00000000 00:3c 12 ' + (mapped or '') + '\n' + '7f02-7f03 r-xp 00000000 00:00 0 \n')
+            links = {'cwd': '/home/x', 'root': '/', 'exe': '/usr/bin/' + cmd.split()[0], **links}
+            for name, target in links.items():
+                os.symlink(target, d / name)
+        return {'SF_PROC': str(root)}
+
+    def holding(self):
+        return self.proc(
+            (4100, 0, 'S', 'do_select', 'vim /mnt/net/data01-tr01/notes.txt', {'fd/3': '/mnt/net/data01-tr01/.notes.txt.swp'}, ''),
+            (4200, 4242, 'D', 'rpc_wait_bit_killable', 'bash', {'cwd': '/mnt/net/data01-tr01/sub dir'}, ''),
+            (4300, 0, 'S', 'do_wait', 'clamscan -r /', {}, '/mnt/net/data01-tr01/lib/libx.so'),
+            (4400, 0, 'D', 'rpc_wait_bit_killable', 'findmnt --verify --tab-file /etc/fstab', {}, ''),
+            (4500, 0, 'S', 'ep_poll', 'sshd', {'fd/4': '/mnt/net/data01-tr01x/a'}, ''),          # another path that starts the same
+            (4600, 0, 'D', 'io_schedule', 'dd', {}, ''))                                            # stuck on a local disk
+
+    def test_a_busy_network_mount_whose_server_answers_is_never_forced_and_says_who_holds_it(self):
+        out = self.bash('unset -f stat; t_unmount /mnt/net/data01-tr01', apply=True, BUSY='1', SF_PROBE_WAIT='5',
+                        stderr='umount: /mnt/net/data01-tr01: target is busy.\n', **self.holding())  # why, as before
         self.assertIn('conflict: failed: umount -c -- /mnt/net/data01-tr01', out)
         self.assertNotIn('ok: unmounted', out)
         self.assertNotIn('-f -l', self.calls())
         self.assertIn('data01-tr01', (self.t / 'mountinfo').read_text())
+        self.assertEqual((self.t / 'stat.log').read_text(), 'stat -f -- /mnt/net/data01-tr01\n')
+        listed = [line for line in out.splitlines() if line.startswith('info:   ')]
+        self.assertEqual(listed, ['info:   pid 4100 root: vim /mnt/net/data01-tr01/notes.txt',
+                                  'info:   pid 4200 4242: bash, stuck (D state)',
+                                  'info:   pid 4300 root: clamscan -r /',
+                                  'info:   pid 4400 root: findmnt --verify --tab-file /etc/fstab, stuck (D state), waiting on a network server, maybe this one'])
+        self.assertIn('info: something uses /mnt/net/data01-tr01: stop it, then rerun. What holds it:', out)
+
+    def test_a_busy_network_mount_whose_server_is_gone_is_detached_and_its_holders_named(self):
+        import time
+        start = time.monotonic()
+        out = self.bash('unset -f stat; t_unmount /mnt/net/data01-tr01', apply=True, BUSY='1', DEAD='1', SF_PROBE_WAIT='1', **self.holding())
+        self.assertLess(time.monotonic() - start, 6, 'the probe waits SF_PROBE_WAIT, not for the server')
+        self.assertIn('info: /mnt/net/data01-tr01 (nfs4) is in use and its server did not answer in 1 s: it is gone, nothing more can be written to it', out)
+        self.assertIn('info:   pid 4200 4242: bash, stuck (D state)', out)
+        self.assertIn('ok: unmounted', out)
+        self.assertEqual(self.calls().splitlines(), ['umount -c -- /mnt/net/data01-tr01', 'umount -f -l -c -- /mnt/net/data01-tr01'])
+        self.assertNotIn('data01-tr01', (self.t / 'mountinfo').read_text())
+
+    def test_a_long_list_of_holders_is_cut(self):
+        env = self.proc(*[(5000 + i, 0, 'S', 'x', f'cat{i}', {'cwd': '/mnt/net/data01-tr01'}, '') for i in range(13)])
+        out = self.bash('show_holders /mnt/net/data01-tr01', **env)
+        self.assertEqual(out.splitlines()[-2:], ['info:   pid 5009 root: cat9', 'info:   and 3 more'])
+        self.assertEqual(len(out.splitlines()), 11)
+        (self.t / 'none').mkdir()
+        self.assertIn('no process has a file or folder open', self.bash('show_holders /mnt/net/data01-tr01', SF_PROC=str(self.t / 'none')))
+
+    def test_the_probe_holds_no_lock_of_the_plan(self):
+        lock = self.t / 'lock'
+        self.bash(f'unset -f stat; exec 9>{lock}; flock -n 9; server_answers /mnt/net/data01-tr01 || echo gone', DEAD='1', SF_PROBE_WAIT='1')
+        r = subprocess.run(['flock', '-n', str(lock), 'true'])
+        self.assertEqual(r.returncode, 0, 'the stat left hanging held the lock')
+
+    def dead_neighbour(self, fstab):
+        """data01-tr01 to take out, and SuperShare01 still mounted from a server that is gone: findmnt --verify hangs on its line."""
+        (self.t / 'fstab').write_text(fstab)
+        (self.t / 'mountinfo').write_text(MOUNTINFO + '95 22 0:63 / /mnt/net/SuperShare01 rw - nfs4 10.0.0.9:/s rw\n')
+
+    def test_an_fstab_edit_beside_a_dead_mount_checks_the_lines_that_answer(self):
+        import time
+        self.dead_neighbour('10.0.0.5:/data01 /mnt/net/data01-tr01 nfs4 _netdev 0 0\n10.0.0.9:/s /mnt/net/SuperShare01 nfs4 _netdev 0 0\n')
+        start = time.monotonic()
+        out = self.bash('t_unmount /mnt/net/data01-tr01', apply=True, real_fstab=True, HANG='SuperShare01', SF_VERIFY_WAIT='1')
+        self.assertLess(time.monotonic() - start, 9)
+        self.assertIn('info: findmnt --verify did not finish in 1 s, a mount in /etc/fstab does not answer: the lines of what is mounted from the network '
+                      'were left out of the check', out.replace(str(self.t / 'fstab'), '/etc/fstab'))
+        self.assertIn('ok: fstab line commented out', out)
+        self.assertIn('# storageforge-disabled 2026-12-15: 10.0.0.5:/data01', (self.t / 'fstab').read_text())
+
+    def test_an_fstab_that_cannot_be_checked_at_all_keeps_a_line_commented_out(self):
+        self.dead_neighbour('10.0.0.5:/data01 /mnt/net/data01-tr01 nfs4 _netdev 0 0\n')
+        out = self.bash('t_unmount /mnt/net/data01-tr01', apply=True, real_fstab=True, HANG='all', SF_VERIFY_WAIT='1')
+        self.assertIn('findmnt --verify did not finish in 1 s, a mount in it does not answer. The edit only comments a line out, which adds no error: kept', out)
+        self.assertIn('ok: fstab line commented out', out)
+        self.assertIn('# storageforge-disabled', (self.t / 'fstab').read_text())
+
+    def add_line(self, bad=''):
+        code = (f'fstab_backup; echo "srv:/c {self.t}/c nfs4 nofail 0 0 {bad}" >>{self.t}/fstab\n'
+                'if fstab_verify; then echo KEPT; else echo PUT-BACK; fi\n')
+        return code
+
+    def test_an_added_line_that_cannot_be_checked_is_put_back(self):
+        self.dead_neighbour('10.0.0.9:/s /mnt/net/SuperShare01 nfs4 _netdev 0 0\n')
+        out = self.bash(self.add_line(), apply=True, real_fstab=True, HANG='all', SF_VERIFY_WAIT='1')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('the edit could not be checked, so', out)
+        self.assertNotIn('srv:/c', (self.t / 'fstab').read_text())
+
+    def test_an_added_line_beside_a_dead_mount_is_still_checked(self):
+        self.dead_neighbour('10.0.0.9:/s /mnt/net/SuperShare01 nfs4 _netdev 0 0\n')
+        out = self.bash(self.add_line('# sfbad'), apply=True, real_fstab=True, HANG='SuperShare01', SF_VERIFY_WAIT='1')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('conflict: findmnt --verify rejected the edited', out)
+        self.assertIn('info:   /mnt/c: [E] unreachable on boot required target', out)
+        self.assertNotIn('srv:/c', (self.t / 'fstab').read_text())
+        out = self.bash(self.add_line(), apply=True, real_fstab=True, HANG='SuperShare01', SF_VERIFY_WAIT='1')
+        self.assertIn('KEPT', out)
+        self.assertIn('srv:/c', (self.t / 'fstab').read_text())
+
+    def test_in_time_kills_what_does_not_finish_and_keeps_its_output(self):
+        out = self.bash('in_time 1 sh -c "echo partial; exec sleep 30"; echo "rc=$?"; in_time 5 sh -c "echo done; exit 3"; echo "rc=$?"', PATH='/usr/bin:/bin')
+        self.assertEqual(out, 'partial\nrc=124\ndone\nrc=3\n')
 
     def test_the_umount_left_waiting_holds_no_lock_of_the_plan(self):
         lock = self.t / 'lock'
