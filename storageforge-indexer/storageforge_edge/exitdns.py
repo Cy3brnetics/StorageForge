@@ -26,6 +26,31 @@ PORT = 5300
 UID = 10006
 FILE = 'dns.json'
 TSIG_ALGORITHMS = ('hmac-sha256',)
+# NSD (and Authelia, exit.Signin) runs under this, as the program's own uid. The exit's root has no CAP_KILL, so it cannot signal a
+# process of another uid: it closes this one's stdin instead, and this (the same uid) stops the program. So it goes when the exit
+# itself is gone, too. As a subreaper it also waits for what the program started (NSD's server processes outlive its main one by a
+# moment), so the port is free when the exit's stop() returns.
+SUPERVISE = '''
+import ctypes, os, subprocess, sys, threading
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)          # PR_SET_CHILD_SUBREAPER
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+def closed():
+    while os.read(0, 4096):
+        pass
+    child.terminate()
+    try:
+        child.wait(10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+threading.Thread(target=closed, daemon=True).start()
+code = child.wait()
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+os._exit(code if code >= 0 else 128 - code)
+'''
 
 
 class DnsConfError(ValueError):
@@ -104,6 +129,52 @@ def firewall_part(cfg: dict | None) -> dict | None:
     return {'port': PORT, 'primary': [cfg['primary'][0], cfg['primary'][1]]}
 
 
+def _nsd_dir(path: Path, gid: int | None, mode: int) -> None:
+    """A folder of NSD's, made when missing, left root's in group gid (None: not root, nothing to give) with mode. The exit's root
+    has CAP_CHOWN but no DAC_OVERRIDE, DAC_READ_SEARCH or FOWNER, and a umask of 077, so the mode is set after the folder is made,
+    and a folder an earlier exit gave to NSD (0700, which root may no longer enter) is first given back: chown needs only the
+    parent, and chmod then root's ownership. The parent is root's alone to write, except zones/, where only xfr/ is made: that
+    one is opened with O_NOFOLLOW, so a link NSD put there is refused, never followed."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except PermissionError:
+        if gid is None:
+            raise
+        os.chown(path, 0, gid, follow_symlinks=False)
+        fd = os.open(path, flags)
+    try:
+        if gid is not None:
+            os.fchown(fd, 0, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _nsd_conf(path: Path, text: str, gid: int | None) -> None:
+    """nsd.conf, root's and readable by NSD's group only (it holds the TSIG secret), put in place whole."""
+    tmp = path.with_name(f'.{path.name}.new')
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        if gid is not None:
+            os.fchown(fd, 0, gid)
+        os.fchmod(fd, 0o640)
+        data = text.encode()
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
 class Secondary:
     """NSD as a child of the exit, as uid 10006: started when the set in use makes the exit a nameserver, started again when its
     configuration changed or it stopped, stopped when the set has none."""
@@ -117,12 +188,12 @@ class Secondary:
         return self.run / 'nsd' / 'zones'
 
     def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        if self.proc:
             try:
-                self.proc.wait(10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+                self.proc.stdin.close()
+                self.proc.wait(15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f'edge exit: nameserver: not stopped: {exc}', file=self.out)
         self.proc = None
 
     def sync(self, files: dict | None, seal_key: seal.SealKey | None, node: str | None) -> str | None:
@@ -147,25 +218,20 @@ class Secondary:
             if seal_key is None:
                 raise DnsConfError('this exit has no seal key: its TSIG key cannot be opened')
             secret = seal_key.open(cfg['tsig']['secret'], f'dns-tsig:{node}').decode()
-            conf_dir = self.run / 'nsd'
-            conf_dir.mkdir(mode=0o750, exist_ok=True)
-            zd = self.zonesdir()
-            zd.mkdir(mode=0o700, exist_ok=True)
-            (zd / 'xfr').mkdir(mode=0o700, exist_ok=True)
-            conf = conf_dir / 'nsd.conf'
-            fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
-            with os.fdopen(fd, 'w') as f:
-                f.write(conf_text(cfg, secret, str(zd)))
             uid = UID if os.geteuid() == 0 else None
-            if uid is not None:
-                for p in (zd, zd / 'xfr', *zd.iterdir()):
-                    os.chown(p, uid, uid)
-                os.chown(conf_dir, 0, uid)
-                os.chown(conf, 0, uid)
+            conf_dir, zd = self.run / 'nsd', self.zonesdir()
+            # root's, in NSD's group, parents first: NSD reads its configuration and writes its zones (zonesdir, zone.list,
+            # xfrd.state) and transfers (xfrdir) through the group, and root keeps the folders it has to enter again
+            _nsd_dir(conf_dir, uid, 0o750)
+            _nsd_dir(zd, uid, 0o770)
+            _nsd_dir(zd / 'xfr', uid, 0o770)
+            conf = conf_dir / 'nsd.conf'
+            _nsd_conf(conf, conf_text(cfg, secret, str(zd)), uid)
         except (DnsConfError, seal.SealError, OSError) as exc:
             self.digest = None
             return f'nameserver: not started: {exc}'
-        self.proc = subprocess.Popen([nsd, '-d', '-c', str(conf)], stdin=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
+        self.proc = subprocess.Popen([sys.executable, '-I', '-c', SUPERVISE, nsd, '-d', '-c', str(conf)], stdin=subprocess.PIPE,
+                                     env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
                                      **({'user': uid, 'group': uid, 'extra_groups': []} if uid is not None else {}))
         self.digest = digest
         return f'nameserver: started for {", ".join(z["name"] for z in cfg["zones"])}'

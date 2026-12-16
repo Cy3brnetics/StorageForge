@@ -54,6 +54,33 @@ class Plans(unittest.TestCase):
         p = self.make('resource-change', {'name': 'files', 'waf_mode': 'detect', 'detect_days': 14})
         self.assertIn('detect until', p['changes'][0]['after'])
 
+    def test_a_resources_protocol_is_what_its_exit_speaks_to_its_targets_and_changes_within_its_kind(self):
+        p = self.make('resource-add', {'name': 'files', 'domain': 'files.example.org', 'protocol': 'http'})
+        self.assertIn('the exit speaks http to its targets', p['summary'])
+        self.assertNotIn('http://', p['summary'], 'not read as the address visitors use')
+        self.apply(p)
+        p = self.make('resource-change', {'name': 'files', 'protocol': 'https'})
+        self.assertEqual(p['params'], {'name': 'files', 'protocol': 'https'})
+        self.assertEqual(p['changes'][0]['after']['protocol'], 'https')
+        self.assertEqual(p['changes'][0]['after']['waf'], 'block', 'the rest of the resource is as it was')
+        self.apply(p)
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(plans.current(conn, 'resource:files')['protocol'], 'https')
+        self.assertIn(('authelia:alice', 'resource-change', 'ok'), self.e.audit())
+        for protocol, why in (('tcp', 'Remove it and add it again as tcp'), ('udp', 'Remove it and add it again as udp'),
+                              ('ftp', 'one of http, https, tcp, udp'), ('https', 'changes nothing')):
+            with self.assertRaisesRegex(plans.PlanError, why, msg=protocol):
+                self.make('resource-change', {'name': 'files', 'protocol': protocol})
+        self.apply(self.make('resource-add', {'name': 'game', 'domain': 'game.example.org', 'protocol': 'udp', 'port': 27015}))
+        p = self.make('resource-change', {'name': 'game', 'protocol': 'tcp'})
+        self.assertEqual((p['changes'][0]['after']['protocol'], p['changes'][0]['after']['port']), ('tcp', 27015))
+        self.apply(p)
+        with self.assertRaisesRegex(plans.PlanError, 'Remove it and add it again as http'):
+            self.make('resource-change', {'name': 'game', 'protocol': 'http'})
+        self.apply(self.make('resource-add', {'name': 'dot', 'domain': 'dot.example.org', 'protocol': 'udp', 'port': 853}))
+        with self.assertRaisesRegex(plans.PlanError, 'DNS over TLS'):
+            self.make('resource-change', {'name': 'dot', 'protocol': 'tcp'})
+
     def test_a_plan_is_stale_once_what_it_changes_has_changed_or_after_a_day(self):
         self.apply(self.make('resource-add', {'name': 'files', 'domain': 'files.example.org'}))
         first = self.make('resource-change', {'name': 'files', 'login': 'authelia'})

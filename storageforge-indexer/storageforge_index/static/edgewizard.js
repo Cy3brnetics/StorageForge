@@ -240,6 +240,14 @@ function ewRecord(textOf, label, extra) {
   return el('div', { class: 'ewrec' }, ewKeyed(box, `rec:${label}`), ewKeyed(button('Copy', () => ewCopy(textOf), 'btn sm'), `copy:${label}`, `Copy ${label}`), extra || null);
 }
 
+// [name, exit] of a domain's nameservers, as the edge controller makes them: ns1 ... one per exit, and one exit is ns2 as well.
+function ewNameservers(d) {
+  const z = d.name || 'the domain';
+  const out = d.exits.map((x, i) => [`ns${i + 1}.${z}`, x]);
+  if (d.exits.length === 1) out.push([`ns2.${z}`, d.exits[0]]);
+  return out;
+}
+
 function ewRegistrarPart(i) {
   return (i.domains || []).map((d) => {
     const part = el('div', { class: 'ewrecs stack', 'aria-label': `Registrar records of ${d.name}` }, el('b', {}, d.name),
@@ -249,7 +257,7 @@ function ewRegistrarPart(i) {
         : text('p', `${r.name}: exit ${r.exit} has no address in the plan yet.`, 'st-warn small'))),
       text('span', 'DS (DNSSEC)', 'small muted'),
       ...(d.ds ? d.ds.map((x, k) => ewRecord(x, `DS record ${k + 1} of ${d.name}`)) : [text('p', d.ds_text || 'Not reported yet.', 'muted small ewhint')]));
-    if (d.one_nameserver) part.append(text('p', 'One nameserver only: registries ask for two.', 'st-warn small'));
+    if (d.one_server) part.append(text('p', d.one_server, 'st-warn small'));
     return part;
   });
 }
@@ -460,7 +468,7 @@ function ewRows() {
       : `a new guest ${e.via.new.hostname} on ${e.via.pve}`)).join('; '), 'exits'],
     ['Sites', a.sites.map((s) => `${s.host}: allows ${s.allow || 'nothing yet'}`).join('; '), 'sites'],
     ['Domains', a.domains.map((d) => `${d.name || '(no name)'} (${d.kind})${d.kind === 'internal' ? '' : d.hosting === 'exits'
-      ? `: nameservers ${d.exits.map((x, i) => `ns${i + 1}.${d.name} (${x})`).join(', ') || 'none picked'}` : ': its DNS kept by hand'}`).join('; '), 'domains'],
+      ? `: nameservers ${ewNameservers(d).map(([n, x]) => `${n} (${x})`).join(', ') || 'none picked'}` : ': its DNS kept by hand'}`).join('; '), 'domains'],
     ['First resource', r ? `${r.name || '(no name)'} at ${r.domain || '(no domain)'}, rule: ${r.rule}; exits: ${ewResourceAnswer(a).exits.map((x) => `${x.exit} (${x.role})`).join(', ') || 'none'}` : '', 'resource']];
 }
 
@@ -866,11 +874,11 @@ function ewDomains(body) {
           const e = EW.a.exits.find((y) => y.host && ewNode(y.host) === x);
           const ip = e ? ewExitAddress(e) : '';
           return el('label', { class: `check ewchip${d.exits.includes(x) ? ' on' : ''}` }, cb, el('span', {}, x),
-            d.exits.includes(x) ? text('span', ` as ns${d.exits.indexOf(x) + 1}.${d.name || 'the domain'}${ip ? ` = ${ip}` : ''}`, 'muted') : '');
+            d.exits.includes(x) ? text('span', ` as ${ewNameservers(d).filter(([, y]) => y === x).map(([n]) => n).join(' and ')}${ip ? ` = ${ip}` : ''}`, 'muted') : '');
         });
         row.append(el('div', { class: 'stack' }, text('span', 'Its nameservers', 'small muted'),
           names.length ? el('div', { class: 'row wrap' }, ...boxes) : ewHint('Pick an exit first.')));
-        if (d.exits.length === 1) row.append(text('p', 'One nameserver only: registries ask for two. Pick a second exit, or add an external secondary on the edge controller\'s page.', 'st-warn small'));
+        if (d.exits.length === 1) row.append(text('p', 'One exit is both ns1 and ns2 (registries ask for two names): one server, no redundancy. A second exit takes ns2.', 'st-warn small'));
         row.append(ewHint('Each exit that is a nameserver publishes port 53 (udp and tcp); behind a Proxmox VE host, 53 is forwarded to it too.'));
       }
     }

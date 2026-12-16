@@ -47,6 +47,11 @@ class Dnat(unittest.TestCase):
         changes.VALIDATE['edge-dnat'](p, 'step 1')
         self.assertIn('53 (udp and tcp', se._dnat_args(None, {'params': p})[2])
         self.assertNotRegex(se.dnat_of({**p, 'dns': 'no'}), r'dport 53\b')
+        # an exit install.sh put behind the host: its bridge lets 53 through only with --exit-nameserver, which the check says
+        for dns, said in (('yes', True), ('no', False)):
+            notes = []
+            changes.EXTRA['edge-dnat']['check'](None, None, {'name': 'pve1'}, {**p, 'dns': dns}, lambda lvl, t: notes.append(t))
+            self.assertEqual(any('--exit-nameserver' in t for t in notes), said)
         for never in ('22', '8006', '8470', '8471'):
             with self.assertRaisesRegex(se.DnatError, 'never forwarded'):
                 se.dnat_ruleset('vmbr0', '10.10.10.20', f'53311,{never}', dns=True)

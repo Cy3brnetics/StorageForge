@@ -109,13 +109,16 @@ Usage: install.sh [options]
                        by its sign-in: it is never there by default (docs/edge-standalone.md)
   --exit               install an SF Edge exit (docker/edge-exit/compose.yml), not the StorageForge stack; it runs the proxy
                        branch unless --branch or --ref says otherwise (docs/edge-exit.md). It publishes 80/tcp, 443/tcp, the
-                       edge network's WireGuard port, the relay ports 41000-41015/udp and the remote devices' port, if given
+                       edge network's WireGuard port, the relay ports 41000-41015/udp and the remote devices' port, if given,
+                       and 53 for --exit-nameserver
   --exit-token-file FILE
                        with --exit: the enrolment token the edge controller made for it (Tokens), in a file of yours or
                        root's with mode 0600. Needed the first time; it is copied to DIR/secrets/edge-exit.token (0600)
   --exit-wg-port N     with --exit: the edge network's WireGuard port (the controller's Network tab). Needed the first time
   --exit-devices-port N
                        with --exit: the remote devices' WireGuard port, when the exit has some (the Devices tab)
+  --exit-nameserver    with --exit: the exit is a nameserver of a domain the exits host (docs/edge-dns.md): it publishes
+                       53/udp and 53/tcp too. A re-run keeps it; --no-exit-nameserver takes it away
   --tailscale-authkey-file FILE
                        join your tailnet with the Tailscale auth key in FILE (yours or root's, mode 0600), or with the
                        key in $STORAGEFORGE_TS_AUTHKEY (which wins over an answers file's tailscale_authkey_file). It is
@@ -175,6 +178,7 @@ main() {
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     edge=0; bind=''; domain=''; edge_public=0
     exit_node=0; exit_token=''; exit_tokenfile=''; exit_wg=''; exit_dev=''      # --exit: the token is read into exit_token, never argv
+    exit_ns=''                                                                   # --exit-nameserver: '' not said, yes or no
     ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
     ts_from=''; ts_keyfile_from=''; ts_unowned=0              # answers or option: where ts=no and ts_keyfile came from
     interactive=''; plain=0; nopts=0; answers=${STORAGEFORGE_INSTALL_ANSWERS:-}; answers_out=''
@@ -220,6 +224,8 @@ main() {
             --exit-token-file) [ $# -ge 2 ] || die "--exit-token-file needs a value"; exit_tokenfile=$2; shift 2 ;;
             --exit-wg-port) [ $# -ge 2 ] || die "--exit-wg-port needs a value"; exit_wg=$2; shift 2 ;;
             --exit-devices-port) [ $# -ge 2 ] || die "--exit-devices-port needs a value"; exit_dev=$2; shift 2 ;;
+            --exit-nameserver) exit_ns=yes; shift ;;
+            --no-exit-nameserver) exit_ns=no; shift ;;
             --tailscale-authkey-file) [ $# -ge 2 ] || die "--tailscale-authkey-file needs a value"
                 ts_keyfile=$2; ts_keyfile_from=option; ts_key=''; ts_unsay; shift 2 ;;
             --tailscale-hostname) [ $# -ge 2 ] || die "--tailscale-hostname needs a value"; ts_host=$2; ts_unsay; shift 2 ;;
@@ -853,7 +859,7 @@ exit_token_check() {
 # exit_validate: --exit and its options, before anything is done; the token read into exit_token
 exit_validate() {
     if [ "$exit_node" -eq 0 ]; then
-        [ -z "$exit_tokenfile$exit_wg$exit_dev" ] || die "--exit-token-file, --exit-wg-port and --exit-devices-port are for --exit"
+        [ -z "$exit_tokenfile$exit_wg$exit_dev$exit_ns" ] || die "--exit-token-file, --exit-wg-port, --exit-devices-port and --exit-nameserver are for --exit"
         return 0
     fi
     [ "$edge" -eq 0 ] || die "give --edge or --exit, not both: each is installed on its own"
@@ -894,6 +900,7 @@ install_exit() {
     [ -n "$exit_wg" ] || exit_wg=$(env_get STORAGEFORGE_EDGE_WG_PORT "$envf")
     [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
     [ -n "$exit_dev" ] || exit_dev=$(env_get STORAGEFORGE_EDGE_DEVICES_PORT "$envf")
+    [ -n "$exit_ns" ] || exit_ns=$(env_get STORAGEFORGE_EDGE_NAMESERVER "$envf")
     tokf=$dir/secrets/edge-exit.token
     mkdir -p "$dir/secrets"; chmod 700 "$dir/secrets"
     if [ -n "$exit_token" ]; then
@@ -920,6 +927,16 @@ install_exit() {
         printf '%s\n' '# the remote devices'"'"' port, written by install.sh --exit-devices-port' 'services:' '  exit:' "    ports: [\"$exit_dev:$exit_dev/udp\"]" > "$ed/compose.devices.yml"
         set -- "$@" -f compose.devices.yml
     fi
+    # a nameserver exit: NSD listens on 5300 in the container (storageforge_edge/exitdns.py), published as 53. Kept in .env, so a
+    # re-run keeps it until --no-exit-nameserver
+    [ -z "$exit_ns" ] || kv_set "$envf" STORAGEFORGE_EDGE_NAMESERVER "$exit_ns"
+    if [ "$exit_ns" = yes ]; then
+        printf '%s\n' '# the exit is a nameserver: written by install.sh --exit-nameserver' 'services:' '  exit:' \
+            '    ports: ["53:5300/udp", "53:5300/tcp"]' > "$ed/compose.nameserver.yml"
+        set -- "$@" -f compose.nameserver.yml
+    else
+        rm -f "$ed/compose.nameserver.yml"
+    fi
     sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
     run="cd $ed && ${sudo_prefix}docker compose $* --env-file .env"
     if [ "$start" -eq 0 ]; then
@@ -938,12 +955,13 @@ install_exit() {
         i=$((i + 1))
     done
     udp="$exit_wg/udp${exit_dev:+, $exit_dev/udp}, $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
+    tcp='80/tcp, 443/tcp'; [ "$exit_ns" != yes ] || tcp='80/tcp, 443/tcp, 53/tcp, 53/udp'
     cat <<EOF
 
-The SF Edge exit ($target) runs in $ed: deny by default, behind its WAF. It publishes 80/tcp, 443/tcp and $udp,
+The SF Edge exit ($target) runs in $ed: deny by default, behind its WAF. It publishes $tcp and $udp,
 and nothing else. Its token is in $tokf, which only root reads, and on no command line.
 
-1. On this machine's public address, open 80/tcp, 443/tcp and $udp: forward them to this machine when it is
+1. On this machine's public address, open $tcp and $udp: forward them to this machine when it is
    behind a router. Never 22, and never the edge controller's ports (8470, 8471).
 2. The edge controller calls the exit on $exit_wg/udp and enrols it over that tunnel: the Exits tab shows it once it has.
    Its status: $run exec exit storageforge-edge-exit status
@@ -959,6 +977,7 @@ EOF
 exit_lxc_ports() {
     [ -n "$exit_wg" ] || exit_wg=$(rec_get exit_wg_port "$record")
     [ -n "$exit_dev" ] || exit_dev=$(rec_get exit_devices_port "$record")
+    [ -n "$exit_ns" ] || exit_ns=$(rec_get exit_nameserver "$record")
     [ -n "$exit_wg" ] || die "--exit-wg-port N is needed: the edge network's WireGuard port (the edge controller's Network tab, or net show there)"
     if [ ! -r "$record" ] && [ -z "$exit_token" ]; then
         die "--exit-token-file FILE is needed the first time: the token the edge controller made for this exit (Tokens, or token new --kind exit)"
@@ -966,18 +985,28 @@ exit_lxc_ports() {
 }
 # exit_udp: the exit's WireGuard ports, the edge network's and the remote devices', in order, one a line
 exit_udp() { printf '%s\n' "$exit_wg" ${exit_dev:+"$exit_dev"} | sort -n -u; }
+# exit_said_ports: the exit's ports, for a person
+exit_said_ports() {
+    tcp='80/tcp, 443/tcp'; [ "$exit_ns" != yes ] || tcp='80/tcp, 443/tcp, 53/tcp, 53/udp'
+    printf '%s and %s %s-%s/udp' "$tcp" "$(exit_udp | sed 's|$|/udp|' | paste -sd' ' -)" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))"
+}
 
 # edgednat_ruleset IFACE EXIT PUBLIC: the table ip storageforge_edge_dnat, word for word as the edge-dnat step's generator writes it
-# (storageforge_edge/composefiles.py dnat_ruleset, with the relay ports the exit publishes), so that step can take it over later
+# (storageforge_edge/composefiles.py dnat_ruleset, with the relay ports the exit publishes, and dns for --exit-nameserver), so that
+# step can take it over later
 edgednat_ruleset() {
     m="iifname \"$1\"${3:+ ip daddr $3}"
-    printf '%s\n' "# the edge exit's forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s), nothing else." \
+    dns=''; [ "$exit_ns" != yes ] || dns=' and DNS'
+    printf '%s\n' "# the edge exit's forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s)$dns, nothing else." \
         'table ip storageforge_edge_dnat {' '	counter forwarded { comment "sent to the exit" }' '	chain prerouting {' \
         '		type nat hook prerouting priority dstnat; policy accept;'
     for p in 80 443; do printf '\t\t%s tcp dport %s counter name "forwarded" dnat to %s:%s\n' "$m" "$p" "$2" "$p"; done
     for p in $(exit_udp); do
         printf '\t\t%s udp dport %s counter name "forwarded" dnat to %s:%s comment "the edge network'"'"'s WireGuard"\n' "$m" "$p" "$2" "$p"
     done
+    if [ -n "$dns" ]; then
+        for p in udp tcp; do printf '\t\t%s %s dport 53 counter name "forwarded" dnat to %s:53 comment "the exit'"'"'s nameserver"\n' "$m" "$p" "$2"; done
+    fi
     printf '\t\t%s udp dport %s-%s counter name "forwarded" dnat to %s comment "the edge network'"'"'s relay ports"\n' \
         "$m" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$2"
     printf '%s\n' '	}' '}'
@@ -990,6 +1019,9 @@ lxc_forward_rules() {
     printf '\t\tiifname "%s" oifname "%s" ip daddr %s tcp dport { 80, 443 } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip"
     printf '\t\tiifname "%s" oifname "%s" ip daddr %s udp dport { %s, %s-%s } ct status dnat counter accept\n' "$pub_if" "$priv_br" "$ct_ip" \
         "$(exit_udp | paste -sd, - | sed 's/,/, /g')" "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))"
+    [ "$exit_ns" = yes ] || return 0
+    printf '\t\tiifname "%s" oifname "%s" ip daddr %s meta l4proto { tcp, udp } th dport 53 ct status dnat counter accept comment "the exit'"'"'s nameserver"\n' \
+        "$pub_if" "$priv_br" "$ct_ip"
 }
 
 # lxc_firewall: an exit's ports from this host's public address to its container (on the private bridge, the table ip
@@ -999,6 +1031,7 @@ lxc_firewall() {
     exit_lxc_ports
     rec_set exit_wg_port "$exit_wg"
     rec_set exit_devices_port "$exit_dev"
+    rec_set exit_nameserver "$exit_ns"
     if [ "$lxc_priv" -eq 1 ]; then
         dn=$PVE_ROOT/etc/storageforge/firewall
         mkdir -p "$dn"
@@ -1008,7 +1041,7 @@ lxc_firewall() {
             rm -f "$dn/edgednat.nft.new"; die "these forwards would name a management port (22, 8006, 8470 or 8471), which is never forwarded to an exit"
         fi
         nft_take ip storageforge_edge_dnat "$dn/edgednat.nft.new" "$dn/edgednat.nft" \
-            "forwards 80/tcp, 443/tcp and $(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) and $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp from $pub_addr on $pub_if to the exit at $ct_ip, and nothing else (nft table ip storageforge_edge_dnat, /etc/storageforge/firewall/edgednat.nft, which the edge-dnat step can take over)"
+            "forwards $(exit_said_ports) from $pub_addr on $pub_if to the exit at $ct_ip, and nothing else (nft table ip storageforge_edge_dnat, /etc/storageforge/firewall/edgednat.nft, which the edge-dnat step can take over)"
     fi
     pve_fw_rules
 }
@@ -1031,6 +1064,7 @@ pve_fw_rules() {
     mark='# storageforge-lxc: the SF Edge exit'
     rules=$(printf 'IN ACCEPT -p tcp -dport 80 -log nolog %s\nIN ACCEPT -p tcp -dport 443 -log nolog %s\n' "$mark" "$mark"
             for p in $(exit_udp); do printf 'IN ACCEPT -p udp -dport %s -log nolog %s\n' "$p" "$mark"; done
+            [ "$exit_ns" != yes ] || printf 'IN ACCEPT -p udp -dport 53 -log nolog %s\nIN ACCEPT -p tcp -dport 53 -log nolog %s\n' "$mark" "$mark"
             printf 'IN ACCEPT -p udp -dport %s:%s -log nolog %s\n' "$EXIT_RELAY_FIRST" "$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))" "$mark")
     old=$(grep -vF "$mark" "$fw/$ct_id.fw" 2>/dev/null || true)
     if printf '%s\n' "$old" | grep -q '^\[RULES\]'; then
@@ -1049,11 +1083,10 @@ pve_fw_rules() {
 # lxc_end_role: an exit's ports, forwarded by this host or to be forwarded by the router in front
 lxc_end_role() {
     [ "$exit_node" -eq 1 ] || return 0
-    udp="$(exit_udp | sed 's|$|/udp|' | paste -sd' ' -) $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
     if [ "$lxc_priv" -eq 1 ]; then
-        printf '\nThis host forwards 80/tcp, 443/tcp and %s from %s (%s) to the exit at %s.\n22, 8006 and the edge controller'"'"'s ports stay this host'"'"'s, or nobody'"'"'s.\n' "$udp" "$pub_addr" "$pub_if" "$ct_ip"
+        printf '\nThis host forwards %s from %s (%s) to the exit at %s.\n22, 8006 and the edge controller'"'"'s ports stay this host'"'"'s, or nobody'"'"'s.\n' "$(exit_said_ports)" "$pub_addr" "$pub_if" "$ct_ip"
     else
-        printf '\nThe exit has its own address, %s: forward 80/tcp, 443/tcp and %s to it on the router in front of it.\n' "$ct_ip" "$udp"
+        printf '\nThe exit has its own address, %s: forward %s to it on the router in front of it.\n' "$ct_ip" "$(exit_said_ports)"
     fi
 }
 
@@ -1148,6 +1181,7 @@ lxc_role_words() {
         echo --exit
         [ -z "$exit_wg" ] || echo "--exit-wg-port $exit_wg"
         [ -z "$exit_dev" ] || echo "--exit-devices-port $exit_dev"
+        case $exit_ns in yes) echo --exit-nameserver ;; no) echo --no-exit-nameserver ;; esac
     elif [ "$edge" -eq 1 ]; then
         echo --edge
         [ -z "$domain" ] || echo "--domain $domain"
@@ -2290,6 +2324,7 @@ answer() {
             secret=''; exit_tokenfile=$v ;;
         exit_wg_port) port_check "$v" 'exit_wg_port' || return 1; exit_wg=$v ;;
         exit_devices_port) port_check "$v" 'exit_devices_port' || return 1; exit_dev=$v ;;
+        exit_nameserver) yes_no "$v" || return 1; if [ "$yn" -eq 1 ]; then exit_ns=yes; else exit_ns=no; fi ;;
         edge_public) yes_no "$v" || return 1; edge_public=$yn ;;
         domain) got=$(domain_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; domain=$got ;;
         bind) got=$(bind_check "$v" 2>&1) || { aerr=${got#error: }; return 1; }; bind=$v ;;

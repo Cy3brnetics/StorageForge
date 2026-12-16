@@ -5,7 +5,8 @@
     kind external   on the internet. hosting is one of
                       exits      the controller's hidden primary (dnsprimary.py, never public) holds it, and the exits named as its
                                  nameservers serve it as secondaries (exitdns.py): NS ns1/ns2.<domain>, glue at their public
-                                 addresses; an external secondary may be the second NS while there is one exit (a warning until two)
+                                 addresses. One exit is both ns1 and ns2 (registries ask for two names; a warning until a second
+                                 exit takes ns2); an external secondary is a further NS
                       provider   a DNS host's API (dnsproviders.py): deSEC, Hetzner, Cloudflare, OVH, Gandi, PowerDNS, RFC 2136.
                                  Its token is sealed to the controller's own seal key (dns.seal) and never shown again
                       manual     kept and checked here, exported as a zone file; nothing is pushed
@@ -142,9 +143,19 @@ def parent_of(conn, zone: str) -> str | None:
     return best
 
 
+def ns_hosts(d: dict) -> list[tuple[str, str]]:
+    """(name, exit) of each of a domain's nameservers that is an exit: ns1.<domain> ... one per exit in order, and with one exit,
+    ns2.<domain> on it as well, as registries ask for two names. A second exit takes ns2 (its glue changes at the registrar);
+    going back to one exit keeps ns2, on the exit left, so the names given to the registrar stay."""
+    out = [(f'ns{i}.{d["name"]}.', x) for i, x in enumerate(d['exits'], 1)]
+    if len(d['exits']) == 1:
+        out.append((f'ns2.{d["name"]}.', d['exits'][0]))
+    return out
+
+
 def nameservers(d: dict) -> list[str]:
-    """The NS of a domain served by exits: ns1.<domain> ... one per exit, then the external secondary's own name."""
-    out = [f'ns{i}.{d["name"]}.' for i in range(1, len(d['exits']) + 1)]
+    """The NS of a domain served by exits: ns_hosts' names, then the external secondary's own name."""
+    out = [n for n, _x in ns_hosts(d)]
     if d.get('secondary'):
         out.append(d['secondary']['name'].rstrip('.') + '.')
     return out
@@ -169,7 +180,10 @@ def view(conn, d: dict) -> dict:
         out['options'] = d['options'] or '(none)'
         out['token'] = 'sealed here, never shown again' if d['secret'] else '(none)'
     if d['hosting'] == 'exits':
-        out['nameservers'] = [f'{ns} ({x})' for ns, x in zip(nameservers(d), [*d['exits'], 'external secondary'])]
+        same = len(d['exits']) == 1
+        out['nameservers'] = [f'{ns} ({x}{", the same server as ns1" if same and i == 2 else ""})' for i, (ns, x) in enumerate(ns_hosts(d), 1)]
+        if d.get('secondary'):
+            out['nameservers'].append(f'{d["secondary"]["name"]}. (external secondary)')
         if d.get('secondary'):
             out['external secondary'] = f'{d["secondary"]["name"]} at {d["secondary"]["address"]} (transfers the zone from the exits)'
         out['DNSSEC'] = 'on (ECDSA P-256: give the registrar the DS records)' if d['dnssec'] else 'off'
@@ -307,11 +321,12 @@ def plan(ctl, conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str
         kept = {'name': name}
         if 'wildcard' in p:
             d['wildcard'] = kept['wildcard'] = bool(p['wildcard'])
+        was = ns_hosts(d) if d['hosting'] == 'exits' else []
         _hosting_params(ctl, conn, network, d, kept, p, name, change=True)
         if len(kept) == 1:
             raise DnsError('nothing to change: give exits, secondary, dnssec, wildcard, options, secret or lan')
         after = view(conn, d)
-        warn = warnings(d)
+        warn = warnings(d) + (glue_moves(network, was, ns_hosts(d)) if was else [])
         if warn:
             after['warnings'] = warn
         return kept, [_change(conn, f'domain:{name}', after)], f'change domain {name}'
@@ -416,10 +431,30 @@ def _hosting_params(ctl, conn, network, d: dict, kept: dict, p: dict, name: str,
 
 def warnings(d: dict) -> list[str]:
     out = []
-    if d['hosting'] == 'exits' and len(nameservers(d)) < 2:
-        out.append('one nameserver only: registries ask for two. Add a second exit, or an external secondary that transfers the zone')
-    elif d['hosting'] == 'exits' and len(d['exits']) < 2:
-        out.append('one exit and an external secondary: a second exit would keep the domain answered by your own servers')
+    if d['hosting'] == 'exits' and len(d['exits']) == 1:
+        x, z = d['exits'][0], d['name']
+        if d.get('secondary'):
+            out.append(f'ns1.{z} and ns2.{z} are both exit {x}, with the external secondary beside it: a second exit would keep the '
+                       f'domain answered by your own servers. A second exit takes ns2.{z}: change its glue at the registrar then')
+        else:
+            out.append(f'ns1.{z} and ns2.{z} are both exit {x}: one server under two names, no redundancy (while it is down, nothing '
+                       f'answers for {z}). A second exit takes ns2.{z}: change its glue at the registrar then. Some registries refuse '
+                       'two nameservers at one address')
+    return out
+
+
+def glue_moves(network, was: list[tuple[str, str]], now: list[tuple[str, str]]) -> list[str]:
+    """What changes at the registrar when a domain's nameserver exits change: a name on another exit (its glue), a new name, a name
+    gone. The zone changes by itself; the registrar does not."""
+    old, new = dict(was), dict(now)
+    out = []
+    for n, x in now:
+        if n not in old:
+            out.append(f'{n.rstrip(".")} is new, on exit {x}: add it at the registrar, its glue {_endpoint(network, x) or "(no address yet)"}')
+        elif old[n] != x:
+            out.append(f'{n.rstrip(".")} moves from exit {old[n]} to exit {x}: change its glue at the registrar to '
+                       f'{_endpoint(network, x) or "its address (none yet)"}')
+    out += [f'{n.rstrip(".")} is no longer a nameserver: remove it at the registrar' for n, _x in was if n not in new]
     return out
 
 
@@ -720,10 +755,10 @@ def managed_for(conn, d: dict, network, client_net=None) -> dict:
 
     if d['hosting'] == 'exits':
         put(zone + '.', 'NS', NS_TTL, nameservers(d), 'ns')
-        for i, x in enumerate(d['exits'], 1):
+        for ns, x in ns_hosts(d):
             ep = _endpoint(network, x)
             if ep:
-                put(f'ns{i}.{zone}.', _addr_type(ep), NS_TTL, [ep], f'glue:{x}')
+                put(ns, _addr_type(ep), NS_TTL, [ep], f'glue:{x}')
     from . import exithealth, resourceexits
     ttl = exithealth.settings(conn)['ttl']
     rows = conn.execute('SELECT name, domain, audience, zone FROM edge_resources ORDER BY name').fetchall()
@@ -830,8 +865,8 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
     try:
         host = target(ctl, conn, d)
         primary = d['hosting'] in ('exits', 'internal')
-        if primary:
-            _ensure_primary_zone(conn, host, d)
+        if primary and _ensure_primary_zone(conn, host, d) and d['hosting'] == 'exits':
+            host.notify(zone)    # an SOA put right: at once, so a failure further on does not leave the exits on the old one till its refresh
         caps = host.capabilities
         # a host's least TTL is taken where it is higher (deSEC's 3600 for a 60 an ACME client asks for), and never above the most
         want = {_skey(r['name'], r['type']): {**r, 'ttl': max(min(r['ttl'], dr.MAX_TTL), caps['min_ttl'])} for r in rrsets(conn, zone)
@@ -892,12 +927,17 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
         return {'zone': zone, 'error': str(exc)[:500]}
 
 
-def _ensure_primary_zone(conn, host, d: dict) -> None:
+def _ensure_primary_zone(conn, host, d: dict) -> bool:
+    """The zone on the hidden primary, made with its SOA (ns1.<zone>) or that SOA put right, and its transfer settings. Returns
+    whether the SOA of a zone already there was put right, so the exits are notified."""
     zone = d['name']
     z = host.zone(zone)
+    wrote = _soa(host, zone, z)
     if z is None:
         host.create_zone(zone, nameservers(d) if d['hosting'] == 'exits' else [f'ns1.{zone}.'],
-                         'Master' if d['hosting'] == 'exits' else 'Native')
+                         'Master' if d['hosting'] == 'exits' else 'Native', soa=wrote, soa_ttl=dnsprimary.SOA_TTL)
+    elif wrote:
+        host.set_soa(zone, wrote, dnsprimary.SOA_TTL)
     if d['hosting'] == 'exits':
         network = edgenet.load(conn)
         tsig = [r[0] for r in conn.execute('SELECT name FROM edge_dns_tsig WHERE exit IN (%s)' % ','.join('?' * len(d['exits'])),
@@ -910,6 +950,22 @@ def _ensure_primary_zone(conn, host, d: dict) -> None:
         host.set_metadata(zone, 'TSIG-ALLOW-AXFR', tsig)
         host.set_metadata(zone, 'ALSO-NOTIFY', notify)
         host.set_metadata(zone, 'ALLOW-AXFR-FROM', allow)
+    return bool(wrote) and z is not None
+
+
+def _soa(host, zone: str, z: dict | None) -> str | None:
+    """The SOA to write: a new zone's, or one for a zone whose SOA does not name ns1.<zone> (PowerDNS's default, before
+    default-soa-content was set), its serial past the one it has so the exits transfer the zone again. None: it is right."""
+    if z is None:
+        return dnsprimary.soa(zone, dnsprimary.next_serial(None))
+    have = host.soa_of(zone, z)
+    if have is None or dnsprimary.soa_ok(zone, have):
+        return None
+    try:
+        serial = int(have.split()[2])
+    except (IndexError, ValueError):
+        serial = None
+    return dnsprimary.soa(zone, dnsprimary.next_serial(serial))
 
 
 def _dnssec(host, d: dict) -> list[str] | None:
@@ -1274,7 +1330,7 @@ def listing(conn) -> dict:
     for d in domains(conn):
         recs = records(conn, d['name'])
         uses = [r[0] for r in res if (r[1] and (r[2] or 'public') != 'private' and zone_of(conn, r[1]) == d['name']) or r[3] == d['name']]
-        glue = [{'name': f'ns{i}.{d["name"]}', 'address': _endpoint(network, x), 'exit': x} for i, x in enumerate(d['exits'], 1)]
+        glue = [{'name': ns.rstrip('.'), 'address': _endpoint(network, x), 'exit': x} for ns, x in ns_hosts(d)]
         out.append({'name': d['name'], 'kind': d['kind'], 'hosting': d['hosting'], 'provider': d['provider'],
                     'provider_label': dnsproviders.LABELS.get(d['provider']) if d['provider'] else None,
                     'tested': dnsproviders.TESTED.get(d['provider']) if d['provider'] else None,

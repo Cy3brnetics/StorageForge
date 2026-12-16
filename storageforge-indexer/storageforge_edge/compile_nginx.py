@@ -522,7 +522,9 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
         ident = 'on' if res.get('forward_identity') and signin else 'off'
         out += location_body(ident, head)
         out += ['    }', *failed(ident), '}',
-                'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
+                # port 80 runs no rule: the log's variables are set here all the same, or nginx warns on each request
+                'server {', '    listen 80;', f'    server_name {domain};', f'    set $sfe_resource {name};', '    set $sfe_verdict "";',
+                '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";', '    include @CONF@/common/acme.conf;',
                 '    location / { return 301 https://$host$request_uri; }', '}']
     if audience in ('private', 'both') and client:
         pname, addr = private_name(name), client['address']
@@ -650,13 +652,14 @@ def _peer_addrs(addrs) -> list[str]:
 
 def acme_conf(peers: bool = False) -> str:
     """common/acme.conf: HTTP-01 on port 80. With other exits (peers), a token this exit does not hold is asked of them, in turn, on
-    their edge network address: the authority may check any of a resource's addresses, and only the exit that asked has the token."""
+    their edge network address: the authority may check any of a resource's addresses, and only the exit that asked has the token.
+    The including server sets the log's variables; the check's lines say acme as their verdict (the named location keeps it)."""
     if not peers:
         return ('# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
-                'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n')
+                'location ^~ /.well-known/acme-challenge/ { set $sfe_verdict acme; root @ACME@; default_type text/plain; try_files $uri =404; }\n')
     return ('# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere; a token another exit asked for is\n'
             '# fetched from the other exits over the edge network (PEER_ACME_PORT), never from anywhere else\n'
-            'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri @sfe_acme_peers; }\n'
+            'location ^~ /.well-known/acme-challenge/ { set $sfe_verdict acme; root @ACME@; default_type text/plain; try_files $uri @sfe_acme_peers; }\n'
             'location @sfe_acme_peers {\n'
             '    proxy_pass http://sfe__acme_peers;\n'
             '    proxy_http_version 1.1;\n'
@@ -748,7 +751,8 @@ def portal_conf(portal: dict, resources: list[dict], lists: dict) -> str:
            '        modsecurity on;', '        modsecurity_rules_file @CONF@/modsec/_signin.conf;', '        modsecurity_transaction_id "$request_id";',
            f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
            '        include @CONF@/common/identity-off.conf;', '        include @CONF@/common/signin-proxy.conf;', '    }', '}',
-           'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
+           'server {', '    listen 80;', f'    server_name {domain};', '    set $sfe_resource "";', '    set $sfe_verdict "";',
+           '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";', '    include @CONF@/common/acme.conf;',
            '    location / { return 301 https://$host$request_uri; }', '}']
     return '\n'.join(out) + '\n'
 

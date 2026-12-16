@@ -213,5 +213,78 @@ class AuditChain(unittest.TestCase):
         self.assertIn('BROKEN at entry 3', out.getvalue())
 
 
+class PublishAtStart(unittest.TestCase):
+    """An upgrade that changes what the compilers write reaches the nodes when serve starts, with no plan to set it off (the lab: an
+    exit kept its bundle compiled with bad GeoIP lines until an unrelated plan, the fix having kept the same version number)."""
+
+    def setUp(self):
+        from storageforge_edge import edgeexits, resourceexits
+        self.edgeexits = edgeexits
+        self.e = Edge()
+        self.addCleanup(self.e.close)
+        self.e.join('exit1', 'exit')
+        self.e.join('site1', 'site')
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            conn.execute("INSERT INTO edge_resources (name, domain, exit_host, protocol, created_at, created_by) "
+                         "VALUES ('files', 'files.example.org', 'exit1', 'https', 0, 'test')")
+            resourceexits.set_exits(conn, 'files', resourceexits.from_legacy(conn, 'files', 'exit1', None))
+            conn.execute("INSERT INTO edge_targets (resource, site, address, port) VALUES ('files', 'site1', '192.168.1.10', 443)")
+        self.real = edgeexits.bundle_files
+
+    def old_compiler(self, *a, **kw):
+        # what the code before the upgrade wrote: one line more in each exit file
+        return [(p, m, c + '# written by the old compiler\n') for p, m, c in self.real(*a, **kw)]
+
+    def serials(self):
+        with self.e.ctl.connect() as conn:
+            return dict(conn.execute('SELECT node, max(serial) FROM edge_bundles GROUP BY node').fetchall())
+
+    def at_start(self):
+        from storageforge_edge import publish
+        with self.e.ctl.connect() as conn:
+            return publish.at_start(self.e.ctl, conn)
+
+    def test_a_changed_compiler_output_is_published_at_start_and_only_to_the_nodes_it_changes(self):
+        from unittest import mock
+        from storageforge_index import __version__
+        with mock.patch.object(self.edgeexits, 'bundle_files', self.old_compiler), self.e.ctl.connect() as conn:
+            self.assertEqual(set(self.e.ctl.publish(conn, 'test')['made']), {'exit1', 'site1'})
+        before = self.serials()
+        done = self.at_start()
+        self.assertEqual(done['made'], {'exit1': before['exit1'] + 1}, 'the site\'s files are the same: it gets no bundle')
+        self.assertEqual(self.serials()['site1'], before['site1'])
+        with self.e.ctl.connect() as conn:
+            row = conn.execute("SELECT manifest FROM edge_bundles WHERE node = 'exit1' ORDER BY serial DESC LIMIT 1").fetchone()
+            entry = audit.tail(conn)[0]
+        self.assertNotIn('old compiler', row[0])
+        self.assertEqual((entry['actor'], entry['action'], entry['outcome']), ('system', 'net-publish', 'ok'))
+        self.assertEqual(entry['detail'], {'at': 'start', 'version': __version__, 'nodes': ['exit1']})
+
+    def test_a_start_that_changes_nothing_publishes_nothing_and_writes_nothing_in_the_audit_log(self):
+        with self.e.ctl.connect() as conn:
+            self.e.ctl.publish(conn, 'test')
+            self.e.ctl.new_token(conn, 'exit9', 'exit', 'test')          # a node that never enrolled gets no bundle
+            entries = len(audit.tail(conn, 1000))
+        before = self.serials()
+        self.assertEqual(self.at_start(), {'made': {}})
+        self.assertEqual(self.at_start(), {'made': {}}, 'restarts do not bump the serials')
+        self.assertEqual(self.serials(), before)
+        self.assertNotIn('exit9', before)
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(len(audit.tail(conn, 1000)), entries)
+
+    def test_serve_publishes_before_it_answers(self):
+        from unittest import mock
+        from storageforge_edge import cli
+        with mock.patch.object(self.edgeexits, 'bundle_files', self.old_compiler), self.e.ctl.connect() as conn:
+            self.e.ctl.publish(conn, 'test')
+        before = self.serials()
+        with mock.patch.object(cli.tls, 'make_server', side_effect=RuntimeError('not serving in a test')), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaisesRegex(RuntimeError, 'not serving'):
+            cli.main(['--data', str(self.e.root / 'ctl'), 'serve', '--no-upkeep'])
+        self.assertEqual(self.serials()['exit1'], before['exit1'] + 1)
+        self.assertIn('compiled again at start: new bundles for exit1', err.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

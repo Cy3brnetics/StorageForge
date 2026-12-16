@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from pathlib import Path
 
 from . import dnsproviders, tls
@@ -32,6 +33,10 @@ API_PORT = 8081            # on 127.0.0.1 in the link's namespace
 API_TLS_PORT = 8082        # the link's TLS in front of it
 DEFAULT_API = f'https://link:{API_TLS_PORT}'
 SOA = 'ns1.{zone}. hostmaster.{zone}. 0 10800 3600 604800 3600'
+# default-soa-content: the SOA of a zone made without one. PowerDNS puts the zone's name for @; its own default names
+# a.misconfigured.dns.server.invalid. The controller writes the SOA itself as well (soa()), and puts right a zone made before this
+SOA_CONTENT = 'ns1.@ hostmaster.@ 0 10800 3600 604800 3600'
+SOA_TTL = 3600
 API_CERT, API_KEY = 'dns-api.crt', 'dns-api.key'
 
 
@@ -59,11 +64,33 @@ def config_text(api_key: str, notify_to: str | None = None) -> str:
         'api=yes', f'api-key={api_key}', 'webserver=yes', 'webserver-address=127.0.0.1', f'webserver-port={API_PORT}',
         'webserver-allow-from=127.0.0.0/8,::1/128',
         'default-api-rectify=yes', 'default-ttl=3600',  # SOA-EDIT-API is set when the controller makes a zone
+        f'default-soa-content={SOA_CONTENT}',
         # transfers only with a zone's TSIG key or from the addresses its ALLOW-AXFR-FROM names; NOTIFY only to its ALSO-NOTIFY
         'allow-axfr-ips=', 'disable-axfr=no', f'only-notify={notify_to or PRIVATE}',
         'outgoing-axfr-expand-alias=yes', 'expand-alias=yes', 'resolver=127.0.0.11',
         'security-poll-suffix=', 'version-string=anonymous', 'server-id=disabled',
         'log-dns-queries=no', 'query-logging=no', 'loglevel=4', '']) + '\n'
+
+
+def soa(zone: str, serial: int) -> str:
+    """The SOA the hidden primary gives a zone: ns1.<zone> its primary name, hostmaster.<zone> its mailbox."""
+    return SOA.format(zone=zone).replace(' 0 ', f' {serial} ', 1)
+
+
+def soa_ok(zone: str, content: str) -> bool:
+    """Whether a zone's SOA names ns1.<zone> as its primary (PowerDNS's default, a.misconfigured.dns.server.invalid, does not)."""
+    parts = str(content or '').split()
+    return bool(parts) and parts[0].lower().rstrip('.') == f'ns1.{zone}'
+
+
+def next_serial(have: int | None, now: float | None = None) -> int:
+    """A serial after have (RFC 1982 arithmetic): today's YYYYMMDD01 when that is after it, else have + 1. The exits' secondaries
+    transfer the zone again only when its serial goes up."""
+    today = int(time.strftime('%Y%m%d', time.gmtime(now))) * 100 + 1
+    if have is None:
+        return today
+    have %= 2 ** 32
+    return today if 0 < (today - have) % 2 ** 32 < 2 ** 31 else (have + 1) % 2 ** 32
 
 
 def write_config(data: Path, notify_to: str | None = None) -> Path | None:

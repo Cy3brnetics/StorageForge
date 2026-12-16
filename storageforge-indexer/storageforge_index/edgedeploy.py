@@ -646,6 +646,21 @@ def nameserver_exits(doms: list[dict]) -> set[str]:
     return {x for d in doms if d['hosting'] == 'exits' for x in d['exits']}
 
 
+def registrar_ns(d: dict) -> list[tuple[str, str]]:
+    """(name, exit) of each nameserver of a domain the exits serve, as the edge controller makes them: ns1.<domain> ... one per exit,
+    and with one exit ns2.<domain> on it as well."""
+    from storageforge_edge.edgedns import ns_hosts
+    return [(n.rstrip('.'), x) for n, x in ns_hosts(d)]
+
+
+def one_server_text(d: dict) -> str:
+    """The warning for a domain whose nameservers are one exit, or ''."""
+    if len(d['exits']) != 1:
+        return ''
+    return (f'ns1.{d["name"]} and ns2.{d["name"]} are both exit {d["exits"][0]}: one server under two names, no redundancy. A second '
+            f'exit takes ns2.{d["name"]}: change its glue at the registrar then.')
+
+
 # ── the tasks ────────────────────────────────────────────────────────
 def _task(type_: str, host: str, **params) -> dict:
     return {'type': type_, 'host': host, 'params': {k: ('' if v is None else v) for k, v in params.items()}}
@@ -795,12 +810,12 @@ def plan_tasks(conn, answers: dict) -> dict:
                      'reach the exit from the controller\'s host, as from the sites.')
     for d in a['domains']:
         if d['hosting'] == 'exits':
-            glue = ', '.join(f'ns{i}.{d["name"]} = {next((e.get("address") for e in a["exits"] if e.get("name") == x), "?")}'
-                             for i, x in enumerate(d['exits'], 1))
-            notes.append(f'{d["name"]}: at its registrar, set its nameservers to ' + ', '.join(f'ns{i}.{d["name"]}' for i in range(1, len(d['exits']) + 1))
+            ns = registrar_ns(d)
+            glue = ', '.join(f'{n} = {next((e.get("address") for e in a["exits"] if e.get("name") == x), "?")}' for n, x in ns)
+            warn = one_server_text(d)
+            notes.append(f'{d["name"]}: at its registrar, set its nameservers to ' + ', '.join(n for n, _x in ns)
                          + f' with glue {glue}. The edge controller keeps every record; its page shows them, and the DS records if '
-                         'DNSSEC is turned on there.' + (' One nameserver only: registries ask for two (a second exit, or an external '
-                                                         'secondary on the edge controller\'s page).' if len(d['exits']) < 2 else ''))
+                         'DNSSEC is turned on there.' + (f' {warn}' if warn else ''))
         elif d['hosting'] == 'manual':
             notes.append(f'{d["name"]}: its DNS stays where it is; the edge controller keeps its records and exports them as a zone file.')
         else:

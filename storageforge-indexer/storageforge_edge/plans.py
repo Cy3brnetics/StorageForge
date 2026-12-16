@@ -7,7 +7,9 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     token-new         a one-time enrolment token for a node              operator, admin
     node-remove       a node, its bundles and its unused tokens           operator, admin
     resource-add      a resource: domain, protocol; WAF block, no rule    operator, admin
-    resource-change   a resource's WAF mode (detect for up to 14 days), login, and whether its targets are told who signed in
+    resource-change   a resource's WAF mode (detect for up to 14 days), login, whether its targets are told who signed in, and
+                      its protocol: http and https one for the other, tcp and udp one for the other, its exits, targets and
+                      rules kept (between the two kinds: remove it and add it again)
     resource-remove   a resource and its targets
     brand-change      the display name, logo and favicon (white-label)      admin
     exit-endpoint     the public address and port sites call an exit at    operator, admin
@@ -69,6 +71,9 @@ in those words. Its WAF starts in block (the owner's default for open question 1
 most 14 days. TCP and UDP resources have no WAF: they are marked so. Every plan that changes what an exit serves (a resource, its
 rules, a list, its targets, its exit, the ACME settings, the display name its error pages show) is followed by a publish, and the
 exit gets its next bundle (edgeexits.py).
+
+A resource's protocol is what its exit speaks to its targets: https when a target serves TLS itself, http when it serves plain
+HTTP. Visitors reach an HTTP resource over HTTPS with the exit's certificate either way.
 
 A plan that changes who peers with whom on the edge network, or with which keys (PUBLISHES), is followed by a publish
 (publish.py): the nodes it touches get their next bundle in the same answer.
@@ -321,6 +326,52 @@ def _not_devices_dns(conn, fqdn: str) -> None:
         raise PlanError(f'{fqdn} is the remote devices\' DNS name on exit {e} (dns-client-set): give the resource another name')
 
 
+def _stream_port(conn, protocol: str, port, audience: str, name: str | None = None) -> int:
+    """A TCP or UDP resource's port on its exits, checked for that protocol (name: the resource itself, whose port it is already)."""
+    if type(port) is not int or not 1 <= port <= 65535 or port in (80, 443):
+        raise PlanError('a TCP or UDP resource has a port of its own on its exit, 1 to 65535 but not 53, 80 or 443'
+                        if audience == 'private' else 'a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
+    if port == 53 and audience != 'public':
+        raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
+    if port == edgedevices.ADMIN_PORT and audience != 'public' and protocol == 'tcp':
+        raise PlanError(f'tcp {port} on the exit\'s client address is the controller\'s own page ({edgedevices.private_name(edgedevices.ADMIN)})')
+    if port == compile_nginx.DNS_DOT_PORT and protocol == 'tcp':
+        raise PlanError(f'tcp {port} is the remote devices\' DNS over TLS on the exits (dns-client-set): pick another port')
+    if port in compile_nginx.RESERVED_PORTS or compile_nginx.RELAY_PORTS[0] <= port <= compile_nginx.RELAY_PORTS[1]:
+        raise PlanError(f'{port} is the exits\' own, between each other (certificate tokens {compile_nginx.PEER_ACME_PORT}, and '
+                        f'{compile_nginx.RELAY_PORTS[0]} to {compile_nginx.RELAY_PORTS[1]} for what they pass on): pick another port')
+    lo, hi = edgepath.ringpath.RELAY_PORTS['sfedge']
+    if protocol == 'udp' and lo <= port <= hi:
+        raise PlanError(f'udp {lo} to {hi} are the edge network\'s relay ports on the exits (ring-policy): pick another port')
+    if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ? AND name IS NOT ?', (port, protocol, name)).fetchone():
+        raise PlanError(f'{protocol} port {port} is another resource\'s')
+    return port
+
+
+def _protocol_class(protocol: str) -> str:
+    return 'HTTP' if protocol in ('http', 'https') else 'stream'
+
+
+def _stream_switch(conn, name: str, protocol: str, audience: str | None = None) -> None:
+    """Between tcp and udp a resource's port is the other protocol's, its targets are reached over it and its rules are of its kind:
+    the port has to be free and allowed for it, each target on its site's allow list as that, and every rule has to hold for it.
+    Checked when the plan is made and again when it is applied; raises SiteError or ExitConfError, as apply catches."""
+    port, was = conn.execute('SELECT public_port, audience FROM edge_resources WHERE name = ?', (name,)).fetchone()
+    try:
+        _stream_port(conn, protocol, port, audience or was or 'public', name)
+    except PlanError as exc:
+        raise edgeexits.ExitConfError(str(exc)) from None
+    for t in edgesites.targets(conn, resource=name):
+        want = edgesites.target_text(t['address'], t['port'], protocol)
+        if want not in ((edgesites.get(conn, t['site']) or {}).get('allowed') or []):
+            raise edgesites.SiteError(f'its target {want} is not on {t["site"]}\'s allow list: add it there (site-allow), or remove the '
+                                      'target, first')
+    try:
+        accessrules.validate_rules(edgeexits.rules_of(conn, name), accessrules.kind_of(f'edge:{name}', protocol), edgeexits.lists_of(conn))
+    except accessrules.AccessError as exc:
+        raise edgeexits.ExitConfError(f'its rules do not hold for {protocol}: {exc}') from None
+
+
 def _change(conn, obj: str, after) -> dict:
     return {'object': obj, 'before': current(conn, obj), 'after': after}
 
@@ -402,27 +453,10 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             if p.get('port') is not None:
                 raise PlanError('an HTTP resource is served on 443 (and 80 for its certificate): it has no port of its own')
         else:
-            port = p.get('port')
-            if type(port) is not int or not 1 <= port <= 65535 or port in (80, 443):
-                raise PlanError('a TCP or UDP resource has a port of its own on its exit, 1 to 65535 but not 53, 80 or 443'
-                            if audience == 'private' else 'a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
-            if port == 53 and audience != 'public':
-                raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
-            if port == edgedevices.ADMIN_PORT and audience != 'public' and protocol == 'tcp':
-                raise PlanError(f'tcp {port} on the exit\'s client address is the controller\'s own page ({edgedevices.private_name(edgedevices.ADMIN)})')
-            if port == compile_nginx.DNS_DOT_PORT and protocol == 'tcp':
-                raise PlanError(f'tcp {port} is the remote devices\' DNS over TLS on the exits (dns-client-set): pick another port')
-            if port in compile_nginx.RESERVED_PORTS or compile_nginx.RELAY_PORTS[0] <= port <= compile_nginx.RELAY_PORTS[1]:
-                raise PlanError(f'{port} is the exits\' own, between each other (certificate tokens {compile_nginx.PEER_ACME_PORT}, and '
-                                f'{compile_nginx.RELAY_PORTS[0]} to {compile_nginx.RELAY_PORTS[1]} for what they pass on): pick another port')
-            lo, hi = edgepath.ringpath.RELAY_PORTS['sfedge']
-            if protocol == 'udp' and lo <= port <= hi:
-                raise PlanError(f'udp {lo} to {hi} are the edge network\'s relay ports on the exits (ring-policy): pick another port')
-            if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
-                raise PlanError(f'{protocol} port {port} is another resource\'s')
-            kept['port'] = after['port'] = port
+            kept['port'] = after['port'] = _stream_port(conn, protocol, p.get('port'), audience)
+        where = domain if http else f'{domain} port {kept["port"]}'
         return (kept, [_change(conn, f'resource:{name}', after)],
-                f'add {"private " if audience == "private" else ""}resource {name} ({protocol}://{domain})')
+                f'add {"private " if audience == "private" else ""}resource {name} ({where}; the exit speaks {protocol} to its targets)')
     if kind == 'resource-change':
         name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
         before = current(conn, f'resource:{name}')
@@ -430,6 +464,17 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError(f'no resource {name}', 404)
         after, kept = dict(before), {'name': name}
         http = before['protocol'] in ('http', 'https')
+        if p.get('protocol') is not None:
+            if p['protocol'] not in PROTOCOLS:
+                raise PlanError(f'the protocol (what the exit speaks to its targets) is one of {", ".join(PROTOCOLS)}')
+            if _protocol_class(p['protocol']) != _protocol_class(before['protocol']):
+                raise PlanError(f'{name} is {before["protocol"]}: between http or https and tcp or udp a resource is another kind of '
+                                'thing (an HTTP one is served by its domain on 443 with a WAF, a sign-in and HTTP rules; a TCP or UDP one '
+                                f'on a port of its own, with none of them). Remove it and add it again as {p["protocol"]}: its exits, '
+                                'targets and rules go with it, so note them first')
+            if p['protocol'] != before['protocol']:
+                kept['protocol'] = after['protocol'] = p['protocol']
+        protocol = kept.get('protocol', before['protocol'])
         if p.get('waf_mode') is not None:
             if not http:
                 raise PlanError(f'{name} is {before["protocol"]}: a TCP or UDP resource has no WAF')
@@ -489,9 +534,9 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             if p['audience'] != was and 'private' in (p['audience'], was):
                 raise PlanError('a private resource has no public domain, and a public one has one: between private and the others, '
                                 'remove the resource and add it again (both is a public resource remote devices reach too)')
-            if p['audience'] == 'both' and before['protocol'] in ('tcp', 'udp') and before.get('port') == 53:
+            if p['audience'] == 'both' and protocol in ('tcp', 'udp') and before.get('port') == 53:
                 raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
-            if p['audience'] == 'both' and before['protocol'] == 'tcp' and before.get('port') == edgedevices.ADMIN_PORT:
+            if p['audience'] == 'both' and protocol == 'tcp' and before.get('port') == edgedevices.ADMIN_PORT:
                 raise PlanError(f'tcp {edgedevices.ADMIN_PORT} on the exit\'s client address is the controller\'s own page')
             kept['audience'] = p['audience']
             after.pop('audience', None)
@@ -505,9 +550,15 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             after.pop('internal name', None)
             if kept['zone']:
                 after['internal name'] = f'{name}.{kept["zone"]} (remote devices, and the internal domain\'s DNS)'
+        if not http and 'protocol' in kept:
+            try:
+                _stream_switch(conn, name, protocol, kept.get('audience'))
+            except (edgesites.SiteError, edgeexits.ExitConfError) as exc:
+                raise PlanError(f'{name} cannot be {protocol}: {exc}') from None
         if after == before:
             raise PlanError('that changes nothing')
-        return kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
+        return (kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
+                + (f': the exit speaks {protocol} to its targets, not {before["protocol"]}' if 'protocol' in kept else ''))
     if kind == 'resource-remove':
         name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
         if not current(conn, f'resource:{name}'):
@@ -1040,8 +1091,10 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         if 'waf_mode' in p:
             sets += ['waf_mode = ?', 'detect_until = ?']
             args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
+        if p.get('protocol') in ('tcp', 'udp'):
+            _stream_switch(conn, p['name'], p['protocol'], p.get('audience'))      # its targets, rules or port may have moved since
         for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia'),
-                       ('forward_identity', 'forward_identity'), ('audience', 'audience'), ('zone', 'zone')):
+                       ('forward_identity', 'forward_identity'), ('audience', 'audience'), ('zone', 'zone'), ('protocol', 'protocol')):
             if k in p:
                 sets.append(f'{col} = ?')
                 args.append(int(p[k]) if k == 'forward_identity' else p[k])
@@ -1127,6 +1180,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                                                                'expires_at': now + tokens.HOURS * 3600})
         return {'enrolment': 'one-time code shown once', 'expires_at': now + tokens.HOURS * 3600}
     if kind == 'site-allow':
+        # checked again with the protocols as they are now: a resource-change between tcp and udp may have been applied since
+        edgesites.check_allow(conn, p['name'], p['allowed'])
         conn.execute('UPDATE edge_sites SET allowed_targets_json = ?, updated_at = ?, updated_by = ? WHERE name = ?',
                      (json.dumps(p['allowed']), now, actor, p['name']))
         ctl.audit(conn, actor, 'site-allow', 'ok', p['name'], {'allowed': p['allowed'], 'plan': plan['id']})
@@ -1146,6 +1201,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                                                                  'left_network': left, 'plan': plan['id']})
         return {'targets_removed': targets}
     if kind == 'target-add':
+        edgesites.check_target(conn, p['resource'], p['site'], p['address'], p['port'])     # again: its protocol may have changed since
         listen = edgesites.free_listen_port(conn, p['site'])
         conn.execute('INSERT INTO edge_targets (resource, site, address, port, listen_port, weight, backup) VALUES (?, ?, ?, ?, ?, ?, ?)',
                      (p['resource'], p['site'], p['address'], p['port'], listen, p.get('weight', 1), int(bool(p.get('backup')))))

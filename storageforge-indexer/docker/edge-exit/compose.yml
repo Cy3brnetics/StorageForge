@@ -70,6 +70,10 @@ services:
       # remote devices' DNS over TLS: only when their encrypted DNS is published on this exit's public address (Devices tab,
       # Encrypted DNS); DNS over HTTPS is on 443 already
       # - "853:853/tcp"
+      # a nameserver of a domain the exits host (docs/edge-dns.md): its NSD listens on 5300 and is published as 53. install.sh
+      # --exit-nameserver writes these two into compose.nameserver.yml
+      # - "53:5300/udp"
+      # - "53:5300/tcp"
     environment:
       STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
       STORAGEFORGE_EDGE_RELAY_PORTS: "16"   # how many relay ports, from 41000, the ports above publish

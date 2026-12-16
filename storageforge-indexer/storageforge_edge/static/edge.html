@@ -72,16 +72,19 @@
       <label class="field">Domain <input name="domain" placeholder="files.example.org (none when private)"></label>
       <label class="field">Who reaches it <select name="audience"><option value="public">the internet (public)</option>
         <option value="private">remote devices only (private)</option><option value="both">both</option></select></label>
-      <label class="field">Protocol <select name="protocol"><option>https</option><option>http</option><option>tcp</option><option>udp</option></select></label>
+      <label class="field">Protocol to its targets <select name="protocol"><option value="https">https: the target serves TLS</option>
+        <option value="http">http: the target serves plain HTTP</option><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
       <label class="field">Internal domain (private only) <select name="zone"><option value="">none</option></select></label>
       <button class="btn pri">Plan it</button>
     </form>
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
-      https means the target speaks HTTPS; visitors always reach the exit over HTTPS. A private resource is never on the internet:
-      remote devices reach it as name.edge.internal (Devices).</p>
-    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+      The protocol is what the exit speaks to the resource's targets: https when a target serves TLS itself, http when it serves
+      plain HTTP (an nginx on port 80, say). Visitors reach an HTTP resource over HTTPS with the exit's certificate either way.
+      Tune… changes it between http and https, or between tcp and udp, keeping its exits, targets and rules. A private resource
+      is never on the internet: remote devices reach it as name.edge.internal (Devices).</p>
+    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>To its targets</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="exiteditor" class="card" hidden>
       <h2 id="exittitle">Exits</h2>

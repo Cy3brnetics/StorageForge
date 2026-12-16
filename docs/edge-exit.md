@@ -21,7 +21,8 @@ The exit publishes 80/tcp, 443/tcp, the edge network's WireGuard port and its fi
 the edge controller's API. The step's *Relay ports published* sets how many (0 for none); the exit tells the controller, which
 gives it relay ports among those only. It runs as root inside its container with
 every capability dropped but `NET_ADMIN` (its WireGuard interface and its own nftables table, in its own network namespace),
-`SETUID` and `SETGID` (nginx's workers run as `nobody`, Authelia as uid 10005) and `CHOWN` (their temporary folders); its root file
+`SETUID` and `SETGID` (nginx's workers run as `nobody`, Authelia as uid 10005, NSD as uid 10006) and `CHOWN` (their temporary
+folders, and the group of what NSD and nginx's workers read: NSD's configuration and zone folders, the error pages); its root file
 system is read-only.
 
 ## Install
@@ -64,47 +65,73 @@ are not forwarded by it.
 `install.sh --exit` does step 2 on the machine it runs on, from the `proxy` branch:
 
     install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
-    sh install.sh --exit --exit-token-file ./edge-exit.token --exit-wg-port 53311 [--exit-devices-port 53312]
+    sh install.sh --exit --exit-token-file ./edge-exit.token --exit-wg-port 53311 [--exit-devices-port 53312] [--exit-nameserver]
 
 It writes the token to `secrets/edge-exit.token` (0600, never on a command line), `docker/edge-exit/.env` (0600) with the WireGuard
 port, the token file and a CrowdSec key made once, that key also as `secrets/edge-exit.crowdsec-key` (0600) named by a
 `compose.secrets.yml` (Docker Compose 5 takes no secret but a file for a read-only service, and `compose.yml` gives it from the
-environment), and for `--exit-devices-port` a `compose.devices.yml` that publishes that port too;
-then it builds and starts the exit and checks it stays running. The ports are refused when they are a management port (22, 8006,
-8470, 8471), below 1024, or among the relay ports (41000-41015), and `--exit` takes none of the StorageForge stack's options. A re-run
-needs neither the token nor the ports: it keeps the ones it has. The answers keys are `exit=yes`, `exit_token_file`, `exit_wg_port`
-and `exit_devices_port`. The wizard has no exit edition: give the options.
+environment), for `--exit-devices-port` a `compose.devices.yml` that publishes that port too, and for `--exit-nameserver` (an exit
+that is a nameserver of a domain the exits host, [SF Edge: domains and DNS](edge-dns.md)) a `compose.nameserver.yml` that publishes
+53/udp and 53/tcp to the exit's NSD on 5300; then it builds and starts the exit and checks it stays running. The ports are refused
+when they are a management port (22, 8006, 8470, 8471), below 1024, or among the relay ports (41000-41015), and `--exit` takes none
+of the StorageForge stack's options. A re-run needs neither the token nor the ports: it keeps the ones it has, and keeps a
+nameserver's 53 until it runs with `--no-exit-nameserver`. The answers keys are `exit=yes`, `exit_token_file`, `exit_wg_port`,
+`exit_devices_port` and `exit_nameserver` (`yes` or `no`). The wizard has no exit edition: give the options.
 
 **On a Proxmox VE host**, run as root, it makes an LXC container for the exit (`sf-exit`, 2048 MB; [On a Proxmox VE
 host](install.md#on-a-proxmox-ve-host)) and installs it there, and sets the host's firewall up for it:
 
 - When the host's own address (the default route's interface) is public, the container goes behind a bridge of its own
   (`--lxc-private` is the default; `lxc_private=no` in the answers, `--lxc-bridge` or `--lxc-ip` says otherwise), and the host
-  forwards 80/tcp, 443/tcp, the WireGuard port(s) and the relay ports 41000-41015/udp from its public address to the container, in the
-  table `ip storageforge_edge_dnat` at `/etc/storageforge/firewall/edgednat.nft`, word for word as the `edge-dnat` step writes it, so
-  that step can take it over later. 22, 8006, 8470 and 8471 are never forwarded: they stay the host's. The bridge's forward chain
-  accepts those forwarded ports and drops anything else from outside to the container. Both tables are checked with `nft -c` before
-  they are loaded, and `storageforge-lxc-firewall.service` loads them at each boot.
+  forwards 80/tcp, 443/tcp, the WireGuard port(s), the relay ports 41000-41015/udp and, with `--exit-nameserver`, 53/udp and 53/tcp
+  from its public address to the container, in the table `ip storageforge_edge_dnat` at `/etc/storageforge/firewall/edgednat.nft`,
+  word for word as the `edge-dnat` step writes it, so that step can take it over later. 22, 8006, 8470 and 8471 are never forwarded:
+  they stay the host's. The bridge's forward chain accepts those forwarded ports and drops anything else from outside to the
+  container. Both tables are checked with `nft -c` before they are loaded, and `storageforge-lxc-firewall.service` loads them at
+  each boot.
 - When the host's address is private (behind a router), the container is on `vmbr0` with an address of its own, and the installer
   says which ports to forward to it on the router: the host does not forward them, as the answers would leave by another way.
 - When the Proxmox VE firewall is on (the datacenter's or the container's), IN rules for those ports are added to the container's
   `/etc/pve/firewall/ID.fw`, marked `# storageforge-lxc: the SF Edge exit`. The firewall itself is never turned on or off.
 
 The token goes into the container as a file of mode 0600 and is removed after the run. A re-run uses the same container and the
-recorded ports and changes nothing on the host when nothing has to change. To undo the host's part by hand: `nft delete table ip
-storageforge_edge_dnat`, then remove `edgednat.nft` and the marked lines of the container's firewall file, and the rest as in
-[On a Proxmox VE host](install.md#on-a-proxmox-ve-host).
+recorded ports (a nameserver's 53 among them, until `--no-exit-nameserver`) and changes nothing on the host when nothing has to
+change. The installer writes both tables whole at each run, so 53 added to them by hand is gone after a re-run: give
+`--exit-nameserver` instead. The `edge-dnat` step can take the forwards over, but the bridge's forward chain stays the
+installer's: an exit the step marks a nameserver needs `--exit-nameserver` here too. To undo the host's part by hand: `nft delete
+table ip storageforge_edge_dnat`, then remove `edgednat.nft` and the marked lines of the container's firewall file, and the rest as
+in [On a Proxmox VE host](install.md#on-a-proxmox-ve-host).
+
+**Upgrading.** Run the same command again (`sh install.sh --exit`, on the Proxmox VE host when the exit is in its container): it
+fetches the repository, checks out the newest commit of the `proxy` branch (or the `--branch` named), builds the exit again and
+starts it. For a fix that is not released yet, add `--ref COMMIT`: a commit hash, full or short, or a tag, that is on one of the
+repository's branches. It is checked out as it is, and on a Proxmox VE host passed on to the run in the container. `--ref` does not
+go with `--branch`. The next run without it goes back to the `proxy` branch.
 
 ## Publishing a resource
 
-On the edge controller (Resources): add the resource (its name, domain and protocol; a TCP or UDP one has a port of its own), give it
-one exit or several, each with a role (`Exits…`, below), give it targets on its sites (Sites → Targets, with a weight, or as a backup that is
-only used when the others are down), and write its access rules (`Rules…`). Each is a plan, reviewed as a diff and applied only after
-a fresh second factor; each one that changes what an exit serves publishes a new signed bundle to it, which the exit checks with
-`nft -c` and `nginx -t` before it takes it, keeping the old set when the check fails.
+On the edge controller (Resources): add the resource (its name, domain and the protocol to its targets; a TCP or UDP one has a port
+of its own), give it one exit or several, each with a role (`Exits…`, below), give it targets on its sites (Sites → Targets, with a
+weight, or as a backup that is only used when the others are down), and write its access rules (`Rules…`). Each is a plan, reviewed
+as a diff and applied only after a fresh second factor; each one that changes what an exit serves publishes a new signed bundle to
+it, which the exit checks with `nft -c` and `nginx -t` before it takes it, keeping the old set when the check fails.
 
-`https` as a resource's protocol means the target speaks HTTPS; visitors always reach the exit over HTTPS. The exit does not check a
-target's certificate: the WireGuard tunnel, with its preshared key, is what carries trust there.
+An exit does not try a bundle that failed its check again; it says why in its report (the node's state on the Nodes view) and waits
+for the next serial. When the edge controller starts, it compiles every node's files again with its own code and publishes a bundle
+to each node whose files differ from its last one, so a fix in how the configuration is written reaches the exits after an upgrade,
+even one that keeps the same version number. A start that changes nothing publishes nothing; one that does is in the audit log
+(`net-publish`, `at: start`, with the version).
+
+A resource's protocol is what the exit speaks **to its targets**, not what visitors use: visitors reach an HTTP resource over HTTPS
+with the exit's certificate whichever it is. `https` is for a target that serves TLS itself (on 443, say), `http` for one that serves
+plain HTTP (an nginx on port 80, say). The exit does not check a target's certificate: the WireGuard tunnel, with its preshared key,
+is what carries trust there. `resource-change` with `protocol` (Tune… on the page, or `storageforge-edge plan new resource-change
+--set name=NAME --set protocol=http`) changes it between `http` and `https`, or between `tcp` and `udp`, and keeps the resource's
+exits, targets and rules; between `tcp` and `udp` each target has to be on its site's allow list for the new protocol (`/udp`), its
+port free for it, and its rules have to hold. Between an HTTP resource and a TCP or UDP one the plan is refused: they are served
+differently (a domain on 443 with a WAF and sign-in, or a port of its own), so remove the resource and add it again. A forward to
+the exit made by hand for a TCP or UDP resource's port (a router, a host's forwards, a published container port) is for one
+protocol: change it too.
 
 ## Several exits
 

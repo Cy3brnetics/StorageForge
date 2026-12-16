@@ -91,7 +91,9 @@ def state_path(arg=None) -> Path:
 
 def run_dir() -> Path:
     path = Path(_env('STORAGEFORGE_EDGE_EXIT_RUN', DEFAULT_RUN))
-    path.mkdir(mode=0o711, parents=True, exist_ok=True)
+    if not path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, 0o711)       # not the umask's 0700: nginx's workers, NSD and the sign-in pass through it
     return path
 
 
@@ -338,24 +340,45 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
             text = text.replace(k, v)
         if rel.startswith('modsec/'):
             text = detect_ended(text, now)
-        _write(out / rel, text, 0o644)
+        _write(out / rel, text, 0o600)
     for sub in ('http', 'stream'):
         (out / sub).mkdir(mode=0o755, exist_ok=True)
     if (out / 'http' / '_workers.conf').exists() and not exitworkers.network_ready():
         # not on the workers network (a compose file from before workers): nginx could not listen there, so it does not try; each
         # resource's worker is not reached, and its fail setting decides
-        _write(out / 'http' / '_workers.conf', '# this exit is not on the workers network: no worker runs here\n')
+        _write(out / 'http' / '_workers.conf', '# this exit is not on the workers network: no worker runs here\n', 0o600)
     country, asn = geoip_files(state)
-    _write(out / 'geoip.conf', cn.geoip_conf(country, asn))
-    _write(out / 'geoip-stream.conf', cn.geoip_conf(country, asn, stream=True))
-    _write(out / 'clock.conf', cn.clock_conf(today or dt.date.today()))
+    _write(out / 'geoip.conf', cn.geoip_conf(country, asn), 0o600)
+    _write(out / 'geoip-stream.conf', cn.geoip_conf(country, asn, stream=True), 0o600)
+    _write(out / 'clock.conf', cn.clock_conf(today or dt.date.today()), 0o600)
+    # the tree is root's: nginx's master reads it as root, and its workers open only the error pages, at request time
+    for d in (out, *out.rglob('*')):
+        if d.is_dir():
+            os.chmod(d, 0o700)
+    _for_workers(out, ids, 0o710)
+    if (out / 'errors').is_dir():
+        _for_workers(out / 'errors', ids, 0o750)
+        for page in (out / 'errors').iterdir():
+            _for_workers(page, ids, 0o640)
     for d in (acme / '.well-known' / 'acme-challenge', run / 'tmp' / 'body', run / 'tmp' / 'proxy', run / 'tmp' / 'modsec'):
         d.mkdir(mode=0o755, parents=True, exist_ok=True)
         if ids and d.parent.name == 'tmp':
             os.chown(d, *ids)
+    _for_workers(run / 'tmp', ids, 0o710)      # the workers' own temporary folders are in it
     for d in (acme, acme / '.well-known', acme / '.well-known' / 'acme-challenge'):
         os.chmod(d, 0o755)
     return conf_path / 'nginx.conf'
+
+
+def _for_workers(path: Path, ids: tuple[int, int] | None, mode: int) -> None:
+    """What nginx's workers reach at request time: root's, in their group (ids, from _nobody), with mode set here rather than left to
+    the umask (077 in the container: the workers were refused their error pages). With no ids (not root, or no user named), the
+    group's bits are given to everyone as well."""
+    if ids:
+        os.chown(path, -1, ids[1])
+    else:
+        mode |= (mode & 0o070) >> 3
+    os.chmod(path, mode)
 
 
 # ── the sign-in: the exit's own Authelia (phase 6) ──────────────────
@@ -510,12 +533,13 @@ class Signin:
         return run_dir() / 'signin'
 
     def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        # it runs under exitdns.SUPERVISE as its own uid, which the exit's root (no CAP_KILL) cannot signal: closing its stdin stops it
+        if self.proc:
             try:
-                self.proc.wait(10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+                self.proc.stdin.close()
+                self.proc.wait(15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f'edge exit: sign-in: not stopped: {exc}', file=self.out)
         self.proc = None
 
     def sync(self, files: dict | None) -> str | None:
@@ -540,7 +564,8 @@ class Signin:
             self.digest = None
             return f'sign-in: not started: {exc}'
         uid = signin_uid()
-        self.proc = subprocess.Popen([authelia, '--config', str(conf)], stdin=subprocess.DEVNULL, cwd=str(signin_state(self.state)),
+        self.proc = subprocess.Popen([sys.executable, '-I', '-c', exitdns.SUPERVISE, authelia, '--config', str(conf)], stdin=subprocess.PIPE,
+                                     cwd=str(signin_state(self.state)),
                                      env={'PATH': '/usr/bin:/bin', 'TZ': os.environ.get('TZ', 'UTC'), **signin_env(self.state)},
                                      **({'user': uid, 'group': uid, 'extra_groups': []} if uid is not None else {}))
         self.digest = digest

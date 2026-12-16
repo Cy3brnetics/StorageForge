@@ -6,9 +6,10 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import dnsfakes
-from storageforge_edge import dnsprimary, dnsrecords as dr, edgedevices, edgedns, edgenet, exitdns, lanpush, monitor, plans, seal, store
+from storageforge_edge import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgedns, edgenet, exitdns, lanpush, monitor, plans, seal, store
 
 from test_edge_sites import ALL, SiteCase
 
@@ -124,8 +125,9 @@ class Exits(DnsCase):
         self.assertTrue(p['changes'][0]['after']['warnings'], 'one nameserver is a warning')
         self.apply(p)
         r = self.recs('example.org')
-        self.assertEqual(r[('@', 'NS')]['values'], ['ns1.example.org.'])
+        self.assertEqual(r[('@', 'NS')]['values'], ['ns1.example.org.', 'ns2.example.org.'])
         self.assertEqual((r[('ns1', 'A')]['values'], r[('ns1', 'A')]['managed']), (['203.0.113.7'], 'glue:exit1'))
+        self.assertEqual((r[('ns2', 'A')]['values'], r[('ns2', 'A')]['managed']), (['203.0.113.7'], 'glue:exit1'))
         self.plan('domain-change', name='example.org', exits=['exit1', 'exit2'], secondary={'name': 'ns.backup.net', 'address': '192.0.2.53'},
                   dnssec=True)
         r = self.recs('example.org')
@@ -139,6 +141,83 @@ class Exits(DnsCase):
         self.assertEqual(self.primary.meta[('example.org', 'ALLOW-AXFR-FROM')], ['192.0.2.53'])
         self.assertTrue(self.dom('example.org')['ds'], 'DNSSEC: the DS records to give the registrar')
         self.assertIn('example.org', self.primary.notified)
+
+    def test_one_exit_is_ns1_and_ns2_a_second_takes_ns2_and_going_back_to_one_keeps_it(self):
+        p = self.make('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        after = p['changes'][0]['after']
+        self.assertEqual(after['nameservers'], ['ns1.example.org. (exit1)', 'ns2.example.org. (exit1, the same server as ns1)'])
+        self.assertIn('no redundancy', ' '.join(after['warnings']))
+        self.assertIn('change its glue at the registrar', ' '.join(after['warnings']))
+        self.apply(p)
+        self.assertEqual(self.primary.sets('example.org')[('ns2', 'A')]['values'], ['203.0.113.7'], 'the glue of ns2 reaches the primary')
+        with self.e.ctl.connect() as conn:
+            d = next(x for x in edgedns.listing(conn)['domains'] if x['name'] == 'example.org')
+        self.assertEqual(d['nameservers'], ['ns1.example.org', 'ns2.example.org'])
+        self.assertEqual([(g['name'], g['address'], g['exit']) for g in d['glue']],
+                         [('ns1.example.org', '203.0.113.7', 'exit1'), ('ns2.example.org', '203.0.113.7', 'exit1')])
+        # a second exit takes ns2, and the plan says to change its glue at the registrar
+        p = self.make('domain-change', name='example.org', exits=['exit1', 'exit2'])
+        self.assertEqual(p['changes'][0]['after']['warnings'],
+                         ['ns2.example.org moves from exit exit1 to exit exit2: change its glue at the registrar to 198.51.100.9'])
+        self.apply(p)
+        r = self.recs('example.org')
+        self.assertEqual(r[('@', 'NS')]['values'], ['ns1.example.org.', 'ns2.example.org.'])
+        self.assertEqual((r[('ns2', 'A')]['values'], r[('ns2', 'A')]['managed']), (['198.51.100.9'], 'glue:exit2'))
+        self.assertEqual(self.primary.sets('example.org')[('ns2', 'A')]['values'], ['198.51.100.9'])
+        # back to one exit: ns2 stays, on the exit left; ns1 moves to it
+        p = self.make('domain-change', name='example.org', exits=['exit2'])
+        self.assertIn('ns1.example.org moves from exit exit1 to exit exit2: change its glue at the registrar to 198.51.100.9',
+                      p['changes'][0]['after']['warnings'])
+        self.assertFalse([w for w in p['changes'][0]['after']['warnings'] if w.startswith('ns2.example.org')], 'ns2 stays where it is')
+        self.apply(p)
+        r = self.recs('example.org')
+        self.assertEqual(r[('@', 'NS')]['values'], ['ns1.example.org.', 'ns2.example.org.'])
+        self.assertEqual({k: (v['values'], v['managed']) for k, v in r.items() if k in (('ns1', 'A'), ('ns2', 'A'))},
+                         {('ns1', 'A'): (['198.51.100.9'], 'glue:exit2'), ('ns2', 'A'): (['198.51.100.9'], 'glue:exit2')})
+        # with an external secondary, one exit still is both names, and the warning says the secondary is there
+        p = self.make('domain-change', name='example.org', secondary={'name': 'ns.backup.net', 'address': '192.0.2.53'})
+        self.assertEqual(p['changes'][0]['after']['nameservers'][-1], 'ns.backup.net. (external secondary)')
+        self.assertIn('external secondary beside it', ' '.join(p['changes'][0]['after']['warnings']))
+
+    def test_the_primary_makes_a_zone_with_ns1_in_its_soa(self):
+        self.primary.default_soa = dnsfakes.FakePowerDNS.DEFAULT_SOA     # as PowerDNS without default-soa-content
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        soa = self.primary.soa['example.org'].split()
+        self.assertEqual(soa[:2], ['ns1.example.org.', 'hostmaster.example.org.'])
+        self.assertGreaterEqual(int(soa[2]), dnsprimary.next_serial(None) - 1, 'a serial of the date, YYYYMMDDnn')
+        with self.e.ctl.connect() as conn:
+            p = plans.make(self.e.ctl, conn, 'domain-add', {'name': 'home.example.org', 'kind': 'internal'}, 'authelia:alice', ALL)
+        self.apply(p)
+        self.assertEqual(self.primary.soa['home.example.org'].split()[0], 'ns1.home.example.org.')
+
+    def test_a_zone_made_with_powerdns_default_soa_is_put_right_with_a_higher_serial(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        bad = 'a.misconfigured.dns.server.invalid. hostmaster.example.org. 2026121605 10800 3600 604800 3600'
+        self.primary.soa['example.org'] = bad              # as a zone made before the controller wrote the SOA
+        self.primary.notified.clear()
+        with self.e.ctl.connect() as conn:
+            got = edgedns.settle(self.e.ctl, conn, now=1_800_000_000)
+        self.assertNotIn('error', next(z for z in got['zones'] if z['zone'] == 'example.org'))
+        soa = self.primary.soa['example.org'].split()
+        self.assertEqual(soa[:2], ['ns1.example.org.', 'hostmaster.example.org.'])
+        self.assertGreater(self.primary.serial('example.org'), 2026121605, 'the serial goes up, so the exits transfer the zone')
+        self.assertEqual(self.primary.notified, ['example.org'], 'and the exits are told')
+        self.assertEqual(self.recs('example.org')[('@', 'NS')]['values'], ['ns1.example.org.', 'ns2.example.org.'])
+        before = self.primary.soa['example.org']
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn, now=1_800_000_100)
+        self.assertEqual(self.primary.soa['example.org'], before, 'a right SOA is left as it is')
+        self.assertEqual(self.primary.notified, ['example.org'])
+
+    def test_the_exits_are_told_of_an_soa_put_right_though_the_push_fails_after_it(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        self.primary.soa['example.org'] = 'a.misconfigured.dns.server.invalid. hostmaster.example.org. 7 10800 3600 604800 3600'
+        self.primary.notified.clear()
+        with self.e.ctl.connect() as conn, mock.patch.object(edgedns, '_dnssec', side_effect=dnsproviders.ProviderError('cryptokeys: timed out')):
+            got = edgedns.settle(self.e.ctl, conn, now=1_800_000_000)
+        self.assertIn('error', next(z for z in got['zones'] if z['zone'] == 'example.org'))
+        self.assertEqual(self.primary.soa['example.org'].split()[0], 'ns1.example.org.')
+        self.assertEqual(self.primary.notified, ['example.org'], 'notified when the SOA was put right, not at the end only')
 
     def test_the_exits_own_files_have_the_tsig_sealed_to_the_exit(self):
         self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'])
@@ -287,6 +366,34 @@ class Keys(DnsCase):
         self.assertIn('did not take it', r.get_data(as_text=True))
         self.assertIn(('_acme-challenge', 'TXT'), self.recs('example.net'))
         self.assertTrue(self.dom('example.net')['sync_error'])
+
+
+class GlueMoves(unittest.TestCase):
+    def test_a_new_name_and_a_name_gone_are_said_as_well(self):
+        d = {'name': 'example.org', 'exits': ['exit1', 'exit2']}
+        three = edgedns.ns_hosts({**d, 'exits': ['exit1', 'exit2', 'exit3']})
+        self.assertEqual(edgedns.glue_moves(None, edgedns.ns_hosts(d), three),
+                         ['ns3.example.org is new, on exit exit3: add it at the registrar, its glue (no address yet)'])
+        self.assertEqual(edgedns.glue_moves(None, three, edgedns.ns_hosts(d)),
+                         ['ns3.example.org is no longer a nameserver: remove it at the registrar'])
+        self.assertEqual(edgedns.glue_moves(None, edgedns.ns_hosts(d), edgedns.ns_hosts(d)), [])
+
+
+class PrimarySoa(unittest.TestCase):
+    def test_the_config_gives_a_zone_made_without_an_soa_ns1(self):
+        self.assertIn('\ndefault-soa-content=ns1.@ hostmaster.@ 0 10800 3600 604800 3600\n', dnsprimary.config_text('k'))
+
+    def test_the_soa_names_ns1_and_the_serial_only_goes_up(self):
+        self.assertEqual(dnsprimary.soa('example.org', 2026121601),
+                         'ns1.example.org. hostmaster.example.org. 2026121601 10800 3600 604800 3600')
+        self.assertTrue(dnsprimary.soa_ok('example.org', 'NS1.example.org. h.example.org. 1 2 3 4 5'))
+        self.assertFalse(dnsprimary.soa_ok('example.org', 'a.misconfigured.dns.server.invalid. hostmaster.example.org. 1 2 3 4 5'))
+        now = 1_797_379_200                                  # 2026-12-16 UTC
+        self.assertEqual(dnsprimary.next_serial(None, now), 2026121601)
+        self.assertEqual(dnsprimary.next_serial(0, now), 2026121601)
+        self.assertEqual(dnsprimary.next_serial(2026121601, now), 2026121602)
+        self.assertEqual(dnsprimary.next_serial(2027010105, now), 2027010106, 'a serial ahead of the date is not set back')
+        self.assertEqual(dnsprimary.next_serial(2 ** 32 - 1, now), 2026121601, 'past the wrap, by RFC 1982')
 
 
 class ExitNameserver(unittest.TestCase):

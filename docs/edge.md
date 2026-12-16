@@ -84,8 +84,9 @@ Each item follows what StorageForge sees, by itself, while it is on screen:
   in Changes, as any plan is; the list never applies one. A plan saved again with other tasks is a plan to apply again.
 - **The exits join**: from the nodes the edge controller last reported.
 - **At the registrar**, for each domain whose nameservers are exits: its NS records and their glue with the exits' real addresses
-  (`ns1.<domain>` is the first nameserver exit's address, and so on), each with a copy button; and its DS records once the edge
-  controller reports them (after DNSSEC is turned on for the domain on its page).
+  (`ns1.<domain>` is the first nameserver exit's address, and so on; one exit is `ns1` and `ns2` both, with a warning that it is
+  one server), each with a copy button; and its DS records once the edge controller reports them (after DNSSEC is turned on for
+  the domain on its page).
 - **DNS records to add by hand**, for a resource whose domain's DNS is kept by hand (its name to its active exits' addresses), and
   the edge controller's name on the LAN when its page is published on a LAN address.
 - **The edge controller's page**: its address, the SHA-256 of its certificate to compare with what the browser shows, the first
@@ -197,6 +198,18 @@ no node enrols again, and every resource keeps serving.
 Without StorageForge, `install.sh --edge` installs the edge controller alone, and its **Set up hosts** tab asks the same questions as
 the wizard but gives files instead of a plan: for each host a `setup.sh` and `compose.yml` with its one-time token, and for a Proxmox
 VE host the nftables lines for its forwards. See [SF Edge on its own](edge-standalone.md#setting-up-hosts).
+
+An edge controller or exit installed with `install.sh` (`--edge`, `--exit`) is upgraded by running it again the same way. For a fix
+that is not released yet, add `--ref COMMIT`, a commit or tag on one of the repository's branches, instead of `--branch`
+([install.sh's options](install.md#every-option), [the exit](edge-exit.md#with-installsh)).
+
+## A resource's protocol
+
+A resource's protocol is what the exit speaks **to its targets**: `https` when a target serves TLS itself, `http` when it serves
+plain HTTP, `tcp` or `udp` for a stream on a port of its own. It is not what visitors use: they reach an HTTP resource over HTTPS
+with the exit's certificate either way. A `resource-change` plan changes it between `http` and `https`, or between `tcp` and `udp`,
+and keeps the resource's exits, targets and rules. Between an HTTP resource and a TCP or UDP one the plan is refused: remove the
+resource and add it again ([publishing a resource](edge-exit.md#publishing-a-resource)).
 
 ## Post-quantum
 

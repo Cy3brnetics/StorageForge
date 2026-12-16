@@ -200,8 +200,23 @@ class PowerDNS(Provider):
             self.req('PATCH', f'/zones/{self.zid(zone)}', {'rrsets': rrsets})
 
     # the hidden primary's extras
-    def create_zone(self, zone: str, nameservers: list[str], kind: str = 'Master') -> None:
-        self.req('POST', '/zones', {'name': zone + '.', 'kind': kind, 'nameservers': nameservers, 'soa_edit_api': 'DEFAULT'})
+    def create_zone(self, zone: str, nameservers: list[str], kind: str = 'Master', soa: str | None = None, soa_ttl: int = 3600) -> None:
+        body = {'name': zone + '.', 'kind': kind, 'nameservers': nameservers, 'soa_edit_api': 'DEFAULT'}
+        if soa:                  # else PowerDNS makes one from its default-soa-content
+            body['rrsets'] = [{'name': zone + '.', 'type': 'SOA', 'ttl': soa_ttl, 'records': [{'content': soa, 'disabled': False}]}]
+        self.req('POST', '/zones', body)
+
+    @staticmethod
+    def soa_of(zone: str, z: dict) -> str | None:
+        """The content of the apex SOA in a zone as zone() gave it (list() leaves the SOA out)."""
+        for rs in z.get('rrsets') or []:
+            if rs.get('type') == 'SOA' and str(rs.get('name', '')).rstrip('.').lower() == zone:
+                return next((r['content'] for r in rs.get('records') or [] if not r.get('disabled')), None)
+        return None
+
+    def set_soa(self, zone: str, content: str, ttl: int = 3600) -> None:
+        self.req('PATCH', f'/zones/{self.zid(zone)}', {'rrsets': [{'name': zone + '.', 'type': 'SOA', 'ttl': ttl, 'changetype': 'REPLACE',
+                                                                    'records': [{'content': content, 'disabled': False}]}]})
 
     def delete_zone(self, zone: str) -> None:
         self.req('DELETE', f'/zones/{self.zid(zone)}', ok=(200, 204, 404))

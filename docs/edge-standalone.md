@@ -59,7 +59,9 @@ It writes `.env` beside the compose file (0600), builds the images, starts them,
 makes the first admin when it was given one, and prints the address, the certificate's SHA-256 fingerprint and the next steps: sign
 in, register a second factor, make a backup, enrol an exit (opening 80/tcp, 443/tcp and the edge network's WireGuard port on its
 public address, never 22) and the sites. Running it again upgrades and keeps every setting,
-key and user.
+key and user: to the newest commit of the `proxy` branch (or the `--branch` named), or with `--ref COMMIT` to that commit (a hash
+or tag on one of the repository's branches), for a fix that is not released yet. `--ref` does not go with `--branch`; the next run
+without it goes back to the `proxy` branch.
 
 By hand, from `storageforge-indexer/`:
 
