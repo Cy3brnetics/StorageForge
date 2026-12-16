@@ -15,14 +15,14 @@
 # Settings, in .env beside this file or the environment:
 #   STORAGEFORGE_EDGE_URL         the edge controller, https://address:port: only for a token that enrols at its URL
 #   STORAGEFORGE_EDGE_TOKEN_FILE  the token's file on this machine (default ./edge-site.token)
-#   STORAGEFORGE_EDGE_SITE_IMAGE  the image (default storageforge-edgesite:0.6.15.2, built from this repository's Dockerfile)
+#   STORAGEFORGE_EDGE_SITE_IMAGE  the image (default storageforge-edgesite:0.6.15.3, built from this repository's Dockerfile)
 name: edge-site
 services:
   site:
     build:
       context: ../..
       target: edgesite
-    image: ${STORAGEFORGE_EDGE_SITE_IMAGE:-storageforge-edgesite:0.6.15.2}
+    image: ${STORAGEFORGE_EDGE_SITE_IMAGE:-storageforge-edgesite:0.6.15.3}
     restart: unless-stopped
     read_only: true
     user: "0:0"            # root, with the capabilities below and no others
