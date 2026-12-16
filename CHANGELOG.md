@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.1 — 2026-12-15
 
 ### Fixed
 - **Removing a share that was taken over now takes it off the host in one step, and the shares manager says when a host cannot be deployed to.** **Remove** on a share the design took over from the host's own config only took it out of the design: it then showed as "on the host only" and needed a second **Remove…**, and with no other share designed there was nothing to deploy. One **Remove** now also queues its removal from the host's own config (or says why it has to stay there, such as a ZFS `sharenfs` export), so the next shares deploy takes it off the host, after a backup. A host with no deploy access says so in the shares manager, with **Set up deploy access…**, and **Deploy (report first)…** is disabled with the reason instead of failing after the click; the removal dialog no longer offers to deploy a host it cannot. A share taken over but never deployed is labelled "taking over", not "deployed". [Plans and scripts](docs/plans-and-scripts.md)
