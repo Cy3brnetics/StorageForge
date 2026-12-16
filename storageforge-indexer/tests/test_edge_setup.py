@@ -205,8 +205,7 @@ class FirstAdmin(Case):
         self.assertRegex(script, r" alice alice@example\.org edge-first-admin")
         rows = [json.dumps(r) for r in self.conn.all('SELECT body_json FROM change_plans')]
         rows += [str(r) for r in self.conn.all('SELECT key, value_json FROM settings')]
-        rows += [str(r) for r in self.conn.all('SELECT * FROM audit_log')] if self.conn.scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'audit_log'") else []
+        rows += [str(r) for r in self.conn.all('SELECT * FROM audit_log')]
         rows += [script, json.dumps(got)]
         self.assertEqual([r for r in rows if ADMIN_PW in r], [])
         self.assertIn('first admin of its sign-in service', ' '.join(got['notes']))

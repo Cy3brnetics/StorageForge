@@ -207,12 +207,12 @@ live() { # nat KEY | list KEY | set NAME
   case $(backend) in
     nft)
       if [[ $1 == set ]]; then nft list set inet "$TABLE" "$2_v4" >/dev/null 2>&1
-      else nft list table inet "$TABLE" 2>/dev/null | grep -qF "comment \"sf-$1-$2\""; fi ;;
+      else grep -qF "comment \"sf-$1-$2\"" < <(nft list table inet "$TABLE" 2>/dev/null); fi ;;
     iptables)
       case $1 in
         set) ipset list -n "$2_v4" >/dev/null 2>&1 ;;
-        nat) iptables -t nat -S SF-NAT-PRE 2>/dev/null | grep -qF "sf-nat-$2" || iptables -t nat -S SF-NAT-POST 2>/dev/null | grep -qF "sf-nat-$2" ;;
-        list) iptables -S 2>/dev/null | grep -qF "sf-list-$2" ;;
+        nat) grep -qF "sf-nat-$2" < <(iptables -t nat -S SF-NAT-PRE 2>/dev/null; iptables -t nat -S SF-NAT-POST 2>/dev/null) ;;
+        list) grep -qF "sf-list-$2" < <(iptables -S 2>/dev/null) ;;
       esac ;;
     *) return 1 ;;
   esac
@@ -398,7 +398,7 @@ SF_HOOK
 t_net_address() { local iface=$1 addr=$2 state=${3:-present} roll=$4 b live=0 tag f where k
   nw_name_ok "$iface" || { conflict "$iface is not an interface name"; return 0; }
   ip link show "$iface" >/dev/null 2>&1 || { later "$iface is not on this host"; return 0; }
-  ip -o addr show dev "$iface" 2>/dev/null | grep -qF " $addr " && live=1
+  grep -qF " $addr " < <(ip -o addr show dev "$iface" 2>/dev/null) && live=1
   b=$(nw_backend); tag=$(nw_tag "$iface-$addr"); k=ipv$(nw_v "$addr")
   case $b in
     netplan) f=$NP_DIR/90-storageforge-addr-$tag.yaml; [[ -e $f ]] && where=ours || where=$(np_other "$addr") ;;
@@ -420,7 +420,7 @@ t_net_address() { local iface=$1 addr=$2 state=${3:-present} roll=$4 b live=0 ta
         ifupdown) fw_tool; mkdir -p "$NW_UNDO"; cp -a "$IF_D/$f" "$NW_UNDO/sf-undo-$f-$STAMP"; fw_arm "$roll" "mv -f $NW_UNDO/sf-undo-$f-$STAMP $IF_D/$f; ip addr add $addr dev $iface"; rm -f "$IF_D/$f" ;;
       esac
     fi
-    ip -o addr show dev "$iface" 2>/dev/null | grep -qF " $addr " && ip addr del "$addr" dev "$iface"
+    grep -qF " $addr " < <(ip -o addr show dev "$iface" 2>/dev/null) && ip addr del "$addr" dev "$iface"
     ok "$addr is off $iface"
     return 0
   fi
@@ -436,7 +436,7 @@ t_net_address() { local iface=$1 addr=$2 state=${3:-present} roll=$4 b live=0 ta
       ifupdown) if_file "$f" "$(printf "iface %s %s static\n    address %s" "$iface" "$([[ $k == ipv6 ]] && echo inet6 || echo inet)" "$addr")" "$roll" "ip addr del $addr dev $iface" || return 0 ;;
     esac
   fi
-  ip -o addr show dev "$iface" 2>/dev/null | grep -qF " $addr " || try ip addr add "$addr" dev "$iface" || return 0
+  grep -qF " $addr " < <(ip -o addr show dev "$iface" 2>/dev/null) || try ip addr add "$addr" dev "$iface" || return 0
   ok "$iface has $addr"
 }
 
@@ -445,7 +445,7 @@ t_net_route() { local dst=$1 via=$2 dev=$3 metric=$4 state=${5:-present} roll=$6
   [[ -n $dev ]] || dev=$(ip -o route get "$via" 2>/dev/null | sed -n "s/.* dev \([^ ]*\).*/\1/p")
   [[ -n $dev ]] || { conflict "no interface reaches $via: name the interface"; return 0; }
   nw_name_ok "$dev" || { conflict "$dev is not an interface name"; return 0; }
-  ip -"$v" -o route show to exact "$dst" 2>/dev/null | grep -qE " via ${via//./\\.} .*dev $dev( |$)" && live=1
+  grep -qE " via ${via//./\\.} .*dev $dev( |$)" < <(ip -"$v" -o route show to exact "$dst" 2>/dev/null) && live=1
   b=$(nw_backend); tag=$(nw_tag "$dev-$dst-$via"); to=$dst
   [[ $dst == 0.0.0.0/0 || $dst == ::/0 ]] && to=default
   case $b in
@@ -485,7 +485,7 @@ t_net_route() { local dst=$1 via=$2 dev=$3 metric=$4 state=${5:-present} roll=$6
                 if_route_hook; printf "%s\n" "$dev $dst $via${metric:+ $metric}" >>"$IF_ROUTES"; durable "$IF_ROUTES" ;;
     esac
   fi
-  ip -"$v" route replace "$dst" via "$via" dev "$dev" ${metric:+metric "$metric"} 2>/dev/null || ip -"$v" -o route show to exact "$dst" | grep -qF " via $via " || { conflict "ip route replace $dst via $via dev $dev failed"; return 0; }
+  ip -"$v" route replace "$dst" via "$via" dev "$dev" ${metric:+metric "$metric"} 2>/dev/null || grep -qF " via $via " < <(ip -"$v" -o route show to exact "$dst") || { conflict "ip route replace $dst via $via dev $dev failed"; return 0; }
   ok "route to $dst via $via on $dev"
 }
 
@@ -555,7 +555,7 @@ t_net_bond() { local name=$1 ports=$2 mode=${3:-active-backup} address=$4 dhcp=$
     netplan) local f=$NP_DIR/90-storageforge-bond-$(nw_tag "$name").yaml text q=() other
              for p in "${arr[@]}"; do
                other=$(np_other "\"$p\"" || np_other "$p:") || true
-               if [[ -n $other ]] && grep -A3 -E "^[[:space:]]*\"?$p\"?:" "$other" | grep -q "addresses"; then nw_other "addresses of $p" "$other"; return 0; fi
+               if [[ -n $other ]] && grep -q "addresses" < <(grep -A3 -E "^[[:space:]]*\"?$p\"?:" "$other"); then nw_other "addresses of $p" "$other"; return 0; fi
                q+=("\"$p\"")
              done
              text=$(printf "network:\n  version: 2\n  ethernets:\n"; for p in "${arr[@]}"; do printf "    \"%s\":\n      dhcp4: false\n      dhcp6: false\n" "$p"; done

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # StorageForge: multi-stage build, non-root minimal runtime on Wolfi.
-#   docker build -t storageforge:0.6.15.3 .
-#   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.15.3 .   # PostgreSQL: psycopg and the PostgreSQL client
+#   docker build -t storageforge:0.6.15.4 .
+#   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.15.4 .   # PostgreSQL: psycopg and the PostgreSQL client
 # The base images are pinned by digest and every Python package by hash (docker/requirements*.lock). Wolfi packages
 # are not: a rebuild picks up the latest security updates. README "Updating dependencies" has the commands that refresh the pins.
 # Wolfi, not Debian: it ships fixes as upstream releases them and publishes a security feed Trivy and Grype both read, so
@@ -136,11 +136,12 @@ RUN cc -O2 -Wall -Wextra -Werror -fPIE -fstack-protector-strong -fstack-clash-pr
 FROM --platform=$BUILDPLATFORM ${ENCLAVE_BUILD_IMAGE} AS enclave
 ARG TARGETARCH=amd64
 ARG ENCLAVE_EPOCH=1794960000
-ARG ENCLAVE_KERNEL=6.18.65
-ARG ENCLAVE_KERNEL_SHA256=c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
+ARG ENCLAVE_KERNEL=6.18.68
+ARG ENCLAVE_KERNEL_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
 ENV SRC=/ws/enclave WORKSPACE=/ws OUT=/out EPOCH=${ENCLAVE_EPOCH} KERNEL=${ENCLAVE_KERNEL} KERNEL_SHA256=${ENCLAVE_KERNEL_SHA256}
-# the kernel first, from its config files alone: a change to the program does not build it again
+# the kernel first, from its config files and patches alone: a change to the program does not build it again
 COPY enclave/image/inside.sh enclave/image/kernel.config enclave/image/kernel.config.arm64 /ws/enclave/image/
+COPY enclave/image/kernel-patches /ws/enclave/image/kernel-patches
 RUN mkdir -p /out/image \
  && IMAGE_ARCH="$( [ "$TARGETARCH" = arm64 ] && echo arm64 || echo x86_64 )" JOBS="$(nproc)" sh /ws/enclave/image/inside.sh kernel
 # the program is one member of the Cargo workspace (Cargo.toml): cargo wants every member there, and builds only this one
@@ -335,7 +336,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 # (the edgesite image, `link run`), which joins with a token written to /link, a volume only the two mount. The same Python and package as the runtime, age for backups
 # to post-quantum recipients, openssl for its TLS self-check, and nothing else: no ssh, no nmap, no enclave.
 FROM ${BASE_IMAGE} AS edge
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 LABEL org.opencontainers.image.title="StorageForge SF Edge controller" \
       org.opencontainers.image.description="SF Edge (alias SFProxy): the edge controller, its page, API and signed config bundles" \
       org.opencontainers.image.version="${VERSION}"
@@ -425,7 +426,7 @@ RUN cd /src \
 # bash and iputils' ping are for the path probe (edgepath.py), which pings its exits; iputils' ping needs no capability, as
 # the container's ping_group_range lets every group open an ICMP socket, where busybox's asks for NET_RAW.
 FROM ${BASE_IMAGE} AS edgesite
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 LABEL org.opencontainers.image.title="Edge site connector" \
       org.opencontainers.image.description="Calls out to its exits over WireGuard and forwards only to the targets it is given" \
       org.opencontainers.image.version="${VERSION}"
@@ -514,7 +515,7 @@ FROM docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6
 # portal among them, and runs nginx -t and authelia validate-config on the result, so a configuration the compiler makes that this
 # nginx or this Authelia would refuse fails the build. bash and iputils' ping are for the path probe, as in edgesite.
 FROM ${BASE_IMAGE} AS edgeexit
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 LABEL org.opencontainers.image.title="Edge exit" \
       org.opencontainers.image.description="Reverse proxy and WAF: serves published resources, deny by default, and forwards only over its tunnel" \
       org.opencontainers.image.version="${VERSION}"
@@ -579,7 +580,7 @@ RUN gunzip /src/workerd.gz \
  && install -D -m 0644 /src/LICENSE /out/usr/share/licenses/workerd/LICENSE
 
 FROM ${BASE_IMAGE} AS edgeworker
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 LABEL org.opencontainers.image.title="Edge functions" \
       org.opencontainers.image.description="Runs the edge functions an exit serves in front of its targets, isolated, behind the exit's WAF" \
       org.opencontainers.image.version="${VERSION}"
@@ -607,7 +608,7 @@ ENTRYPOINT ["/usr/local/bin/storageforge-edge-worker"]
 # SSH with certificates of minutes from its own CA. The same Python and package as the runtime and the ssh client built above (no
 # Kerberos, PKCS#11 or security keys): no nmap, no enclave, no agent.
 FROM ${BASE_IMAGE} AS files
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 LABEL org.opencontainers.image.title="StorageForge SF Files" \
       org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
       org.opencontainers.image.version="${VERSION}"
@@ -690,7 +691,7 @@ ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
 # kept equal to the package and the compose image tags by tests/test_bughunt_rest_a.py
-ARG VERSION=0.6.15.3
+ARG VERSION=0.6.15.4
 # postgres: the PostgreSQL client too, for backups, restore, archive and reset (pg_dump, pg_restore, psql). Its major version
 # must be at least the server's: pg_dump refuses a newer server. 17 dumps docker-compose.postgres.yml's 16 and older ones.
 ARG EXTRAS=""

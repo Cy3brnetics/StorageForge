@@ -99,7 +99,7 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
   if ((APPLY)); then
     line=$(printf "%s" "$key64" | base64 -d | $e admin trust main --key-file - 2>&1) || { conflict "it would not trust this controller: $line"; return 0; }
     ok "$line"
-    if [[ -n $wgport ]] && $e ident | grep -q "port=$"; then
+    if [[ -n $wgport ]] && grep -q "port=$" < <($e ident); then
       $e net create --port "$wgport" >/dev/null 2>&1 || { conflict "the edge network could not be made on port $wgport"; return 0; }
       ok "the edge network is made, its WireGuard on udp $wgport"
     fi
@@ -134,7 +134,7 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
 edge_first_admin() { local e=$1 name=$2 email=$3 secret=$4 compose=$5 f line
   [[ -n $name ]] || return 0
   [[ -n $secret ]] && f=$(tun_secret_file "$secret")
-  if $e authelia user list --json 2>/dev/null | grep -qF "\"username\": \"$name\""; then
+  if grep -qF "\"username\": \"$name\"" < <($e authelia user list --json 2>/dev/null); then
     ok "$name is a user of the sign-in service already: left as it is"
     [[ -n $f ]] && rm -f -- "$f"
     echo "EDGE-FIRST-ADMIN name=$name"
@@ -223,8 +223,8 @@ t_edge_admin_link() { local state=${1:-present} keyname=${2:-} pskname=${3:-} ad
   kf=$(tun_secret_file "$keyname"); pf=$(tun_secret_file "$pskname")
   if [[ ! -r $kf ]]; then tun_secret_missing "$kf" "$keyname" "WireGuard key of this controller as a device"; return 0; fi
   if [[ ! -r $pf ]]; then tun_secret_missing "$pf" "$pskname" "preshared key of this controller as a device"; return 0; fi
-  if ip link show dev "$i" >/dev/null 2>&1 && wg show "$i" peers 2>/dev/null | grep -qx "$public" \
-      && ip -4 -o address show dev "$i" | grep -q " $address/32 "; then
+  if ip link show dev "$i" >/dev/null 2>&1 && grep -qx "$public" < <(wg show "$i" peers 2>/dev/null) \
+      && grep -q " $address/32 " < <(ip -4 -o address show dev "$i"); then
     ok "the tunnel to the edge controller is up: $peer through $endpoint"; return 0
   fi
   act "bring up $i: this host as a device of the exit, $address, reaching $peer (the page of the edge controller) and nothing else" || return 0

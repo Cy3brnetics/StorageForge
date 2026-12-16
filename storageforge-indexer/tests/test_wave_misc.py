@@ -273,7 +273,7 @@ class FileMapBackupTarget(unittest.TestCase):
         now = int(time.time())
         for nid, kind, host, label, props in nodes:
             self.conn.execute(
-                f'INSERT INTO graph_nodes (node_id, kind, host, label, props_json, updated_at) VALUES (:i, :k, :h, :l, :p, {self.db.ts(":t")})',
+                'INSERT INTO graph_nodes (node_id, kind, host, label, props_json, updated_at) VALUES (:i, :k, :h, :l, :p, :t)',
                 {'i': nid, 'k': kind, 'h': host, 'l': label, 'p': props, 't': now},
             )
         edges = [

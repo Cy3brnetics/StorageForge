@@ -82,8 +82,7 @@ class NebulaWaveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.db_path = str(self.tmp / 'index.db')
-        self.db = dbfactory.make(self, self.db_path)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
         self.conn = self.db.connect()
         self.addCleanup(self.conn.close)
         self.db.migrate(self.conn)
@@ -251,7 +250,7 @@ class NebulaWaveTests(unittest.TestCase):
             self.assertNotIn('home', overlaykeys.cas(self.conn))
 
     def test_nebula_cli_and_alert_action(self):
-        rc, out, err = _run_cli(['--db', self.db_path, 'vault', 'nebula-ca', 'lab', '--days', '5', '--groups', 'g1', '--unsafe', '10.20.0.0/24'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'vault', 'nebula-ca', 'lab', '--days', '5', '--groups', 'g1', '--unsafe', '10.20.0.0/24'])
         self.assertEqual(rc, 0, err)
         self.assertIn('BEGIN NEBULA CERTIFICATE', out)
         # Expiring in 5 days -> alert points at rotate action
@@ -259,11 +258,11 @@ class NebulaWaveTests(unittest.TestCase):
         self.assertIn('nebula-ca-ending:lab', probs)
         self.assertIn('nebula-ca-rotate', probs['nebula-ca-ending:lab'][3])
 
-        rc, out, err = _run_cli(['--db', self.db_path, 'vault', 'nebula-ca-rotate', 'lab'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'vault', 'nebula-ca-rotate', 'lab'])
         self.assertEqual(rc, 0, err)
-        rc, out, err = _run_cli(['--db', self.db_path, 'vault', 'nebula-ca-rotate', 'lab', '--promote'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'vault', 'nebula-ca-rotate', 'lab', '--promote'])
         self.assertEqual(rc, 0, err)
-        rc, out, err = _run_cli(['--db', self.db_path, 'vault', 'nebula-ca-delete', 'lab'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'vault', 'nebula-ca-delete', 'lab'])
         self.assertEqual(rc, 0, err)
         self.assertNotIn('lab', overlaykeys.cas(self.conn))
 
@@ -271,7 +270,6 @@ class NebulaWaveTests(unittest.TestCase):
 class ToolboxWaveTests(ToolboxBase):
     def setUp(self):
         super().setUp()
-        self.db_path = str(self.tmp / 'index.db')
         self.host('box', 'apt', ['podman', 'wg'])
         security._save_measurement(self.conn, 'box', 'infra', int(time.time()), 'measure', {
             'tools': ['podman', 'wg'],
@@ -349,16 +347,16 @@ class ToolboxWaveTests(ToolboxBase):
             (upd_dir / 'catalog.json').write_text(manifest2, encoding='utf-8')
             (upd_dir / 'catalog.json.sig').write_bytes(dual_sig2.encode('latin-1'))
             (upd_dir / 'chrony-alt.yaml').write_text(entry_text, encoding='utf-8')
-            rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'catalog-update', str(upd_dir)])
+            rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'catalog-update', str(upd_dir)])
             self.assertEqual(rc, 0, err)
             self.assertIn('serial 100', out)
 
     def test_toolbox_cli_and_dash_tiles(self):
         # catalog & show
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'catalog', '--json'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'catalog', '--json'])
         self.assertEqual(rc, 0, err)
         self.assertIn('uptime-kuma', {e['id'] for e in json.loads(out)})
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'show', 'uptime-kuma', '--json'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'show', 'uptime-kuma', '--json'])
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)['id'], 'uptime-kuma')
 
@@ -369,24 +367,24 @@ class ToolboxWaveTests(ToolboxBase):
         yaml_file.write_text(CUSTOM, encoding='utf-8')
         sig_file = self.tmp / 'whoami.yaml.sig'
         sig_file.write_bytes(sign(key, toolbox.normal_text(CUSTOM), self.tmp).encode('latin-1'))
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'custom-add', str(yaml_file), '--signature', str(sig_file)])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'custom-add', str(yaml_file), '--signature', str(sig_file)])
         self.assertEqual(rc, 0, err)
         self.assertIn('operator-signed', out)
 
         # override set & get
         ov_file = self.tmp / 'ov.yaml'
         ov_file.write_text('ports:\n  3001: 3911\n', encoding='utf-8')
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'override', 'set', 'box', 'uptime-kuma', str(ov_file)])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'override', 'set', 'box', 'uptime-kuma', str(ov_file)])
         self.assertEqual(rc, 0, err)
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'override', 'get', 'box', 'uptime-kuma'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'override', 'get', 'box', 'uptime-kuma'])
         self.assertEqual(rc, 0, err)
         self.assertIn('3911', out)
 
         # stage & updates
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'stage', 'box', 'uptime-kuma', 'install'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'stage', 'box', 'uptime-kuma', 'install'])
         self.assertEqual(rc, 0, err)
         self.assertIn('change plan #', out)
-        rc, out, err = _run_cli(['--db', self.db_path, 'toolbox', 'updates', '--json'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'toolbox', 'updates', '--json'])
         self.assertEqual(rc, 0, err)
         self.assertIsInstance(json.loads(out), list)
 
@@ -403,8 +401,7 @@ class SfnetConsumersWaveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.db_path = str(self.tmp / 'index.db')
-        self.db = dbfactory.make(self, self.db_path)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
         self.conn = self.db.connect()
         self.addCleanup(self.conn.close)
         self.db.migrate(self.conn)
@@ -428,17 +425,17 @@ class SfnetConsumersWaveTests(unittest.TestCase):
 
     def test_sfnet_directory_cli_and_roam_step(self):
         # Script refused before directory is signed
-        rc, _, err = _run_cli(['--db', self.db_path, 'sfnet', 'directory', 'script', '--url', 'https://ctrl.example/sfnet/directory.json'])
+        rc, _, err = _run_cli(['--db', self.db.url, 'sfnet', 'directory', 'script', '--url', 'https://ctrl.example/sfnet/directory.json'])
         self.assertEqual(rc, 1)
         self.assertIn('sign the directory first', err)
 
         # Sign via CLI -> dual Ed25519 + ML-DSA-87
-        rc, out, err = _run_cli(['--db', self.db_path, 'sfnet', 'directory', 'sign', '--hours', '12', '--public'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'sfnet', 'directory', 'sign', '--hours', '12', '--public'])
         self.assertEqual(rc, 0, err)
         self.assertIn('signed SFNet directory seq 1', out)
 
         # Show via CLI
-        rc, out, err = _run_cli(['--db', self.db_path, 'sfnet', 'directory', 'show', '--json'])
+        rc, out, err = _run_cli(['--db', self.db.url, 'sfnet', 'directory', 'show', '--json'])
         self.assertEqual(rc, 0, err)
         cached = json.loads(out)
         self.assertTrue(cached['public'])
@@ -446,7 +443,7 @@ class SfnetConsumersWaveTests(unittest.TestCase):
         self.assertTrue(cached.get('signer_mldsa87'))
 
         # Script via CLI passes bash -n and pins both keys
-        rc, script, err = _run_cli(['--db', self.db_path, 'sfnet', 'directory', 'script', '--url', 'https://ctrl.example/sfnet/directory.json'])
+        rc, script, err = _run_cli(['--db', self.db.url, 'sfnet', 'directory', 'script', '--url', 'https://ctrl.example/sfnet/directory.json'])
         self.assertEqual(rc, 0, err)
         self.assertIn('ssh-keygen', script)
         self.assertIn(pqsign.public_b64(cached['signer_mldsa87']), script)

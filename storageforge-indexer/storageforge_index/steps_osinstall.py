@@ -133,7 +133,7 @@ sf_os_dbx() { # LOADER -> ok HASH, revoked HASH, or unchecked WHY
   fi
   h=$(pesign -h -P -i "$1" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^[0-9a-fA-F]{64}$/) {print tolower($i); exit}}' || :)
   [[ $h =~ ^[0-9a-f]{64}$ ]] || { echo "unchecked the revocation list of the firmware (dbx): could not hash loader"; return 0; }
-  if od -An -tx1 -v -j4 "$dbx" 2>/dev/null | tr -d ' \n' | grep -qiF "$h"; then
+  if grep -qiF "$h" < <(od -An -tx1 -v -j4 "$dbx" 2>/dev/null | tr -d ' \n'); then
     echo "revoked $h"; return 0
   fi
   echo "ok $h"

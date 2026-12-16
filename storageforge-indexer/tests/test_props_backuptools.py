@@ -9,10 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from props import HAVE, given, settings, st, scaled
+from props import HAVE, example, given, settings, st, scaled
 from storageforge_index import backuptools as bt
+from storageforge_index import pqpolicy
 from test_props_scripts import hostile, runnable
-from test_backuptools import STAND_IN
+from test_backuptools import ALL_KEX_SSH, STAND_IN
 
 path = st.builds(lambda a, b: '/' + a + ('/' + b if b else ''), hostile, hostile | st.just(''))
 
@@ -70,6 +71,8 @@ class HostileInBash(unittest.TestCase):
         for t in bt.TOOLS:
             (cls.bin / t).write_text(STAND_IN)
             (cls.bin / t).chmod(0o755)
+        (cls.bin / 'ssh').write_text(ALL_KEX_SSH)
+        (cls.bin / 'ssh').chmod(0o755)
 
     @classmethod
     def tearDownClass(cls):
@@ -77,6 +80,9 @@ class HostileInBash(unittest.TestCase):
 
     @settings(max_examples=scaled(15, 500), deadline=None)
     @given(inputs)
+    @example(('restic', 'host', '/srv/a', '/backup/a', [], 'x', 'nas01'))
+    @example(('borg', 'host', '/srv/a', '/backup/a', [], 'x', 'nas01'))
+    @example(('kopia', 'host', '/srv/a', '/backup/a', [], 'x', 'nas01'))
     def test_the_tool_gets_the_values_as_given(self, args):
         j = build(*args)
         if j is None:
@@ -88,7 +94,7 @@ class HostileInBash(unittest.TestCase):
         (etc / 'jobs' / 'p1-s1.repokey').write_text('key\n')
         canary = self.tmp / 'canary'
         script = (f'ETC={shlex.quote(str(etc))} VAR={shlex.quote(str(var))}\ndie() {{ exit 2; }}\nsfcanary() {{ touch {shlex.quote(str(canary))}; }}\n'
-                  + bt.BASH + f'ID=p1-s1 SRC={shlex.quote(j["src"])}\n' + bt.conf_lines(j)
+                  + pqpolicy.SHELL_FN + pqpolicy.KEX_FOR + bt.BASH + f'ID=p1-s1 SRC={shlex.quote(j["src"])}\n' + bt.conf_lines(j)
                   + 'EXCLUDES=(' + ' '.join(shlex.quote(x) for x in j['excludes']) + ')\nbk_paths\nbk backup\n')
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, capture_output=True, text=True).returncode, 0, script[-2000:])
         subprocess.run(['bash', '-c', script], capture_output=True, timeout=30,

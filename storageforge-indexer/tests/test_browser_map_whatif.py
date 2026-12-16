@@ -61,9 +61,8 @@ class MapWhatIfBrowser(unittest.TestCase):
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))      # the stack names the line when CI catches one
         sign_in_page(self.page, self.base, 'admin')
         self.page.wait_for_url(self.base + '/**')
-        self.page.wait_for_selector('.tabs button')
-        self.page.wait_for_load_state('load')
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.page.goto(self.base + '/manage')
+        self.page.click('#wbnav button[data-wb="map"]')
         self.page.wait_for_selector('#mpsvg g.k-listener')
 
     def block_the_listener(self):
@@ -127,7 +126,8 @@ class MapWhatIfBrowser(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_a_page_opened_on_the_map_draws_it(self):
-        """The view is chosen before mapview.js loads: the map used to stay empty until another view was picked and this one again."""
+        """The view is chosen from the address as the page starts: the map used to stay empty until another view was picked and this one again."""
+        self.assertIn('/manage#/map', self.page.url)
         self.page.reload()
         self.page.wait_for_selector('#mpsvg g.k-listener', state='attached', timeout=10000)
         self.assertEqual(self.errors, [])

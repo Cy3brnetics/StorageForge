@@ -24,7 +24,7 @@ try:
     import test_toolbox
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory, test_sfcontroller, test_toolbox
-from storageforge_index import alerts, changes, inframeasure, pqtls, secretstore, security, server, sfcontroller, sfnet, sfnetwork, steps_infra, tbadapters, users, vault
+from storageforge_index import alerts, authelia, changes, inframeasure, pqtls, secretstore, security, server, sfcontroller, sfnet, sfnetwork, steps_infra, tbadapters, users, vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKER = ROOT / 'docker'
@@ -175,10 +175,17 @@ class ProxyTls(unittest.TestCase):
     def test_nginx_takes_both_configurations(self):
         work = self.dir / 'nginx'
         work.mkdir(exist_ok=True)
-        http = (DOCKER / 'nginx-http.conf').read_text().replace('/run/secrets/tls_cert', str(self.dir / 'cert.pem')).replace('/run/secrets/tls_key', str(self.dir / 'key.pem'))
-        (work / 'nginx-http.conf').write_text(http.replace('/tmp/', f'{work}/'))
+        # /tmp/ first: the certificate and the folder may be under it themselves
+        http = (DOCKER / 'nginx-http.conf').read_text().replace('/tmp/', f'{work}/')
+        http = http.replace('/run/secrets/tls_cert', str(self.dir / 'cert.pem')).replace('/run/secrets/tls_key', str(self.dir / 'key.pem'))
+        # the lines the init-secrets service writes at each deploy (init-volumes.sh): the proxy's secret and the sign-in names
+        (work / 'proxy_auth.conf').write_text('proxy_set_header X-SF-Proxy-Auth "proxy-test";\n')
+        tail = 'sf.tail1234.ts.net'
+        for name, line in authelia.proxy_names([('sf.check.test', 8443), ('other.check.test', 8443), (tail, 443)], tail).items():
+            (work / name).write_text(line)
+        (work / 'nginx-http.conf').write_text(http.replace('/run/secrets/', f'{work}/'))
         for name in ('nginx-app-hop.conf', 'nginx-shared.conf', 'nginx-signin.conf'):
-            (work / name).write_text((DOCKER / name).read_text())
+            (work / name).write_text((DOCKER / name).read_text().replace('/run/secrets/', f'{work}/'))
         (work / 'nginx-authelia-hop.conf').write_text((DOCKER / 'nginx-authelia-hop.conf').read_text().replace('/run/authelia-tls/authelia.crt', str(self.dir / 'cert.pem')))
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
             (work / name).write_text((DOCKER / name).read_text().replace('/tmp/', f'{work}/'))

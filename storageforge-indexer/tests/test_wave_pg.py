@@ -23,7 +23,7 @@ try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import alerts, backadopt, backup, cli, mapdesign, reset, retire, server, site, snapjobs, users, vault
+from storageforge_index import alerts, authelia, backadopt, backup, cli, mapdesign, reset, retire, server, site, snapjobs, users, vault
 from storageforge_index.db import Database
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -655,6 +655,10 @@ class RealPgSite(PgSite):
     def test_reset_archives_the_old_site_and_starts_a_new_one_in_the_same_database(self):
         self.backups.mkdir(exist_ok=True)
         (self.backups / 'storageforge-pre-restore-20260101-030000.dump').write_bytes(b'older')
+        sign_in = self.data / 'authelia'
+        sign_in.mkdir()
+        authelia.empty_users(sign_in)
+        authelia.add_user(sign_in, 'old-admin', 'an old client password', ['admins'])
         r = reset.run(self.db, 'Client B', str(self.archive), True)
         new_secret = self.secret_file.read_text()
         self.assertNotEqual(new_secret, OLD)
@@ -665,12 +669,16 @@ class RealPgSite(PgSite):
                 self.assertEqual(v.key_policy(), 'generate-only')
                 self.assertTrue(vault.AuditLog(self.db, conn, v.audit_key).verify()[0])
             self.assertEqual(site.name(conn), 'Client B')
-            self.assertEqual(users.open_invite(conn, r['token'])['role'], 'admin')
             self.assertEqual(conn.scalar('SELECT count(*) FROM hosts'), 0)
+            self.assertEqual(conn.scalar('SELECT count(*) FROM users'), 0)
         finally:
             conn.close()
         self.assertEqual(list(self.backups.iterdir()), [])
         out = Path(r['archive'])
+        # nobody of the old client signs in to the new one: the first admin is added to the sign-in service
+        self.assertIsNone(r['token'])
+        self.assertEqual(authelia.list_users(sign_in), [])
+        self.assertIn('old-admin', (out / 'sign-in' / 'users_database.yml').read_text())
         self.assertTrue((out / 'backups' / 'storageforge-pre-restore-20260101-030000.dump').exists())
         self.assertEqual(json.loads((out / 'left-behind.json').read_text())['keys_on_hosts'][0]['host'], 'nas-*')
         old = dbfactory.make(self, self.tmp / 'old.db', empty=True)

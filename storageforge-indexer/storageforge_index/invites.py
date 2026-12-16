@@ -280,7 +280,7 @@ def revoke_all(conn, where) -> dict:
                         removed.append(r['username'])
                     except authelia.AutheliaError:
                         pass                       # changed after the link was made, or already gone: it stays as it is
-        except OSError:
+        except (OSError, authelia.AutheliaError):
             pass                                   # no sign-in folder here: the links are taken back all the same
     return {'revoked': len(revoked), 'removed': sorted(removed)}
 

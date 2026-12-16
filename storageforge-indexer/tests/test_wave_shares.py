@@ -59,8 +59,8 @@ class SmbNonInteractiveAndCleanup(Fleet):
         # Insert a vault secret row (username == secretstore.USERNAME)
         self.conn.execute(
             "INSERT INTO device_credentials (cred_uuid, name, username, dek_nonce, wrapped_dek, nonce, ciphertext, created_at) "
-            "VALUES ('u1', 'smb-cred', :u, X'00', X'00', X'00', X'00', 1)",
-            {'u': secretstore.USERNAME},
+            "VALUES ('u1', 'smb-cred', :u, :b, :b, :b, :b, 1)",
+            {'u': secretstore.USERNAME, 'b': b'\0'},
         )
         r2 = shares.validate(self.conn, 'nas', export)
         self.assertTrue(any(x['level'] == 'ok' and 'smb-cred' in x['text'] for x in r2['items']), r2['items'])

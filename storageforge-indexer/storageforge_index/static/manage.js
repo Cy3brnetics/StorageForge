@@ -523,13 +523,17 @@ async function viewTraffic(box) {
 
 function mgApplyMapQuery(q) {
   if (!q || typeof MP === 'undefined') return;
+  const was = JSON.stringify(mapRouteParams());
+  const preset = MP_MODES[q.get('mode')] ? q.get('mode') : q.get('layers') ? 'custom' : null;       // layers with no preset are ones picked by hand
   if (q.get('layers')) MP.layers = new Set(q.get('layers').split(','));
-  if (q.get('mode') && typeof MP_MODES !== 'undefined' && MP_MODES[q.get('mode')]) {
-    MP.mode = q.get('mode');
-    if (MP_MODES[MP.mode].layers) MP.layers = new Set(MP_MODES[MP.mode].layers);
-    MP.exposed = !!MP_MODES[MP.mode].exposed;
+  if (preset) {
+    if (MP_MODES[preset].layers) MP.layers = new Set(MP_MODES[preset].layers);
+    if (preset !== MP.mode) MP.exposed = !!MP_MODES[preset].exposed;
+    MP.mode = preset;
   }
-  if (q.get('filter') || q.get('host')) MP.filter = (q.get('filter') || q.get('host') || '').trim().toLowerCase();
+  const filter = q.get('filter') || q.get('host') || '';
+  if (filter || preset) MP.filter = filter.trim().toLowerCase();       // an address the map wrote names its filter when it has one
+  if (JSON.stringify(mapRouteParams()) !== was) $('#mapview').replaceChildren();       // its bar shows the preset, the layers and the filter it was built with
 }
 
 // ── start ───────────────────────────────────────────────────────────

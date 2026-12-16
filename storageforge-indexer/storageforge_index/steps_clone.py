@@ -281,7 +281,7 @@ PHASE7_BASH = r"""
 t_zfs_hold() { local snap=$1 tag=$2
   command -v zfs >/dev/null || { conflict "zfs tools are not installed"; return 0; }
   zfs list -H -t snapshot -o name -- "$snap" >/dev/null 2>&1 || { later "snapshot $snap must exist first"; return 0; }
-  if zfs holds -H -- "$snap" 2>/dev/null | awk '{print $2}' | grep -Fxq -- "$tag"; then ok "hold $tag on $snap exists"; return 0; fi
+  if grep -Fxq -- "$tag" < <(zfs holds -H -- "$snap" 2>/dev/null | awk '{print $2}'); then ok "hold $tag on $snap exists"; return 0; fi
   act "zfs hold $tag $snap" && try zfs hold -- "$tag" "$snap" && ok "held $snap with $tag"
 }
 

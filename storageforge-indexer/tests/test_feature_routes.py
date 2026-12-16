@@ -667,7 +667,7 @@ class RealSshServer(unittest.TestCase):
         hostkeys.confirm(self.conn, '127.0.0.1', self.port, self.fingerprint, 'second')
         self.assertEqual(self.conn.all('SELECT fingerprint, confirmed_by FROM host_key_confirmations WHERE address = :a AND port = :p',
                                        {'a': '127.0.0.1', 'p': self.port}), [(self.fingerprint, 'second')])
-        with self.assertRaisesRegex(ValueError, 'not the key StorageForge holds'):
+        with self.assertRaisesRegex(ValueError, 'not the key the controller holds'):
             hostkeys.confirm(self.conn, '127.0.0.1', self.port, 'SHA256:another', 'test')
 
     def test_the_login_methods_are_what_the_server_offers(self):

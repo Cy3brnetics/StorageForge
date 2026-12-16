@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import functools
 import hashlib
 import os
 import re
@@ -683,7 +684,8 @@ sf_sig_split() { local sigs=$1 d=$2 at=before line t body ssh="" pq=""
   return 0
 }
 sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} head why
-  "$ossl" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  # not a pipe: grep -q leaves at the match, openssl dies of SIGPIPE, and under pipefail that would read as an openssl that cannot
+  grep -q "ML-DSA-87" < <("$ossl" list -signature-algorithms 2>/dev/null) || return 2
   if [[ ! $ns =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$ ]]; then echo "names no namespace"; return 1; fi
   if ! why=$(sf_sig_split "$sigs" "$d"); then echo "is refused: the signature text $why"; return 1; fi
   if [[ ! -f $d/sig.pq ]]; then echo "is missing: the text holds no ML-DSA-87 block, and must hold one"; return 1; fi
@@ -714,7 +716,7 @@ sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} h
 # hedged (OpenSSL's default). The public key is the DER SubjectPublicKeyInfo minus its 22-byte header (SPKI_PREFIX). No apostrophe.
 BASH_SIGN = r"""
 sf_mldsa_sign() { sf_pk=$1 sf_pm=$2 sf_pn=$3 sf_pd=$4 sf_po=${5:-openssl}
-  "$sf_po" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  case $("$sf_po" list -signature-algorithms 2>/dev/null) in *ML-DSA-87*) ;; *) return 2 ;; esac
   case $sf_pn in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._@+-]*) return 1 ;; esac
   [ "${#sf_pn}" -le 100 ] || return 1
   "$sf_po" pkey -in "$sf_pk" -pubout -outform DER >"$sf_pd/pq.der" 2>/dev/null || return 1
@@ -900,19 +902,38 @@ def _ssh_options_end(s: str) -> int | None:
 _SSH_TIME_FIELDS = ((0, 4, 0, 9999), (4, 2, 1, 12), (6, 2, 1, 31), (8, 2, 0, 23), (10, 2, 0, 59), (12, 2, 0, 61))
 
 
+@functools.lru_cache(maxsize=None)
+def _ssh_keygen_takes(options: str, tz: str | None = None) -> bool:
+    """Whether the ssh-keygen here reads an allowed-signers line with these options (in the time zone tz), for what differs between
+    OpenSSH releases: it is asked, as a distribution can carry a change its version does not tell. No signature is needed
+    (match-principals, OpenSSH 8.9). False when it cannot be run, as no key is read then either (_ssh_fingerprints)."""
+    key = base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\7' * 32).decode()
+    try:
+        return subprocess.run(['ssh-keygen', '-Y', 'match-principals', '-I', 'p', '-f', '/dev/stdin'], capture_output=True, timeout=120,
+                              input=f'p {options} ssh-ed25519 {key}\n'.encode(), env={**os.environ, 'TZ': tz} if tz else None).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _ssh_summer_time() -> bool:
+    """Whether the ssh-keygen here reads a local time in summer as summer time (OpenSSH 10.6) or as winter time, an hour later (the
+    releases before). In this zone midnight of 1 July is 23:00 UTC in summer time, which is before the valid-after, and refused."""
+    return not _ssh_keygen_takes('valid-after="20300630233000Z",valid-before="20300701"', 'XST0XDT,M3.5.0,M10.5.0')
+
+
 def _ssh_time(value: str) -> int | None:
-    """A valid-after or valid-before time as seconds since the epoch, read as OpenSSH's parse_absolute_time reads it: YYYYMMDD,
-    YYYYMMDDHHMM or YYYYMMDDHHMMSS in local time, or in UTC with a Z or UTC suffix (any case); None for what it refuses (the epoch
-    itself included, as sshsigopt_parse refuses a time of 0). A time before the epoch is kept as sshsigopt_parse keeps it, in an
-    unsigned 64-bit field, where it wraps round to a time far in the future: a valid-before before 1970 never expires, and a
-    valid-after before 1970 is never reached."""
+    """A valid-after or valid-before time as seconds since the epoch, read as the parse_absolute_time of the ssh-keygen here reads it:
+    YYYYMMDD, YYYYMMDDHHMM or YYYYMMDDHHMMSS in local time, or in UTC with a Z or UTC suffix (any case; OpenSSH 8.9 refuses one);
+    None for what it refuses (the epoch itself included, as sshsigopt_parse refuses a time of 0). A time before the epoch is refused
+    up to OpenSSH 10.3. From 10.4 on it is kept as sshsigopt_parse keeps it, in an unsigned 64-bit field, where it wraps round to a
+    time far in the future: a valid-before before 1970 never expires, and a valid-after before 1970 is never reached."""
     import time
     s, utc = value, False
     if len(s) > 1 and s[-1:].lower() == 'z':
         s, utc = s[:-1], True
     elif len(s) > 3 and s[-3:].lower() == 'utc':
         s, utc = s[:-3], True
-    if len(s) not in (8, 12, 14):
+    if len(s) not in (8, 12, 14) or (utc and not _ssh_keygen_takes('valid-before="20991231Z"')):
         return None
     fields = []
     for at, n, low, high in _SSH_TIME_FIELDS[:{8: 3, 12: 5, 14: 6}[len(s)]]:
@@ -925,10 +946,14 @@ def _ssh_time(value: str) -> int | None:
         # timegm, worked out here rather than with calendar.timegm, whose datetime arithmetic refuses year 0, which glibc's takes.
         t = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
     else:
+        # tm_isdst: -1 lets mktime decide; 0 is the zeroed struct tm of the releases before 10.6. One with no Z suffix is older still.
+        summer = _ssh_keygen_takes('valid-before="20991231Z"') and _ssh_summer_time()
         try:
-            t = int(time.mktime((year, month, day, hour, minute, second, 0, 0, 0)))    # tm_isdst 0, as the struct tm is zeroed
+            t = int(time.mktime((year, month, day, hour, minute, second, 0, 0, -1 if summer else 0)))
         except (OverflowError, ValueError):
             return None
+    if t < 0 and not _ssh_keygen_takes('valid-before="19690101"'):
+        return None
     return t % 2 ** 64 if t else None
 
 

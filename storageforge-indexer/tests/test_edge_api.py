@@ -149,7 +149,7 @@ class SignedRequests(unittest.TestCase):
         self.assertIn('replay', resp.get_json()['error'])
 
     def test_a_stale_or_future_request_is_refused(self):
-        for skew in (-301, 301):
+        for skew in (-310, 310):        # past the 300 s window by more than the request itself takes
             resp = self.post(self.node.signed('bundle', now=int(time.time()) + skew))
             self.assertEqual(resp.status_code, 403)
             self.assertIn('clock', resp.get_json()['error'])
