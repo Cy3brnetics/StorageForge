@@ -36,7 +36,7 @@ t_vm_mac() { local path=${1%/} want=$2 root=${WLM_ROOT:-} now file prof tmp err 
   if [[ $want == selinux ]]; then
     command -v semanage >/dev/null || { conflict "semanage is not installed (policycoreutils-python-utils)"; return 0; }
     now=$(stat -c %C -- "$path" 2>/dev/null | cut -d: -f3)
-    if [[ $now == virt_image_t ]] && semanage fcontext -l -C 2>/dev/null | grep -F -- "$path(/.*)?" | grep -q virt_image_t; then
+    if [[ $now == virt_image_t ]] && grep -q virt_image_t < <(semanage fcontext -l -C 2>/dev/null | grep -F -- "$path(/.*)?"); then
       ok "$path is virt_image_t, and registered so a relabel keeps it"; return 0
     fi
     info "$path is ${now:-not labelled} now. libvirt gives each running VM its disks as svirt_image_t, with categories of its own, from virt_image_t"

@@ -203,6 +203,53 @@ class KernelVex(unittest.TestCase):
         self.assertEqual(dict(kept)["CVE-2018-1002"].split(" ")[0], "compiled")
         self.assertIn("no record", dict(kept)["CVE-2018-1003"])
 
+    def manual(self, entry, rec=None, srcs=None, kernel=KERNEL):
+        """(statement or None, reason) for one CVE with this entry in the manual list and this record in the CNA's."""
+        doc, kept = kernel_vex.build({"matches": [match("CVE-2018-1001", version=kernel)]}, srcs or {"a": X86, "b": ARM}, kernel, timestamp="t",
+                                     fetch=lambda c, v=None, k=None: rec, manual={"CVE-2018-1001": dict(entry, source="https://git.kernel.org/x")})
+        return (doc["statements"] or [None])[0], dict(kept).get("CVE-2018-1001", "")
+
+    def test_manual_folder(self):
+        self.assertEqual(self.manual({"files": ["net/smc/"]})[0]["justification"], "vulnerable_code_not_present")
+        st, why = self.manual({"files": ["net/core/"]})
+        self.assertIsNone(st)
+        self.assertEqual(why, "compiled in: net/core/ (b)")
+
+    def test_manual_fixed_in(self):
+        st, _ = self.manual({"files": ["kernel/fork.c"], "fixed_in": "5.5"})
+        self.assertEqual(st["status"], "fixed")
+        self.assertIn("https://git.kernel.org/x", st["status_notes"])
+        self.assertIsNone(self.manual({"files": ["kernel/fork.c"], "fixed_in": "6.19"})[0])
+
+    def test_manual_present_explains_every_file_the_build_read(self):
+        files = ["include/net/x.h", "include/linux/sched.h", "net/ipv4/tcp.c"]
+        both = {"include/net/x.h": "a prototype", "include/linux/sched.h": "a field"}
+        st, _ = self.manual({"files": files, "present": both}, record(files))
+        self.assertEqual(st["justification"], "vulnerable_code_not_present")
+        self.assertIn("None of net/ipv4/tcp.c is", st["impact_statement"])
+        self.assertIn("include/net/x.h is read by the build: a prototype.", st["impact_statement"])
+        st, why = self.manual({"files": files, "present": {"include/net/x.h": "a prototype"}}, record(files))
+        self.assertIsNone(st)
+        self.assertEqual(why, "compiled in: include/linux/sched.h (a)")
+
+    def test_manual_present_needs_an_absent_source_file(self):
+        present = {"include/net/x.h": "a prototype"}
+        for files in (["include/net/x.h"], ["include/net/x.h", "include/net/z.h"], ["include/net/x.h", "tools/testing/x.c"]):
+            self.assertIsNone(self.manual({"files": files, "present": present}, record(files))[0], files)
+
+    def test_manual_present_lapses_when_the_record_changes(self):
+        files = ["include/net/x.h", "net/ipv4/tcp.c"]
+        entry = {"files": files, "present": {"include/net/x.h": "a prototype"}}
+        self.assertIsNotNone(self.manual(entry, record(files))[0])
+        st, why = self.manual(entry, record([*files, "net/ipv4/udp.c"]))
+        self.assertIsNone(st)
+        self.assertIn("not the one decided by hand", why)
+
+    def test_manual_without_present_does_not_answer_for_a_record(self):
+        files = ["include/net/x.h", "net/ipv4/tcp.c"]
+        self.assertIsNone(self.manual({"files": ["net/ipv4/tcp.c"]}, record(files))[0])
+        self.assertIsNone(self.manual({"files": files, "fixed_in": "5.5"}, record(files))[0])
+
     def test_cli_with_local_checkout(self):
         with tempfile.TemporaryDirectory() as d:
             vulns = os.path.join(d, "vulns")

@@ -69,7 +69,7 @@ BASH = r"""
 @@COMPRESS_KIT@@
 sf_tar_create_flags() {
   TAR_CREATE_FLAGS=(--numeric-owner --sparse)
-  if tar --version 2>/dev/null | grep -qi "gnu tar"; then
+  if grep -qi "gnu tar" < <(tar --version 2>/dev/null); then
     TAR_CREATE_FLAGS+=(--acls --xattrs)
   fi
 }

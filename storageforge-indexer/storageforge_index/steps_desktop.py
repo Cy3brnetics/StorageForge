@@ -92,7 +92,7 @@ t_desktop_profile() { local profile=$1 user=$2 compositor=$3 body=$4 home='' dir
   local check_cmd=()
   if [[ $compositor == niri ]] && command -v niri >/dev/null; then
     check_cmd=(niri validate -c "$dir/$main")
-  elif [[ $compositor == hyprland ]] && command -v Hyprland >/dev/null && Hyprland --help 2>&1 | grep -q -- --verify-config; then
+  elif [[ $compositor == hyprland ]] && command -v Hyprland >/dev/null && grep -q -- --verify-config < <(Hyprland --help 2>&1); then
     check_cmd=(Hyprland --verify-config -c "$dir/$main")
   elif [[ $compositor == sway ]] && command -v sway >/dev/null; then
     check_cmd=(sway -C -c "$dir/$main")

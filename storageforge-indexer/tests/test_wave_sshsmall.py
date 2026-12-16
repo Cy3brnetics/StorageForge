@@ -759,7 +759,7 @@ class WhoSeesWhat(Base):
         self.assertEqual((r['status'], r['mechanism'], r['address'], r.get('device')), ('classical-exception', 'classical after post-quantum', '10.0.0.50', None))
         self.assertIn("It becomes the host's at its first scan.", r['detail'])
         self.assertIn('One or more machines your account may not see are reached at 10.0.0.50 too', r['detail'])
-        self.assertIn("This exception decides StorageForge's own ssh to every other port", r['detail'])
+        self.assertIn("This exception decides the controller's own ssh to every other port", r['detail'])
         ex, = [x for x in self.client.get('/api/crypto/ssh').get_json()['exceptions'] if x['subject'] == '10.0.0.50']
         self.assertEqual(ex['beside'], [])
         self.assertNotIn('bmc', json.dumps(self.client.get('/api/crypto/ssh').get_json()) + json.dumps(self.inventory()[0]))

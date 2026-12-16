@@ -46,6 +46,11 @@ kernel)
   cd /root && curl -fsSL -o linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL%%.*}.x/linux-$KERNEL.tar.xz"
   echo "$KERNEL_SHA256  linux.tar.xz" | sha256sum -c - >/dev/null
   tar -xf linux.tar.xz && cd "linux-$KERNEL"
+  # commits of mainline Linux this release lacks, as git.kernel.org gives them; docs/security.md, "The image", says why each is here.
+  # No fuzz: a kernel one does not fit exactly, or already has, stops the build
+  for p in "$SRC"/image/kernel-patches/*.patch; do
+    [ ! -e "$p" ] || patch -s -p1 --forward --fuzz=0 < "$p"
+  done
   export KBUILD_BUILD_TIMESTAMP="@$EPOCH" KBUILD_BUILD_USER=storageforge KBUILD_BUILD_HOST=enclave KBUILD_BUILD_VERSION=1 SOURCE_DATE_EPOCH=$EPOCH
   # for every make below, the kernel's own names for them. Only when cross-compiling: the x86_64 build has neither set, as before
   unset ARCH CROSS_COMPILE

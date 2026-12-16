@@ -175,7 +175,7 @@ user_on() { # name uid gid home shell
 
 member_on() { # user group
   id -u "$1" >/dev/null 2>&1 && getent group "$2" >/dev/null || { info "$1 in $2: skipped, one of them is not here"; return; }
-  if id -nG "$1" | tr ' ' '\n' | grep -Fxq -- "$2"; then return; fi
+  if grep -Fxq -- "$2" < <(id -nG "$1" | tr ' ' '\n'); then return; fi
   if ((APPLY)); then usermod -aG "$2" "$1" && doing "$1 joined $2" || conflict "could not add $1 to $2"; else missing "$1 in group $2"; fi
 }
 

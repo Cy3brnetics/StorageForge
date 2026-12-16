@@ -798,8 +798,9 @@ class CiSigningSkips(unittest.TestCase):
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
 class SignerNoteReadsLines(unittest.TestCase):
     """sigsmall#3: the note verify-evidence prints beside the Ed25519 fingerprint counts the SSH keys the signers allow for
-    storageforge-evidence, reading each line's options as ssh-keygen does. Each line is given to the real ssh-keygen (10.6p2 here)
-    with a signature its key made, and the note's reader must take exactly the lines ssh-keygen takes."""
+    storageforge-evidence, reading each line's options as ssh-keygen does. Each line is given to the real ssh-keygen (whichever is
+    here: what releases read differently is asked of it) with a signature its key made, and the note's reader must take exactly the
+    lines ssh-keygen takes."""
 
     NS = 'storageforge-evidence'
 
@@ -843,8 +844,8 @@ class SignerNoteReadsLines(unittest.TestCase):
                  ',namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence",,valid-before="20991231"',
                  ',,valid-after="20200101"', ',namespaces="storageforge-*,*,"', ',,namespaces="storageforge-deploy"', ',', ',,',
                  'namespaces="storageforge-evidence",,', ',bogus',
-                 # A time before the epoch wraps round in sshsigopt_parse's unsigned field: a valid-before then never expires,
-                 # and a valid-after is never reached.
+                 # A time before the epoch is refused up to OpenSSH 10.3. From 10.4 on it wraps round in sshsigopt_parse's unsigned
+                 # field: a valid-before then never expires, and a valid-after is never reached.
                  ',valid-before="19690101"', 'valid-before="00000101"', 'valid-after="19690101"', 'valid-after="00000101"',
                  'valid-after="19690101",valid-before="20991231"', 'valid-after="20200101",valid-before="19690101"',
                  # Year 0 in UTC as well (timegm takes it, and it wraps round as the local time does); year 0 is a leap year.
@@ -862,6 +863,25 @@ class SignerNoteReadsLines(unittest.TestCase):
                 counted = bool(pqsign._ssh_keys_for(line, self.NS))
                 self.assertLess(time.monotonic() - started, 1)
                 self.assertEqual(counted, self.ssh_keygen_takes(line), line[:200])
+
+    def test_a_local_time_in_summer_is_the_hour_ssh_keygen_reads(self):
+        # Up to OpenSSH 10.5 a local time in summer is read as winter time, an hour later; 10.6 reads it as the clock shows it.
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, {'TZ': 'XST0XDT,M3.5.0,M10.5.0'}):
+            time.tzset()
+            for at in ('20300701120000', '20300101120000', '19750701120000'):
+                for utc in ('103000', '113000', '123000'):
+                    for options in (f'valid-after="{at}",valid-before="{at[:8]}{utc}Z"', f'valid-after="{at[:8]}{utc}Z",valid-before="{at}"'):
+                        with self.subTest(options):
+                            self.assertEqual(bool(pqsign._ssh_options(options)), pqsign._ssh_keygen_takes(options))
+
+    def test_where_ssh_keygen_refuses_a_time_the_note_does_too(self):
+        # What the releases differ in, whichever is here: the line is counted only where ssh-keygen says it reads such a time.
+        for options, old in (('valid-before="19690101"', 'valid-before="19690101"'), ('valid-before="19690101Z"', 'valid-before="19690101"'),
+                             ('valid-before="20991231Z"', 'valid-before="20991231Z"')):
+            for takes in (True, False):
+                with self.subTest(options, takes=takes), mock.patch.object(pqsign, '_ssh_keygen_takes', lambda o, tz=None: takes or o != old):
+                    self.assertEqual(len(pqsign._ssh_keys_for(f'p {options} {self.pub}', self.NS)), int(takes))
 
     def test_the_note_takes_the_keys_ssh_keygen_takes(self):
         # The key itself is read as ssh-keygen reads it (sshkey_read): a blob that holds only the key type, a key cut short or one

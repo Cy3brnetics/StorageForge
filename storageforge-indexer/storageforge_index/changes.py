@@ -1679,7 +1679,7 @@ trash_home() { # -> the top of the local filesystem with the most free space: th
       TRASH_HOME=$(df -P -B1 -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x vfat -x efivarfs -x iso9660 -x ramfs 2>/dev/null |
         awk 'NR > 1 && $6 !~ /^\/(boot|efi|snap|run|dev|proc|sys)(\/|$)/ && $6 !~ /^\/var\/lib\/(docker|containers)(\/|$)/ { print $4 "\t" $6 }' |
         while IFS=$'\t' read -r avail mnt; do
-          if [[ -w $mnt ]] && ! findmnt -rn -o OPTIONS --target "$mnt" | grep -qE '(^|,)ro(,|$)'; then printf '%s\t%s\n' "$avail" "$mnt"; fi
+          if [[ -w $mnt ]] && ! grep -qE '(^|,)ro(,|$)' < <(findmnt -rn -o OPTIONS --target "$mnt"); then printf '%s\t%s\n' "$avail" "$mnt"; fi
         done | sort -rn | head -n 1 | cut -f2) || true
       [[ -n $TRASH_HOME ]] || TRASH_HOME=$(fs_top /.)
     fi
@@ -2446,7 +2446,7 @@ def _ansible_storage(t: dict, gate: dict, c: Host | None = None) -> dict:
                 if p['flag'] else '')
         fmt = (f'udevadm settle\npart=$(lsblk -nrpo NAME,PARTLABEL -- {disk} | awk -v n={nm} \'$2 == n {{ print $1; exit }}\')\n'
                f'mkfs.{p["fstype"]} {_mkfs_opts(p) or ""} "$part"\n' if p['fstype'] else '')
-        return {**guarded(f'lsblk -nrpo PARTLABEL -- {disk} | grep -qxF -- {nm}',
+        return {**guarded(f'grep -qxF -- {nm} < <(lsblk -nrpo PARTLABEL -- {disk})',
                           f'parted -sm -- {disk} print >/dev/null 2>&1 || parted -s -- {disk} mklabel gpt\n'
                           f'start=$(parted -sm -- {disk} unit MiB print | awk -F: \'/^[0-9]+:/ {{ e = $3 + 0; if (e > m) m = e }} END {{ printf "%d", (m == int(m) ? m : int(m) + 1) }}\')\n'
                           f'[ "$start" -ge 1 ] || start=1\nparted -s -- {disk} mkpart {nm} "${{start}}MiB" "{size}"\n{flag}{fmt}'), **gate}

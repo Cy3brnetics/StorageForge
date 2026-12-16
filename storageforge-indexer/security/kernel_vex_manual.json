@@ -11,6 +11,20 @@
     ],
     "source": "https://nvd.nist.gov/vuln/detail/CVE-2016-3695"
   },
+  "CVE-2016-3699": {
+    "files": [
+      "drivers/acpi/"
+    ],
+    "source": "https://bugzilla.redhat.com/show_bug.cgi?id=1329653",
+    "note": "ACPI tables from the initrd (ACPI_TABLE_UPGRADE): CONFIG_ACPI is not set"
+  },
+  "CVE-2017-6264": {
+    "files": [
+      "drivers/gpu/"
+    ],
+    "source": "https://source.android.com/security/bulletin/2017-11-01",
+    "note": "NVIDIA's Android GPU driver; its gm20b_clk_throt_set_cdev_state is in no file of mainline Linux"
+  },
   "CVE-2018-10840": {
     "files": [
       "fs/ext4/xattr.c"
@@ -41,6 +55,24 @@
     ],
     "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=39675f7a7c7e7702f7d5341f1e0d01db746543a0"
   },
+  "CVE-2018-14625": {
+    "files": [
+      "drivers/vhost/vsock.c"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=834e772c8db0c6a275d75315d90aba4ebbb1e249",
+    "note": "the host's side of vsock; the enclave's kernel has the guest's side alone"
+  },
+  "CVE-2019-14899": {
+    "files": [
+      "net/ipv4/ip_input.c",
+      "net/ipv4/tcp_ipv4.c",
+      "net/ipv6/ip6_input.c",
+      "net/ipv6/tcp_ipv6.c"
+    ],
+    "unfixed": true,
+    "source": "https://www.openwall.com/lists/oss-security/2019/12/05/1",
+    "note": "how the IP stack answers packets for a VPN's address: CONFIG_INET is not set"
+  },
   "CVE-2019-3016": {
     "files": [
       "arch/x86/include/asm/kvm_host.h",
@@ -57,11 +89,41 @@
     ],
     "source": "https://nvd.nist.gov/vuln/detail/CVE-2019-3819"
   },
+  "CVE-2020-16119": {
+    "files": [
+      "net/dccp/minisocks.c"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d9ea761fdd197351890418acd462c51f241014a7",
+    "note": "DCCP is not in 6.18 at all"
+  },
+  "CVE-2020-1749": {
+    "files": [
+      "drivers/infiniband/core/addr.c",
+      "drivers/infiniband/sw/rxe/rxe_net.c",
+      "drivers/net/ethernet/mellanox/mlx5/core/en/tc_tun.c",
+      "drivers/net/geneve.c",
+      "drivers/net/vxlan.c",
+      "include/net/ipv6_stubs.h",
+      "net/core/lwt_bpf.c",
+      "net/ipv6/addrconf_core.c",
+      "net/ipv6/af_inet6.c",
+      "net/mpls/af_mpls.c",
+      "net/tipc/udp_media.c"
+    ],
+    "fixed_in": "5.5",
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6c8991f41546c3c472503dff1ea9daaddf9331c2"
+  },
   "CVE-2020-27815": {
     "files": [
       "fs/jfs/jfs_dmap.h"
     ],
     "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c61b3e4839007668360ed8b87d7da96d2e59fc6c"
+  },
+  "CVE-2021-20194": {
+    "files": [
+      "kernel/bpf/cgroup.c"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f4a2da755a7e1f5d845c52aee71336cee289935a"
   },
   "CVE-2021-20265": {
     "files": [
@@ -69,11 +131,37 @@
     ],
     "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=fa0dc04df259ba2df3ce1920e9690c7842f8fa4b"
   },
+  "CVE-2021-3864": {
+    "files": [
+      "fs/coredump.c",
+      "fs/exec.c",
+      "include/linux/binfmts.h"
+    ],
+    "unfixed": true,
+    "source": "https://www.openwall.com/lists/oss-security/2021/10/20/2",
+    "present": {
+      "fs/exec.c": "it sets the flag that lets a process dump core, and the flaw is the core file written because of it, which is fs/coredump.c (CONFIG_COREDUMP is not set)",
+      "include/linux/binfmts.h": "a proposed fix kept a flag there for fs/exec.c, and no core file is written from it"
+    }
+  },
   "CVE-2022-0286": {
     "files": [
       "drivers/net/bonding/bond_main.c"
     ],
     "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=105cd17a866017b45f3c45901b394c711c97bf40"
+  },
+  "CVE-2022-0400": {
+    "files": [
+      "net/smc/"
+    ],
+    "unfixed": true,
+    "source": "https://bugzilla.redhat.com/show_bug.cgi?id=2044575"
+  },
+  "CVE-2022-1247": {
+    "files": [
+      "net/rose/"
+    ],
+    "source": "https://bugzilla.redhat.com/show_bug.cgi?id=2066799"
   },
   "CVE-2022-3435": {
     "files": [
@@ -208,11 +296,29 @@
     ],
     "source": "https://nvd.nist.gov/vuln/detail/CVE-2023-3640"
   },
+  "CVE-2023-39179": {
+    "files": [
+      "fs/smb/server/"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e202a1e8634b186da38cbbff85382ea2b9e297cf"
+  },
+  "CVE-2023-39180": {
+    "files": [
+      "fs/smb/server/"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e202a1e8634b186da38cbbff85382ea2b9e297cf"
+  },
   "CVE-2023-6176": {
     "files": [
       "net/tls/tls_sw.c"
     ],
     "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=cfaa80c91f6f99b9342b6557f0f0e1143e434066"
+  },
+  "CVE-2023-6535": {
+    "files": [
+      "drivers/nvme/target/tcp.c"
+    ],
+    "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=efa56305908ba20de2104f1b8508c6a7401833be"
   },
   "CVE-2023-6610": {
     "files": [
@@ -225,5 +331,72 @@
       "drivers/dpll/dpll_netlink.c"
     ],
     "source": "https://nvd.nist.gov/vuln/detail/CVE-2023-6679"
+  },
+  "CVE-2026-62840": {
+    "files": [
+      "drivers/infiniband/hw/mana/",
+      "drivers/net/ethernet/microsoft/mana/"
+    ],
+    "source": "https://access.redhat.com/security/cve/CVE-2026-62840",
+    "note": "Microsoft's advisory names no component; Red Hat's record names the Azure network adapter (MANA) driver"
+  },
+  "CVE-2026-74314": {
+    "files": [
+      "include/linux/bpf.h",
+      "kernel/bpf/arraymap.c",
+      "kernel/bpf/hashtab.c",
+      "kernel/bpf/syscall.c",
+      "tools/testing/selftests/bpf/prog_tests/htab_update.c",
+      "tools/testing/selftests/bpf/prog_tests/linked_list.c",
+      "tools/testing/selftests/bpf/prog_tests/map_kptr.c",
+      "tools/testing/selftests/bpf/prog_tests/refcounted_kptr.c",
+      "tools/testing/selftests/bpf/progs/htab_update.c",
+      "tools/testing/selftests/bpf/progs/linked_list.c",
+      "tools/testing/selftests/bpf/progs/refcounted_kptr.c"
+    ],
+    "source": "https://git.kernel.org/stable/c/a3a81d247651218e47153f2d2afd7aee236726fd",
+    "present": {
+      "include/linux/bpf.h": "it only gets the prototype of a function that kernel/bpf/syscall.c defines"
+    }
+  },
+  "CVE-2026-89584": {
+    "files": [
+      "block/bio.c",
+      "block/blk-map.c",
+      "block/fops.c",
+      "fs/iomap/direct-io.c",
+      "include/linux/bio.h",
+      "include/linux/uio.h",
+      "lib/iov_iter.c"
+    ],
+    "source": "https://git.kernel.org/stable/c/14b007e178811db72fbb1ebb3535160db6ec1e6a",
+    "present": {
+      "include/linux/bio.h": "it only changes the prototype of bio_iov_iter_get_pages, which is in block/bio.c (CONFIG_BLOCK is not set)",
+      "include/linux/uio.h": "it only changes the prototype of iov_iter_extract_bvecs, which 6.18 does not have",
+      "lib/iov_iter.c": "the fix changes iov_iter_extract_bvecs alone, which 6.18 does not have; there the unchecked vectors are taken in block/bio.c"
+    }
+  },
+  "CVE-2026-98869": {
+    "files": [
+      "include/linux/bpf_verifier.h",
+      "kernel/bpf/fixups.c",
+      "kernel/bpf/liveness.c",
+      "kernel/bpf/verifier.c"
+    ],
+    "source": "https://git.kernel.org/stable/c/7ce090afbf725e25fff29caacce1eaf8459b1117",
+    "present": {
+      "include/linux/bpf_verifier.h": "it only changes a field and prototypes that the verifier, kernel/bpf/verifier.c, uses (CONFIG_BPF_SYSCALL is not set)"
+    }
+  },
+  "CVE-2026-99472": {
+    "files": [
+      "include/linux/kvm_host.h",
+      "virt/kvm/kvm_main.c",
+      "virt/kvm/pfncache.c"
+    ],
+    "source": "https://git.kernel.org/stable/c/da260bcb56feeb6489a83f310308453a0a7de25e",
+    "present": {
+      "include/linux/kvm_host.h": "it only gets a counter in struct kvm, which virt/kvm uses (CONFIG_VIRTUALIZATION is not set)"
+    }
   }
 }

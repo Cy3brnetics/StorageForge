@@ -360,6 +360,10 @@ rc=$(cat "$FAKE_DIR/rc.$t" 2>/dev/null || echo 0)
 [[ -f $FAKE_DIR/once ]] && rm -f "$FAKE_DIR/rc.$t" "$FAKE_DIR/err.$t"     # the answer was for the first call only
 exit "$rc"
 """
+# an OpenSSH that knows every key exchange StorageForge allows, which is the one words() writes its line for: the list of the ssh of the
+# machine the tests run on (10.2 has no mlkem768nistp256-sha256) is not what they are about
+ALL_KEX_SSH = ('#!/bin/bash\n[[ $* == "-Q kex" ]] || { echo "stand-in ssh: $*" >&2; exit 1; }\n'
+               f"printf '%s\\n' {' '.join(pqpolicy.PQ_KEX + pqpolicy.CLASSICAL_KEX)}\n")
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
@@ -376,6 +380,8 @@ class Bash(unittest.TestCase):
         for t in bt.TOOLS:
             (self.bin / t).write_text(STAND_IN)
             (self.bin / t).chmod(0o755)
+        (self.bin / 'ssh').write_text(ALL_KEX_SSH)
+        (self.bin / 'ssh').chmod(0o755)
 
     def run_bk(self, j, call, excludes=(), env_file=None):
         (self.etc / 'jobs' / f'{j["id"]}.repokey').write_text(KEY + '\n')
@@ -443,6 +449,15 @@ class Bash(unittest.TestCase):
                             self.assertEqual(c['cwd'], w['cwd'])
                         self.assertEqual(c['env'].get('KOPIA_PASSWORD'), KEY if t == 'kopia' else None)
                         self.assertNotIn(KEY, '\0'.join(c['argv']))
+
+    def test_the_key_exchange_is_kept_to_what_the_hosts_own_ssh_knows(self):
+        """In the policy's order, whatever the order the ssh lists them in; with none left, a word ssh refuses to start with."""
+        older = [k for k in pqpolicy.PQ_KEX if k != 'mlkem768nistp256-sha256']
+        for known, want in ((reversed([*pqpolicy.CLASSICAL_KEX, *older]), '-oKexAlgorithms=' + ','.join(older)),
+                            (pqpolicy.CLASSICAL_KEX, pqpolicy.REFUSED_WORD)):
+            (self.bin / 'ssh').write_text(f'#!/bin/bash\nprintf "%s\\n" {" ".join(known)}\n')
+            r, calls = self.run_bk(job('restic', 'host'), 'bk_restic_snapshots')
+            self.assertTrue([w for w in calls[0]['argv'] if w.startswith(f'rclone.args={want} ')], (calls[0]['argv'], r.stderr))
 
     def test_the_exclude_file_holds_the_rules_one_per_line(self):
         rules = ['*.tmp', '--exclude=/', "it's $(here)"]

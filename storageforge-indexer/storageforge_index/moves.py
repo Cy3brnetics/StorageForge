@@ -1551,7 +1551,7 @@ own_file() { # file -> 0 when this script, or an earlier version of it, wrote it
   case $f in
     *.conf) grep -qxF "lockfile"$'\t'"/run/$(basename "$f" .conf).pid" "$f" \
               && ! grep -qvE $'^(config_version|snapshot_root|no_create_root|cmd_rsync|cmd_ssh|ssh_args|rsync_short_args|rsync_long_args|lockfile|retain|exclude|backup)\t' "$f" ;;
-    *.service|*.timer) [[ $first == '[Unit]' ]] && sed -n 2p "$f" | grep -qE '^Description=StorageForge (mirror|rsnapshot|git archive)' \
+    *.service|*.timer) [[ $first == '[Unit]' ]] && grep -qE '^Description=StorageForge (mirror|rsnapshot|git archive)' < <(sed -n 2p "$f") \
               && ! grep -qvE '^(\[(Unit|Service|Timer|Install)\]|Description=StorageForge .*|After=network-online\.target|Wants=network-online\.target|RequiresMountsFor=.*|Type=oneshot|Nice=10|IOSchedulingClass=idle|ExecStartPre=.*|ExecStart=.*|Environment=.*|OnCalendar=.*|Persistent=true|RandomizedDelaySec=10min|WantedBy=timers\.target|)$' "$f" ;;
     *) return 1 ;;
   esac

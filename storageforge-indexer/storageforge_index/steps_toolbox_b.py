@@ -72,7 +72,7 @@ t_ips_decision() { local tool=$1 ip=$2 state=$3 jail=$4 duration=${5:-4h} reason
   case $tool in
     crowdsec)
       command -v cscli >/dev/null || { later "cscli is not installed"; return 0; }
-      cscli decisions list "$scope" "$ip" -o raw 2>/dev/null | grep -q ",ban," && have=1
+      grep -q ",ban," < <(cscli decisions list "$scope" "$ip" -o raw 2>/dev/null) && have=1
       if [[ $state == banned ]]; then
         ((have)) && { ok "CrowdSec bans $ip"; return 0; }
         act "ban $ip in CrowdSec for $duration ($reason)" && try cscli decisions add "$scope" "$ip" --duration "$duration" --type ban --reason "$reason" >/dev/null && ok "CrowdSec bans $ip"
@@ -83,7 +83,7 @@ t_ips_decision() { local tool=$1 ip=$2 state=$3 jail=$4 duration=${5:-4h} reason
     fail2ban)
       command -v fail2ban-client >/dev/null || { later "fail2ban is not installed"; return 0; }
       fail2ban-client status "$jail" >/dev/null 2>&1 || { conflict "fail2ban has no jail $jail"; return 0; }
-      fail2ban-client status "$jail" 2>/dev/null | grep "Banned IP list:" | tr " \t" "\n\n" | grep -qxF -- "$ip" && have=1
+      grep -qxF -- "$ip" < <(fail2ban-client status "$jail" 2>/dev/null | grep "Banned IP list:" | tr " \t" "\n\n") && have=1
       if [[ $state == banned ]]; then
         ((have)) && { ok "the $jail jail bans $ip"; return 0; }
         act "ban $ip in the fail2ban jail $jail" && try fail2ban-client set "$jail" banip "$ip" >/dev/null && ok "the $jail jail bans $ip"
@@ -140,7 +140,7 @@ t_trivy_scan() { local target=$1 images=$2 scanner=${3:-trivy} verdict=$4 why=$5
     for f in "$dir/$scanner"-*.tsv; do
       [[ -f $f ]] || continue
       ref=$(head -n 1 "$f" | cut -f 2)
-      printf "%s\n" "$refs" | grep -qxF -- "$ref" || rm -f -- "$f"
+      grep -qxF -- "$ref" <<<"$refs" || rm -f -- "$f"
     done
   fi
   ((bad == 0)) || [[ $n -gt 0 ]] || { conflict "no image could be scanned"; return 0; }

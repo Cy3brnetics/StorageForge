@@ -68,6 +68,11 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_load_state('load')                    # the markup is there before the last script has run: a test that asks for a global waits for it
         self.page.wait_for_selector('html[data-route-ready]', state='attached')      # the page has started following the address: a choice made before this is not a step in the history
 
+    def open_network(self, view):
+        """The map and the network scan are views of the Network page (/manage), opened from its sidebar."""
+        self.page.goto(self.base + '/manage')
+        self.page.click(f'#wbnav button[data-wb="{view}"]')
+
     def test_scan_refresh_preserves_archive_draft(self):
         self.page.evaluate("openTask('archive', 'nas', {path: '/srv/photos'})")
         dest = self.page.get_by_label('Archive file to write', exact=True)
@@ -122,27 +127,25 @@ class BrowserSmoke(unittest.TestCase):
             self.page.wait_for_timeout(200)
             self.assertNotIn('Loading', self.page.inner_text('#infrabox'))
             self.assertEqual(self.errors, [], label)
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('.mpbar')
         self.page.wait_for_timeout(300)
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_the_map_controls_really_work_under_the_csp(self):
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('.mpmodes')
         for mode in ('Network', 'Flow', 'Workloads', 'Storage', 'Security', 'Custom'):
             self.page.click(f'.mpmodes button:has-text("{mode}")')
             self.page.wait_for_selector('.mpmodes')
             self.page.wait_for_timeout(200)
             self.assertEqual(self.errors, [], mode)
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def confirm_password(self):
         self.page.on('dialog', lambda d: d.accept(PW))
 
     def test_from_the_map_a_step_is_drawn_first_and_then_staged(self):
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpsvg g.k-listener')
         self.page.click('#mpsvg g.k-listener')
         self.page.click('#mpdetail button:has-text("Block it from everyone")')
@@ -152,10 +155,9 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('#mpwhatif button:has-text("Stage in Changes")')
         self.page.wait_for_selector('#mpwhatif >> text=The Report on the host comes next')
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_the_exports_drawn_in_the_browser_really_download(self):
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpsvg g.k-listener')
         for choice, name in (('png', 'network-map.png'), ('drawn', 'network-map.svg')):
             with self.page.expect_download(timeout=15000) as got:
@@ -165,10 +167,9 @@ class BrowserSmoke(unittest.TestCase):
                 head = f.read(8)
             self.assertTrue(head.startswith(b'\x89PNG') if choice == 'png' else head.startswith(b'<svg'), head)
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_a_path_query_answers_in_the_panel(self):
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpreach input')
         inputs = self.page.query_selector_all('#mpreach input')
         inputs[0].fill('192.168.1.20')
@@ -177,10 +178,9 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('#mpreach button:has-text("Work it out")')
         self.page.wait_for_selector('#mpreach >> text=Per configuration')
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_a_placeholder_says_who_made_it_and_a_design_compares(self):
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('.mpmodes')
         self.page.click('.mpbar label:has-text("Devices nearby")')
         self.page.wait_for_selector('#mpsvg g.k-neighbour')
@@ -193,7 +193,6 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('#mpdesigns button:has-text("Compare")')
         self.page.wait_for_selector('#mpdesigns >> text=Missing: 1')
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_a_hardware_key_enrolls_and_touches_through_the_browser(self):
         """Chromium's own virtual authenticator, so the browser's API and the server's checks meet. A browser only offers this on HTTPS or localhost."""
@@ -348,10 +347,11 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('.swdlg .swhead button:has-text("Close")')
 
     def test_the_scan_tab_says_it_is_off_and_turns_on_under_the_csp(self):
-        self.page.click('#viewmode button[data-mode="scan"]')
+        self.open_network('scan')
         self.page.wait_for_selector('.nscan')
         self.assertIn('Off', self.page.inner_text('.nscan-head'))
         self.assertTrue(self.page.is_hidden('#mapview'))
+        self.assertTrue(self.page.is_hidden('#mgview'))
         self.page.fill('input[aria-label="Networks to scan"]', '10.77.0.0/28')
         self.page.click('.nscan-head button')
         self.page.wait_for_selector('.nscan-head .nscan-chip.on')
@@ -371,12 +371,12 @@ class BrowserSmoke(unittest.TestCase):
         netscan.run(self.db, conn, None, 'test', wait=True, runner=lambda argv: xml)
         netscan.save_settings(conn, {'enabled': False}, 'test')
         conn.close()
-        self.page.click('#viewmode button[data-mode="scan"]')
+        self.open_network('scan')
         self.page.wait_for_selector('.nscan-card')
         self.page.click('.nscan-card:has-text("nas") a:has-text("Config")')
         self.page.wait_for_selector('.tabs button[data-tab="rebuild"][aria-selected="true"]')
         self.assertEqual(self.page.input_value('#host'), 'nas')
-        self.page.click('#viewmode button[data-mode="scan"]')
+        self.open_network('scan')
         self.page.wait_for_selector('.nscan-card.unknown')
         self.page.click('.nscan-card.unknown a:has-text("Add as a device")')
         self.page.wait_for_selector('input[aria-label="Address"]')
@@ -393,7 +393,7 @@ class BrowserSmoke(unittest.TestCase):
         netscan.run(self.db, conn, None, 'test', wait=True, runner=lambda argv: '<nmaprun>' + ''.join(up(ip) for ip in answers[argv[-1]]) + '</nmaprun>')
         netscan.save_settings(conn, {'enabled': False}, 'test')
         conn.close()
-        self.page.click('#viewmode button[data-mode="scan"]')
+        self.open_network('scan')
         self.page.wait_for_selector('.nscan-net')
         heads = self.page.eval_on_selector_all('.nscan-net h3', 'hs => hs.map((h) => h.textContent)')
         self.assertEqual(heads, ['10.20.0.0/20 · 2', '192.168.7.0/25 · 1', '10.30.0.0/24 · 0', 'Outside the scanned ranges · 1'])
@@ -417,14 +417,16 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_selector('.mg-cols p.bad')
         self.assertEqual(self.errors, [])
 
-    def test_manage_has_no_scanner_stub_and_traffic_points_to_scan(self):             # UX-28
-        """A view whose whole content was a link to another page is gone; the one way from here to the scanner is on Traffic, which says it sends nothing."""
+    def test_manage_has_no_scanner_stub_and_its_sidebar_opens_the_scan(self):             # UX-28
+        """A view whose whole content was a link to another page is gone; the scanner itself is in the sidebar, and Traffic still says it sends nothing."""
         self.page.goto(self.base + '/manage')
         self.page.wait_for_selector('#mgnav button')
-        self.assertEqual(self.page.eval_on_selector_all('#mgnav button', 'bs => bs.map((b) => b.textContent)'), ['Fleet', 'Devices', 'Compose', 'Changes', 'Traffic'])
+        self.assertEqual(self.page.eval_on_selector_all('#mgnav button', 'bs => bs.map((b) => b.textContent)'), ['Dashboard', 'Topology', 'Fleet', 'Devices', 'Compose', 'Changes', 'Traffic'])
         self.page.click('#mgnav button[data-v="traffic"]')
-        self.page.click('#mgview a:has-text("Open Scan")')
+        self.page.wait_for_selector('#mgview >> text=Sends nothing.')
+        self.page.click('#wbnav button:has-text("Network Scan")')
         self.page.wait_for_selector('.nscan')
+        self.assertIn('#/scan', self.page.url)
         self.assertTrue(self.page.is_visible('#netscanview'))
         self.assertEqual(self.errors, [])
 
@@ -606,7 +608,7 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(self.page.evaluate(self.IN_VIEW, 'copies'))
 
     def test_the_header_has_no_primary_button_and_export_shows_only_where_it_applies(self):    # UX-02
-        for mode, shown in (('topo', True), ('graph', True), ('tasks', False), ('map', False), ('scan', False)):
+        for mode, shown in (('topo', True), ('graph', True), ('tasks', False)):
             self.page.click(f'#viewmode button[data-mode="{mode}"]')
             self.assertEqual(self.page.is_visible('#export'), shown, mode)
         self.assertEqual(self.page.locator('.bar .btn.pri').count(), 0)
@@ -691,7 +693,7 @@ class BrowserSmoke(unittest.TestCase):
         self.page.route('**/api/map/coverage', answer(cover))
         self.page.route('**/api/map/designs', answer({'designs': [{'id': 7, 'name': 'wanted'}]}))
         self.page.route('**/api/map/designs/7/compare', answer(compare))
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpchanges [data-more="changes"]')
         self.page.wait_for_selector('#mpcover [data-more="warn"]')
         count = lambda box: self.page.locator(f'{box} p').count()
@@ -806,31 +808,31 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_details_says_what_it_is_for_in_every_view(self):                  # UX-14
-        """Map, Tasks and Scan kept the graph's instructions and counted nodes of a graph that was not on screen."""
+        """Tasks kept the graph's instructions and counted nodes of a graph that was not on screen."""
         hints = {}
-        for mode in ('topo', 'graph', 'tasks', 'map', 'scan'):
+        for mode in ('topo', 'graph', 'tasks'):
             self.page.click(f'#viewmode button[data-mode="{mode}"]')
             if mode == 'graph':
                 self.page.click('#graphsub button[data-sub="structure"]')           # Files, the default, owns the panel with its own overview
             hints[mode] = self.page.text_content('#detailshint')
             summary = self.page.text_content('#summary')
-            if mode in ('tasks', 'map', 'scan'):
+            if mode == 'tasks':
                 self.assertNotIn('Health', summary, mode)
                 self.assertNotIn('Double-click', hints[mode], mode)
                 self.assertIn('Topology and Graph', hints[mode], mode)
-        self.assertEqual(len(set(hints.values())), 5, hints)                      # one hint for each
+        self.assertEqual(len(set(hints.values())), 3, hints)                      # one hint for each
         self.assertIn('Double-click', hints['graph'])
         self.page.click('#viewmode button[data-mode="graph"]')
         self.assertIn('Health', self.page.text_content('#summary'))
         node = self.page.evaluate("() => { const n = S.nodes[0]; select(n.id); return [n.id, n.label]; }")
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.page.click('#viewmode button[data-mode="tasks"]')
         self.page.click('#viewmode button[data-mode="graph"]')                    # a node picked in Graph is still picked, and its details with it
         self.assertIn(node[1], self.page.text_content('#summary'))
         self.assertEqual(self.errors, [])
 
     def test_the_map_names_its_presets_and_its_layers_apart(self):             # UX-14
         """A preset and a layer were both called Storage, in one unlabelled row."""
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('.mpmodes')
         modes = self.page.eval_on_selector_all('.mpmodes button', 'bs => bs.map((b) => b.textContent)')
         layers = self.page.eval_on_selector_all('.mplayers label', 'ls => ls.map((l) => l.textContent.trim())')
@@ -844,7 +846,6 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('.mplayers label:has-text("Network") input')                # a layer picked by hand means no preset describes the map any more
         self.assertEqual(self.page.eval_on_selector_all('.mpmodes button[aria-pressed="true"]', 'bs => bs.map((b) => b.textContent)'), ['Custom'])
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_compose_says_what_its_button_will_do(self):                       # UX-14
         """It said Report for both, though a Linux host's rules become steps in Changes and only a device is reported on."""
@@ -921,7 +922,7 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_the_scan_picked_last_is_the_one_shown(self):                         # UX-12
         import re
-        self.page.click('#viewmode button[data-mode="scan"]')
+        self.open_network('scan')
         self.page.wait_for_selector('.nscan')
         held = self.hold_first(re.compile(r'/api/netscan(\?|$)'))
         self.page.evaluate("() => { loadNetScan(); loadNetScan(); }")
@@ -931,11 +932,10 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_timeout(400)
         self.assertNotEqual(self.page.input_value('input[aria-label="Networks to scan"]'), '10.9.9.0/24')
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_a_slow_map_load_does_not_draw_over_a_newer_one(self):               # UX-12
         import re
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpsvg')
         held = self.hold_first(re.compile(r'/api/map\?'))
         self.page.evaluate("() => { loadMap(); loadMap(); }")
@@ -948,7 +948,6 @@ class BrowserSmoke(unittest.TestCase):
         self.assertNotIn('STALE', self.page.inner_text('#mpcanvas'))
         self.assertFalse(self.page.evaluate("MP.graph.nodes.some((n) => n.label.startsWith('STALE'))"))     # and it did not change what the page holds either
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_a_slow_infra_view_does_not_replace_the_one_chosen_after_it(self):    # UX-12
         """Safe because each load fills an element of its own, which a newer load has already replaced: this holds it that way."""
@@ -1041,7 +1040,10 @@ class BrowserSmoke(unittest.TestCase):
         self.json_route(re.compile(r'/api/hosts/ghost$'), body={'removed': {'still_on_host': 'its scan key is still in authorized_keys'}}, seen=seen)
         self.page.evaluate("() => { retireHost('ghost'); }")
         self.page.wait_for_selector('dialog.sf-dialog input')
-        self.page.fill('dialog.sf-dialog input', 'ghost')
+        self.assertEqual(self.page.get_by_label('Keep saved storage design? (yes or no)').input_value(), 'no')
+        self.page.get_by_label('Type ghost to confirm').fill('ghos')
+        self.assertTrue(self.page.locator('dialog.sf-dialog .sf-btn.danger').is_disabled())
+        self.page.get_by_label('Type ghost to confirm').fill('ghost')
         self.page.click('dialog.sf-dialog .sf-btn.danger')
         self.page.wait_for_selector('dialog.sf-dialog h2:has-text("ghost is retired")')      # api() gave a Response, so this never showed before
         self.assertIn('authorized_keys', self.page.inner_text('dialog.sf-dialog'))
@@ -1234,7 +1236,7 @@ class BrowserSmoke(unittest.TestCase):
     # ── shared chrome: the security chip and the way between the pages: UX-09 and UX-03 ───────────────────────────────
     def test_every_page_shows_the_security_chip_and_the_way_to_the_others(self):     # UX-09, UX-03
         """Every workspace shares the 3-section sidebar (global, dynamic context, account/status) without jumping controls."""
-        for path, here in (('/', '/'), ('/workloads', '/workloads'), ('/planner', '/planner'), ('/manage', '/manage'),
+        for path, here in (('/', '/'), ('/datacenter', '/datacenter'), ('/workloads', '/workloads'), ('/planner', '/planner'), ('/manage', '/manage'),
                            ('/security', '/security'), ('/logs', '/logs'), ('/admin', '/admin')):
             self.page.goto(self.base + path)
             self.page.wait_for_selector('.sf-sidebar .sf-global #sf-pages a', timeout=9000)
@@ -1245,7 +1247,7 @@ class BrowserSmoke(unittest.TestCase):
             self.assertTrue(self.page.inner_text('.sf-chrome .threat').startswith('Security: '), path)
             self.assertIn('measured in the last day', self.page.inner_text('.sf-chrome .threat-detail'))
             self.assertEqual(self.page.eval_on_selector_all('.sf-chrome nav a', 'as => as.map((a) => a.textContent)'),
-                             ['Topology and map', 'Storage planner', 'Network management', 'Security center', 'Workloads', 'Host logs', 'Admin & vault', 'Changes', 'Moves', 'Schedule'])
+                             ['Topology', 'Datacenter', 'Planner', 'Network', 'Security', 'Workloads', 'Host logs', 'Admin & vault', 'Changes', 'Moves', 'Schedule'])
             self.assertEqual(self.page.get_attribute('.sf-chrome nav a[aria-current="page"]', 'href'), here)
             self.assertIn('admin', self.page.inner_text('.sf-user'))
             before = self.page.evaluate('[document.querySelector("#sf-pages").getBoundingClientRect().top, document.querySelector(".sf-context").getBoundingClientRect().top]')
@@ -1482,18 +1484,16 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_the_maps_staged_steps_survive_a_reload(self):                                    # UX-15
+        self.open_network('map')
+        self.page.wait_for_selector('#mpsvg')
         self.page.evaluate("""() => { MP.draft.push({ type: 'fw-rule', host: 'nas', params: { action: 'allow', proto: 'tcp', port: '8000', source: '10.0.0.0/8' } }); mapWhatIf(); }""")
         self.page.reload()
-        self.page.wait_for_selector('.tabs button')
-        self.page.click('#viewmode button[data-mode="map"]')
         self.page.wait_for_selector('#mpwhatif h4:has-text("What this would do")')
         self.assertIn('nas: fw-rule', self.page.inner_text('#mpwhatif'))
         self.page.click('#mpwhatif button:has-text("Forget it")')                           # forgetting them forgets the kept copy too
         self.page.reload()
-        self.page.click('#viewmode button[data-mode="map"]')
         self.page.wait_for_selector('.mpmodes')
         self.assertEqual(self.page.locator('#mpwhatif h4').count(), 0)
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_one_rule_asks_before_work_that_would_be_lost_is_closed(self):                   # UX-15
         ids = self.page.evaluate('SF_UNSAVED.map((u) => u.id)')
@@ -1527,20 +1527,46 @@ class BrowserSmoke(unittest.TestCase):
         return self.page.evaluate("[document.querySelector('#viewmode button[aria-pressed=true]').dataset.mode, document.querySelector('.tabs button.on').dataset.tab]")
 
     def test_back_and_forward_go_where_the_person_was(self):                         # UX-08
-        """The page kept its place in memory, so Back left it: a person who looked at Graph, then the map, and pressed Back was somewhere else."""
+        """The page kept its place in memory, so Back left it: a person who looked at Graph, then Tasks, and pressed Back was somewhere else."""
         self.assertEqual(self.view_and_panel(), ['topo', 'details'])
         self.page.click('#viewmode button[data-mode="graph"]')
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.page.click('#viewmode button[data-mode="tasks"]')
         self.page.click('.tabs button[data-tab="search"]')
-        self.assertIn('#/map/search', self.page.url)
+        self.assertIn('#/tasks/search', self.page.url)
         self.page.go_back()
-        self.assertEqual(self.view_and_panel(), ['map', 'details'])
+        self.assertEqual(self.view_and_panel(), ['tasks', 'details'])
         self.page.go_back()
         self.assertEqual(self.view_and_panel(), ['graph', 'details'])
         self.page.go_forward()
-        self.assertEqual(self.view_and_panel(), ['map', 'details'])
+        self.assertEqual(self.view_and_panel(), ['tasks', 'details'])
         self.assertEqual(self.errors, [])
         self.page.click('#viewmode button[data-mode="topo"]')
+
+    def test_back_and_forward_go_through_the_presets_of_the_map(self):               # UX-08
+        """Back changed the address and the map put its own back: the preset stayed on, and the one before could not be reached."""
+        pressed = lambda label: self.page.wait_for_selector(f'.mpmodes button[aria-pressed="true"]:has-text("{label}")')
+        self.open_network('map')
+        pressed('Custom')
+        self.page.click('.mpmodes button:has-text("Storage only")')
+        pressed('Storage only')
+        self.page.click('.mpmodes button:has-text("Security")')
+        pressed('Security')
+        self.page.fill('#mpfilter', 'nas')
+        self.page.go_back()
+        pressed('Storage only')
+        self.assertIn('mode=storage', self.page.url)
+        self.assertEqual(self.page.input_value('#mpfilter'), '')
+        self.assertFalse(self.page.is_checked('.mpfilters label:has-text("Only what others can reach") input'))
+        self.page.go_back()
+        pressed('Custom')
+        self.assertIn('layers=', self.page.url)
+        self.assertTrue(self.page.is_checked('.mplayers label:has-text("Network") input'))
+        self.page.go_forward()
+        self.page.go_forward()
+        pressed('Security')
+        self.assertEqual(self.page.input_value('#mpfilter'), 'nas')
+        self.assertTrue(self.page.is_checked('.mpfilters label:has-text("Only what others can reach") input'))
+        self.assertEqual(self.errors, [])
 
     def test_a_copied_url_lands_where_it_was_copied(self):                           # UX-08
         self.page.goto(self.base + '/manage')
@@ -1574,8 +1600,11 @@ class BrowserSmoke(unittest.TestCase):
         self.page.goto(self.base + '/manage')
         self.page.goto(self.base + '/#view=map&mode=storage')                           # what the map's own links wrote
         self.page.wait_for_selector('.mpmodes button[aria-pressed="true"]:has-text("Storage only")')
-        self.assertEqual(self.view_and_panel()[0], 'map')
-        self.assertIn('mode=storage', self.page.url)
+        self.assertIn('/manage#/map?mode=storage', self.page.url)
+        self.assertTrue(self.page.is_visible('#mapview'))
+        self.page.goto(self.base + '/#/scan')
+        self.page.wait_for_selector('#netscanview .nscan')
+        self.assertIn('/manage#/scan', self.page.url)
 
     def test_a_link_inside_the_page_changes_the_hash_and_not_the_page(self):          # UX-08
         self.page.evaluate("() => { window.__same = 42; location.hash = '#/graph/rebuild?host=nas'; }")
@@ -1599,7 +1628,7 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_the_map_says_its_layers_in_the_url_when_no_preset_does(self):            # UX-08
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('.mplayers')
         self.page.click('.mpmodes button:has-text("Storage only")')
         self.page.wait_for_selector('.mpmodes button[aria-pressed="true"]:has-text("Storage only")')
@@ -1608,7 +1637,6 @@ class BrowserSmoke(unittest.TestCase):
         self.assertIn('layers=', self.page.url)
         self.assertNotIn('mode=', self.page.url)
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
 
     def test_the_planner_and_manage_keep_their_place_in_the_url_too(self):             # UX-08
@@ -1747,7 +1775,7 @@ class BrowserSmoke(unittest.TestCase):
     # ── the map by keyboard: UX-17 ───────────────────────────────────────────────────────────────────────────────────
     def test_every_map_node_is_a_button_in_reading_order(self):                          # UX-17
         """The map was an image to a keyboard and a screen reader: nothing on it could be reached, and it said only "Infrastructure map"."""
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpsvg g.k-listener')
         self.assertEqual(self.page.get_attribute('#mpsvg', 'role'), 'group')
         self.assertIn('items', self.page.get_attribute('#mpsvg', 'aria-label'))
@@ -1759,10 +1787,9 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(any(x.startswith('Listener: ') for x in order[header + 1:]))             # the host's header comes before what is in its frame
         self.assertFalse(any(x.startswith('Listener: ') for x in order[:header]))
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
     def test_enter_opens_a_nodes_details_and_a_hosts_header_closes_and_opens_it(self):   # UX-17
-        self.page.click('#viewmode button[data-mode="map"]')
+        self.open_network('map')
         self.page.wait_for_selector('#mpsvg g.k-listener')
         self.page.focus('#mpsvg g.k-listener')
         self.page.keyboard.press('Enter')
@@ -1778,7 +1805,6 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_selector('#mpsvg g.k-listener')
         self.assertEqual(self.page.evaluate('document.activeElement.dataset.frame'), 'nas')
         self.assertEqual(self.errors, [])
-        self.page.click('#viewmode button[data-mode="topo"]')
 
 
     # ── a host where a panel needs one, one way into the plan, which view for what: UX-07, UX-03 and UX-06 ───────────
@@ -1810,10 +1836,15 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_the_views_say_what_each_is_for(self):                                           # UX-06
         tips = self.page.eval_on_selector_all('#viewmode button', 'bs => bs.map((b) => [b.dataset.mode, b.title])')
-        self.assertEqual([m for m, _ in tips], ['topo', 'graph', 'tasks', 'map', 'scan'])
+        self.assertEqual([m for m, _ in tips], ['topo', 'graph', 'tasks'])
         self.assertTrue(all(len(t) > 40 for _, t in tips), tips)
         self.assertIn('Edit', dict(tips)['topo'])
-        self.assertIn('edit in Topology', dict(tips)['graph'])                               # three canvases draw the same storage: this says which to use for what
+        self.assertIn('edit in Topology', dict(tips)['graph'])                               # two canvases draw the same storage: this says which to use for what
+        self.page.goto(self.base + '/manage')
+        self.page.wait_for_selector('#wbnav button')
+        tips = dict(self.page.eval_on_selector_all('#wbnav button', 'bs => bs.map((b) => [b.dataset.wb, b.title])'))
+        self.assertIn('map', tips['map'])
+        self.assertIn('nmap', tips['scan'])
 
     def test_the_planner_and_manage_lead_into_the_steps_of_a_plan(self):                  # UX-03
         self.page.goto(self.base + '/manage')
@@ -1861,8 +1892,10 @@ class MapAtScale(unittest.TestCase):
                 sign_in_page(page, base, 'admin')
                 page.wait_for_url(base + '/**')
                 page.wait_for_selector('html[data-route-ready]', state='attached')
+                page.goto(base + '/manage')
+                page.wait_for_selector('#wbnav button')
                 start = time.time()
-                page.click('#viewmode button[data-mode="map"]')
+                page.click('#wbnav button[data-wb="map"]')
                 page.wait_for_selector('#mpsvg', timeout=30000)
                 drawn = time.time() - start
                 start = time.time()

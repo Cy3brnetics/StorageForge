@@ -78,11 +78,11 @@ t_cloudflare_tunnel() { local secret=$1 state=${2:-present} f tok bin unit=stora
   fi
   bin=$(command -v cloudflared) || { conflict "cloudflared is not installed: install it from the package source Cloudflare gives (pkg.cloudflare.com), which this step does not add"; return 0; }
   tun_systemd || { conflict "this step runs cloudflared as a systemd unit, and systemd does not run this host"; return 0; }
-  if ! "$bin" tunnel run --help 2>&1 | grep -q -- "--token-file"; then
+  if ! grep -q -- "--token-file" < <("$bin" tunnel run --help 2>&1); then
     conflict "this cloudflared ($("$bin" --version 2>/dev/null | head -n 1)) cannot read its token from a file (--token-file, since April 2025): with it the token would be on a command line, so nothing is done. Update cloudflared"
     return 0
   fi
-  if systemctl cat cloudflared.service 2>/dev/null | grep -qE -- "--token[ =]"; then
+  if grep -qE -- "--token[ =]" < <(systemctl cat cloudflared.service 2>/dev/null); then
     info "cloudflared.service, made by cloudflared service install, has the token on its command line, where every account on this host can read it: once this unit runs, remove that one with cloudflared service uninstall"
   fi
   if [[ ! -r $f ]]; then
@@ -123,7 +123,7 @@ t_pangolin_site() { local secret=$1 id=$2 endpoint=$3 state=${4:-present} f conf
   fi
   bin=$(command -v newt) || { conflict "newt is not installed: install it as the Pangolin server shows for a new site, which this step does not do"; return 0; }
   tun_systemd || { conflict "this step runs Newt as a systemd unit, and systemd does not run this host"; return 0; }
-  if systemctl cat newt.service 2>/dev/null | grep -qE -- "--secret[ =]"; then
+  if grep -qE -- "--secret[ =]" < <(systemctl cat newt.service 2>/dev/null); then
     info "newt.service has the site secret on its command line, where every account on this host can read it: once this unit runs, stop and remove that one"
   fi
   if [[ ! -r $f ]]; then

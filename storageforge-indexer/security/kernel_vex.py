@@ -180,6 +180,39 @@ def load_manual(path):
         return json.load(fh)
 
 
+def manual_verdict(entry, sources_by_arch, kernel, record_files=None):
+    """(VEX fields or None, reason) from an entry of kernel_vex_manual.json: the files of the fix and the URL that says so. A name that
+    ends in / is a folder, for a flaw whose source names a driver and no file. Two more keys cover a fix that touches a file the build read:
+    `fixed_in`, the mainline release that has the fix, and `present`, which says for every such file why the flaw is not in it. `present`
+    counts only where a source file of the fix (a header is none, nor a test in tools/) is absent, and, given the kernel CNA's list (record_files), only while the
+    entry's files are that list: a record that changes is decided again."""
+    files, present = entry["files"], entry.get("present") or {}
+    fixed_in = vtuple(entry.get("fixed_in") or "")
+    if fixed_in and vtuple(kernel) and cmp_version(fixed_in, vtuple(kernel)) <= 0:
+        return {"status": "fixed", "status_notes": "Fixed in mainline %s (%s), before %s." % (entry["fixed_in"], entry["source"], kernel)}, ""
+    if record_files is not None and set(record_files) != set(files):
+        return None, "the kernel CNA's file list is not the one decided by hand"
+    typed = [f for f in files if f.endswith("/") or f.lower().endswith(COMPILED_EXT)]
+    if not typed:
+        return None, "touches no compiled-type file (%s)" % ", ".join(files)
+    read = {f: [arch for arch, srcs in sorted(sources_by_arch.items()) if f in srcs or (f.endswith("/") and any(s.startswith(f) for s in srcs))]
+            for f in typed}
+    built = [f for f in typed if read[f]]
+    absent = [f for f in typed if not read[f]]
+    unexplained = ["%s (%s)" % (f, arch) for f in built if f not in present for arch in read[f]]
+    if unexplained or (built and not any(f.endswith("/") or not f.endswith(".h") for f in absent if not f.startswith("tools/"))):
+        return None, "compiled in: " + ", ".join(unexplained or built)
+    why = "".join(" %s is read by the build: %s." % (f, present[f]) for f in built)
+    return {
+        "status": "not_affected",
+        "justification": "vulnerable_code_not_present",
+        "impact_statement": "%s %s (%s). None of %s is compiled into this kernel or included by anything that is (make tinyconfig plus "
+        "enclave/image/kernel.config, checked against every file the build read, for %s).%s" % (
+            "This CVE has no upstream fix; its code is in" if entry.get("unfixed") else "The fix for this CVE changes",
+            ", ".join(typed), entry["source"], ", ".join(absent) if built else "those files", ", ".join(sorted(sources_by_arch)), why),
+    }, ""
+
+
 def cve_ids(match):
     vuln = match.get("vulnerability") or {}
     ids = []
@@ -226,6 +259,7 @@ def build(grype, sources_by_arch, kernel, vulns=None, cache=None, timestamp=None
             if record is not None:
                 break
         fields, reason = None, ""
+        entry = next((manual[c] for c in info["cves"] if c in manual), None)
         if record is not None and from_kernel_cna(record):
             ok, files, reason = decide(info["cves"][0], record, sources_by_arch)
             if ok:
@@ -246,18 +280,12 @@ def build(grype, sources_by_arch, kernel, vulns=None, cache=None, timestamp=None
                         "justification": "vulnerable_code_not_present",
                         "impact_statement": "The kernel CNA's record for this CVE says it was %s." % verdict[1],
                     }
+                elif entry and entry.get("present"):
+                    fields, why = manual_verdict(entry, sources_by_arch, kernel, program_files(record))
+                    reason = why or reason
         elif record is None:
-            entry = next((manual[c] for c in info["cves"] if c in manual), None)
             if entry:
-                ok, files, reason = files_verdict(entry["files"], sources_by_arch)
-                if ok:
-                    fields = {
-                        "status": "not_affected",
-                        "justification": "vulnerable_code_not_present",
-                        "impact_statement": "The fix for this CVE changes %s (%s). None of those files is compiled into this kernel or "
-                        "included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the "
-                        "build read, for %s)." % (", ".join(files), entry["source"], archs),
-                    }
+                fields, reason = manual_verdict(entry, sources_by_arch, kernel)
             else:
                 reason = "no record in the kernel CNA's vulns.git"
         else:
@@ -296,7 +324,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--vulns", help="local checkout of the kernel CNA's vulns.git")
     ap.add_argument("--cache", help="directory for per-CVE records fetched over HTTPS")
-    ap.add_argument("--manual", help="kernel_vex_manual.json: files and a source URL for CVEs the kernel CNA has no record of")
+    ap.add_argument("--manual", help="kernel_vex_manual.json: the CVEs decided by hand, with files and a source URL (manual_verdict)")
     ap.add_argument("--timestamp", help="fixed timestamp, for a reproducible document")
     args = ap.parse_args(argv)
     with open(args.grype, encoding="utf-8") as fh:

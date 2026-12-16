@@ -215,7 +215,7 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
   if [[ ! $iface =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$ ]]; then conflict "the storage network interface is not one the controller writes"; return 0; fi
   fw_tool
   fw_need_nft || return 0
-  if "$FW" pending | grep -q "^sf-lock-rollback "; then
+  if grep -q "^sf-lock-rollback " < <("$FW" pending); then
     conflict "a lockdown change is waiting for its confirmation (sf-lock-rollback is armed): let it confirm or revert first"; return 0
   fi
   stamp=${STAMP:-$(date +%Y%m%d-%H%M%S)}-$$
@@ -239,7 +239,7 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
     conflict "the storage network rules are not loaded here: without their default deny, moving administration onto $iface widens what reaches it"; return 0
   fi
   # the controller and the operator devices reach the locked ports over the storage network: the plan loads that rule first
-  if ! nft list table inet storageforge_sfnet 2>/dev/null | grep -q "comment \"sfnet-self-admin\""; then
+  if ! grep -q "comment \"sfnet-self-admin\"" < <(nft list table inet storageforge_sfnet 2>/dev/null); then
     conflict "the storage network rules here do not let the controller and the operator devices in on the locked ports (sfnet-self-admin): the lockdown plan loads them first"; return 0
   fi
   if [[ -z $table || ! $sum =~ ^[0-9a-f]{64}$ ]]; then conflict "this plan brings no lockdown table for this host"; return 0; fi
@@ -270,7 +270,7 @@ t_mgmt_lockdown() { local mode=${1:-} roll=${2:-} iface=${3:-} table=${4:-} sum=
     if [[ $t != link/none ]]; then
       rm -rf -- "$w"; conflict "the exempted interface $x is no tunnel interface here (${t:-not there}): only a tailnet, WireGuard or tun interface is exempted by name"; return 0
     fi
-    if { ip -4 route show default; ip -6 route show default; } 2>/dev/null | grep -qE "(^|[[:space:]])dev $x([[:space:]]|$)"; then
+    if grep -qE "(^|[[:space:]])dev $x([[:space:]]|$)" < <({ ip -4 route show default; ip -6 route show default; } 2>/dev/null); then
       rm -rf -- "$w"; conflict "the exempted interface $x carries the default route here: exempting it would let every source past the lockdown"; return 0
     fi
   done

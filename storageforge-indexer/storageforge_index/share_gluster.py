@@ -82,7 +82,7 @@ gluster_orphans() { # NAME... -> volumes StorageForge made that the design no lo
   local keep=" $* " v found=0
   while IFS= read -r v; do
     [[ $keep != *" $v "* ]] || continue
-    timeout -k 2 30 gluster volume info "$v" 2>/dev/null | grep -q "user.storageforge" || continue
+    grep -q "user.storageforge" < <(timeout -k 2 30 gluster volume info "$v" 2>/dev/null) || continue
     ((found)) || section "GlusterFS volumes the design no longer has"
     found=1
     info "volume $v was made by StorageForge and is still there. Nothing is deleted for you. By hand: gluster volume stop $v, then gluster volume delete $v (the files stay in the brick folders)"
