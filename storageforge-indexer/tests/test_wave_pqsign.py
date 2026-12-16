@@ -888,7 +888,7 @@ class AgentSignatures(unittest.TestCase):
     def test_requests_and_manifests_carry_both_signatures_only_where_pinned(self):
         sent = []
 
-        def fake_send(_v, _c, _n, req, _t):
+        def fake_send(_v, _c, _n, req, _t, log=None):
             sent.append(req)
             return 0, b'{"ok": true}\n', b''
         signers = sfagent.signers_text(self.signing, self.twin)
