@@ -948,18 +948,25 @@ def _alerts(args, ctl: Controller) -> int:
 
 
 # ── serving ─────────────────────────────────────────────────────────
-def _serve(args, ctl: Controller) -> int:
-    from .app import create_app
+def _compile_at_start(ctl: Controller, again: bool = False) -> bool:
+    """The nodes' files compiled again by this code, a bundle only where they changed (publish.at_start). False when that failed:
+    serving goes on, and the upkeep calls it again (again) until it has worked, so no node is left with what the old code wrote."""
     from . import publish
     try:
-        # before anything answers: the nodes' files compiled again by this code, a bundle only where they changed (publish.at_start)
         with ctl.connect() as conn:
-            done = publish.at_start(ctl, conn)
-        said = f'not published ({done["failed"]})' if done.get('failed') else \
-            ('new bundles for ' + ', '.join(sorted(done['made'])) if done['made'] else 'no bundle changed')
-        print(f'storageforge-edge: the nodes\' files compiled again at start: {said}', file=sys.stderr)
-    except Exception as exc:        # noqa: BLE001 -- serving goes on; the next plan or `net publish` tries again
+            done = publish.at_start(ctl, conn, again=again)
+    except Exception as exc:        # noqa: BLE001 -- said, and tried again in a minute
         print(f'storageforge-edge: the bundles were not compiled again at start: {exc}', file=sys.stderr)
+        return False
+    said = f'not published ({done["failed"]})' if done.get('failed') else \
+        ('new bundles for ' + ', '.join(sorted(done['made'])) if done['made'] else 'no bundle changed')
+    print(f'storageforge-edge: the nodes\' files compiled again at start: {said}', file=sys.stderr)
+    return not done.get('failed')
+
+
+def _serve(args, ctl: Controller) -> int:
+    from .app import create_app
+    compiled = _compile_at_start(ctl)        # before anything answers
     host, port = _split(args.listen)
     server = tls.make_server(host, port, ctl.tls_dir, create_app(ctl), internal=args.internal)
     if args.nodes_listen:
@@ -999,9 +1006,12 @@ def _serve(args, ctl: Controller) -> int:
     threading.Thread(target=self_check, daemon=True).start()
 
     def upkeep():
-        # the retention (14 days) and the alerts, every minute (monitor.tick); a failure is said and the next minute tries again
+        # the retention (14 days) and the alerts, every minute (monitor.tick); a failure is said and the next minute tries again.
+        # The bundles too, while the compile at start has not worked
+        nonlocal compiled
         while True:
             time.sleep(monitor.TICK)
+            compiled = compiled or _compile_at_start(ctl, again=True)
             try:
                 monitor.tick(ctl)
             except Exception as exc:        # noqa: BLE001

@@ -12,6 +12,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from storageforge_edge import audit, keys, store, tokens
 from storageforge_edge.controller import Controller, Refused
@@ -284,6 +285,103 @@ class PublishAtStart(unittest.TestCase):
             cli.main(['--data', str(self.e.root / 'ctl'), 'serve', '--no-upkeep'])
         self.assertEqual(self.serials()['exit1'], before['exit1'] + 1)
         self.assertIn('compiled again at start: new bundles for exit1', err.getvalue())
+
+    def test_an_exit_stuck_on_a_stale_bundle_takes_the_new_one_and_refuses_the_old_ones_replayed(self):
+        """Issue 6 from the exit's side: bundle by the old code, failed check, upgrade, the next serial, and no way back."""
+        from unittest import mock
+        from storageforge_edge import node as edgenode
+        n = edgenode.Node(self.e.root / 'node-exit1')
+        checks = []
+
+        def run(argv, cwd, env):
+            # the exit's own check and reload: nginx refuses what the old compiler wrote
+            if argv[1] != 'check':
+                return 0, ''
+            checks.append(env['SF_EDGE_SERIAL'])
+            bad = any('old compiler' in p.read_text() for p in Path(argv[2]).rglob('*') if p.is_file())
+            return (1, 'nginx: [emerg] invalid setting') if bad else (0, '')
+
+        def pull():
+            return n.pull_once(self.e.transport, run=run)
+        # the edge network itself is not under test, and needs an interface
+        with mock.patch.object(edgenode.edgenet, 'apply', return_value=(True, 'the edge network is set')):
+            with self.e.ctl.connect() as conn:
+                self.e.ctl.publish(conn, 'test')
+            good = self.newest()
+            self.assertTrue(pull()['ok'])
+            with mock.patch.object(self.edgeexits, 'bundle_files', self.old_compiler), self.e.ctl.connect() as conn:
+                self.e.ctl.publish(conn, 'test')
+            stale = self.newest()
+            serial = stale['manifest']['serial']
+            self.assertFalse(pull()['ok'])
+            self.assertFalse(pull()['ok'])
+            self.assertEqual(checks.count(str(serial)), 1, 'a bundle that failed is not tried again')
+            self.at_start()
+            rep = pull()
+            self.assertEqual((rep['ok'], rep['serial'], rep['reported']), (True, serial + 1, True), rep)
+            in_use = os.readlink(Path(n.state['root']) / 'current')
+            tried = list(checks)
+            forged = {'manifest': {**stale['manifest'], 'serial': serial + 2}, 'signature': stale['signature']}
+            for old, why in ((good, 'is not newer than'), (stale, 'is not newer than'), (forged, 'refused')):
+                again = n.take(old, run)
+                self.assertFalse(again['ok'])
+                self.assertIn(why, again['reason'])
+        self.assertEqual(checks, tried, 'refused before a byte is written or checked')
+        self.assertEqual(n.state['last_applied'], serial + 1)
+        self.assertEqual(os.readlink(Path(n.state['root']) / 'current'), in_use)
+
+    def newest(self):
+        with self.e.ctl.connect() as conn:
+            m, sig = conn.execute("SELECT manifest, signature FROM edge_bundles WHERE node = 'exit1' ORDER BY serial DESC LIMIT 1").fetchone()
+        return {'manifest': json.loads(m), 'signature': json.loads(sig)}
+
+    def serve_with(self, failures, minutes):
+        """serve, its publishing failing as failures say, with its upkeep run for that many minutes. (the publishes tried, stderr)."""
+        from unittest import mock
+        from storageforge_edge import cli, publish
+        real, left, tried, threads = publish.publish, list(failures), [], []
+
+        class Over(BaseException):
+            pass
+
+        def flaky(*a, **kw):
+            tried.append(1)
+            if left:
+                raise left.pop(0)
+            return real(*a, **kw)
+
+        def thread(target, daemon):
+            threads.append(target)
+            return mock.Mock()
+        with mock.patch.object(publish, 'publish', flaky), mock.patch.object(cli.tls, 'make_server'), \
+                mock.patch.object(cli.monitor, 'tick'), mock.patch.object(cli, 'threading', SimpleNamespace(Thread=thread)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            cli.main(['--data', str(self.e.root / 'ctl'), 'serve'])
+            upkeep = next(t for t in threads if t.__name__ == 'upkeep')
+            clock = SimpleNamespace(time=time.time, sleep=mock.Mock(side_effect=[None] * minutes + [Over()]))
+            with mock.patch.object(cli, 'time', clock), self.assertRaises(Over):
+                upkeep()
+        return len(tried), err.getvalue()
+
+    def test_a_start_that_could_not_publish_is_tried_again_every_minute_until_it_has(self):
+        from unittest import mock
+        from storageforge_edge import edgenet
+        for failure in (sqlite3.OperationalError('database is locked'), edgenet.NetError('not now')):
+            with self.subTest(failure=failure):
+                with mock.patch.object(self.edgeexits, 'bundle_files', self.old_compiler), self.e.ctl.connect() as conn:
+                    self.e.ctl.publish(conn, 'test')
+                    failed = self.e.audit().count(('system', 'net-publish', 'failed'))
+                before = self.serials()
+                tried, err = self.serve_with([failure] * 3, minutes=6)
+                self.assertEqual(self.serials(), {**before, 'exit1': before['exit1'] + 1})
+                self.assertNotIn('old compiler', json.dumps(self.newest()))
+                self.assertEqual(tried, 4, 'the start, two more failures, the one that worked, and none after it')
+                self.assertIn(str(failure), err)
+                self.assertIn('new bundles for exit1', err)
+                self.assertLessEqual(self.e.audit().count(('system', 'net-publish', 'failed')) - failed, 1, 'not a line a minute in the audit log')
+
+    def test_a_start_that_published_is_not_run_again_by_the_upkeep(self):
+        self.assertEqual(self.serve_with([], minutes=3)[0], 1)
 
 
 if __name__ == '__main__':
