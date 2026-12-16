@@ -1454,10 +1454,25 @@ esc() { local s=${1// /\\040}; printf '%s' "${s//$'\t'/\\011}"; }
 # gone (the owner's /mnt/net/data01-tr01, 2026-12-15: a report sat at its unmount task for good): these read /proc/self/mountinfo only.
 # The kernel lists mount points by their real path: the parent is resolved as mountpoint(1) did (/mnt -> /var/mnt on Fedora Atomic), the last
 # part is not, since a dead mount hangs any look at it.
-mi_esc() { local t=${1%/} d; t=${t:-/}
+real_path() { local t=${1%/} d; t=${t:-/}
   if [[ $t != / && $t == /* ]]; then d=$(cd -P -- "${t%/*}/" 2>/dev/null && pwd -P) && t="${d%/}/${t##*/}"; fi
+  printf '%s' "$t"; }
+mi_esc() { local t; t=$(real_path "$1")
   t=${t//\\/\\134}; t=${t// /\\040}; t=${t//$'\t'/\\011}; printf '%s' "${t//$'\n'/\\012}"; }
 mounted() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { f = 1; exit } END { exit !f }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
+# Mounted by something other than an automount's trap: systemd's x-systemd.automount keeps an autofs mount at the path, the real one on top
+mounted_real() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); if ($(i + 1) != "autofs") f = 1 } END { exit !f }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
+# The systemd automount unit of a path, named as systemd names it (after the real path): automount_of prints it when it is active, so it
+# mounts the path again on its next use; automount_own prints where its unit file is when that is enabled and a file of its own (not made
+# from fstab, not a transient one), so it starts again at boot
+automount_unit() { command -v systemctl >/dev/null 2>&1 && command -v systemd-escape >/dev/null 2>&1 || return 0
+  systemd-escape -p --suffix=automount -- "$(real_path "$1")" 2>/dev/null || true; }
+automount_of() { local u; u=$(automount_unit "$1"); [[ -n $u ]] || return 0
+  systemctl is-active --quiet -- "$u" 2>/dev/null && printf '%s' "$u"; return 0; }
+automount_own() { local u where; u=$(automount_unit "$1"); [[ -n $u ]] || return 0
+  [[ $(systemctl is-enabled -- "$u" 2>/dev/null) == enabled ]] || return 0
+  where=$(systemctl show -p FragmentPath --value -- "$u" 2>/dev/null) || return 0
+  case $where in ''|/run/systemd/generator*|/run/systemd/transient*) ;; *) printf '%s' "$where" ;; esac; return 0; }
 mount_fs() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); fs = $(i + 1) } END { print fs }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
 # Unmount. A network mount whose umount is still waiting after 30 s (its server gone) is detached instead; one that refuses (busy) is a
 # problem as before, never forced
@@ -1469,10 +1484,10 @@ unmount_now() { local tgt=$1 fs pid i
   for ((i = 0; i < ${SF_UMOUNT_WAIT:-30}; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   if ! kill -0 "$pid" 2>/dev/null; then              # it answered: done, or refused and says why
     wait "$pid" 2>/dev/null && return 0
-    mounted "$tgt" || return 0
+    mounted_real "$tgt" || return 0
     try umount -c -- "$tgt"; return
   fi
-  mounted "$tgt" || return 0
+  mounted_real "$tgt" || return 0
   info "$tgt ($fs) did not answer in ${SF_UMOUNT_WAIT:-30} s, its server gone: detaching it (umount -f -l)"
   try umount -f -l -c -- "$tgt"
 }
@@ -1805,17 +1820,28 @@ t_mount_options() { local tgt=$1 new=$2 have cur keep
   if mounted "$tgt"; then mount -o remount -- "$tgt" 2>/dev/null && ok "remounted" ||
     info "remount refused (some options need a full unmount): they apply on the next mount"; fi
 }
-t_unmount() { local tgt=$1 have inner
-  have=$(fstab_line "$tgt")
-  if ! mounted "$tgt" && [[ -z $have ]]; then ok "not mounted, no fstab line"; return 0; fi
+# An automount (x-systemd.automount, the owner's /mnt/net/data01-tr01, 2026-12-15) mounts the path again on its next use: the real mount
+# goes first, then the automount is stopped, and once the fstab line is out systemd is reloaded so the units made from it go too
+t_unmount() { local tgt=$1 have inner auto own reload=
+  have=$(fstab_line "$tgt"); auto=$(automount_of "$tgt"); own=$(automount_own "$tgt")
+  [[ -z $own ]] || info "$(basename -- "$own") is an enabled unit of its own ($own): it mounts $tgt again at boot. Disable it to keep it off"
+  if ! mounted_real "$tgt" && [[ -z $have && -z $auto ]]; then ok "not mounted, no fstab line"; return 0; fi
   inner=$(findmnt -rn -o TARGET | awk -v t="$tgt/" 'index($0, t) == 1' | paste -sd' ' -) || true
   [[ -z $inner ]] || { conflict "mounted inside $tgt: $inner"; return 0; }
-  if mounted "$tgt" && act "umount $tgt"; then unmount_now "$tgt" || return 0; ok "unmounted"; fi
-  if [[ -n $have ]] && act "comment out the fstab line for $tgt"; then
+  if mounted_real "$tgt" && act "umount $tgt"; then unmount_now "$tgt" || return 0; ok "unmounted"; fi
+  if [[ -n $auto ]] && act "stop $auto (it mounts $tgt again on its next use)"; then
+    # stopping it detaches whatever is on the path: something that used the path since the umount mounted it again, so leave it be
+    if ((APPLY)) && mounted_real "$tgt"; then conflict "$tgt was mounted again through $auto since it was unmounted: something uses it. Stop that, then rerun"; return 0; fi
+    try systemctl stop -- "$auto" || return 0; ok "automount stopped"
+  fi
+  command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && reload=1
+  if [[ -n $have ]] && act "comment out the fstab line for $tgt${reload:+, and reload systemd so no unit is made from it}"; then
     fstab_backup
     SF_T="$(esc "$tgt")" awk -v tag="# storageforge-disabled $TODAY: " '!/^[[:space:]]*#/ && $2 == ENVIRON["SF_T"] {print tag $0; next} {print}' \
       /etc/fstab >"/etc/fstab.sf-new"; cat "/etc/fstab.sf-new" >/etc/fstab; rm -f "/etc/fstab.sf-new"
-    fstab_verify && ok "fstab line commented out"
+    fstab_verify || return 0
+    ok "fstab line commented out"
+    if [[ -n $reload ]]; then try systemctl daemon-reload && ok "systemd reloaded: no unit is made from that line any more"; fi
   fi
 }
 t_partition() { local disk=$1 fs=$2 label=$3 wipe=$4 table=${5:-gpt} flag=$6 more=$7 sw=${8:-} n part
