@@ -544,6 +544,19 @@ def _users(conn, host, path):
         return []
 
 
+def _same_task(a: dict, b: dict) -> bool:
+    """Two tasks that do the same thing on the same host (the owner's removeoldshares, 2026-12-15, unmounted one share twice)."""
+    return a['type'] == b['type'] and a['host'] == b['host'] and a['params'] == b['params']
+
+
+def _twin(tasks: list[dict], i: int) -> int | None:
+    """The task (1-based) that task i repeats: the one before it on its host, when that is the same. Only the one just before: a task between
+    them may undo it (mount X, unmount X, mount X), and then the repeat is meant."""
+    t = tasks[i - 1]
+    j = next((j for j in range(i - 1, 0, -1) if tasks[j - 1]['host'] == t['host']), None)
+    return j if j and _same_task(tasks[j - 1], t) else None
+
+
 def check(conn: Conn, plan: dict) -> dict:
     hs, ctx, out = hosts(conn), {}, []
     for i, t in enumerate(plan['tasks'], 1):
@@ -569,6 +582,9 @@ def check(conn: Conn, plan: dict) -> dict:
             say('warn', f'running containers use this: {", ".join(names[:6])}{" …" if len(names) > 6 else ""}. Stop them first')
         if TYPES[k].get('destructive'):
             say('note', 'the script runs this destructive step only with --apply --destructive')
+        twin = _twin(plan['tasks'], i)
+        if twin:
+            say('warn', f'the same as task {twin}: the script does it there and skips this one. Drop one of them')
         undo = {'unmount': ('mount', 'target'), 'trash': ('dir', 'path')}.get(k)
         if undo:
             for j, e in enumerate(plan['tasks'][:i - 1], 1):
@@ -1324,6 +1340,11 @@ def script(conn: Conn, plan: dict, owner: str | None = None, allows: dict | None
             summary.append(f'#   {i:>2}. [{t["host"]}] {title(t)}   (runs in the StorageForge controller, not in this script)')
             continue
         h = find_host(hs, t['host'])
+        twin = _twin(plan['tasks'], i)
+        if twin:
+            calls.append(f'same {i} {q(host_slug(h["name"] if h else t["host"]))} {q(title(t))} {twin}')
+            summary.append(f'#   {i:>2}. [{t["host"]}] {title(t)}   (the same as task {twin}: skipped)')
+            continue
         args = [('1' if t['params'][a] else '') if isinstance(t['params'][a], bool) else
                 mkfs_args(t['params']['fstype'], t['params'][a]) if a == 'mkfs' else t['params'][a] for a in ARGS[t['type']]]
         if t['type'] in SEND_TYPES:        # the receiving side: which send, and where. This host has its own id for that
@@ -1429,6 +1450,32 @@ need() { command -v "$1" >/dev/null && return 0
   if ((!APPLY)) && [[ " ${PLANNED_TOOLS:-} " == *" ${2:-$1} "* ]]; then later "$1 is installed by an earlier step (package ${2:-$1})"; return 1; fi
   conflict "$1 is not installed (package ${2:-$1})"; return 1; }
 esc() { local s=${1// /\\040}; printf '%s' "${s//$'\t'/\\011}"; }
+# Mount points from the kernel's table. mountpoint(1) and stat look at the path, which never returns on a network mount whose server is
+# gone (the owner's /mnt/net/data01-tr01, 2026-12-15: a report sat at its unmount task for good): these read /proc/self/mountinfo only.
+# The kernel lists mount points by their real path: the parent is resolved as mountpoint(1) did (/mnt -> /var/mnt on Fedora Atomic), the last
+# part is not, since a dead mount hangs any look at it.
+mi_esc() { local t=${1%/} d; t=${t:-/}
+  if [[ $t != / && $t == /* ]]; then d=$(cd -P -- "${t%/*}/" 2>/dev/null && pwd -P) && t="${d%/}/${t##*/}"; fi
+  t=${t//\\/\\134}; t=${t// /\\040}; t=${t//$'\t'/\\011}; printf '%s' "${t//$'\n'/\\012}"; }
+mounted() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { f = 1; exit } END { exit !f }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
+mount_fs() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); fs = $(i + 1) } END { print fs }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
+# Unmount. A network mount whose umount is still waiting after 30 s (its server gone) is detached instead; one that refuses (busy) is a
+# problem as before, never forced
+unmount_now() { local tgt=$1 fs pid i
+  fs=$(mount_fs "$tgt")
+  case $fs in nfs|nfs4|cifs|smb3|9p|ceph|glusterfs|fuse.glusterfs|fuse.sshfs|fuse.rclone|davfs|fuse.davfs2) ;; *) try umount -- "$tgt"; return ;; esac
+  # nothing of ours held open, the plan's lock (fd 9) included: one that never returns must not hold the run or the next one
+  umount -c -- "$tgt" >/dev/null 2>&1 </dev/null 9>&- & pid=$!
+  for ((i = 0; i < ${SF_UMOUNT_WAIT:-30}; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if ! kill -0 "$pid" 2>/dev/null; then              # it answered: done, or refused and says why
+    wait "$pid" 2>/dev/null && return 0
+    mounted "$tgt" || return 0
+    try umount -c -- "$tgt"; return
+  fi
+  mounted "$tgt" || return 0
+  info "$tgt ($fs) did not answer in ${SF_UMOUNT_WAIT:-30} s, its server gone: detaching it (umount -f -l)"
+  try umount -f -l -c -- "$tgt"
+}
 # the escaped path goes in through the environment: awk -v would turn the \040 back into a space and match nothing
 fstab_line() { SF_T="$(esc "$1")" awk '!/^[[:space:]]*#/ && $2 == ENVIRON["SF_T"]' /etc/fstab; }
 @@FSTAB_ERRORS@@
@@ -1518,7 +1565,7 @@ t_rename() { local s=$1 d=$2
   if [[ ! -e $s && ( -e $d || -L $d ) ]]; then ok "already at $d"; return 0; fi
   [[ -e $s || -L $s ]] || { later "$s must exist"; return 0; }
   [[ -e $d || -L $d ]] && { conflict "$d already exists"; return 0; }
-  mountpoint -q -- "$s" && { conflict "$s is a mount point"; return 0; }
+  mounted "$s" && { conflict "$s is a mount point"; return 0; }
   [[ -d $(dirname "$d") ]] || { later "$(dirname "$d") must exist"; return 0; }
   [[ $(stat -c %d "$(dirname "$s")") == $(stat -c %d "$(dirname "$d")") ]] ||
     { conflict "$d is on another filesystem or btrfs subvolume: mv would copy every byte; use a Moves step"; return 0; }
@@ -1558,7 +1605,7 @@ t_trash() { local p=$1 top rel dest up=$1 rest= d home abs need free
     fi
     later "$p must exist"; return 0
   fi
-  mountpoint -q -- "$p" && { conflict "$p is a mount point"; return 0; }
+  mounted "$p" && { conflict "$p is a mount point"; return 0; }
   abs=$(cd "$(dirname "$p")" && pwd -P)/${p##*/}
   # a filesystem mounted inside it would be copied and emptied with it when the trash is on another drive
   if [[ -d $p && ! -L $p ]] && findmnt -rn -o TARGET | awk -v a="$abs/" 'index($0 "/", a) == 1 { f = 1 } END { exit !f }'; then
@@ -1619,7 +1666,7 @@ t_to_subvolume() { local p=$1 new old a b
   need btrfs btrfs-progs || return 0
   if btrfs subvolume show -- "$p" >/dev/null 2>&1; then ok "$p is a subvolume"; return 0; fi
   [[ -d $p ]] || { later "$p must be a folder"; return 0; }
-  mountpoint -q -- "$p" && { conflict "$p is a mount point"; return 0; }
+  mounted "$p" && { conflict "$p is a mount point"; return 0; }
   [[ $(stat -f -c %T "$p") == btrfs ]] || { conflict "$p is not on btrfs"; return 0; }
   act "turn $p into a subvolume (reflink copy, swap, original to the trash)" || return 0
   new="$p.sf-subvol-$STAMP"; old="$p.sf-folder-$STAMP"
@@ -1635,7 +1682,7 @@ t_to_subvolume() { local p=$1 new old a b
 t_btrfs_add() { local dev=$1 tgt=$2
   need btrfs btrfs-progs || return 0
   if btrfs filesystem show -- "$tgt" 2>/dev/null | grep -E " path $dev\$" >/dev/null; then ok "$dev is in the pool"; return 0; fi
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   dev_guard "$dev" || return 0
   local have; have=$(blkid -p -o value -s TYPE -- "$dev" 2>/dev/null || true)
   [[ -n $have && $3 != 1 ]] && { conflict "$dev holds $have; the plan doesn't allow overwriting it"; return 0; }
@@ -1675,7 +1722,7 @@ t_scrub() { local tgt=$1
 }
 t_btrfs_reclaim() { local tgt=$1 d=${2:-50} m=${3:-30} mark=$STATE/reclaim-${1//\//_}
   need btrfs btrfs-progs || return 0
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   if btrfs balance status -- "$tgt" 2>/dev/null | grep running >/dev/null; then ok "a balance is running on $tgt"; return 0; fi
   if [[ -e $mark ]]; then ok "started $(cat "$mark"): btrfs balance status $tgt"; return 0; fi
   act "btrfs balance start --bg -dusage=$d -musage=$m $tgt" && try btrfs balance start --bg -dusage="$d" -musage="$m" -- "$tgt" >/dev/null &&
@@ -1683,7 +1730,7 @@ t_btrfs_reclaim() { local tgt=$1 d=${2:-50} m=${3:-30} mark=$STATE/reclaim-${1//
 }
 t_btrfs_replace() { local tgt=$1 old=$2 dev=$3
   need btrfs btrfs-progs || return 0
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   if btrfs replace status -1 -- "$tgt" 2>/dev/null | grep '% done' >/dev/null; then ok "a replace is running: btrfs replace status $tgt"; return 0; fi
   if btrfs filesystem show -- "$tgt" 2>/dev/null | grep -E " path $dev\$" >/dev/null; then ok "$dev is in the pool"; return 0; fi
   dev_guard "$dev" || return 0
@@ -1694,7 +1741,7 @@ t_btrfs_replace() { local tgt=$1 old=$2 dev=$3
 }
 t_btrfs_remove() { local tgt=$1 dev=$2
   need btrfs btrfs-progs || return 0
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   case $dev in
     missing) btrfs filesystem show -- "$tgt" 2>/dev/null | grep -i missing >/dev/null || { ok "no device is missing"; return 0; } ;;
     /dev/*) btrfs filesystem show -- "$tgt" 2>/dev/null | grep -E " path $dev\$" >/dev/null || { ok "$dev is not in the pool"; return 0; } ;;
@@ -1704,7 +1751,7 @@ t_btrfs_remove() { local tgt=$1 dev=$2
 }
 t_btrfs_resize() { local tgt=$1 id=${2:-1}
   need btrfs btrfs-progs || return 0
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   act "btrfs filesystem resize $id:max $tgt" && try btrfs filesystem resize "$id:max" "$tgt" >/dev/null && ok "grown"
 }
 t_subvolume_restore() { local snap=$1 p=$2 mark=$STATE/restore-${2//\//_}-${1//\//_} new=$2.restoring old
@@ -1712,7 +1759,7 @@ t_subvolume_restore() { local snap=$1 p=$2 mark=$STATE/restore-${2//\//_}-${1//\
   if [[ -e $mark ]]; then ok "restored $(cat "$mark")"; return 0; fi
   btrfs subvolume show -- "$snap" >/dev/null 2>&1 || { later "$snap must be a btrfs subvolume"; return 0; }
   btrfs subvolume show -- "$p" >/dev/null 2>&1 || { later "$p must be a btrfs subvolume"; return 0; }
-  if mountpoint -q -- "$p"; then conflict "$p is a mount point: mount the top level (subvolid=5) and restore it by its path there"; return 0; fi
+  if mounted "$p"; then conflict "$p is a mount point: mount the top level (subvolid=5) and restore it by its path there"; return 0; fi
   [[ -n $(btrfs subvolume list -o -- "$p" 2>/dev/null) ]] && { conflict "$p holds other subvolumes, which a restore would leave behind: move them first"; return 0; }
   [[ -e $new ]] && { conflict "$new is in the way: left over from an interrupted restore?"; return 0; }
   old=$p.before-restore-$STAMP
@@ -1724,7 +1771,7 @@ t_subvolume_restore() { local snap=$1 p=$2 mark=$STATE/restore-${2//\//_}-${1//\
 }
 t_btrfs_quota() { local tgt=$1
   need btrfs btrfs-progs || return 0
-  [[ $(stat -f -c %T "$tgt" 2>/dev/null) == btrfs ]] && mountpoint -q -- "$tgt" || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
+  [[ $(mount_fs "$tgt") == btrfs ]] || { later "$tgt must be a mounted btrfs filesystem"; return 0; }
   if btrfs qgroup show -- "$tgt" >/dev/null 2>&1; then ok "quotas are on"; return 0; fi
   act "btrfs quota enable $tgt" && try btrfs quota enable -- "$tgt" && ok "on; it takes a while to count what is already there"
 }
@@ -1738,7 +1785,7 @@ t_mount() { local src=$1 sv=$2 tgt=$3 fs=$4 opts=$5 pass=${6:-0} line have
   elif act "add to /etc/fstab: $line"; then
     fstab_backup; mkdir -p -- "$tgt"; printf '%s\n' "$line" >>/etc/fstab; fstab_verify || return 0; ok "fstab line added"
   else PLANNED_MOUNTS+=" $tgt:$fs"; return 0; fi     # a report: later tasks may make things on it
-  if mountpoint -q -- "$tgt"; then ok "mounted"
+  if mounted "$tgt"; then ok "mounted"
   elif act "mount $tgt"; then try mount -- "$tgt" && ok "mounted"; fi
 }
 t_mount_options() { local tgt=$1 new=$2 have cur keep
@@ -1755,15 +1802,15 @@ t_mount_options() { local tgt=$1 new=$2 have cur keep
   cat "/etc/fstab.sf-new" >/etc/fstab; rm -f "/etc/fstab.sf-new"
   fstab_verify || return 0
   ok "fstab updated"
-  if mountpoint -q -- "$tgt"; then mount -o remount -- "$tgt" 2>/dev/null && ok "remounted" ||
+  if mounted "$tgt"; then mount -o remount -- "$tgt" 2>/dev/null && ok "remounted" ||
     info "remount refused (some options need a full unmount): they apply on the next mount"; fi
 }
 t_unmount() { local tgt=$1 have inner
   have=$(fstab_line "$tgt")
-  if ! mountpoint -q -- "$tgt" && [[ -z $have ]]; then ok "not mounted, no fstab line"; return 0; fi
+  if ! mounted "$tgt" && [[ -z $have ]]; then ok "not mounted, no fstab line"; return 0; fi
   inner=$(findmnt -rn -o TARGET | awk -v t="$tgt/" 'index($0, t) == 1' | paste -sd' ' -) || true
   [[ -z $inner ]] || { conflict "mounted inside $tgt: $inner"; return 0; }
-  if mountpoint -q -- "$tgt" && act "umount $tgt"; then try umount -- "$tgt" || return 0; ok "unmounted"; fi
+  if mounted "$tgt" && act "umount $tgt"; then unmount_now "$tgt" || return 0; ok "unmounted"; fi
   if [[ -n $have ]] && act "comment out the fstab line for $tgt"; then
     fstab_backup
     SF_T="$(esc "$tgt")" awk -v tag="# storageforge-disabled $TODAY: " '!/^[[:space:]]*#/ && $2 == ENVIRON["SF_T"] {print tag $0; next} {print}' \
@@ -1866,7 +1913,7 @@ t_format() { local dev=$1 fs=$2 label=$3 wipe=$4 more=$5 sw=${6:-} have
 }
 t_label() { local tgt=$1 label=$2 dev fs cur
   if [[ $tgt == /dev/* ]]; then dev=$tgt; fs=$(blkid -p -o value -s TYPE -- "$dev" 2>/dev/null || true)
-  else mountpoint -q -- "$tgt" || { later "$tgt must be mounted"; return 0; }
+  else mounted "$tgt" || { later "$tgt must be mounted"; return 0; }
     dev=$(findmnt -no SOURCE -- "$tgt" | sed 's/\[.*//'); fs=$(findmnt -no FSTYPE -- "$tgt"); fi
   cur=$(blkid -p -o value -s LABEL -- "$dev" 2>/dev/null || true)   # -p: probe, never the stale cache
   if [[ $cur == "$label" ]]; then ok "label $label"; return 0; fi
@@ -2045,6 +2092,13 @@ t_lvm_snapshot() { local vg=$1 lv=$2 name=$3 size=$4
   act "lvcreate -s ${size:+-L $size }-n $name $vg/$lv" && try lvcreate -y -s ${size:+-L "$size"} -n "$name" -- "$vg/$lv" >/dev/null && ok "snapshot taken"
 }
 
+same() { # n host title first: a task the same as the one before it on its host, done there
+  [[ -n $ONLY && $ONLY != "$1" ]] && return 0
+  section "$1. $3"
+  if [[ $2 != "$ME" ]]; then skip "runs on $2"; return 0; fi
+  if [[ $ONLY == "$1" ]]; then conflict "the same as task $4, which does it: run --task $4"; return 0; fi
+  info "the same as task $4, which does it: skipped"
+}
 run() { # n host type title args...
   local n=$1 host=$2 type=$3 desc=$4; shift 4
   [[ -n $ONLY && $ONLY != "$n" ]] && return 0
