@@ -83,7 +83,7 @@ nvmet_up() {
   if [[ ${TLS:-0} == 1 ]]; then
     [[ -r ${TLS_PSK_FILE:-} ]] || { echo "TLS PSK file ${TLS_PSK_FILE:-} is missing" >&2; return 1; }
     command -v tlshd >/dev/null || { echo "tlshd (ktls-utils) is required for NVMe/TCP TLS" >&2; return 1; }
-    nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { echo "nvme-cli 2.10+ with tls-key --import --keyfile is required (never passing PSK on argv)" >&2; return 1; }
+    grep -q -- "--keyfile" < <(nvme tls-key --help 2>&1) || { echo "nvme-cli 2.10+ with tls-key --import --keyfile is required (never passing PSK on argv)" >&2; return 1; }
     nvme tls-key --import --keyfile "$TLS_PSK_FILE" >/dev/null || { echo "failed to import NVMe TLS PSK from $TLS_PSK_FILE" >&2; return 1; }
   fi
   if [[ ! -d $p ]]; then
@@ -184,7 +184,7 @@ server_nvme() {
       tls_file=$dir/$name.tlspsk; scripts+="$name.tlspsk "
       if ((APPLY)); then
         command -v tlshd >/dev/null || { conflict "tlshd (ktls-utils) is required on $(uname -n) for NVMe/TCP TLS"; continue; }
-        nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; continue; }
+        grep -q -- "--keyfile" < <(nvme tls-key --help 2>&1) || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; continue; }
         src=$(secret "$tls_sec")
         [[ -n $src ]] || { conflict "vault secret $tls_sec for NVMe TLS PSK is not on this host: deploy from StorageForge"; continue; }
         (umask 077; mkdir -p "$dir" && install -m 600 -- "$src" "$tls_file") || { conflict "could not write $tls_file"; continue; }
@@ -321,7 +321,7 @@ client_nvme() {
     tls_file=${script%.sh}.tlspsk; tls_json=true
     if ((APPLY)); then
       command -v tlshd >/dev/null || { conflict "tlshd (ktls-utils) is required on $(uname -n) for NVMe/TCP TLS"; return 0; }
-      nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; return 0; }
+      grep -q -- "--keyfile" < <(nvme tls-key --help 2>&1) || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; return 0; }
       src=$(secret "$tls_sec")
       [[ -n $src ]] || { conflict "vault secret $tls_sec for NVMe TLS PSK is not on this host: deploy from StorageForge"; return 0; }
       (umask 077; mkdir -p "$cdir" && install -m 600 -- "$src" "$tls_file") || { conflict "could not write $tls_file"; return 0; }
@@ -331,7 +331,7 @@ client_nvme() {
   if [[ -n $chap_sec ]]; then
     chap_cfg=${script%.sh}.json
     if ((APPLY)); then
-      nvme connect-all --help 2>&1 | grep -q -- "--config" || { conflict "this nvme-cli has no --config option to pass a DH-HMAC-CHAP key without putting it on argv: install nvme-cli 2.0 or later"; return 0; }
+      grep -q -- "--config" < <(nvme connect-all --help 2>&1) || { conflict "this nvme-cli has no --config option to pass a DH-HMAC-CHAP key without putting it on argv: install nvme-cli 2.0 or later"; return 0; }
       src=$(secret "$chap_sec")
       [[ -n $src ]] || { conflict "vault secret $chap_sec for NVMe DH-HMAC-CHAP is not on this host: deploy from StorageForge"; return 0; }
       IFS= read -r k <"$src"

@@ -631,7 +631,7 @@ bk_keys_drop() { # after every backup job of this host: each key and credential 
   local f
   for f in ${BK_KEYS_IN[@]+"${BK_KEYS_IN[@]}"}; do
     [[ -e $f ]] || continue
-    if printf '%s\n' ${BK_KEYS_KEEP[@]+"${BK_KEYS_KEEP[@]}"} | grep -Fxq -- "$f"; then info "$f stays: a backup job here could not write its key or credential file"; continue; fi
+    if grep -Fxq -- "$f" < <(printf '%s\n' ${BK_KEYS_KEEP[@]+"${BK_KEYS_KEEP[@]}"}); then info "$f stays: a backup job here could not write its key or credential file"; continue; fi
     rm -f -- "$f" && doing "removed $f: it stays only in its backup job's files, root only" || conflict "could not remove $f"
   done
 }

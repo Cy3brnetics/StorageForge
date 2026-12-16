@@ -143,7 +143,7 @@ tb_compose() { local tool=$1 runtime=$2 name=$3 compose=$4 dir=$5 override=$6 po
 }
 tb_pkg_has() { # package: installed, as the package manager of this host says
   case $RT_PM in
-    apt-get) dpkg-query -W -f="\${Status}" "$1" 2>/dev/null | grep -q "install ok installed" ;;
+    apt-get) grep -q "install ok installed" < <(dpkg-query -W -f="\${Status}" "$1" 2>/dev/null) ;;
     dnf|yum|zypper) rpm -q "$1" >/dev/null 2>&1 ;;
     pacman) pacman -Q "$1" >/dev/null 2>&1 ;;
     *) return 1 ;;

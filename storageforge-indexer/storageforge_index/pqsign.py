@@ -684,7 +684,8 @@ sf_sig_split() { local sigs=$1 d=$2 at=before line t body ssh="" pq=""
   return 0
 }
 sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} head why
-  "$ossl" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  # not a pipe: grep -q leaves at the match, openssl dies of SIGPIPE, and under pipefail that would read as an openssl that cannot
+  grep -q "ML-DSA-87" < <("$ossl" list -signature-algorithms 2>/dev/null) || return 2
   if [[ ! $ns =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$ ]]; then echo "names no namespace"; return 1; fi
   if ! why=$(sf_sig_split "$sigs" "$d"); then echo "is refused: the signature text $why"; return 1; fi
   if [[ ! -f $d/sig.pq ]]; then echo "is missing: the text holds no ML-DSA-87 block, and must hold one"; return 1; fi
@@ -715,7 +716,7 @@ sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} h
 # hedged (OpenSSL's default). The public key is the DER SubjectPublicKeyInfo minus its 22-byte header (SPKI_PREFIX). No apostrophe.
 BASH_SIGN = r"""
 sf_mldsa_sign() { sf_pk=$1 sf_pm=$2 sf_pn=$3 sf_pd=$4 sf_po=${5:-openssl}
-  "$sf_po" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  case $("$sf_po" list -signature-algorithms 2>/dev/null) in *ML-DSA-87*) ;; *) return 2 ;; esac
   case $sf_pn in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._@+-]*) return 1 ;; esac
   [ "${#sf_pn}" -le 100 ] || return 1
   "$sf_po" pkey -in "$sf_pk" -pubout -outform DER >"$sf_pd/pq.der" 2>/dev/null || return 1
