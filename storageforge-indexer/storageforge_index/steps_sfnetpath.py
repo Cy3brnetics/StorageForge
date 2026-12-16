@@ -90,7 +90,7 @@ SF_PATH_UNIT
   if ! act "install the path probe and start it: it pings $n peers over the storage network and writes what it saw$(grep -qx "mode steer" "$w/conf" && echo ", and steers the pairs it calls through their relays as the signed paths say" || echo ", and switches nothing")"; then
     rm -rf -- "$w"; return 0
   fi
-  mkdir -p -- "$(dirname -- "$bin")" "$(dirname -- "$cfg")" "$udir" /var/lib/storageforge \
+  mkdir -p -- "$(dirname -- "$bin")" "$(dirname -- "$cfg")" "$udir" "$(dirname -- "$state_file")" \
     && install -m 0755 "$w/prog" "$bin.part" && mv -f -- "$bin.part" "$bin" \
     && install -m 0644 "$w/conf" "$cfg.part" && mv -f -- "$cfg.part" "$cfg" \
     && install -m 0644 "$w/unit" "$udir/$unit.part" && mv -f -- "$udir/$unit.part" "$udir/$unit" \
@@ -419,7 +419,7 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
         command -v socat >/dev/null || { rm -rf -- "$w"; conflict "socat did not install: a relay needs it"; return 0; }
       fi
     fi
-    if ((needsocat)) && command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
+    if ((needsocat)) && command -v socat >/dev/null && ! grep -q max-children < <(socat -hh 2>/dev/null); then
       rm -rf -- "$w"; conflict "socat here is older than 1.7.4 and has no max-children, without which a flood stops the relay: nothing changed"; return 0
     fi
   fi

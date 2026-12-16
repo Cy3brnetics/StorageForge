@@ -1737,8 +1737,9 @@ class ThreatKill(Base):
     def start(self, folder, name='evil'):
         folder.mkdir(parents=True, exist_ok=True)
         prog = folder / name
-        shutil.copy(shutil.which('sleep'), prog)
-        p = subprocess.Popen(['sleep', '30'], executable=str(prog))
+        shutil.copy(shutil.which('bash'), prog)       # not sleep: where one coreutils program is every tool (Ubuntu 26.04), a copy with another name exits
+        p = subprocess.Popen(['bash', '-c', 'read -rt 30'], executable=str(prog), stdin=subprocess.PIPE)
+        self.addCleanup(p.stdin.close)
         reaper = threading.Thread(target=p.wait, daemon=True)     # the script waits for /proc/PID to go, so reap it
         reaper.start()
         self.addCleanup(lambda: p.poll() is None and p.kill())

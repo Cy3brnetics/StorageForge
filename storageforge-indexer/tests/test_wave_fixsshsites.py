@@ -640,7 +640,7 @@ class TaskLogins(Sites):
     def run_task(self, task: dict):
         """The task run without --run: it says each command it would run, rsync with its -e, after working the key exchange out."""
         self.use()
-        f = self.write('t.sh', tasks.script(self.conn, task))
+        f = self.write('t.sh', tasks.script(self.conn, task).replace('export LC_ALL=C PATH=', 'export LC_ALL=C PATH="$PATH":'))     # the stand-ins first
         r = run_bash(f, env={'STORAGEFORGE_TASK_STATE': str(self.tmp / 'state')}, cwd=self.tmp)
         out = []
         for line in r.stdout.splitlines():
@@ -929,7 +929,9 @@ class RcloneSftp(Sites):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
         until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
         self.save()
-        out, cfg = self.client()         # nothing listens there: the test connection under strict finds no answer and goes on
+        # nothing listens there: the test connection under strict finds no answer and goes on
+        client = None if RCLONE else self.fake_rclone('v1.76.0', True, 'echo "CRITICAL: couldn\'t connect SSH: dial tcp 127.0.0.1: connect: connection refused" >&2\nexit 1\n')
+        out, cfg = self.client(client)
         self.assertEqual(self.kex_line(cfg), list(share_rclone.RC_PQ_KEX) + list(pqpolicy.CLASSICAL_KEX))
         r, = pqallow.recorded(self.conn)
         self.assertEqual((r['kind'], r['host'], r['destinations']), ('share', 'pc', [['host', 'old', until, False]]))
@@ -941,7 +943,7 @@ class RcloneSftp(Sites):
                          'its config cannot end it: listed once the exception has ended, where a task that can is not')
         pqallow.forget(self.conn, 'task', 9)
         pqpolicy.revoke(self.conn, 'host', 'old')
-        out, cfg = self.client()
+        out, cfg = self.client(client)
         self.assertEqual(self.kex_line(cfg), list(share_rclone.RC_PQ_KEX))
         self.assertEqual(pqallow.recorded(self.conn), [])
 

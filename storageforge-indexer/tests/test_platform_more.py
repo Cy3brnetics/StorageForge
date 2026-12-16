@@ -19,7 +19,7 @@ from unittest import mock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from storageforge_index import alerts, changes, clamav, deploy, exposure, firewall, infragraph, inframeasure, mapdesign, mapexport, netfacts, reach, secplus, security, steps_infra, webauthn, whatif
+from storageforge_index import alerts, changes, clamav, deploy, exposure, firewall, infragraph, inframeasure, jobs, mapdesign, mapexport, moves, netfacts, pqsign, reach, secplus, security, steps_infra, webauthn, whatif
 from test_security import PW, Base
 
 NS = ['unshare', '--user', '--map-root-user', '--net']
@@ -175,6 +175,18 @@ class ChangePlanSteps(unittest.TestCase):
                 self.assertNotIn(f't_{kind.replace("-", "_")}()', ''.join(changes.EXTRA_BASH), kind)
                 continue
             self.assertIn(f't_{kind.replace("-", "_")}()', ''.join(changes.EXTRA_BASH), kind)     # steps_infra, steps_vm, steps_clone
+
+    def test_no_program_is_piped_into_grep_q_where_pipefail_is_set(self):
+        """grep -q leaves at the first match: a program still writing then dies of SIGPIPE, and under pipefail what is there reads as
+        missing (a rule added again, a group joined again). The same for -m and -L (shellcheck 0.12 calls it SC2337)."""
+        piped = re.compile(r'(?<!\|)\|(?!\|)\s*(?:\w+=\S*\s+)*[ef]?grep\s(?:[^|;&]*\s)?-[a-zA-Z]*[qmL]')
+        self.assertTrue(piped.search('nft list ruleset 2>/dev/null | grep -qF "x"') and piped.search('a | grep -i -q x'))
+        kits = {'changes': changes.CHANGE_BODY_1 + changes.CHANGE_BODY_2 + changes.CHANGE_BODY_3 + ''.join(changes.EXTRA_BASH),
+                'moves': moves.SCRIPT_BODY, 'jobs': jobs.HOST_FUNCS + jobs.BACKUP_FUNCS, 'runner': deploy.RUNNER_SCRIPT, 'sign': pqsign.BASH_SIGN}
+        for name, text in kits.items():
+            for line in text.split('\n'):
+                if not line.lstrip().startswith('#'):
+                    self.assertIsNone(piped.search(line), f'{name}: {line[:300]}')
 
     def test_the_whole_script_parses(self):
         p = subprocess.run(['bash', '-n'], input=steps_infra.BASH, text=True, capture_output=True)

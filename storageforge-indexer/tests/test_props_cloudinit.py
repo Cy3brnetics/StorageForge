@@ -62,7 +62,8 @@ class TextIsData(unittest.TestCase):
     @example('${HOME} %{if x} "@@ref libvirt_volume.x.id" `id`\n', ['sh', '-c', '$(id); echo ${HOME} %{x}'])
     def test_the_exports_keep_template_text_as_data(self, content, words):
         """CT-10b: in the Terraform export a template's text reads back from its HCL string as rendered, ${ and %{ stay escaped, and
-        nothing is a reference; Puppet carries none of it (it would land in an exec command)."""
+        nothing is a reference. In the Puppet export it is the content of the vm-create seed's files and nothing else: every other
+        resource, each exec command among them, is the one the plan exports without a template."""
         from unittest import mock
         import test_workload_export as te
         from storageforge_index import cloudinit_store, wlexport
@@ -97,8 +98,18 @@ class TextIsData(unittest.TestCase):
             got = yaml.safe_load(d)
             self.assertEqual(got['write_files'][0]['content'], content.replace('{name}', name))
             self.assertEqual(got['runcmd'][-1], words)
-        mine = [line for line in pp.split('\n') if line != '# web-base v1 is the cloud-init of incus c1: the Bash or Terraform export carries it']
-        self.assertEqual(re.sub(r', generated [^\n]*', '', '\n'.join(mine)), re.sub(r', generated [^\n]*', '', pp_plain), 'Puppet carries none of it')
+        self.assertIn('# web-base v1 is the cloud-init of incus c1: the Bash or Terraform export carries it\n', pp)
+        mine, plain_ = te.puppet_read(pp), te.puppet_read(pp_plain)
+        self.assertEqual(list(mine), list(plain_))
+        seed = ('file', '/var/lib/libvirt/images/web-01-seed/user-data')
+        seeds = []
+        for node in mine:
+            self.assertEqual([r for r in mine[node] if r[:2] != seed], [r for r in plain_[node] if r[:2] != seed], 'no other resource carries it')
+            seeds += [r[2] for r in mine[node] if r[:2] == seed]
+        self.assertEqual([(a['ensure'], a['mode']) for a in seeds], [('file', '0600')])
+        got = yaml.safe_load(seeds[0]['content'])
+        self.assertEqual(got['write_files'][0]['content'], content.replace('{name}', 'web-01'))
+        self.assertEqual(got['runcmd'][-1], words)
 
     @given(st.dictionaries(st.from_regex(r'[a-z][a-z0-9_]{0,31}', fullmatch=True), hostile, max_size=20))
     @example({'motd': 'a&b=c%20/d'})
