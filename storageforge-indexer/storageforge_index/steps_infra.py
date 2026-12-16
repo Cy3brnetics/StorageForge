@@ -361,8 +361,8 @@ edgeui_load() { # file [check]
 }
 edgeui_set() { # file
   [[ -r $1 ]] || { echo "no such file: $1" >&2; return 1; }
-  if grep -E '^[[:space:]]*(table|add|insert|create|flush|delete|destroy|replace|reset)[[:space:]]' "$1" \
-      | grep -qvE "^[[:space:]]*(table|add element) inet $EDGEUI[[:space:]]"; then
+  if grep -qvE "^[[:space:]]*(table|add element) inet $EDGEUI[[:space:]]" \
+      < <(grep -E '^[[:space:]]*(table|add|insert|create|flush|delete|destroy|replace|reset)[[:space:]]' "$1"); then
     echo "the guard of the page touches more than its own table: nothing changed" >&2; return 1
   fi
   mkdir -p "$DIR"
