@@ -188,6 +188,19 @@ class Render(Workdirs):
         today = dt.date.today()
         self.assertIn(f'{today.isoformat()} {today.strftime("%a").lower()};', (out / 'clock.conf').read_text())
 
+    def test_with_the_databases_no_default_is_written(self):
+        """nginx refuses an empty default= and with it the whole set; default="" it takes as two quote characters, which the "" of a
+        deny by country does not match."""
+        for name in ('country.mmdb', 'asn.mmdb'):
+            ex._write(self.state / 'geoip' / name, b'', 0o600)
+        ex.render(ex.sample_set(), self.tmp / 'out', self.state)
+        for name in ('geoip.conf', 'geoip-stream.conf'):
+            lines = [line.strip() for line in (self.tmp / 'out' / name).read_text().splitlines()]
+            for want in ('$sfe_country country iso_code;', '$sfe_asn autonomous_system_number;', '$sfe_asn_org autonomous_system_organization;',
+                         f'geoip2 "{self.state}/geoip/country.mmdb" {{', f'geoip2 "{self.state}/geoip/asn.mmdb" {{'):
+                self.assertIn(want, lines, name)
+            self.assertFalse([line for line in lines if 'default' in line], name)
+
     def test_placeholders_are_self_signed_until_the_authority_issues(self):
         made = ex.ensure_placeholders(ex.sample_set(), self.state)
         self.assertEqual(sorted(made), ['app.example.test', 'dns.edge.internal', 'nas.edge.internal', 'nothing.example.test', 'signin.example.test',

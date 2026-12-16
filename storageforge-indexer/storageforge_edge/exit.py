@@ -58,7 +58,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, edgepath, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, seal, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, edgepath, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, samplemmdb, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -1758,10 +1758,16 @@ def selftest(out=sys.stdout) -> int:
         os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
         state = tmp / 'state'
         state.mkdir()
-        for label, files in (('the sample set', sample_set()), ('the empty set', empty_set())):
+        # first as a new exit is, with no GeoIP database, then with both: nginx reads other lines then, and refuses the whole set when
+        # it does not take one
+        geoip = {'country.mmdb': samplemmdb.country({'192.0.2.0/24': 'DE'}), 'asn.mmdb': samplemmdb.asn({'192.0.2.0/24': (64500, 'Sample')})}
+        for label, files, databases in (('the sample set', sample_set(), {}), ('the empty set', empty_set(), {}),
+                                        ('the sample set with GeoIP', sample_set(), geoip)):
             folder = tmp / label.replace(' ', '-')
             for rel, text in files.items():
                 _write(folder / 'exit' / rel, text)
+            for name, data in databases.items():
+                _write(state / 'geoip' / name, data, 0o600)
             ok, said = check(folder, state, firewall_rights=False, signin_name='selftest')
             print(f'{label}: {said}', file=out)
             if not ok:

@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **An exit takes its configuration again once it has its GeoIP databases.** With the DB-IP Lite databases fetched, the exit wrote `default=` with no value in its `geoip2` blocks, which the GeoIP2 module refuses (`invalid setting "default=" for "$sfe_country"`). Every bundle then failed its check and the old files were kept, so no resource, rule or DNS zone reached the exit, its nameserver did not start, and its nginx stopped at each start. The setting is gone: an address the databases do not know is empty by the module's own default, which a deny by country or network still denies. The image's self-test now also checks the sample set with both databases there, so the build fails on a block this nginx refuses. The fix is in the exit's image (`storageforge-edgeexit`): build it again and recreate the exit. [The exit](docs/edge-exit.md)
+
 ## 0.6.15.3 — 2026-12-15
 
 ### Fixed
