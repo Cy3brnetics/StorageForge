@@ -90,7 +90,7 @@ SF_PATH_UNIT
   if ! act "install the path probe and start it: it pings $n peers over the storage network and writes what it saw$(grep -qx "mode steer" "$w/conf" && echo ", and steers the pairs it calls through their relays as the signed paths say" || echo ", and switches nothing")"; then
     rm -rf -- "$w"; return 0
   fi
-  mkdir -p -- "$(dirname -- "$bin")" "$(dirname -- "$cfg")" "$udir" /var/lib/storageforge \
+  mkdir -p -- "$(dirname -- "$bin")" "$(dirname -- "$cfg")" "$udir" "$(dirname -- "$state_file")" \
     && install -m 0755 "$w/prog" "$bin.part" && mv -f -- "$bin.part" "$bin" \
     && install -m 0644 "$w/conf" "$cfg.part" && mv -f -- "$cfg.part" "$cfg" \
     && install -m 0644 "$w/unit" "$udir/$unit.part" && mv -f -- "$udir/$unit.part" "$udir/$unit" \
