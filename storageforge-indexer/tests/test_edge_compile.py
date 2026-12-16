@@ -321,6 +321,15 @@ class LogVariables(unittest.TestCase):
                             for m in missing), missing)
         self.assertTrue(any('location @sfe_acme_peers' in m for m in missing), missing)
 
+    def test_a_request_that_ends_before_the_sets_run_logs_no_warning(self):
+        # a 400, plain http on 443 or a visitor who leaves halfway is logged without the server's sets: only the directive covers it,
+        # for every server, so nothing may turn it on again further in
+        files = self.files(True, False)
+        conf = _block(_tokens(files['nginx.conf']), files)
+        http = next(k for a, k in conf if a[0] == 'http')
+        self.assertIn((['uninitialized_variable_warn', 'off'], None), http)
+        self.assertEqual(str(conf).count('uninitialized_variable_warn'), 1)
+
     def test_a_certificate_check_is_logged_as_the_resources_with_verdict_acme(self):
         files = self.files(True, False)
         http = next(k for a, k in _block(_tokens(files['nginx.conf']), files) if a[0] == 'http')
