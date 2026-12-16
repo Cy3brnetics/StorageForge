@@ -134,6 +134,7 @@ class BrowserNotifications(unittest.TestCase):
         self.page.wait_for_selector(f'{crit} :text("is on it: ordering a disk")')
         self.assertIn('1 critical', self.page.inner_text('#nt-count'), 'still counted: an acknowledgement removes nothing')
         self.page.click('#nt-groups .nt-group:has(h3:has-text("scan-failed")) button:has-text("Snooze")')
+        self.page.click('dialog[open] button[type=submit]')                   # its note is optional
         self.page.wait_for_selector('#nt-groups .nt-group:has(h3:has-text("scan-failed"))', state='detached')
         self.assertIn('Snoozed and muted (1)', self.page.inner_text('#nt-quiet-sum'))
         self.page.click('#nt-quiet-sum')

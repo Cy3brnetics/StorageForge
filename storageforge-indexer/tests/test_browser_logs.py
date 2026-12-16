@@ -236,10 +236,8 @@ class BrowserLogs(unittest.TestCase):
         self.assertIn('off', self.page.inner_text('#hl-rules li:has-text("failed SSH logins")'))
         self.assertEqual(self.page.locator('#hl-rules li:has-text("Out of memory") button:has-text("Delete")').count(), 0, 'a built-in rule is turned off, not deleted')
         self.page.click('#hl-rule-new')
-        fields = self.page.locator('dialog[open] input')
-        fields.nth(0).fill('smbd panics')
-        fields.nth(1).fill('*PANIC*')
-        fields.nth(2).fill('smbd')
+        for label, value in (('Name', 'smbd panics'), ('Text in the line', '*PANIC*'), ('Unit', 'smbd')):
+            self.page.locator('dialog[open]').get_by_label(label, exact=True).fill(value)
         self.page.click('dialog[open] button[type=submit]')
         mine = '#hl-rules li:has-text("smbd panics")'
         self.page.wait_for_selector(mine)
