@@ -14,7 +14,8 @@ from test_tasks import Fleet
 from storageforge_index import changes
 
 SRC = Path(changes.__file__).read_text()
-HELPERS = SRC[SRC.index('mi_esc() {'):SRC.index('# Unmount. A network mount')]
+HELPERS = SRC[SRC.index('real_path() {'):SRC.index('# Unmount. A network mount')]
+ONE_LINERS = ''.join(line + '\n' for line in SRC.splitlines() if line.startswith(('esc() {', 'fstab_line() {')))
 PRELUDE = r"""
 ok() { echo "ok: $*"; }; info() { echo "info: $*"; }; conflict() { echo "conflict: $*"; }; later() { echo "later: $*"; }
 try() { "$@" || { echo "conflict: failed: $*"; return 1; }; }; act() { ((APPLY)) || { echo "would: $*"; return 1; }; }
@@ -29,13 +30,30 @@ MOUNTINFO = ('22 1 0:21 / / rw - btrfs /dev/sda2 rw\n'
              '92 22 0:61 / /mnt/my\\040share rw - cifs //nas/share rw\n')
 UMOUNT = r"""#!/bin/bash
 echo "umount $*" >>"$LOG"
+top() {   # the kernel takes off the mount on top: the last line for the path
+  awk -v t="$1" '{ l[NR] = $0; if ($5 == t) n = NR } END { for (i = 1; i <= NR; i++) if (i != n) print l[i] }' "$SF_MOUNTINFO" >"$SF_MOUNTINFO.new"
+  mv "$SF_MOUNTINFO.new" "$SF_MOUNTINFO"; }
+again() { [[ -z ${REMOUNT:-} ]] || grep " $1 " "$SF_MOUNTINFO.orig" | tail -1 >>"$SF_MOUNTINFO"; }   # the automount mounts it again at once
 case " $* " in
-  *" -f -l "*) grep -v " ${@: -1} " "$SF_MOUNTINFO" >"$SF_MOUNTINFO.new"; mv "$SF_MOUNTINFO.new" "$SF_MOUNTINFO" ;;   # detached
+  *" -f -l "*) top "${@: -1}"; again "${@: -1}" ;;           # detached
   *" -c "*) [[ -n ${BUSY:-} ]] && { echo "umount: ${@: -1}: target is busy." >&2; exit 32; }
            exec sleep 5 ;;                                   # the server is gone: never answers
-  *) grep -v " ${@: -1} " "$SF_MOUNTINFO" >"$SF_MOUNTINFO.new"; mv "$SF_MOUNTINFO.new" "$SF_MOUNTINFO" ;;
+  *) top "${@: -1}"; again "${@: -1}" ;;
 esac
 """
+# systemd: an automount is active while $T/active-<unit> exists; stopping it takes its autofs line out of the table
+SYSTEMCTL = r"""#!/bin/bash
+echo "systemctl $*" >>"$LOG"
+u=${@: -1}
+case $1 in
+  is-active) [[ -e $T/active-$u ]] ;;
+  stop) rm -f "$T/active-$u"; grep -v " autofs " "$SF_MOUNTINFO" >"$SF_MOUNTINFO.new"; mv "$SF_MOUNTINFO.new" "$SF_MOUNTINFO" ;;
+  show) echo "${WHERE:-/run/systemd/generator}/$u" ;;
+  is-enabled) echo "${ENABLED:-generated}" ;;
+  daemon-reload) : ;;
+esac
+"""
+AUTO = 'mnt-net-data01\\x2dtr01.automount'
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
@@ -46,18 +64,24 @@ class Script(unittest.TestCase):
         (self.t / 'mountinfo').write_text(MOUNTINFO)
         (self.t / 'umount').write_text(UMOUNT)
         (self.t / 'umount').chmod(0o755)
+        (self.t / 'systemctl').write_text(SYSTEMCTL)
+        (self.t / 'systemctl').chmod(0o755)
+        (self.t / 'fstab').write_text('')
         self.log = self.t / 'log'
 
     def bash(self, code, apply=False, stderr='', **env):
-        body = PRELUDE + HELPERS + bash_fn(SRC, 'unmount_now') + bash_fn(SRC, 't_unmount') + code
+        fn = (bash_fn(SRC, 'unmount_now') + bash_fn(SRC, 't_unmount')).replace('/etc/fstab', str(self.t / 'fstab'))   # never this machine's
+        body = PRELUDE.replace('fstab_line() { :; }; ', '') + HELPERS + ONE_LINERS.replace('/etc/fstab', str(self.t / 'fstab')) + fn + code
         r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=20, env={
             **os.environ, 'PATH': f'{self.t}:{os.environ["PATH"]}', 'LOG': str(self.log), 'SF_MOUNTINFO': str(self.t / 'mountinfo'),
-            'SF_UMOUNT_WAIT': '1', 'APPLY': '1' if apply else '0', **env})
+            'SF_UMOUNT_WAIT': '1', 'APPLY': '1' if apply else '0', 'T': str(self.t), 'TODAY': '2026-12-15', **env})
         self.assertEqual(r.stderr, stderr)
         return r.stdout
 
     def calls(self):
-        return self.log.read_text() if self.log.exists() else ''
+        """What was run that changes something: systemctl's questions (is-active, is-enabled, show) left out."""
+        text = self.log.read_text() if self.log.exists() else ''
+        return ''.join(line for line in text.splitlines(True) if not line.startswith(('systemctl is-active', 'systemctl is-enabled', 'systemctl show')))
 
     def test_mount_points_come_from_the_table(self):
         out = self.bash('for p in / /mnt/net/data01-tr01 /mnt/net/data01-tr01/ "/mnt/my share" /mnt/net /nowhere; do '
@@ -99,6 +123,62 @@ class Script(unittest.TestCase):
         (self.t / 'mountinfo').write_text(MOUNTINFO + f'93 22 0:62 / {real}/nas rw - nfs4 10.0.0.5:/nas rw\n')
         out = self.bash(f'mounted {self.t}/mnt/nas && echo yes $(mount_fs {self.t}/mnt/nas); mounted {self.t}/mnt/other || echo no')
         self.assertEqual(out, 'yes nfs4\nno\n')
+
+    def automounted(self):
+        """/mnt/net/data01-tr01 as the owner's: an fstab line with x-systemd.automount, its autofs trap and the NFS mount on it."""
+        (self.t / 'fstab').write_text('# keep\n10.42.0.3:/mnt/data01 /mnt/net/data01-tr01 nfs4 _netdev,x-systemd.automount 0 0\n')
+        (self.t / 'mountinfo').write_text(MOUNTINFO.replace('90 22 0:60 / /mnt/net/data01-tr01', '89 22 0:59 / /mnt/net/data01-tr01 rw - autofs systemd-1 rw\n'
+                                                                                                     '90 89 0:60 / /mnt/net/data01-tr01'))
+        (self.t / f'active-{AUTO.replace(chr(92) * 2, chr(92))}').touch()
+
+    def test_an_automount_is_stopped_so_it_does_not_mount_it_again(self):
+        self.automounted()
+        report = self.bash('t_unmount /mnt/net/data01-tr01')
+        self.assertEqual(report.splitlines(), ['would: umount /mnt/net/data01-tr01',
+                                               'would: stop mnt-net-data01\\x2dtr01.automount (it mounts /mnt/net/data01-tr01 again on its next use)',
+                                               'would: comment out the fstab line for /mnt/net/data01-tr01, and reload systemd so no unit is made from it'])
+        out = self.bash('t_unmount /mnt/net/data01-tr01', apply=True)
+        self.assertIn('ok: automount stopped', out)
+        self.assertIn('ok: systemd reloaded', out)
+        self.assertNotIn('of its own', out)
+        calls = self.calls().splitlines()
+        self.assertEqual(calls,
+                         ['umount -c -- /mnt/net/data01-tr01', 'umount -f -l -c -- /mnt/net/data01-tr01',       # the NFS on top, not the trap
+                          'systemctl stop -- mnt-net-data01\\x2dtr01.automount', 'systemctl daemon-reload'])
+        self.assertNotIn('data01-tr01', (self.t / 'mountinfo').read_text())
+        self.assertIn('# storageforge-disabled 2026-12-15: 10.42.0.3:/mnt/data01', (self.t / 'fstab').read_text())
+        self.assertEqual(self.bash('t_unmount /mnt/net/data01-tr01'), 'ok: not mounted, no fstab line\n')   # a rerun finds nothing to do
+
+    def test_an_automount_with_nothing_mounted_yet_is_still_stopped(self):
+        self.automounted()
+        (self.t / 'mountinfo').write_text(MOUNTINFO.replace('90 22 0:60 / /mnt/net/data01-tr01 rw,relatime shared:1 - nfs4 10.0.0.5:/data01 rw',
+                                                            '89 22 0:59 / /mnt/net/data01-tr01 rw - autofs systemd-1 rw'))
+        self.assertEqual(self.bash('t_unmount /mnt/net/data01-tr01').splitlines()[0],
+                         'would: stop mnt-net-data01\\x2dtr01.automount (it mounts /mnt/net/data01-tr01 again on its next use)')
+        self.bash('t_unmount /mnt/net/data01-tr01', apply=True)
+        self.assertNotIn('umount', self.calls())                      # the trap is systemd's to take away, not umount's
+
+    def test_an_enabled_automount_unit_of_its_own_is_flagged_every_time(self):
+        self.automounted()
+        env = {'WHERE': '/etc/systemd/system', 'ENABLED': 'enabled'}
+        hint = 'is an enabled unit of its own (/etc/systemd/system/mnt-net-data01\\x2dtr01.automount): it mounts /mnt/net/data01-tr01 again at boot'
+        self.assertIn(hint, self.bash('t_unmount /mnt/net/data01-tr01', apply=True, **env))
+        self.assertIn(hint, self.bash('t_unmount /mnt/net/data01-tr01', apply=True, **env))          # the rerun too, nothing else left to do
+        self.assertNotIn('of its own', self.bash('t_unmount /mnt/net/data01-tr01', WHERE='/run/systemd/transient', ENABLED='enabled'))
+
+    def test_mounted_again_before_the_automount_is_stopped_is_left_be(self):
+        self.automounted()
+        shutil.copy(self.t / 'mountinfo', self.t / 'mountinfo.orig')
+        out = self.bash('t_unmount /mnt/net/data01-tr01', apply=True, REMOUNT='1', BUSY='')
+        self.assertIn('conflict: /mnt/net/data01-tr01 was mounted again through mnt-net-data01\\x2dtr01.automount since it was unmounted', out)
+        self.assertNotIn('systemctl stop', self.calls())
+        self.assertIn('# keep\n10.42.0.3', (self.t / 'fstab').read_text())        # and the fstab line stays
+
+    def test_the_automount_is_named_after_the_real_path(self):
+        (self.t / 'var' / 'mnt').mkdir(parents=True)
+        (self.t / 'mnt').symlink_to(self.t / 'var' / 'mnt')
+        real = subprocess.run(['systemd-escape', '-p', '--suffix=automount', '--', f'{(self.t / "var" / "mnt").resolve()}/nas'], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(self.bash(f'echo "$(automount_unit {self.t}/mnt/nas)"').strip(), real)
 
     def test_a_local_mount_is_unmounted_as_before(self):
         out = self.bash('t_unmount /srv/local', apply=True)

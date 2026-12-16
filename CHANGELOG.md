@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## 0.6.15.3 — 2026-12-15
+
+### Fixed
+- **Unmounting a share that systemd automounts takes it away for good.** The unmount task took the mount off and commented out its fstab line, but an `x-systemd.automount` mount kept its automount: the next use of the path mounted it again (a dead server's included), until a reboot, and a rerun still saw the automount's trap as mounted. The task now unmounts the share, stops the automount (unless something mounted the path again in between: then it says so and stops), comments out the fstab line and reloads systemd, which the report says too, so no unit is made from that line any more. The automount is found by the name systemd gives it, after the real path. An automount that is an enabled unit file of its own is flagged on every run, since it starts again at boot.
+
 ## 0.6.15.2 — 2026-12-15
 
 ### Fixed
