@@ -1,6 +1,12 @@
 """Web routes: the edge (SF Edge phase 7), under Infrastructure. Reading what the edge controller last reported and the wizard's
 candidates take hosts.view; saving the wizard's plan takes plans.edit and runs nothing; adopting an edge controller or accepting its
-new certificate take security.manage and a fresh password; reading its status again now takes hosts.view. Each write is audited.
+new certificate take security.manage and a fresh password; reading its status again now takes scans.run. Each write is audited.
+The Finish setup checklist (edgesetup.py) reads what this controller knows with hosts.view, as the rest of the Edge tab does; marking
+one of its items done takes plans.edit, and checking the first resource now scans.run. Checking the answers without saving them
+(check) takes hosts.view: it reads the index and changes nothing.
+
+The first admin's password comes in once, in the answers (controller.first_admin.password), and goes to the vault only: no saved
+answer, plan, audit row or error message holds it.
 
 No answer names a product: the edge controller is "the edge controller". An adoption's one-time token comes in once and goes to the
 edge controller only; no answer, audit row or error message holds it."""
@@ -9,7 +15,7 @@ from __future__ import annotations
 from flask import jsonify
 from flask_login import login_required
 
-from . import edgeconnection, edgedeploy
+from . import edgeconnection, edgedeploy, edgesetup
 
 
 def register(web, ctx):
@@ -43,6 +49,50 @@ def register(web, ctx):
             return failed(exc)
         core.audit(c, actor(), 'edge.plan', 'ok', str(made['plan_id']), {k: made[k] for k in ('stage', 'tasks', 'followup_id', 'plans')})
         return jsonify(made)
+
+    @web.post('/api/edge/check')
+    @login_required
+    def api_edge_check():
+        """{answers}: whether Save the plan would take them, and how this controller would reach the edge controller. Saves nothing."""
+        try:
+            a = edgedeploy.check(conn(), json_body().get('answers') or {})
+        except (edgedeploy.DeployError, edgeconnection.EdgeConnError) as exc:
+            return jsonify(ok=False, error=str(exc))
+        ctl = a['controller']
+        return jsonify(ok=True, error=None, controller={k: ctl.get(k) for k in ('host', 'bind', 'admin', 'admin_url', 'admin_via', 'main_host', 'guard',
+                                                                                  'adopted', 'first_admin')},
+                       exits=[{k: e.get(k) for k in ('host', 'name', 'address', 'pve', 'public', 'guest')} for e in a['exits'] if 'new' not in e])
+
+    @web.get('/api/edge/setup-status')
+    @login_required
+    def api_edge_setup_status():
+        """The Finish setup checklist, from what this controller knows now: cheap enough to ask every few seconds."""
+        return jsonify(edgesetup.status(conn()))
+
+    @web.post('/api/edge/setup-status/mark')
+    @login_required
+    def api_edge_setup_mark():
+        """{item, done}: an item this controller cannot see (the registrar, DNS kept by hand, the page, the resource) marked done or not."""
+        body = json_body()
+        c = conn()
+        try:
+            got = edgesetup.mark(c, str(body.get('item') or ''), bool(body.get('done', True)), actor())
+        except edgedeploy.DeployError as exc:
+            return failed(exc)
+        core.audit(c, actor(), 'edge.setup-mark', 'ok', str(body.get('item')), {'done': bool(body.get('done', True))})
+        return jsonify(got)
+
+    @web.post('/api/edge/setup-status/check')
+    @login_required
+    def api_edge_setup_check():
+        """Ask the first resource once from this controller (one HTTPS request to its domain), and keep the answer."""
+        c = conn()
+        try:
+            got = edgesetup.check_resource(c, actor())
+        except edgedeploy.DeployError as exc:
+            return failed(exc)
+        core.audit(c, actor(), 'edge.setup-check', 'ok', None, {})
+        return jsonify(got)
 
     @web.post('/api/edge/adopt')
     @login_required

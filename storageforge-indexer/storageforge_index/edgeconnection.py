@@ -51,6 +51,10 @@ PASS_SECRET = 'edge-backup-passphrase'
 WG_KEY_SECRET = 'edge-admin-wg-key'
 WG_PSK_SECRET = 'edge-admin-wg-psk'
 WG_SETTING = 'edge.admin_wg'
+ADMIN_SECRET = 'edge-first-admin'           # the first admin's password, for the edge-controller step on its host only, until the user exists
+FIRST_ADMIN_KEY = 'edge.first_admin'         # {name, at}: the edge-controller step said the first admin exists (its marker line)
+SETUP_KEY = 'edge.setup'                     # the plans the wizard saved last, in order, and the checklist items a person ticked
+CHECK_KEY = 'edge.setup_check'               # the last check of the first resource, made from this controller
 DEVICE_SETTING = 'edge.admin_device'
 DEVICE_STEP, LINK_STEP = 'edge-admin-device', 'edge-admin-link'
 PLATFORM = 'edge:controller'
@@ -408,12 +412,18 @@ def match_hosts(conn, actor: str) -> dict:
 
 
 def forget(conn, actor: str) -> bool:
-    """After a removal: the record, the cached status and the device this controller was on an exit go; the backups and the vault's
-    keys stay (a later deploy reuses them)."""
+    """After a removal: the record, the cached status, the device this controller was on an exit and the setup checklist go, with a
+    first admin's password not used yet; the backups and the vault's keys stay (a later deploy reuses them)."""
     had = get(conn) is not None
-    for k in (SETTING, STATUS_KEY, DEVICE_SETTING):
+    for k in (SETTING, STATUS_KEY, DEVICE_SETTING, SETUP_KEY, FIRST_ADMIN_KEY, CHECK_KEY):
         conn.execute('DELETE FROM settings WHERE key = :k', {'k': k})
+    conn.execute('DELETE FROM device_credentials WHERE name = :n', {'n': ADMIN_SECRET})
     return had
+
+
+def has_secret(conn, name: str) -> bool:
+    """Whether the vault holds a secret of that name (its row only: nothing is opened)."""
+    return bool(conn.scalar('SELECT COUNT(*) FROM device_credentials WHERE name = :n', {'n': name}))
 
 
 # ── signed requests ──────────────────────────────────────────────────

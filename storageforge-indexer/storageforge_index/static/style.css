@@ -581,9 +581,57 @@ dialog.swdlg[open] { display: flex; }
 .ewhost.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--panel-2)); }
 .ewhost.off { opacity: .62; } .ewhost.off > label { cursor: default; }
 .ewhost .ewwhy { grid-column: 1 / -1; margin: 0 0 0 24px; color: var(--muted); }
-.ewhost .ewsub { grid-column: 1 / -1; margin-left: 24px; max-width: 280px; }
+.ewhost .ewsub { grid-column: 1 / -1; margin-left: 24px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 20px; }
+.ewhost .ewsub > .field.col.ewport { width: 230px; flex: none; }
+.ewhost .ewsub > .field.col.ewwide { flex: 1; min-width: 220px; max-width: 460px; }
+.ewhost .ewsub > .ewv6 { flex-basis: 100%; }
+.ewpick { gap: 4px; }
+.ewaddrs { display: flex; flex-wrap: wrap; gap: 6px; }
+.ewchip { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.ewchip.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+#ewbody .field.col.ewneed > select { border-color: var(--local-only); }
+.ewway:empty { display: none; }
+.ewtablewrap { overflow-x: auto; }
+.ewtable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ewtable th { text-align: left; font-weight: 600; font-size: 12px; color: var(--muted); padding: 4px 10px 6px 0; border-bottom: 1px solid var(--line-2); }
+.ewtable td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.ewtable tr:last-child td { border-bottom: 0; }
+.ewaddrtable td:nth-child(-n+3) { white-space: nowrap; overflow-wrap: normal; }
+.ewst { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 1.6; }
+.ewst.done { color: var(--protected); background: color-mix(in srgb, var(--protected) 14%, transparent); }
+.ewst.action { color: var(--local-only); background: color-mix(in srgb, var(--local-only) 16%, transparent); }
+.ewst.waiting, .ewst.unknown { color: var(--muted); background: var(--raise); }
+.ewst.failed { color: var(--broken); background: color-mix(in srgb, var(--broken) 14%, transparent); }
+/* Finish setup (in the wizard after Save the plan, and on the Edge tab) */
+.ewfinish { gap: 10px; }
+.ewfinish h3 { margin: 0; }
+.ewfinhead { gap: 6px 10px; align-items: baseline; flex-wrap: wrap; }
+.ewfinat { margin: -4px 0 0; }
+.ewitems, .ewplans { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.ewitems { gap: 8px; }
+.ewitem { padding: 10px 14px; border: 1px solid var(--line); border-left-width: 3px; border-radius: 8px; background: var(--panel-2); display: flex; flex-direction: column; gap: 6px; }
+.ewitem.action { border-left-color: var(--local-only); } .ewitem.done { border-left-color: var(--protected); } .ewitem.done .ewitemtext { color: var(--muted); }
+.ewitemhead { gap: 6px 10px; flex-wrap: wrap; } .ewitemhead > b { min-width: 0; }
+.ewitemtext { margin: 0; max-width: 90ch; line-height: 1.45; }
+.ewplans { gap: 4px; }
+.ewplan { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
+.ewplan > b { font-weight: 600; font-size: 13px; }
+.ewplantext { flex-basis: 100%; }
+.ewrecs { gap: 4px; padding: 8px 0 4px; } .ewrecs + .ewrecs { border-top: 1px solid var(--line); }
+.ewrec { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-width: 0; }
+.ewrec > input, #ewbody .ewrec > input { flex: 1 1 180px; width: auto; min-width: min(100% - 70px, 34ch); max-width: 440px; background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 8px; color: var(--fg); font-size: 12.5px; }
+.ewrec > button { flex: none; }
+.ewrec > span { white-space: nowrap; }
+.ewcode .ewrec { flex-wrap: nowrap; }
+.ewcmd { flex: 1 1 auto; min-width: 0; padding: 4px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line-2); overflow-wrap: anywhere; }
+.ewcode .ewrec { align-items: flex-start; }
+.ewsha { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; } .ewsha .mono { overflow-wrap: anywhere; }
+.ewcode { gap: 6px; }
+.ewfinish .ewfacts { grid-template-columns: minmax(0, 1fr); gap: 2px; max-width: 760px; } .ewfinish .ewfacts dd { margin-bottom: 8px; }
+.ewsavedline { gap: 6px; } .ewsavedline p { margin: 0; }
 .ewtop { align-items: flex-start; } .ewtop > .ewform { flex: 1; min-width: 0; }
 .ewchip { padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 99px; }
+.ewchip input { flex: none; width: auto; margin: 0; }
 .ewmore > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .ewmore[open] > summary { margin-bottom: 8px; }
 .ewmore > .card { margin-bottom: 8px; }
