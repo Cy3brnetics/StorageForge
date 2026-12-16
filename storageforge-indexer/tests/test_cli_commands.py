@@ -14,11 +14,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import cli, deploy, vault
+from storageforge_index import authelia, cli, deploy, identity, users, vault
 from storageforge_index.db import Database
 from storageforge_index.remote import Transport
 from storageforge_index.scanner import ScanOptions, scan_host
@@ -346,19 +348,46 @@ class Commands(unittest.TestCase):
         self.assertIn('nobody', err)
 
     def test_accounts_from_adding_to_removing(self):
-        with mock.patch.dict(os.environ, {'CLI_PW': PW}):
+        """An account is the sign-in service's, and its role comes from its groups: `user add` and `user passwd` still reach its users file."""
+        accounts = lambda: self.ok('authelia', 'user', 'list')          # noqa: E731
+        with mock.patch.dict(os.environ, {'CLI_PW': PW, 'CLI_PW_2': PW + ' again'}):
+            code, _, err = self.run_cli('user', 'add', 'cli-user', '--password-env', 'CLI_PW', '--role', 'viewer')
+            self.assertEqual(code, 2, 'the sign-in service is not set up yet')
+            self.assertIn('storageforge-index authelia init', err)
+            self.ok('authelia', 'init', '--domain', 'sf.home.lan')
             self.ok('user', 'add', 'cli-user', '--password-env', 'CLI_PW', '--role', 'viewer')
-            self.assertRegex(self.ok('user', 'list'), r'cli-user\s+viewer')
-            self.ok('user', 'role', 'cli-user', 'operator')
-            self.assertRegex(self.ok('user', 'list'), r'cli-user\s+operator')
-            self.ok('user', 'disable', 'cli-user')
-            self.assertRegex(self.ok('user', 'list'), r'cli-user.*DISABLED')
-            self.ok('user', 'enable', 'cli-user')
-            self.assertNotRegex(self.ok('user', 'list'), r'cli-user.*DISABLED')
-            self.ok('user', 'passwd', 'cli-user', '--password-env', 'CLI_PW')
-            self.ok('user', 'signout', 'cli-user')
-            self.ok('user', 'remove', 'cli-user')
-        self.assertNotIn('cli-user', self.ok('user', 'list'))
+            self.assertRegex(accounts(), r'cli-user\s+viewers')
+            self.ok('user', 'passwd', 'cli-user', '--password-env', 'CLI_PW_2')
+        stored = yaml.safe_load((self.tmp / 'authelia' / 'users_database.yml').read_text())['users']['cli-user']['password']
+        self.assertTrue(authelia.check_hash(PW + ' again', stored))
+        code, _, err = self.run_cli('user', 'role', 'cli-user', 'operator')
+        self.assertEqual(code, 2)
+        self.assertIn('authelia user groups', err)
+        self.ok('authelia', 'user', 'groups', 'cli-user', '--role', 'operator')
+        self.assertRegex(accounts(), r'cli-user\s+operators')
+        self.ok('authelia', 'user', 'disable', 'cli-user')
+        self.assertRegex(accounts(), r'cli-user.*disabled')
+        self.ok('authelia', 'user', 'enable', 'cli-user')
+        self.assertNotRegex(accounts(), r'cli-user.*disabled')
+        self.ok('authelia', 'user', 'remove', 'cli-user')
+        self.assertNotIn('cli-user', accounts())
+
+    def test_a_person_the_web_ui_has_seen_is_turned_off_and_forgotten(self):
+        conn = self.db.connect()
+        self.addCleanup(conn.close)
+        self.assertNotIn('cli-seen', self.ok('user', 'list'))
+        person = identity.account(conn, {'username': 'cli-seen', 'groups': ['viewers']})        # their first sign-in
+        self.assertRegex(self.ok('user', 'list'), r'cli-seen\s+viewer')
+        self.ok('user', 'disable', 'cli-seen')
+        self.assertRegex(self.ok('user', 'list'), r'cli-seen.*TURNED OFF HERE')
+        with self.assertRaises(identity.IdentityError):
+            identity.account(conn, {'username': 'cli-seen', 'groups': ['viewers']})
+        self.ok('user', 'enable', 'cli-seen')
+        self.assertNotRegex(self.ok('user', 'list'), r'cli-seen.*TURNED OFF HERE')
+        sid = users.start_session(conn, person.user_id, None)
+        self.ok('user', 'remove', 'cli-seen')
+        self.assertFalse(users.session_alive(conn, sid, person.user_id), 'their sessions go with the row')
+        self.assertNotIn('cli-seen', self.ok('user', 'list'))
 
     def test_a_short_password_is_refused(self):
         with mock.patch.dict(os.environ, {'CLI_PW': 'short'}):
