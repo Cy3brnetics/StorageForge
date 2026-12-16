@@ -35,7 +35,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | OpenSSH | 10.6p1 | BSD-style (OpenSSH licence) | Controller image | [openssh.com](https://www.openssh.com) |
 | nmap | 7.991 | Nmap Public Source License | Controller image | [nmap.org](https://nmap.org) |
 | nginx | 1.31.9 | BSD-2-Clause | TLS proxy image | [nginx.org](https://nginx.org) |
-| Linux kernel | 6.18.65 | GPL-2.0-only | Key enclave VM | [kernel.org](https://www.kernel.org) |
+| Linux kernel | 6.18.68, with the mainline commits in `storageforge-indexer/enclave/image/kernel-patches/` (GPL too) | GPL-2.0-only | Key enclave VM | [kernel.org](https://www.kernel.org) |
 | Firecracker | v1.18.0 | Apache-2.0 | Key enclave | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) |
 | Tailscale | 1.104.7 | BSD-3-Clause | Tailscale add-on image | [tailscale/tailscale](https://github.com/tailscale/tailscale) |
 | nftables | from Wolfi | GPL-2.0-only | Tailscale add-on image | [netfilter.org](https://netfilter.org/projects/nftables/) |

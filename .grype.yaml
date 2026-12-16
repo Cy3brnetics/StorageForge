@@ -1,4 +1,4 @@
-# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15).
+# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15 and 2026-12-16).
 # Grype reads this file from the directory it runs in, or with --config .grype.yaml. Each entry says when it comes out.
 ignore:
   # http.client accepts chunk sizes such as "-1" or "0x10". No released Python fixes it (3.16.0 will), and Wolfi has no
@@ -8,3 +8,27 @@ ignore:
     package:
       name: python-3.14
       type: apk
+  # snmpd blocks on a silent SMUX connection. The image has no snmpd: it has snmpwalk (snmp.py reads devices with it) and the
+  # libraries its package brings, and none of those was built with the SMUX module (no smux symbol or string in any of them).
+  # No release of Net-SNMP fixes it. Named package by package, so that an image with snmpd (net-snmp) shows it again. Remove these
+  # entries when Wolfi's net-snmp is marked fixed.
+  - vulnerability: CVE-2026-89147
+    package:
+      name: net-snmp-tools
+      type: apk
+  - vulnerability: CVE-2026-89147
+    package:
+      name: net-snmp-libs
+      type: apk
+  - vulnerability: CVE-2026-89147
+    package:
+      name: net-snmp-agent-libs
+      type: apk
+  # Accepted by the owner on 2026-12-16, and not a false match: the x86 cpu entry area's address can be found despite KASLR.
+  # arch/x86/mm/cpu_entry_area.c is compiled into the enclave's kernel and upstream has no fix, so security/vex.json does not call it
+  # not affected. It takes a local user who runs code of their own, and the enclave's virtual machine runs one program and has no
+  # users; that kernel has no KASLR for it to defeat. Remove this entry when a 6.18 release fixes it, and decide it again if the
+  # enclave ever runs a second program.
+  - vulnerability: CVE-2023-3640
+    package:
+      name: linux-kernel

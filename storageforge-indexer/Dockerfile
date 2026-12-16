@@ -135,11 +135,12 @@ RUN cc -O2 -Wall -Wextra -Werror -fPIE -fstack-protector-strong -fstack-clash-pr
 FROM --platform=$BUILDPLATFORM ${ENCLAVE_BUILD_IMAGE} AS enclave
 ARG TARGETARCH=amd64
 ARG ENCLAVE_EPOCH=1794960000
-ARG ENCLAVE_KERNEL=6.18.65
-ARG ENCLAVE_KERNEL_SHA256=c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
+ARG ENCLAVE_KERNEL=6.18.68
+ARG ENCLAVE_KERNEL_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
 ENV SRC=/ws/enclave WORKSPACE=/ws OUT=/out EPOCH=${ENCLAVE_EPOCH} KERNEL=${ENCLAVE_KERNEL} KERNEL_SHA256=${ENCLAVE_KERNEL_SHA256}
-# the kernel first, from its config files alone: a change to the program does not build it again
+# the kernel first, from its config files and patches alone: a change to the program does not build it again
 COPY enclave/image/inside.sh enclave/image/kernel.config enclave/image/kernel.config.arm64 /ws/enclave/image/
+COPY enclave/image/kernel-patches /ws/enclave/image/kernel-patches
 RUN mkdir -p /out/image \
  && IMAGE_ARCH="$( [ "$TARGETARCH" = arm64 ] && echo arm64 || echo x86_64 )" JOBS="$(nproc)" sh /ws/enclave/image/inside.sh kernel
 # the program is one member of the Cargo workspace (Cargo.toml): cargo wants every member there, and builds only this one
