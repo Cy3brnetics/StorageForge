@@ -48,6 +48,7 @@ KIND = 'truenas-seed'
 TARGET = 'truenas'
 MAX_OUTPUT = 256 * 1024
 TIMEOUT = 600
+MASTER_GRACE_WAIT = 15   # seconds to collect what a stopped command sent, once its connection is stopped too
 
 changes.CHECKS['truenasvm'] = re.compile(r'[A-Za-z0-9]{1,63}')     # a TrueNAS VM's name: letters and digits, so it is a host name too
 
@@ -264,8 +265,22 @@ def session(db, conn, host: str, log=None):
                 try:
                     got, _ = proc.communicate(text.encode(), timeout=TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    got, _ = proc.communicate()
+                    from .remote import Deadline
+                    d = Deadline(t, proc, None)
+                    d.stop()                            # the master holds the output open: it is stopped too if killing ssh is not enough
+                    try:
+                        got, _ = proc.communicate(timeout=MASTER_GRACE_WAIT)
+                    except subprocess.TimeoutExpired:
+                        got = b''
+                        proc.kill()
+                        for f in (proc.stdin, proc.stdout):
+                            try:
+                                f.close()
+                            except OSError:
+                                pass
+                        proc.wait()
+                    finally:
+                        d.done()
                     return 1, got.decode('utf-8', 'replace')[-MAX_OUTPUT:] + f'  conflict  no answer from {host} in {TIMEOUT} s\n'
                 said = got.decode('utf-8', 'replace')
                 if proc.returncode == 255:          # ssh itself failed: a key exchange refusal says what to do, and its offer is recorded

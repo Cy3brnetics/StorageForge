@@ -155,6 +155,74 @@ def glob_escape(path: str) -> str:
 PATH_OF = None
 
 
+class CommandTimeout(subprocess.TimeoutExpired):
+    """A command that did not end within its time: said in words, not with ssh's whole command line."""
+
+    def __init__(self, cmd, timeout: float, target: str):
+        super().__init__(cmd, timeout)
+        self.target = target
+
+    def __str__(self) -> str:
+        who = 'this machine' if self.target is None else f'ssh {self.target}'
+        return f'{who}: no answer within {self.timeout:g} s (the command was stopped)'
+
+
+MASTER_GRACE = 3      # seconds after a timeout's kill before the master connection is stopped too (Deadline)
+
+
+class Deadline:
+    """The end of one command's time, and what it takes to really end it. Killing ssh is not enough over the master connection:
+    the master holds the command's output open while the host's side runs, and a read or a close of it waits for that side to end,
+    which for a command that hangs on the host is never (the owner's scan of 10.42.0.100, 2026-12-15: "Reading the host" for 279
+    minutes). So stop() kills the command and, when the caller has not called done() a moment later, stops the master too: the
+    host's side gets its hangup, the reads their end, and the next command opens a new master. Other commands riding on the same
+    master end with it, as on a lost connection. A local command runs in a session of its own, and its whole group is killed.
+
+    timeout: seconds of wall time, or None for no limit (stop() is then the caller's, for a stall). The caller calls done() once it
+    has closed the command's pipes and waited for it, on every way out."""
+
+    def __init__(self, t: 'Transport', proc, timeout: float | None):
+        self.t, self.proc = t, proc
+        self.local = getattr(t, 'local', False) is True      # run() and stream() start a local command in a session of its own
+        self.lock = threading.Lock()                          # stop() never signals once done() has begun: its pid may be reused
+        self.expired, self.ended = threading.Event(), threading.Event()
+        self.timer = threading.Timer(timeout, self.stop) if timeout else None
+        if self.timer:
+            self.timer.daemon = True
+            self.timer.start()
+
+    def stop(self) -> None:
+        with self.lock:
+            if self.expired.is_set() or self.ended.is_set():
+                return
+            self.expired.set()
+            try:
+                if self.local:              # the whole group, also once the shell is gone and a child of it holds the output
+                    os.killpg(self.proc.pid, 9)
+                else:
+                    self.proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not self.local:
+            threading.Thread(target=self._grace, daemon=True).start()
+
+    def _grace(self) -> None:
+        stop = getattr(self.t, '_stop_master', None)
+        if not self.ended.wait(MASTER_GRACE) and stop:
+            stop()
+
+    def raise_if(self, expired: bool, what: str, timeout: float | None) -> None:
+        """The command was stopped for its time before it ended (expired, as read right after its wait), so what it sent is not all."""
+        if expired:
+            raise CommandTimeout(what, timeout or 0, None if self.local else getattr(self.t, 'target', None))
+
+    def done(self) -> None:
+        with self.lock:
+            self.ended.set()
+        if self.timer:
+            self.timer.cancel()
+
+
 @dataclass
 class Transport:
     host: str
@@ -277,31 +345,33 @@ class Transport:
             nonce = sig.nonce()
             script = sig.wrap(script, nonce)
         argv = self.argv(script)
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.local,
                                 stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, env=self.env())
         feed = None
         if stdin is not None:
             feed = threading.Thread(target=_feed, args=(proc.stdin, stdin.encode() if isinstance(stdin, str) else stdin), daemon=True)
             feed.start()
-        expired = threading.Event()
-        timer = threading.Timer(timeout, lambda: (expired.set(), proc.kill()))
-        timer.start()
+        # armed until every pipe is closed: a run that fails on the way (its output over the cap) can wait on a close as long
+        deadline = Deadline(self, proc, timeout)
         err = StderrTail(proc.stderr)
         try:
-            out = read_capped(proc, f'ssh {self.target}')
-            rc = proc.wait()
+            try:
+                out = read_capped(proc, f'ssh {self.target}')
+                rc = proc.wait()
+                timed_out = deadline.expired.is_set()     # its time was up before it ended, not while its pipes were being closed
+            finally:
+                err.join(5)
+                if feed:
+                    feed.join(5)
+                proc.stdout.close()
+                proc.stderr.close()   # waits for err's read: the master's copy of stderr ends only when it does (Deadline)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()           # a run that failed on the way (output over its cap) leaves no zombie
         finally:
-            timer.cancel()
-            err.join(5)
-            if feed:
-                feed.join(5)
-            proc.stdout.close()
-            proc.stderr.close()
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()           # a run that failed on the way (output over its cap) leaves no zombie
-        if expired.is_set():
-            raise subprocess.TimeoutExpired(argv, timeout)
+            deadline.done()
+        if timed_out:
+            raise CommandTimeout(argv, timeout, None if self.local else self.target)
         if rc == 255 and not self.local:
             said = " ".join(err.tail).strip()
             from . import pqpolicy             # a refusal over key exchange says what to do, and the host's offer is recorded
@@ -318,7 +388,7 @@ class Transport:
         if sig:
             nonce = sig.nonce()
             script = sig.wrap(script, nonce)
-        proc = subprocess.Popen(self.argv(script), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env(),
+        proc = subprocess.Popen(self.argv(script), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env(), start_new_session=self.local,
                                 stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, bufsize=1 << 20)
         proc.sf_nonce = nonce
         return proc
@@ -328,13 +398,46 @@ class Transport:
         if self.signing and getattr(proc, 'sf_nonce', None):
             self.signing.check(proc.sf_nonce, digest, stderr_tail, what)
 
+    def _control(self, command: str) -> subprocess.CompletedProcess | None:
+        """A control command (-O) to this transport's master connection, if there is one."""
+        if not self._ctl_dir:
+            return None
+        # %C hashes the HostName: the master over another path is found only with the options it was opened with
+        argv = self._base() + (['-o', f'HostName={self.via}'] if self.via else []) + ['-O', command, self.target]
+        if self.isolated:
+            argv[1:1] = ['-F', '/dev/null']
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, errors='replace', env=child_env(), timeout=10)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return None
+
+    def _stop_master(self) -> None:
+        """Ends the master connection now. -O exit alone waits for the commands riding on it to end, which is what a command that
+        hangs on the host never does: the master is killed, by the pid it says it has (-O check, "Master running (pid=N)")."""
+        if not self._ctl_dir:
+            return
+        r = self._control('check')
+        said = ''.join(x for x in (getattr(r, 'stderr', None), getattr(r, 'stdout', None)) if isinstance(x, str))
+        m = re.search(r'Master running \(pid=(\d+)\)', said)
+        self._control('exit')
+        if m and self._is_master(int(m.group(1))):     # still there (busy), and still ours: never a pid reused since
+            try:
+                os.kill(int(m.group(1)), 15)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def _is_master(self, pid: int) -> bool:
+        """pid is this transport's master: its title names our control folder ("ssh: /tmp/sfidx-ssh-.../HASH [mux]")."""
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                said = f.read()
+            return bool(self._ctl_dir) and (self._ctl_dir + '/').encode() in said and b'[mux]' in said     # not a client of it
+        except OSError:
+            return False
+
     def close(self):
         if self._ctl_dir:
-            # %C hashes the HostName: the master over another path is found only with the options it was opened with
-            argv = self._base() + (['-o', f'HostName={self.via}'] if self.via else []) + ['-O', 'exit', self.target]
-            if self.isolated:
-                argv[1:1] = ['-F', '/dev/null']
-            subprocess.run(argv, capture_output=True, env=child_env())
+            self._stop_master()
             shutil.rmtree(self._ctl_dir, ignore_errors=True)
             self._ctl_dir = None
 
@@ -457,7 +560,7 @@ echo '@@findmnt'; bounded findmnt -J -b -l -o TARGET,SOURCE,FSTYPE,SIZE,USED,OPT
 echo '@@mountinfo'; cat /proc/self/mountinfo 2>/dev/null
 echo '@@df'; bounded df -B1 -P 2>/dev/null || df -B1 -P -l 2>/dev/null
 echo '@@mergerfs'; for p in $(pgrep -x mergerfs 2>/dev/null); do xargs -0 </proc/$p/cmdline; done; awk '$1 !~ /^#/ && $3 ~ /mergerfs/ {print $1, $2}' /etc/fstab 2>/dev/null
-echo '@@fstabverify'; command -v findmnt >/dev/null 2>&1 && LC_ALL=C findmnt --verify --tab-file /etc/fstab 2>&1 | head -n 200
+echo '@@fstabverify'; command -v findmnt >/dev/null 2>&1 && LC_ALL=C bounded findmnt --verify --tab-file /etc/fstab 2>&1 | head -n 200
 echo '@@btrfs'; for d in /sys/fs/btrfs/*-*/; do [ -d "$d" ] || continue; printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$d")" "$(ls -d "$d"allocation/data/*/ 2>/dev/null | xargs -rn1 basename | paste -sd, -)" "$(ls -d "$d"allocation/metadata/*/ 2>/dev/null | xargs -rn1 basename | paste -sd, -)" "$(cat "$d"label 2>/dev/null)" "$(a="$d"allocation; v() { cat "$@" 2>/dev/null | awk '{s+=$1} END {printf "%.0f", s}'; }; printf 'dev=%s alloc=%s datat=%s datau=%s metat=%s metau=%s rsv=%s missing=%s op=%s' "$(cat "$d"devices/*/size 2>/dev/null | awk '{s+=$1*512} END {printf "%.0f", s}')" "$(v "$a"/*/disk_total)" "$(v "$a"/data/total_bytes)" "$(v "$a"/data/bytes_used)" "$(v "$a"/metadata/total_bytes)" "$(v "$a"/metadata/bytes_used)" "$(v "$a"/global_rsv_size)" "$(v "$d"devinfo/*/missing)" "$(cat "$d"exclusive_operation 2>/dev/null)")"; done
 echo '@@jobs'; for f in /var/lib/storageforge/jobs/*/runs.jsonl /var/lib/storageforge/jobs/*/state.json; do [ -r "$f" ] && tail -n 50 "$f"; done
 echo '@@clamav'; [ -r /var/lib/storageforge/clamav/last.tsv ] && head -n 5001 /var/lib/storageforge/clamav/last.tsv
