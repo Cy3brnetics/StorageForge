@@ -738,7 +738,7 @@ class BrowserSecrets(Db):
         self.assertEqual(page.input_value('#seclength'), '8')
         page.fill('#seclength', '10')
         page.fill('#sechosts', 'web')
-        page.click('#secretbox button:has-text("Make it")')
+        page.click('#secretbox button:has-text("Save secret")')
         page.wait_for_selector('#secretonce code.pub')
         shown = page.inner_text('#secretonce code.pub')
         self.assertEqual(shown, self.v.credential('grafana-admin', host='web')['password'])

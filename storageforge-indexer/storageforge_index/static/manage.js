@@ -522,7 +522,7 @@ async function viewTraffic(box) {
 }
 
 function mgApplyMapQuery(q) {
-  if (!q || typeof MP === 'undefined') return;
+  if (!q || typeof mapRouteParams !== 'function') return;
   const was = JSON.stringify(mapRouteParams());
   const preset = MP_MODES[q.get('mode')] ? q.get('mode') : q.get('layers') ? 'custom' : null;       // layers with no preset are ones picked by hand
   if (q.get('layers')) MP.layers = new Set(q.get('layers').split(','));
