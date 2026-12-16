@@ -419,7 +419,7 @@ t_sfnet_relay() { local state=${1:-present} roll=${2:-} blob=${3:-} sum=${4:-} n
         command -v socat >/dev/null || { rm -rf -- "$w"; conflict "socat did not install: a relay needs it"; return 0; }
       fi
     fi
-    if ((needsocat)) && command -v socat >/dev/null && ! socat -hh 2>/dev/null | grep -q max-children; then
+    if ((needsocat)) && command -v socat >/dev/null && ! grep -q max-children < <(socat -hh 2>/dev/null); then
       rm -rf -- "$w"; conflict "socat here is older than 1.7.4 and has no max-children, without which a flood stops the relay: nothing changed"; return 0
     fi
   fi

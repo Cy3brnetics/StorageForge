@@ -45,7 +45,7 @@ rt_os() { # what this host is: RT_ID RT_VER RT_LIKE RT_CODENAME RT_PM RT_MODE RT
   fi
   for m in apt-get dnf yum zypper pacman apk; do command -v $m >/dev/null && { RT_PM=$m; break; }; done
   [[ -e $root/run/ostree-booted ]] && RT_MODE=image
-  if command -v transactional-update >/dev/null && findmnt -no OPTIONS / 2>/dev/null | grep -qE "(^|,)ro(,|$)"; then RT_MODE=transactional; fi
+  if command -v transactional-update >/dev/null && grep -qE "(^|,)ro(,|$)" < <(findmnt -no OPTIONS / 2>/dev/null); then RT_MODE=transactional; fi
   return 0
 }
 rt_rhel_like() { local w; [[ $RT_ID == fedora ]] && return 1
@@ -59,7 +59,7 @@ rt_avail() { # package -> 0 it can be installed (or is), 1 it cannot, 2 not know
     dnf|yum) "$RT_PM" -q -C list --available "$1" >/dev/null 2>&1 && return 0
       "$RT_PM" -q -C list --installed "$1" >/dev/null 2>&1 && return 0
       "$RT_PM" -q -C repolist >/dev/null 2>&1 && return 1; return 2 ;;
-    zypper) zypper -n --no-refresh -q info "$1" 2>/dev/null | grep -q "^Name *: *$1\$" ;;
+    zypper) grep -q "^Name *: *$1\$" < <(zypper -n --no-refresh -q info "$1" 2>/dev/null) ;;
     pacman) pacman -Si "$1" >/dev/null 2>&1 || pacman -Qi "$1" >/dev/null 2>&1 ;;
     apk) apk add --simulate "$1" >/dev/null 2>&1 ;;
     *) return 1 ;;
@@ -234,7 +234,7 @@ rt_linger() {
   act "loginctl enable-linger $user, so their containers run without a login" && try loginctl enable-linger "$user"
 }
 rt_group() { # user group
-  if id -nG "$1" 2>/dev/null | tr " " "\n" | grep -qx "$2"; then ok "$1 is in the group $2"; return 0; fi
+  if grep -qx "$2" < <(id -nG "$1" 2>/dev/null | tr " " "\n"); then ok "$1 is in the group $2"; return 0; fi
   getent group "$2" >/dev/null || { ((APPLY)) && conflict "there is no group $2"; return 0; }
   act "add $1 to the group $2" && try usermod -aG "$2" "$1"
 }
