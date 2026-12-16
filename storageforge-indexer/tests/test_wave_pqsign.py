@@ -616,6 +616,19 @@ class Runner(unittest.TestCase):
             self.refused(self.v2(pq=self.other_pq), 'not by the key pinned here')
             self.ran(self.v2())
 
+    def test_an_openssl_still_writing_its_list_is_not_one_that_cannot(self):
+        """The runner has pipefail: were the list piped into grep -q, openssl killed by SIGPIPE after the match would read as an openssl
+        without ML-DSA-87, and a host on preferred would then run the script with that signature unchecked."""
+        d = self.d / 'slow'
+        d.mkdir()
+        stand_in = d / 'openssl'
+        stand_in.write_text('#!/bin/bash\n[[ $1 == list ]] || exit 1\nprintf "  ML-DSA-87 @ default\\n"\nsleep 0.3\nprintf "  SLH-DSA @ default\\n"\n')
+        stand_in.chmod(0o755)
+        self.pin(stand_in)
+        for mode in ('required', 'preferred'):
+            (self.d / 'etc/pq_signatures').write_text(mode + '\n')
+            self.refused(self.v2(), 'openssl did not hash the message', STORAGEFORGE_RUN_OPENSSL=str(stand_in))
+
     def test_a_host_with_no_key_pinned_takes_both_versions(self):
         self.ran(deploy.request(self.key, self.me, self.script))
         self.ran(self.v2())                                  # a runner brought up to date by RUNNER_UPDATE, set up before
