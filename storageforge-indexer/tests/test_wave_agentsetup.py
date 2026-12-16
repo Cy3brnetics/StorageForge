@@ -142,9 +142,9 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.old, self.sent = False, []
         inner_send, inner_run = sfagent._send, deploy.run
 
-        def send(v, conn, name, req, timeout):
+        def send(v, conn, name, req, timeout, log=None):
             self.sent.append(req)
-            rc, out, err = inner_send(v, conn, name, req, timeout)
+            rc, out, err = inner_send(v, conn, name, req, timeout, log=log)
             if self.old and out.strip():
                 # the program of v0.6.11 never wrote the field: its answer is the same with it gone
                 reply = json.loads(out.decode().splitlines()[-1])

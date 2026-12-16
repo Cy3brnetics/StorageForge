@@ -71,10 +71,10 @@ TAG() { printf 'sf-rule-%s' "$1"; }
 
 backend() {
   if command -v firewall-cmd >/dev/null && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then echo firewalld; return; fi
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then echo ufw; return; fi
+  if command -v ufw >/dev/null && grep -q '^Status: active' < <(ufw status 2>/dev/null); then echo ufw; return; fi
   # a native nftables ruleset: a table iptables-nft does not own, and not one of ours
-  if command -v nft >/dev/null && nft list tables 2>/dev/null | grep -vE "^table (ip|ip6) (filter|nat|mangle|raw|security)$|storageforge" | grep -q .; then echo nftables; return; fi
-  if command -v iptables-save >/dev/null && iptables-save 2>/dev/null | grep -qE '^-A|^:[A-Z]+ DROP'; then echo iptables; return; fi
+  if command -v nft >/dev/null && grep -q . < <(nft list tables 2>/dev/null | grep -vE "^table (ip|ip6) (filter|nat|mangle|raw|security)$|storageforge"); then echo nftables; return; fi
+  if command -v iptables-save >/dev/null && grep -qE '^-A|^:[A-Z]+ DROP' < <(iptables-save 2>/dev/null); then echo iptables; return; fi
   if command -v nft >/dev/null; then echo nftables; return; fi
   if command -v iptables >/dev/null; then echo iptables; return; fi
   echo none
@@ -96,7 +96,7 @@ nft_drop_chains() { # hook: base chains that drop by default and would stop an a
   nft list chains 2>/dev/null | awk -v h="$1" '/^table /{fam=$2; tab=$3} /chain /{ch=$2} $0 ~ "hook " h " " && /policy drop/ {print fam, tab, ch}' \
     | grep -vE "^(ip|ip6) (filter|nat|mangle|raw|security) |storageforge" || true
 }
-nft_has() { nft list ruleset 2>/dev/null | grep -qF "comment \"$(TAG "$1")\""; }
+nft_has() { grep -qF "comment \"$(TAG "$1")\"" < <(nft list ruleset 2>/dev/null); }
 nft_ensure() { # id action proto port src iface hook
   local id=$1 action=$2 proto=$3 port=$4 src=$5 iface=$6 hook=$7 c
   nft_has "$id" && return 0
@@ -153,7 +153,7 @@ ipt_spec() { # chain proto port src iface tag
 }
 ipt_target() { if [[ $1 == deny ]]; then echo DROP; elif [[ $2 == DOCKER-USER ]]; then echo RETURN; else echo ACCEPT; fi; }
 ipt_chain() { if [[ $1 == forward ]]; then if docker_user; then echo DOCKER-USER; else echo FORWARD; fi; else echo INPUT; fi; }
-ipt_has() { local fam; for fam in 4 6; do command -v ip6tables >/dev/null || [[ $fam == 4 ]] || continue; ipt "$fam" -S 2>/dev/null | grep -qF "$(TAG "$1")" && return 0; done; return 1; }
+ipt_has() { local fam; for fam in 4 6; do command -v ip6tables >/dev/null || [[ $fam == 4 ]] || continue; grep -qF "$(TAG "$1")" < <(ipt "$fam" -S 2>/dev/null) && return 0; done; return 1; }
 ipt_ensure() { # id action proto port src iface hook
   local id=$1 action=$2 proto=$3 port=$4 src=$5 iface=$6 hook=$7 chain fams=(4) fam spec=()
   ipt_has "$id" && return 0
@@ -188,7 +188,7 @@ ufw_args() { # action proto port src iface tag
   a+=(proto "$2" from "$([[ $4 != - ]] && echo "$4" || echo any)" to any port "${3/-/:}" comment "$6")
   printf '%s\n' "${a[@]}"
 }
-ufw_has() { ufw status 2>/dev/null | grep -qF "# $(TAG "$1")"; }
+ufw_has() { grep -qF "# $(TAG "$1")" < <(ufw status 2>/dev/null); }
 ufw_remove() { # id
   local n
   while n=$(ufw status numbered 2>/dev/null | grep -F "# $(TAG "$1")" | sed -n 's/^\[ *\([0-9]*\)\].*/\1/p' | sort -rn | head -n 1); [[ -n $n ]]; do
@@ -557,7 +557,7 @@ unit_of() { # [unit]: the one named, or sf-fw-rollback when none is
   echo "$u"
 }
 unit_stop() { systemctl stop "$1.timer" 2>/dev/null; systemctl reset-failed "$1.service" "$1.timer" 2>/dev/null; return 0; }
-timer_on() { systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$1.timer"; }
+timer_on() { grep -q "$1.timer" < <(systemctl list-timers --all --no-legend 2>/dev/null); }
 arm() { # minutes [unit]: undoes what is in the unit's journal, unless `confirm` stops it first
   local mins=$1 u now at; u=$(unit_of "${2:-}") || return 2
   [[ $mins =~ ^[1-9][0-9]*$ ]] || { echo "a rollback timer is a number of minutes" >&2; return 2; }
@@ -979,7 +979,7 @@ t_selinux_relabel() { local path=$1 type=$2 now
   command -v semanage >/dev/null || { conflict "semanage is not installed"; return 0; }
   [[ -e $path ]] || { later "$path does not exist yet"; return 0; }
   now=$(stat -c %C -- "$path" 2>/dev/null)
-  if [[ $now == *":$type:"* ]] && semanage fcontext -l -C 2>/dev/null | grep -qF "$path"; then ok "$path is $type, and registered"; return 0; fi
+  if [[ $now == *":$type:"* ]] && grep -qF "$path" < <(semanage fcontext -l -C 2>/dev/null); then ok "$path is $type, and registered"; return 0; fi
   act "label $path as $type" || return 0
   semanage fcontext -a -t "$type" "$path(/.*)?" 2>/dev/null || try semanage fcontext -m -t "$type" "$path(/.*)?" || return 0
   try relabel_tree "$path" && ok "$path is $type"
@@ -1043,7 +1043,7 @@ t_mac_setup() { local framework=$1 state
 
 t_apparmor_mode() { local profile=$1 mode=$2
   command -v aa-enforce >/dev/null || { conflict "aa-enforce is not installed (apparmor-utils)"; return 0; }
-  if aa-status 2>/dev/null | awk -v m="$mode" 'index($0, "profiles are in " m) {s = 1; next} /profiles are in/ {s = 0} s' | grep -qF "$profile"; then ok "$profile is in $mode mode"; return 0; fi
+  if grep -qF "$profile" < <(aa-status 2>/dev/null | awk -v m="$mode" 'index($0, "profiles are in " m) {s = 1; next} /profiles are in/ {s = 0} s'); then ok "$profile is in $mode mode"; return 0; fi
   act "put $profile in $mode mode" || return 0
   case $mode in enforce) try aa-enforce "/etc/apparmor.d/$profile" >/dev/null ;; complain) try aa-complain "/etc/apparmor.d/$profile" >/dev/null ;; esac && ok "$profile is in $mode mode"
 }
@@ -1209,7 +1209,7 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
       if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd -q --permanent --zone=trusted --remove-interface="$iface" 2>/dev/null || true
         firewall-cmd -q --reload 2>/dev/null || true
-      elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+      elif command -v ufw >/dev/null && grep -q '^Status: active' < <(ufw status 2>/dev/null); then
         ufw delete allow in on "$iface" >/dev/null 2>&1 || true
       fi
     fi
@@ -1227,7 +1227,7 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
           firewall-cmd -q --query-port="$port/udp" 2>/dev/null || { firewall-cmd -q --permanent --add-port="$port/udp" 2>/dev/null && _fwc=1; }
           firewall-cmd -q --zone=trusted --query-interface="$iface" 2>/dev/null || { firewall-cmd -q --permanent --zone=trusted --add-interface="$iface" 2>/dev/null && _fwc=1; }
           ((_fwc)) && firewall-cmd -q --reload 2>/dev/null || true
-        elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        elif command -v ufw >/dev/null && grep -q '^Status: active' < <(ufw status 2>/dev/null); then
           ufw allow "$port/udp" >/dev/null 2>&1 || true
           ufw allow in on "$iface" >/dev/null 2>&1 || true
         fi
@@ -1255,7 +1255,7 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
       firewall-cmd -q --permanent --add-port="$port/udp" 2>/dev/null || true
       firewall-cmd -q --permanent --zone=trusted --add-interface="$iface" 2>/dev/null || true
       firewall-cmd -q --reload 2>/dev/null || true
-    elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    elif command -v ufw >/dev/null && grep -q '^Status: active' < <(ufw status 2>/dev/null); then
       ufw allow "$port/udp" >/dev/null 2>&1 || true
       ufw allow in on "$iface" >/dev/null 2>&1 || true
     fi
@@ -1327,7 +1327,7 @@ t_wg_forward() { local iface=$1 cidr=$2 state=${3:-present}
   if [[ $tool == nftables ]] && command -v nft >/dev/null; then
     nft list table inet storageforge_hub >/dev/null 2>&1 || nft add table inet storageforge_hub >/dev/null 2>&1 || :
     nft list chain inet storageforge_hub forward >/dev/null 2>&1 || nft add chain inet storageforge_hub forward "{ type filter hook forward priority -5; policy accept; }" >/dev/null 2>&1 || :
-    nft list chain inet storageforge_hub forward 2>/dev/null | grep -qF "iifname \"$iface\" oifname \"$iface\" accept" || nft add rule inet storageforge_hub forward iifname "$iface" oifname "$iface" accept >/dev/null 2>&1 || :
+    grep -qF "iifname \"$iface\" oifname \"$iface\" accept" < <(nft list chain inet storageforge_hub forward 2>/dev/null) || nft add rule inet storageforge_hub forward iifname "$iface" oifname "$iface" accept >/dev/null 2>&1 || :
   elif [[ $tool == iptables ]] && command -v iptables >/dev/null; then
     iptables -C FORWARD -i "$iface" -o "$iface" -j ACCEPT >/dev/null 2>&1 || iptables -I FORWARD 1 -i "$iface" -o "$iface" -j ACCEPT >/dev/null 2>&1 || :
   fi

@@ -2,13 +2,18 @@
    button after signing out) the page is emptied and loaded again: the proxy then sends the browser to the sign-in portal, which brings
    it back here, so nothing loaded earlier stays on screen. Signing out goes to the portal's own sign-out. */
 'use strict';
+function sfEmptyPage() {      // nothing loaded stays, and nothing still loading runs on what is left: a script that has not run yet would find no page to set up
+  sfSignedOut.gone = true;
+  window.stop();
+  document.body.replaceChildren();
+}
 function sfSignedOut(how = '', to = '') {   // how: '' | 'ended' | 'out'; to: where to go instead of this page again
   if (sfSignedOut.gone) return;
   sfSignedOut.gone = true;
   if (typeof sfLostWork === 'function') sfLostWork();      // the kernel notes what was kept and what could not be
   try { localStorage.removeItem('sf.route'); } catch { /* storage blocked */ }      // the route key of the session that is gone
   try { sessionStorage.removeItem('sf.sidebar.links'); sessionStorage.removeItem('sf.landed'); } catch { /* storage blocked */ }      // the next sign-in lands on the chosen page again
-  document.body.replaceChildren();
+  sfEmptyPage();
   if (to) { location.replace(to); return; }
   location.reload();
 }

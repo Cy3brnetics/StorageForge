@@ -154,7 +154,7 @@ class BrowserPolish(unittest.TestCase):
         page.wait_for_selector('#lock:has-text("Sign out ")')
         self.palette()
         admin = self.labels()
-        for want in ('Go to Host logs', 'Go to Admin & vault', 'Go to Security center', 'Go to Map', 'Preferences', 'Go to Storage planner'):
+        for want in ('Go to Host logs', 'Go to Admin & vault', 'Go to Security', 'Go to Network Map', 'Preferences', 'Go to Planner'):
             self.assertIn(want, admin)
         page.keyboard.press('Escape')
         page.close()
@@ -229,7 +229,7 @@ class BrowserPolish(unittest.TestCase):
         page.wait_for_selector('#lock:has-text("Sign out ")')
         page.evaluate("""() => {
             const read = Response.prototype.json;
-            Response.prototype.json = function () { sfSignedOut.gone = true; document.body.replaceChildren(); return read.call(this); };
+            Response.prototype.json = function () { sfEmptyPage(); return read.call(this); };
         }""")
         page.evaluate('void loadDupes()')
         page.wait_for_timeout(500)
@@ -245,7 +245,7 @@ class BrowserPolish(unittest.TestCase):
             const read = Response.prototype[how];
             Response.prototype[how] = function () {
               n += 1;
-              if (n === at && typeof sfSignedOut === 'function') { sfSignedOut.gone = true; document.body.replaceChildren(); }
+              if (n === at && typeof sfEmptyPage === 'function') sfEmptyPage();
               return read.call(this);
             };
           }
@@ -259,12 +259,33 @@ class BrowserPolish(unittest.TestCase):
             page.add_init_script(init)
             sign_in_page(page, self.full, 'admin', path='/healthz')
             page.evaluate(f"sessionStorage.setItem('sf.test.signout_at', '{at}')")
-            page.goto(self.full + '/')
+            page.goto(self.full + '/', wait_until='commit')                   # an emptied page stops loading, so it may never say it has loaded
             page.wait_for_timeout(800)
             for e in errors:
                 found.setdefault(e, []).append(at)
             page.close()
         self.assertEqual(found, {}, 'script errors after signing out at these answers')
+
+    def test_signing_out_before_every_script_has_run_leaves_no_script_error(self):
+        # the session check answers as soon as session.js has run, which on a slow machine is before the last scripts have: they found
+        # no page to set up (checks.js, copiesview.js, filemap.js and others, found on GitHub CI). The page after it is slow to come here.
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        errors, late, visits = [], [], []
+        page.on('pageerror', lambda e: errors.append(e.stack or str(e)))
+        sign_in_page(page, self.full, 'admin', path='/healthz')
+        page.route(self.full + '/', lambda route: route.continue_() if not visits.append(route) and len(visits) == 1 else None)
+        page.route('**/checks.js', lambda route: late.append(route))
+        page.route('**/api/me', lambda route: route.fulfill(status=401, json={'error': 'Sign in required'}))
+        page.goto(self.full + '/', wait_until='commit')
+        for _ in range(200):
+            if late and len(visits) == 2:
+                break
+            page.wait_for_timeout(50)
+        self.assertEqual((len(late), len(visits)), (1, 2))                      # a script still on its way, and the page left for the next one
+        late[0].continue_()
+        page.wait_for_timeout(1000)
+        self.assertEqual(errors, [])
 
     def test_the_theme_really_changes_the_colours_both_ways(self):
         page = self.open(self.full)
@@ -276,7 +297,7 @@ class BrowserPolish(unittest.TestCase):
         light = colour()
         self.assertNotEqual(dark, light)
         self.assertEqual(light, 'rgb(238, 241, 245)')
-        self.assertEqual(dark, 'rgb(13, 16, 21)')
+        self.assertEqual(dark, 'rgb(13, 16, 23)')
 
     def test_preferences_open_from_the_palette_and_reset(self):
         page = self.open(self.full)
@@ -352,18 +373,18 @@ class BrowserPolish(unittest.TestCase):
         self.assertEqual(len(set(looks.values())), 4, looks)                  # four states, four different looks without the colour
 
     # ── a tablet ─────────────────────────────────────────────────────────────────────────────────────────────────────
-    def overflow(self):
-        return self.page.evaluate("""() => {
-          const bar = document.querySelector('.bar'), iw = document.documentElement.clientWidth;
+    def overflow(self, bar='.bar'):
+        return self.page.evaluate("""(sel) => {
+          const bar = document.querySelector(sel), iw = document.documentElement.clientWidth;
           const out = [...bar.querySelectorAll('*')].filter((e) => e.getClientRects().length && e.getBoundingClientRect().right > iw + 0.5).map((e) => e.id || e.className || e.tagName);
           return { page: document.documentElement.scrollWidth - iw, bar: bar.scrollWidth - bar.clientWidth, out };
-        }""")
+        }""", bar)
 
     def test_the_header_does_not_overflow_on_a_tablet_in_any_view(self):
         for width in (700, 820, 1000):
             page = self.open(self.full, size={'width': width, 'height': 1180})
             page.wait_for_selector('#lock', state='attached')
-            for mode in ('topo', 'graph', 'tasks', 'map', 'scan'):
+            for mode in ('topo', 'graph', 'tasks'):
                 page.click(f'#viewmode button[data-mode="{mode}"]')
                 page.wait_for_timeout(150)
                 self.assertEqual(self.overflow(), {'page': 0, 'bar': 0, 'out': []}, (width, mode))
@@ -373,6 +394,11 @@ class BrowserPolish(unittest.TestCase):
             self.assertEqual(page.get_attribute('#hmore', 'aria-expanded'), 'true')
             self.assertTrue(page.is_visible('#toplanner') and page.is_visible('#prefs'))
             self.assertEqual(self.overflow(), {'page': 0, 'bar': 0, 'out': []}, (width, 'More open'))
+            for view, ready in (('map', '.mpbar'), ('scan', '.nscan-head')):           # these two are on the Network page now, each with a bar of its own
+                page.goto(f'{self.full}/manage#/{view}')
+                page.wait_for_selector(ready)
+                page.wait_for_timeout(150)
+                self.assertEqual(self.overflow(ready), {'page': 0, 'bar': 0, 'out': []}, (width, view))
             page.close()
 
     def test_the_header_keeps_its_controls_in_view_on_a_wide_screen(self):

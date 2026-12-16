@@ -560,7 +560,8 @@ class AgentInBash(unittest.TestCase):
         # the program sets its own PATH: the stand-ins come first in it here
         self.agent = self.d / 'storageforge-path'
         self.agent.write_text(rp.AGENT.replace('export LC_ALL=C PATH=', f'export LC_ALL=C PATH={self.bin}:', 1))
-        self.env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE': str(self.fake), 'STORAGEFORGE_PATH_CONF': str(self.d / 'path.conf')}
+        self.env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE': str(self.fake), 'STORAGEFORGE_PATH_CONF': str(self.d / 'path.conf'),
+                    'SF_SYSTEMD_RUN': str(self.d)}          # a folder that exists: a host systemd runs
 
     def run_agent(self, *args, stdin=None):
         return subprocess.run(['bash', str(self.agent), *args], input=stdin, capture_output=True, text=True, timeout=60, env=self.env)

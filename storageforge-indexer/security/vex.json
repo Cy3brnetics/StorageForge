@@ -1,9 +1,9 @@
 {
   "@context": "https://openvex.dev/ns/v0.2.0",
-  "@id": "https://storageforge.dev/vex/linux-kernel-6.18.65",
+  "@id": "https://storageforge.dev/vex/linux-kernel-6.18.68",
   "author": "StorageForge",
   "role": "Maintainer",
-  "timestamp": "2026-11-26T00:00:00Z",
+  "timestamp": "2026-12-16T14:58:41Z",
   "version": 1,
   "tooling": "storageforge-indexer/security/kernel_vex.py",
   "statements": [
@@ -13,9 +13,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -25,13 +25,45 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2016-3699"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/acpi/ (https://bugzilla.redhat.com/show_bug.cgi?id=1329653). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2017-6264"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/ (https://source.android.com/security/bulletin/2017-11-01). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2018-10840"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -45,9 +77,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -61,9 +93,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -77,9 +109,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -89,13 +121,45 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2018-14625"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/vhost/vsock.c (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=834e772c8db0c6a275d75315d90aba4ebbb1e249). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2019-14899"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "This CVE has no upstream fix; its code is in net/ipv4/ip_input.c, net/ipv4/tcp_ipv4.c, net/ipv6/ip6_input.c, net/ipv6/tcp_ipv6.c (https://www.openwall.com/lists/oss-security/2019/12/05/1). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2019-3819"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -105,19 +169,50 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2020-27815"
+        "name": "CVE-2020-16119"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/jfs/jfs_dmap.h (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c61b3e4839007668360ed8b87d7da96d2e59fc6c). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+      "impact_statement": "The fix for this CVE changes net/dccp/minisocks.c (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d9ea761fdd197351890418acd462c51f241014a7). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2020-1749"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed in mainline 5.5 (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6c8991f41546c3c472503dff1ea9daaddf9331c2), before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2021-20194"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/cgroup.c (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f4a2da755a7e1f5d845c52aee71336cee289935a). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
     },
     {
       "vulnerability": {
@@ -125,9 +220,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -137,13 +232,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2021-3864"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "This CVE has no upstream fix; its code is in fs/coredump.c, fs/exec.c, include/linux/binfmts.h (https://www.openwall.com/lists/oss-security/2021/10/20/2). None of fs/coredump.c is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt). fs/exec.c is read by the build: it sets the flag that lets a process dump core, and the flaw is the core file written because of it, which is fs/coredump.c (CONFIG_COREDUMP is not set). include/linux/binfmts.h is read by the build: a proposed fix kept a flag there for fs/exec.c, and no core file is written from it."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2022-0286"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -153,13 +264,45 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2022-0400"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "This CVE has no upstream fix; its code is in net/smc/ (https://bugzilla.redhat.com/show_bug.cgi?id=2044575). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2022-1247"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/rose/ (https://bugzilla.redhat.com/show_bug.cgi?id=2066799). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2022-3435"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -173,9 +316,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -189,9 +332,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -205,9 +348,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -221,9 +364,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -237,9 +380,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -253,9 +396,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -269,9 +412,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -285,9 +428,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -301,9 +444,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -317,9 +460,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -333,9 +476,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -349,9 +492,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -365,9 +508,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -381,9 +524,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -397,9 +540,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -409,13 +552,45 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2023-39179"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/ (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e202a1e8634b186da38cbbff85382ea2b9e297cf). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2023-39180"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/ (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e202a1e8634b186da38cbbff85382ea2b9e297cf). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2023-52904"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -429,9 +604,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -441,13 +616,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2023-6535"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/nvme/target/tcp.c (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=efa56305908ba20de2104f1b8508c6a7401833be). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2023-6610"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -461,9 +652,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -477,9 +668,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -493,9 +684,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -509,9 +700,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -525,9 +716,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -541,9 +732,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -553,13 +744,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-100007"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/ntfs/super.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-100072"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -573,9 +780,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -585,13 +792,1460 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-138833"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/proc/task_mmu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139079"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/media/pci/saa7134/saa7134-input.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139080"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/ocfs2/xattr.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139082"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/l2cap_sock.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139084"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/6lowpan.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139085"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/l2cap_sock.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139165"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/mgmt/user_session.c, fs/smb/server/mgmt/user_session.h, fs/smb/server/smb2pdu.c, fs/smb/server/transport_ipc.c, fs/smb/server/transport_ipc.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139192"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/cgroup/cpuset.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139194"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/cgroup/cpuset-internal.h, kernel/cgroup/cpuset.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139251"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/sched/ext/ext.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139310"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/core/bpf_sk_storage.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139311"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/bpf_local_storage.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139321"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/task_iter.c, kernel/bpf/verifier.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139402"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/vfio/pci/hisilicon/hisi_acc_vfio_pci.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139434"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/accel/amdxdna/amdxdna_gem.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139435"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes block/bio.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139455"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/cxl/core/core.h, drivers/cxl/core/pci.c, drivers/cxl/core/port.c, drivers/cxl/core/ras_rch.c, drivers/cxl/cxl.h, drivers/cxl/mem.c, drivers/cxl/pci.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139483"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/wireless/mediatek/mt76/scan.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139547"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/arena.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139565"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/intel/ice/ice_lib.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139566"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/intel/ice/ice_lib.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139671"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/accel/amdxdna/amdxdna_gem.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139738"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139774"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/accel/amdxdna/aie2_ctx.c, drivers/accel/amdxdna/amdxdna_gem.c, drivers/accel/amdxdna/amdxdna_gem.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-139795"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/microsoft/mana/gdma_main.c, drivers/net/ethernet/microsoft/mana/hw_channel.c, drivers/net/ethernet/microsoft/mana/mana_en.c, drivers/net/ethernet/microsoft/mana/mana_ethtool.c, include/net/mana/gdma.h, include/net/mana/mana.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-142814"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/ksmbd_work.c, fs/smb/server/ksmbd_work.h, fs/smb/server/mgmt/user_session.c, fs/smb/server/mgmt/user_session.h, fs/smb/server/oplock.c, fs/smb/server/oplock.h, fs/smb/server/vfs_cache.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-142815"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/connection.c, fs/smb/server/connection.h, fs/smb/server/transport_tcp.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-142930"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143038"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/client/file.c, fs/smb/client/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143053"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpio/gpiolib.c, drivers/gpio/gpiolib.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143060"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/server/mgmt/user_config.h, fs/smb/server/smb2pdu.c, fs/smb/server/smbacl.c, fs/smb/server/smbacl.h, fs/smb/server/tests/smbacl_kunit.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143077"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes arch/loongarch/kvm/intc/dmsintc.c, arch/loongarch/kvm/intc/eiointc.c, arch/loongarch/kvm/intc/ipi.c, arch/loongarch/kvm/intc/pch_pic.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143085"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/sched/ext/ext.c, kernel/sched/ext/inlines.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143187"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/tls/tls_sw.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143188"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143194"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/sched/ext/ext.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143200"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/erofs/data.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143206"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143207"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c, drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c, drivers/net/ethernet/mellanox/mlx5/core/eswitch.h, drivers/net/ethernet/mellanox/mlx5/core/eswitch_offloads.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143214"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/microsoft/mana/mana_bpf.c, drivers/net/ethernet/microsoft/mana/mana_en.c, include/net/mana/mana.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143250"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/xe/xe_guc_submit.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143259"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143278"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/ipv6/route.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143289"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143291"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/can/dev/netlink.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143293"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/block/virtio_blk.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143306"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/fixups.c, tools/testing/selftests/bpf/progs/verifier_may_goto_1.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143311"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/smp.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143312"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/smp.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143316"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes include/net/bluetooth/hci_core.h, net/bluetooth/hci_event.c, net/bluetooth/l2cap_core.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143323"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/sched/ext/ext.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143324"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/arena.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143339"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/erofs/super.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143353"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143358"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bpf/test_run.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143363"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/arena.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143367"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes arch/x86/net/bpf_jit_comp.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143383"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/wireless/ath/ath12k/dp_mon.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143390"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/wireless/ath/ath12k/mac.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143470"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/netfilter/ipvs/ip_vs_conn.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143471"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes include/net/ip_vs.h, net/netfilter/ipvs/ip_vs_conn.c, net/netfilter/ipvs/ip_vs_sync.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143483"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes sound/core/timer.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143484"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes sound/usb/endpoint.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143505"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/client/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143574"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes include/net/ip_vs.h, net/netfilter/ipvs/ip_vs_ctl.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143627"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143650"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdkfd/kfd_chardev.c, drivers/gpu/drm/amd/amdkfd/kfd_priv.h, drivers/gpu/drm/amd/amdkfd/kfd_process_queue_manager.c, drivers/gpu/drm/amd/amdkfd/kfd_queue.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143651"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143652"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143653"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c, drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c, drivers/gpu/drm/amd/amdgpu/gfx_v12_1.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143655"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c, drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c, drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h, drivers/gpu/drm/amd/amdgpu/amdgpu_vm_tlb_fence.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143664"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143670"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/fixups.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143677"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/verifier.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143679"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/core/skmsg.c, net/core/sock_map.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143683"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143686"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes arch/arm64/net/bpf_jit_comp.c, kernel/bpf/helpers.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143687"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/core/bpf_sk_storage.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143700"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143701"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/fixups.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143702"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.68, before 6.18.68."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143703"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/bpf/syscall.c, kernel/bpf/verifier.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143728"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/btrfs/extent_io.c, fs/btrfs/extent_io.h, fs/btrfs/inode.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143738"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/ufs/host/ufs-mediatek.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143740"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/net/ethernet/meta/fbnic/fbnic_txrx.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143763"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/hci_sync.c, net/bluetooth/mgmt.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143775"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes arch/s390/kernel/cert_store.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143783"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes include/net/bluetooth/l2cap.h, net/bluetooth/l2cap_core.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-143784"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes net/bluetooth/l2cap_core.c, net/bluetooth/l2cap_sock.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-145909"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes fs/smb/client/cifsglob.h, fs/smb/client/file.c, fs/smb/client/smb2file.c, fs/smb/client/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-145915"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes kernel/sched/ext/ext.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-23327"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -605,9 +2259,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -621,14 +2275,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.34, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.34, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -636,9 +2290,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -652,9 +2306,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -668,9 +2322,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -684,14 +2338,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.50, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.50, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -699,9 +2353,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -715,9 +2369,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -731,9 +2385,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -747,14 +2401,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.27, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.27, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -762,9 +2416,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -778,9 +2432,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -794,9 +2448,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -810,9 +2464,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -826,9 +2480,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -838,13 +2492,28 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-43042"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.67, before 6.18.68."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-43045"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -858,9 +2527,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -874,9 +2543,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -890,14 +2559,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -905,9 +2574,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -921,9 +2590,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -937,9 +2606,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -953,9 +2622,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -969,9 +2638,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -985,9 +2654,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1001,9 +2670,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1017,9 +2686,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1033,9 +2702,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1049,9 +2718,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1065,14 +2734,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.50, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.50, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -1080,9 +2749,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1096,9 +2765,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1112,9 +2781,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1128,9 +2797,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1144,9 +2813,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1160,9 +2829,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1176,9 +2845,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1192,9 +2861,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1208,9 +2877,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1224,9 +2893,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1240,9 +2909,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1256,9 +2925,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1272,9 +2941,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1288,9 +2957,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1304,9 +2973,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1320,9 +2989,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1336,9 +3005,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1352,9 +3021,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1368,9 +3037,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1384,9 +3053,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1400,9 +3069,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1416,9 +3085,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1432,9 +3101,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1448,9 +3117,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1464,9 +3133,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1480,9 +3149,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1496,9 +3165,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1512,9 +3181,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1528,9 +3197,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1544,9 +3213,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1560,9 +3229,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1576,9 +3245,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1592,9 +3261,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1608,9 +3277,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1624,9 +3293,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1640,9 +3309,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1656,14 +3325,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.42, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.42, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -1671,9 +3340,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1687,9 +3356,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1699,13 +3368,28 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-53091"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.67, before 6.18.68."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-53102"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1719,9 +3403,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1735,9 +3419,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1751,9 +3435,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1767,9 +3451,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1783,9 +3467,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1799,9 +3483,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1815,9 +3499,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1831,9 +3515,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1847,9 +3531,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1863,9 +3547,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1879,9 +3563,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1895,9 +3579,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1911,9 +3595,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1927,9 +3611,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1939,13 +3623,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-62840"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/infiniband/hw/mana/, drivers/net/ethernet/microsoft/mana/ (https://access.redhat.com/security/cve/CVE-2026-62840). None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-63977"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1959,9 +3659,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1975,9 +3675,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -1991,9 +3691,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2007,9 +3707,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2023,9 +3723,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2039,14 +3739,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -2054,9 +3754,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2070,14 +3770,14 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "fixed",
-      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.65."
+      "status_notes": "The kernel CNA's record lists this fix on the 6.18 branch: fixed in 6.18.57, before 6.18.68."
     },
     {
       "vulnerability": {
@@ -2085,9 +3785,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2101,9 +3801,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2117,9 +3817,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2133,9 +3833,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2149,9 +3849,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2165,9 +3865,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2181,9 +3881,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2197,9 +3897,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2213,9 +3913,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2229,9 +3929,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2245,9 +3945,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2261,9 +3961,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2277,9 +3977,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2293,9 +3993,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2309,9 +4009,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2325,9 +4025,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2341,9 +4041,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2357,9 +4057,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2373,9 +4073,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2385,13 +4085,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-74314"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes include/linux/bpf.h, kernel/bpf/arraymap.c, kernel/bpf/hashtab.c, kernel/bpf/syscall.c, tools/testing/selftests/bpf/prog_tests/htab_update.c, tools/testing/selftests/bpf/prog_tests/linked_list.c, tools/testing/selftests/bpf/prog_tests/map_kptr.c, tools/testing/selftests/bpf/prog_tests/refcounted_kptr.c, tools/testing/selftests/bpf/progs/htab_update.c, tools/testing/selftests/bpf/progs/linked_list.c, tools/testing/selftests/bpf/progs/refcounted_kptr.c (https://git.kernel.org/stable/c/a3a81d247651218e47153f2d2afd7aee236726fd). None of kernel/bpf/arraymap.c, kernel/bpf/hashtab.c, kernel/bpf/syscall.c, tools/testing/selftests/bpf/prog_tests/htab_update.c, tools/testing/selftests/bpf/prog_tests/linked_list.c, tools/testing/selftests/bpf/prog_tests/map_kptr.c, tools/testing/selftests/bpf/prog_tests/refcounted_kptr.c, tools/testing/selftests/bpf/progs/htab_update.c, tools/testing/selftests/bpf/progs/linked_list.c, tools/testing/selftests/bpf/progs/refcounted_kptr.c is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt). include/linux/bpf.h is read by the build: it only gets the prototype of a function that kernel/bpf/syscall.c defines."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-74354"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2405,9 +4121,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2421,9 +4137,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2433,61 +4149,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-74752"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes include/net/sctp/auth.h, net/sctp/auth.c, net/sctp/sm_make_chunk.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-80579"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/video/fbdev/core/fbmem.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-80580"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/video/fbdev/core/fbsysfs.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-80657"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2497,29 +4165,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-80785"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/video/fbdev/core/fbsysfs.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-80899"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2529,13 +4181,29 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-89584"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes block/bio.c, block/blk-map.c, block/fops.c, fs/iomap/direct-io.c, include/linux/bio.h, include/linux/uio.h, lib/iov_iter.c (https://git.kernel.org/stable/c/14b007e178811db72fbb1ebb3535160db6ec1e6a). None of block/bio.c, block/blk-map.c, block/fops.c, fs/iomap/direct-io.c is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt). include/linux/bio.h is read by the build: it only changes the prototype of bio_iov_iter_get_pages, which is in block/bio.c (CONFIG_BLOCK is not set). include/linux/uio.h is read by the build: it only changes the prototype of iov_iter_extract_bvecs, which 6.18 does not have. lib/iov_iter.c is read by the build: the fix changes iov_iter_extract_bvecs alone, which 6.18 does not have; there the unchecked vectors are taken in block/bio.c."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-89630"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2549,9 +4217,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2565,9 +4233,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2581,9 +4249,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2593,45 +4261,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-89788"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/smb/server/mgmt/tree_connect.c, fs/smb/server/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-89805"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/drm_pagemap.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-89862"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2645,9 +4281,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2661,9 +4297,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2673,29 +4309,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-90237"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes include/net/netfilter/nf_conntrack_helper.h, net/netfilter/nf_conntrack_helper.c, net/netfilter/nft_ct.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-90256"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2709,9 +4329,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2725,9 +4345,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2737,29 +4357,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-93044"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes kernel/bpf/verifier.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-93047"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2769,29 +4373,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-93135"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes kernel/bpf/fixups.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-93181"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2801,29 +4389,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-93216"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes mm/page_owner.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-97526"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2837,9 +4409,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2853,9 +4425,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2869,9 +4441,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2885,9 +4457,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2901,9 +4473,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2917,9 +4489,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2933,9 +4505,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2949,9 +4521,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2965,9 +4537,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2981,9 +4553,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -2997,9 +4569,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3009,19 +4581,19 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98285"
+        "name": "CVE-2026-98250"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes net/bridge/br_vlan.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+      "impact_statement": "The fix for this CVE changes fs/nfsd/export.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
     },
     {
       "vulnerability": {
@@ -3029,9 +4601,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3045,9 +4617,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3061,9 +4633,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3077,9 +4649,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3093,9 +4665,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3109,9 +4681,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3125,9 +4697,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3137,45 +4709,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98364"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes net/xfrm/xfrm_policy.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-98376"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes kernel/bpf/arraymap.c, tools/testing/selftests/bpf/prog_tests/percpu_array_inner_map.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-98420"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3185,29 +4725,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98427"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes include/net/codel.h, include/net/codel_impl.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-98431"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3221,9 +4745,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3237,9 +4761,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3253,9 +4777,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3269,9 +4793,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3285,9 +4809,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3301,9 +4825,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3317,9 +4841,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3333,9 +4857,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3345,29 +4869,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98802"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes net/ipv6/seg6_local.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-98806"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3381,9 +4889,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3397,9 +4905,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3413,9 +4921,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3429,9 +4937,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3445,9 +4953,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3457,19 +4965,19 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98834"
+        "name": "CVE-2026-98869"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/mtd/mtdcore.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+      "impact_statement": "The fix for this CVE changes include/linux/bpf_verifier.h, kernel/bpf/fixups.c, kernel/bpf/liveness.c, kernel/bpf/verifier.c (https://git.kernel.org/stable/c/7ce090afbf725e25fff29caacce1eaf8459b1117). None of kernel/bpf/fixups.c, kernel/bpf/liveness.c, kernel/bpf/verifier.c is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt). include/linux/bpf_verifier.h is read by the build: it only changes a field and prototypes that the verifier, kernel/bpf/verifier.c, uses (CONFIG_BPF_SYSCALL is not set)."
     },
     {
       "vulnerability": {
@@ -3477,9 +4985,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3493,9 +5001,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3509,9 +5017,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3525,9 +5033,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3537,29 +5045,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98954"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes arch/um/drivers/vector_transports.c, drivers/net/tun.c, drivers/net/virtio_net.c, include/linux/virtio_net.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-98960"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3569,29 +5061,13 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-98966"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/net/bonding/bond_main.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
         "name": "CVE-2026-98972"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3605,9 +5081,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3617,131 +5093,19 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-99272"
+        "name": "CVE-2026-99472"
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/smb/client/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99275"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/smb/client/smb2misc.c, fs/smb/client/smb2pdu.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99337"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes arch/x86/kvm/vmx/tdx.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99369"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/nfsd/nfs4state.c, fs/nfsd/state.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99381"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes fs/smb/client/cifssmb.c, fs/smb/client/trace.h. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99493"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/s390/crypto/zcrypt_api.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99495"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/s390/crypto/zcrypt_msgtype50.c, drivers/s390/crypto/zcrypt_msgtype6.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
-    },
-    {
-      "vulnerability": {
-        "name": "CVE-2026-99571"
-      },
-      "products": [
-        {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
-          "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
-          }
-        }
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_present",
-      "impact_statement": "The fix for this CVE changes drivers/nvme/host/tcp.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+      "impact_statement": "The fix for this CVE changes include/linux/kvm_host.h, virt/kvm/kvm_main.c, virt/kvm/pfncache.c (https://git.kernel.org/stable/c/da260bcb56feeb6489a83f310308453a0a7de25e). None of virt/kvm/kvm_main.c, virt/kvm/pfncache.c is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt). include/linux/kvm_host.h is read by the build: it only gets a counter in struct kvm, which virt/kvm uses (CONFIG_VIRTUALIZATION is not set)."
     },
     {
       "vulnerability": {
@@ -3749,9 +5113,9 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
@@ -3765,15 +5129,63 @@
       },
       "products": [
         {
-          "@id": "pkg:generic/linux-kernel@6.18.65",
+          "@id": "pkg:generic/linux-kernel@6.18.68",
           "identifiers": {
-            "purl": "pkg:generic/linux-kernel@6.18.65"
+            "purl": "pkg:generic/linux-kernel@6.18.68"
           }
         }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "The fix for this CVE changes fs/smb/server/mgmt/tree_connect.c, fs/smb/server/mgmt/tree_connect.h, fs/smb/server/smb2pdu.c, fs/smb/server/vfs_cache.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-99873"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/gpu/drm/amd/amdgpu/amdgpu_device.c, drivers/gpu/drm/amd/amdkfd/kfd_device.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-99934"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/scsi/sd.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-99975"
+      },
+      "products": [
+        {
+          "@id": "pkg:generic/linux-kernel@6.18.68",
+          "identifiers": {
+            "purl": "pkg:generic/linux-kernel@6.18.68"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The fix for this CVE changes drivers/video/fbdev/core/fbcon.h, drivers/video/fbdev/core/fbcon_rotate.c. None of those files is compiled into this kernel or included by anything that is (make tinyconfig plus enclave/image/kernel.config, checked against every file the build read, for enclave/image/kernel-sources.arm64.txt, enclave/image/kernel-sources.txt)."
     }
   ]
 }

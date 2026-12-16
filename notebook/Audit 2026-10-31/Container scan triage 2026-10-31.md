@@ -71,3 +71,11 @@ Result, Trivy 0.75.0 and Grype 0.119.0 over the runtime image: **Trivy 0. Grype 
 Scanners cannot see the source-built nmap and OpenSSH. Their release notes are the check when bumping: README "Updating dependencies".
 
 Found on the way: Wolfi has no `/usr/share/zoneinfo` unless `tzdata` is installed. Without it the scheduler cannot load any zone, not even UTC. The runtime installs it, and a run of `scheduler.next_run` in a zone was checked in the image.
+
+## Rescan, 2026-12-16: the enclave's kernel moves to 6.18.68
+Grype 0.122.1 and Trivy over the runtime image. Trivy: no criticals. The kernel's findings are decided in `storageforge-indexer/security/vex.json` and `kernel_vex_manual.json`, one CVE each.
+
+| CVE | Package | Decision |
+| :-- | :-- | :-- |
+| CVE-2026-89147 | net-snmp-tools, net-snmp-libs, net-snmp-agent-libs | **Not in the image, in `.grype.yaml`**. The flaw is in snmpd's SMUX module. The image has no snmpd, and no net-snmp library or tool in it has a SMUX symbol or string. No release fixes it. Remove the entries when Wolfi marks net-snmp fixed |
+| CVE-2023-3640 | linux-kernel | **Accepted by the owner on 2026-12-16, in `.grype.yaml`.** The x86 cpu entry area's address can be found despite KASLR. `arch/x86/mm/cpu_entry_area.c` is compiled in, upstream has no fix, and the enclave's kernel has no KASLR, so the address is fixed there. It needs a local user who can run code, and the enclave runs one program. `vex.json` does not call it not affected, as the file is compiled in. Remove the entry when a 6.18 release fixes it |
