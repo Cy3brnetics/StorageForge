@@ -46,13 +46,26 @@ over the edge network, signed with its own TSIG key, when the primary sends it a
 the SOA's refresh. It keeps the zones on its run tmpfs, so a restarted exit transfers them again before it answers. A change you
 apply reaches the exits in seconds.
 
-- Each exit that is a nameserver publishes port 53 (udp and tcp). On an exit behind a Proxmox VE host, the host forwards 53 to the
-  guest too (the `edge-dnat` step's *The exit is a nameserver*); 22, 8006, 8470 and 8471 are never forwarded.
+- Each exit that is a nameserver publishes port 53 (udp and tcp), to its NSD on 5300 inside the container. On an exit behind a
+  Proxmox VE host, the host forwards 53 to the guest too (the `edge-dnat` step's *The exit is a nameserver*); 22, 8006, 8470 and 8471
+  are never forwarded. An exit installed with `install.sh --exit` needs `--exit-nameserver` (answers key `exit_nameserver=yes`) for
+  this: it publishes 53 on the exit and, on a Proxmox VE host, forwards it in the host's tables and lets it through the private
+  bridge and the Proxmox VE firewall when that is on ([With install.sh](edge-exit.md#with-installsh)). A re-run keeps it.
 - The primary answers transfers only with an exit's TSIG key, and sends NOTIFY only to the exits' edge network addresses (and an
   external secondary, below). Its API listens on `127.0.0.1` only, behind the link's TLS for the controller.
-- **Two nameservers.** Registries ask for at least two. With one exit, the plan says so (a warning, not a refusal): add a second exit,
-  or an **external secondary**, a nameserver elsewhere that transfers the zone from the exits (its name and address on the domain;
-  it may transfer from each exit without a key, from its own address only, and each exit notifies it).
+- **Two nameservers.** Registries ask for at least two names. With one exit, that exit is both `ns1.<domain>` and `ns2.<domain>`
+  (two names, two glue records, one address), and the plan warns that this is one server: while it is down, nothing answers for
+  the domain. Some registries refuse two nameservers at one address. A second exit added later takes `ns2.<domain>`: change the
+  glue of `ns2` at the registrar to its address then. Going back to one exit keeps `ns2.<domain>`, on the exit left, so the names
+  at the registrar stay. A plan that changes a domain's exits lists what to change at the registrar: each name that moves to
+  another exit with its new address, each new name, each name gone. An **external secondary** is a further nameserver elsewhere that transfers the zone from the exits (its
+  name and address on the domain; it may transfer from each exit without a key, from its own address only, and each exit
+  notifies it).
+- **The SOA** of each zone on the hidden primary names `ns1.<domain>` as its primary and `hostmaster.<domain>` as its mailbox,
+  with a serial of the date (`YYYYMMDDnn`) that goes up with each change, so the exits transfer the zone again. The controller
+  writes it when it makes the zone, and the primary's own configuration gives the same (`default-soa-content`). A zone made
+  before that, with PowerDNS's default primary name `a.misconfigured.dns.server.invalid`, is put right at the next write of the
+  domain (any applied change, or the controller's settle every 15 minutes), its serial raised and the exits notified.
 - **DNSSEC** is optional per domain (ECDSA P-256, algorithm 13, signed by the hidden primary). The page shows the DS records to give
   the registrar. It is classical, a recorded exception in the crypto inventory: there is no post-quantum algorithm a resolver
   validates.
@@ -90,7 +103,7 @@ For a domain the exits serve, set at the registrar:
 | What | Value |
 | :--- | :--- |
 | Nameservers | `ns1.<domain>`, `ns2.<domain>`, ... (and the external secondary's own name, if there is one) |
-| Glue | `ns1.<domain>` = the first exit's public address, `ns2.<domain>` = the second's, ... |
+| Glue | `ns1.<domain>` = the first exit's public address, `ns2.<domain>` = the second's, ...; with one exit, `ns1` and `ns2` both = its address |
 | DS (with DNSSEC on) | the lines the Domains page shows for the domain, after the first write |
 
 The Domains page shows all three for each domain (*Records...*, at the top). The glue records are also in the zone itself, labelled
@@ -264,7 +277,7 @@ database.
 | What | How |
 | :--- | :--- |
 | Records, validation, zone files, AXFR import | unit tests (`test_edge_dnsrecords.py`) |
-| Plans, managed records, pins and overrides, drift, import and export, the hidden primary's zones, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped API and its refusals, the LAN pushes, the wizard's domains | unit and route tests against stand-ins (`test_edge_dns.py`, `test_edge_dnsproviders.py`) |
+| Plans, managed records, pins and overrides, drift, import and export, the hidden primary's zones, their SOA and its repair, one exit as `ns1` and `ns2`, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped API and its refusals, the LAN pushes, the wizard's domains | unit and route tests against stand-ins (`test_edge_dns.py`, `test_edge_dnsproviders.py`) |
 | deSEC, Hetzner, Cloudflare, OVH, Gandi, Technitium, Pi-hole, AdGuard Home, OPNsense | **stand-ins of their APIs only**, written from their documentation: never the real services |
 | PowerDNS as the hidden primary and an exit's NSD transferring with its TSIG key, following a NOTIFY, refusing a transfer without a key | the pinned PowerDNS image and the exit's image in Docker (`test_edge_dns_live.HiddenPrimary`) |
 | acme.sh's own `dns_pdns` against the PowerDNS-compatible API, with Pebble validating the TXT at the hidden primary; a change outside a key's scope refused | the exit's image, the pinned PowerDNS and Pebble images in Docker (`test_edge_dns_live.AcmeDnsPdns`) |

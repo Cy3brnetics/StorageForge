@@ -276,12 +276,12 @@ class Controller:
         except edgenet.NetError as exc:
             self.audit(conn, 'node:' + name, 'net-join', 'refused', name, {'why': str(exc)[:300]})
 
-    def publish(self, conn, actor: str, quiet: bool = False) -> dict:
+    def publish(self, conn, actor: str, quiet: bool = False, now: int | None = None) -> dict:
         """A new bundle for every node whose network or site files changed (publish.py). quiet: a failure is audited, not raised,
         for callers whose own change is done already (an enrolment, an applied plan)."""
         from . import publish
         try:
-            return publish.publish(self, conn, actor)
+            return publish.publish(self, conn, actor, now)
         except (edgenet.NetError, bundles.BundleError, seal.SealError, ValueError) as exc:
             if not quiet:
                 raise

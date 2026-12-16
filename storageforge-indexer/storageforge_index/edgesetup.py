@@ -9,7 +9,7 @@ them (edge.deploy), the edge controller's last status (edgeconnection's cache) a
                changed since it ran, or no longer in Changes). Plans are applied in Changes only: nothing here applies one
     exits      each exit of the answers, joined or not, from the nodes the edge controller last reported
     registrar  for each domain whose nameservers are the exits: the NS records and the glue (ns1.<domain> = the first nameserver
-               exit's address, ...), and the DS records once the edge controller reports them
+               exit's address, ...; one exit is ns1 and ns2 both), and the DS records once the edge controller reports them
     dns        for a resource whose domain's DNS is kept by hand (or not named in the wizard): its records, to the exits' addresses;
                and the edge controller's name on the LAN, when its page is published on a LAN address
     page       the edge controller's page: its address, the certificate's SHA-256 to compare, the first admin, and how to read the
@@ -130,20 +130,21 @@ def _registrar_item(answers: dict, data: dict) -> dict | None:
     addr = {e.get('name'): e.get('address') for e in answers.get('exits') or [] if isinstance(e, dict)}
     out, missing = [], False
     for d in doms:
-        ns = [f'ns{i}.{d["name"]}' for i in range(1, len(d['exits']) + 1)]
+        hosts = edgedeploy.registrar_ns(d)
+        ns = [n for n, _x in hosts]
         glue = []
-        for i, x in enumerate(d['exits'], 1):
+        for n, x in hosts:
             a = addr.get(x)
             if a:
-                glue.append(_rr(f'ns{i}.{d["name"]}', _addr_type(a), a, exit=x))
+                glue.append(_rr(n, _addr_type(a), a, exit=x))
             else:
                 missing = True
-                glue.append({'name': f'ns{i}.{d["name"]}', 'type': 'A', 'value': None, 'exit': x, 'text': None})
+                glue.append({'name': n, 'type': 'A', 'value': None, 'exit': x, 'text': None})
         ds = _reported_ds(data, d['name'])
         out.append({'name': d['name'], 'nameservers': [_rr(d['name'], 'NS', n) for n in ns], 'glue': glue, 'ds': ds,
                     'ds_text': None if ds else 'Not reported by the edge controller: once DNSSEC is turned on for this domain on its page, '
                                                'the page shows the DS records to give the registrar.',
-                    'one_nameserver': len(ns) < 2})
+                    'one_server': edgedeploy.one_server_text(d) or None})
     title = 'At the registrar: the nameservers and their glue'
     if missing:
         return _item('registrar', 'unknown', title, 'An exit that is a nameserver has no public address in the plan: save the edge plan again.',

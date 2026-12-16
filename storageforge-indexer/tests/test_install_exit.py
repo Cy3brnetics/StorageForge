@@ -2,9 +2,10 @@
 firewall sends the exit its ports (docs/edge-exit.md, "Install with install.sh").
 
 Checked: the options refused before anything is cloned; install_exit against a stand-in docker (the token file, the .env and its
-CrowdSec key made once, the devices port's compose file); in a container, what goes in and that the token is on no command line; on
+CrowdSec key made once, the devices port's and a nameserver's compose files); in a container, what goes in and that the token is on no command line; on
 the private bridge, the table ip storageforge_edge_dnat word for word as storageforge_edge/composefiles.py writes it, the forward
-rules, the Proxmox VE firewall's rules only when that firewall is on, a re-run that changes nothing; the management ports never
+rules, the Proxmox VE firewall's rules only when that firewall is on, a re-run that changes nothing, a nameserver exit's 53 kept by
+a re-run until --no-exit-nameserver; the management ports never
 forwarded; the relay ports the same as the exit's compose file publishes; and nft -c on the tables, for real, in a namespace."""
 import json
 import os
@@ -58,6 +59,7 @@ class Options(Base):
         self.refused('--exit', '--edge', want='give --edge or --exit, not both')
         self.refused('--exit-wg-port', '51820', want='are for --exit')
         self.refused('--exit-token-file', tok, want='are for --exit')
+        self.refused('--exit-nameserver', want='are for --exit')
         self.refused('--exit', '--exit-wg-port', '22', want='a port from 1024 to 65535, not 22')
         for p in ('8006', '8470', '8471'):
             self.refused('--exit', '--exit-wg-port', p, want=f'{p} is a management port')
@@ -126,6 +128,43 @@ class OnThisMachine(Base):
         secret = json.loads(got.stdout)['secrets']['crowdsec-bouncer-key']
         self.assertEqual(secret.get('file'), str(self.dir / 'secrets/edge-exit.crowdsec-key'))
         self.assertNotIn('environment', secret)
+
+    def test_a_nameserver_publishes_53_until_taken_away(self):
+        ed = self.dir / 'storageforge-indexer/docker/edge-exit'
+        up = 'compose -f compose.yml -f compose.secrets.yml -f compose.nameserver.yml --env-file .env up -d --build'
+        got = self.install('--exit', '--exit-token-file', str(self.secret_file('tok', TOKEN)), '--exit-wg-port', '51820', '--exit-nameserver',
+                           '--branch', 'main')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('    ports: ["53:5300/udp", "53:5300/tcp"]\n', (ed / 'compose.nameserver.yml').read_text())
+        self.assertIn(up, self.calls())
+        self.assertIn('It publishes 80/tcp, 443/tcp, 53/tcp, 53/udp and 51820/udp', got.stdout)
+        self.assertIn('STORAGEFORGE_EDGE_NAMESERVER=yes', (ed / '.env').read_text().splitlines())
+        # again with no option: kept
+        (self.tmp / 'calls').unlink()
+        self.assertEqual(self.install('--exit', '--branch', 'main').returncode, 0)
+        self.assertIn(up, self.calls())
+        # --no-exit-nameserver takes it away, and a re-run after that leaves it away
+        for args in (('--no-exit-nameserver',), ()):
+            (self.tmp / 'calls').unlink()
+            got = self.install('--exit', *args, '--branch', 'main')
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertFalse((ed / 'compose.nameserver.yml').exists())
+            self.assertIn('compose -f compose.yml -f compose.secrets.yml --env-file .env up -d --build', self.calls())
+            self.assertNotIn('53/', got.stdout)
+
+    @unittest.skipUnless(shutil.which('docker') and subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode == 0,
+                         'needs docker compose')
+    def test_the_real_compose_file_takes_the_nameserver_ports(self):
+        real = shutil.which('docker')
+        tok = self.secret_file('tok', TOKEN)
+        self.assertEqual(self.install('--exit', '--exit-token-file', str(tok), '--exit-wg-port', '51820', '--exit-nameserver', '--branch', 'main').returncode, 0)
+        ed = self.dir / 'storageforge-indexer/docker/edge-exit'
+        shutil.copy(HERE / 'docker/edge-exit/compose.yml', ed / 'compose.yml')
+        got = subprocess.run([real, 'compose', '-f', 'compose.yml', '-f', 'compose.secrets.yml', '-f', 'compose.nameserver.yml', '--env-file', '.env',
+                              'config', '--format', 'json'], cwd=ed, capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        ports = {(p['published'], p['target'], p['protocol']) for p in json.loads(got.stdout)['services']['exit']['ports']}
+        self.assertLessEqual({('53', 5300, 'udp'), ('53', 5300, 'tcp'), ('80', 80, 'tcp')}, ports)
 
     def test_the_first_time_needs_the_token_and_the_port(self):
         got = self.install('--exit', '--exit-wg-port', '51820', '--branch', 'main')
@@ -197,6 +236,42 @@ class InAContainer(Pve):
         self.assertIn('udp dport { 51820, 51900, 41000-41015 }', (self.root / 'etc/storageforge-lxc/lxc.nft').read_text())
         self.assertEqual(self.inside()[0]['args'][-2:], ['--exit-devices-port', '51900'])
 
+    def test_a_nameserver_exit_forwards_53_until_taken_away(self):
+        fw = self.root / 'etc/pve/firewall'
+        fw.mkdir(parents=True)
+        (fw / 'cluster.fw').write_text('[OPTIONS]\nenable: 1\n')
+        (self.tmp / 'ct-ip').write_text('10.89.0.2\n')
+        dnat = self.root / 'etc/storageforge/firewall/edgednat.nft'
+        lxc = self.root / 'etc/storageforge-lxc/lxc.nft'
+        fwd = 'iifname "vmbr0" oifname "vmbr1" ip daddr 10.89.0.2 meta l4proto { tcp, udp } th dport 53 ct status dnat counter accept'
+        answers = self.tmp / 'exit.answers'
+        answers.write_text('exit=yes\nexit_wg_port=51820\nexit_nameserver=yes\n')
+        got = self.install('--answers', str(answers), '--non-interactive', '--exit-token-file', str(self.secret_file('tok', TOKEN)))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        # word for word what the edge-dnat step writes for a nameserver exit, so it can take the table over
+        self.assertEqual(dnat.read_text(), dnat_ruleset('vmbr0', '10.89.0.2', [51820], '203.0.113.7', dns=True, relay_ports=16))
+        self.assertIn(fwd, lxc.read_text())
+        self.assertEqual([x.split(' # ')[0] for x in (fw / '105.fw').read_text().splitlines() if '-dport 53 ' in x],
+                         ['IN ACCEPT -p udp -dport 53 -log nolog', 'IN ACCEPT -p tcp -dport 53 -log nolog'])
+        self.assertEqual(self.inside()[0]['args'][-1], '--exit-nameserver')
+        self.assertIn('This host forwards 80/tcp, 443/tcp, 53/tcp, 53/udp and 51820/udp 41000-41015/udp from 203.0.113.7', got.stdout)
+        # a re-run with no options keeps it: the host's tables are not rewritten without it
+        (self.tmp / 'inside').unlink()
+        (self.tmp / 'nft-calls').unlink(missing_ok=True)
+        got = self.install('--exit')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn('nft -f -', self.nft())
+        self.assertIn(' and DNS, nothing else.', dnat.read_text())
+        self.assertIn('--exit-nameserver', self.inside()[0]['args'])
+        # --no-exit-nameserver takes 53 away everywhere, and the container is told so
+        (self.tmp / 'inside').unlink()
+        got = self.install('--exit', '--no-exit-nameserver')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(dnat.read_text(), dnat_ruleset('vmbr0', '10.89.0.2', [51820], '203.0.113.7', relay_ports=16))
+        self.assertNotIn('dport 53', lxc.read_text())
+        self.assertNotIn('-dport 53 ', (fw / '105.fw').read_text())
+        self.assertIn('--no-exit-nameserver', self.inside()[0]['args'])
+
     def test_with_the_proxmox_firewall_on_its_rules_too_once(self):
         fw = self.root / 'etc/pve/firewall'
         fw.mkdir(parents=True)
@@ -252,8 +327,10 @@ class InAContainer(Pve):
 class NftCheck(Pve):
     def test_the_exit_tables_are_ones_nft_takes_and_load_at_boot(self):
         (self.tmp / 'ct-ip').write_text('10.89.0.2\n')
-        got = self.install('--exit', '--exit-wg-port', '51820', '--exit-devices-port', '51900', '--exit-token-file', str(self.secret_file('tok', TOKEN)))
+        got = self.install('--exit', '--exit-wg-port', '51820', '--exit-devices-port', '51900', '--exit-nameserver',
+                           '--exit-token-file', str(self.secret_file('tok', TOKEN)))
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('th dport 53', (self.root / 'etc/storageforge-lxc/lxc.nft').read_text())
         for name, path in (('storageforge_lxc', 'etc/storageforge-lxc/lxc.nft'), ('storageforge_edge_dnat', 'etc/storageforge/firewall/edgednat.nft')):
             got = subprocess.run(['unshare', '-rn', 'sh', '-c', f'{{ echo "table ip {name} {{}}"; echo "delete table ip {name}"; cat; }} | nft -c -f -'],
                                  input=(self.root / path).read_text(), capture_output=True, text=True)

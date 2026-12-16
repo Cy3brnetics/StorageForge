@@ -38,8 +38,9 @@ SRC = ['-v', f'{os.path.dirname(os.path.dirname(os.path.abspath(composefiles.__f
 
 # the exit's nameserver, as the exit's run loop starts it: Secondary.sync with its dns.json and its seal key, then kept running
 SECONDARY = r'''
-import json, pathlib, sys, time
+import json, os, pathlib, sys, time
 from storageforge_edge import exitdns, seal
+os.umask(0o077)                                     # as docker/edge-exit/entrypoint.sh
 state, run = pathlib.Path('/var/lib/storageforge-edge-exit'), pathlib.Path('/run/storageforge-edge-exit')
 s = exitdns.Secondary(state, run)
 print(s.sync({'dns.json': pathlib.Path('/keys/dns.json').read_text()}, seal.load('/keys/seal.key'), sys.argv[1]), flush=True)
@@ -183,8 +184,9 @@ class HiddenPrimary(LiveCase):
                'zones': [{'name': 'example.org', 'secondary': None}]}
         self.assertIsNotNone(exitdns.parse(json.dumps(cfg)))
         keys = self.tmp_keys(cfg)
+        # the exit's capabilities and no more (no DAC_OVERRIDE: its root enters only what is root's, or what it gives back to root)
         nsd = self.run_container('exit1', self.exit_ip['exit1'], '--cap-drop', 'ALL', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
-                                 '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', '--read-only', '--tmpfs', '/tmp',
+                                 '--cap-add', 'CHOWN', '--read-only', '--tmpfs', '/tmp',
                                  '--tmpfs', '/var/lib/storageforge-edge-exit:mode=0700', '--tmpfs', '/run/storageforge-edge-exit:mode=0711',
                                  '-v', f'{keys}:/keys:ro', *SRC, '--entrypoint', PY, IMAGE, '-c', SECONDARY, 'exit1')
         self.wait_for('the exit\'s nameserver answering from the transferred zone',
@@ -192,8 +194,11 @@ class HiddenPrimary(LiveCase):
         got = self.ask(nsd, '127.0.0.1', 'www.example.org', 'A', exitdns.PORT)
         self.assertTrue(got['aa'], 'authoritative')
         ns = self.ask(nsd, '127.0.0.1', 'example.org', 'NS', exitdns.PORT)
-        self.assertEqual(ns['values'], ['ns1.example.org.'], 'the domain\'s own nameserver names')
-        self.assertEqual(self.ask(nsd, '127.0.0.1', 'ns1.example.org', 'A', exitdns.PORT)['values'], ['203.0.113.7'], 'glue: the exit\'s public address')
+        self.assertEqual(ns['values'], ['ns1.example.org.', 'ns2.example.org.'], 'the domain\'s own nameserver names: one exit is both')
+        for n in ('ns1', 'ns2'):
+            self.assertEqual(self.ask(nsd, '127.0.0.1', f'{n}.example.org', 'A', exitdns.PORT)['values'], ['203.0.113.7'], 'glue: the exit\'s public address')
+        soa = self.ask(nsd, '127.0.0.1', 'example.org', 'SOA', exitdns.PORT)['values']
+        self.assertEqual([v.split()[:2] for v in soa], [['ns1.example.org.', 'hostmaster.example.org.']], 'not PowerDNS\'s default primary name')
         # a change reaches it by NOTIFY: the SOA refresh is hours, this is seconds
         self.plan('records-set', zone='example.org', set=[{'name': 'www', 'type': 'A', 'ttl': 300, 'values': ['192.0.2.11']}])
         start = time.time()
@@ -223,7 +228,7 @@ class HiddenPrimary(LiveCase):
         with open(os.path.join(keys, 'dns.json'), 'w') as f:
             json.dump(cfg, f)
         os.chmod(os.path.join(keys, 'dns.json'), 0o644)
-        os.chmod(os.path.join(keys, 'seal.key'), 0o600)   # as the exit keeps it; the container's root reads it with DAC_OVERRIDE
+        os.chmod(os.path.join(keys, 'seal.key'), 0o644)   # a copy, which the container's root (not its owner, no DAC_OVERRIDE) reads
         os.chmod(keys, 0o755)
         return keys
 

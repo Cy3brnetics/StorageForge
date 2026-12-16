@@ -3,6 +3,8 @@ default deny, nftables, the WAF's settings, Authelia's access_control, white-lab
 in test_edge_exit_image.py; nft -c on the ruleset is in test_edge_exit.NftCheck."""
 from __future__ import annotations
 
+import datetime as dt
+import fnmatch
 import json
 import re
 import time
@@ -148,6 +150,186 @@ class Server(unittest.TestCase):
         for v in ('$request_uri', '$args', '$query_string', '$request_body', '$request '):
             self.assertNotIn(v, fmt)
         self.assertNotIn('$request_body', main)
+
+
+# ── the log's variables, read as nginx reads the files: a request that reads a variable nothing gave a value logs a warning ──
+def _tokens(text: str):
+    """('p', '{' | '}' | ';') and ('w', a word, unquoted), nginx's way: # starts a comment only where a word would start."""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif c == '#':
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif c in '{};':
+            yield 'p', c
+            i += 1
+        elif c in '"\'':
+            j = i + 1
+            while text[j] != c:
+                j += 2 if text[j] == '\\' else 1
+            yield 'w', text[i + 1:j]
+            i = j + 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '{};':
+                j = text.index('}', j) + 1 if text.startswith('${', j) else j + 1
+            yield 'w', text[i:j]
+            i = j
+
+
+def _block(tokens, files: dict) -> list:
+    """[(args, children or None)], with include @CONF@/... read from files in its place."""
+    out, args = [], []
+    for kind, t in tokens:
+        if kind == 'w':
+            args.append(t)
+        elif t == ';':
+            if args[0] == 'include' and args[1].startswith('@CONF@/'):
+                for name in sorted(f for f in files if fnmatch.fnmatch(f, args[1][len('@CONF@/'):])):
+                    out += _block(_tokens(files[name]), files)
+            else:
+                out.append((args, None))
+            args = []
+        elif t == '{':
+            out.append((args, _block(tokens, files)))
+            args = []
+        else:
+            return out
+    return out
+
+
+def _vars(args) -> set[str]:
+    return set(re.findall(r'\$\{?(sfe_\w+)', ' '.join(args)))
+
+
+def _used(children) -> set[str]:
+    """The variables an if's or a limit_except's lines read (a set's name is not read)."""
+    out = set()
+    for args, kids in children:
+        out |= _vars(args[2:] if args[0] in ('set', 'auth_request_set') else args)
+        out |= _used(kids or [])
+    return out
+
+
+def _lines(children) -> tuple[set, set, list, list]:
+    """A server's or location's own lines: what they set for every request (a set in an if is not certain), what they read, their
+    access_log lines, and their locations."""
+    sets, used, logs, locations = set(), set(), [], []
+    for args, kids in children:
+        if args[0] == 'location':
+            locations.append((args, kids))
+            continue
+        if args[0] in ('set', 'auth_request_set'):
+            sets.add(args[1].lstrip('$'))
+            used |= _vars(args[2:])
+        elif args[0] == 'access_log':
+            logs.append(args)
+        else:
+            used |= _vars(args)
+        used |= _used(kids or [])
+    return sets, used, logs, locations
+
+
+def unset_log_variables(files: dict) -> list[str]:
+    """Each server and location of nginx.conf with the $sfe_ variables it reads, by its own lines, its server's, http's or stream's,
+    or the log formats its access_log writes (and the maps those read in turn), that no set, auth_request_set, map, geo or geoip2
+    gives a value there. A named location is checked as its own: what the location that sent the request there set is not counted."""
+    out = []
+    for args, kids in _block(_tokens(files['nginx.conf']), files):
+        if args[0] not in ('http', 'stream'):
+            continue
+        defined, needs, formats, logs, used, servers = set(), {}, {}, [], set(), []
+        for a, k in kids:
+            if a[0] == 'map':
+                captures = {c for e, _ in k for c in re.findall(r'\(\?P?<(\w+)>', e[0])}
+                defined.add(a[2].lstrip('$'))
+                needs[a[2].lstrip('$')] = (_vars(a[1:2]) | {v for e, _ in k for v in _vars(e[1:])}) - captures
+            elif a[0] == 'geo':
+                defined.add(a[-1].lstrip('$'))
+            elif a[0] == 'geoip2':
+                defined |= {e[0].lstrip('$') for e, _ in k}
+            elif a[0] == 'log_format':
+                formats[a[1]] = _vars(a[2:])
+            elif a[0] == 'access_log':
+                logs.append(a)
+            elif a[0] == 'server':
+                servers.append(k)
+            elif k is None:
+                used |= _vars(a)
+
+        def logged(levels) -> set[str]:
+            inner = next((ls for ls in reversed(levels) if ls), [])
+            return set() if any(a[1] == 'off' for a in inner) else {v for a in inner for v in formats[a[2]]}
+
+        def check(where, sets, reads, levels):
+            todo, need = list(reads | logged(levels)), set()
+            while todo:
+                v = todo.pop()
+                if v not in need:
+                    need.add(v)
+                    todo += needs.get(v, ())
+            missing = sorted(need - defined - sets)
+            if missing:
+                out.append(f'{args[0]} {where}: {", ".join(missing)}')
+
+        def walk(where, locations, sets, reads, levels):
+            for a, k in locations:
+                lsets, lused, llogs, inner = _lines(k)
+                here = f'{where} location {" ".join(a[1:])}'
+                check(here, sets | lsets, reads | lused, [*levels, llogs])
+                walk(here, inner, sets, reads | lused, [*levels, llogs])     # a location's sets are not run for its inner ones
+
+        for server in servers:
+            if (['ssl_reject_handshake', 'on'], None) in server:
+                continue                                                     # no request ever gets this far
+            sets, sused, slogs, locations = _lines(server)
+            where = ' '.join(' '.join(a) for a, _ in server if a[0] in ('listen', 'server_name'))
+            check(where, sets, used | sused, [logs, slogs])
+            walk(where, locations, sets, used | sused, [logs, slogs])
+    return out
+
+
+class LogVariables(unittest.TestCase):
+    def files(self, peers: bool, geoip: bool) -> dict:
+        from storageforge_edge import exit as ex
+        files = {**ex.sample_set(NOW), **cn.common_files(peers)}
+        client = {'address': '172.29.160.1', 'range': '172.29.160.0/24'}
+        dbs = ('/geoip/country.mmdb', '/geoip/asn.mmdb') if geoip else (None, None)
+        files.update({'geoip.conf': cn.geoip_conf(*dbs), 'geoip-stream.conf': cn.geoip_conf(*dbs, stream=True),
+                      'clock.conf': cn.clock_conf(dt.date(2026, 12, 16), 1, 1),
+                      'stream/_admin.conf': cn.admin_conf(client, ['172.29.160.2'], ('10.99.0.1', 8443)),
+                      'stream/_relay.conf': cn.relay_conf([{'name': 'ssh', 'protocol': 'tcp', 'port': cn.RELAY_PORTS[0], 'from': ['10.99.0.9'],
+                                                            'targets': [{'address': '10.99.0.2', 'port': 20002, 'site': 'home'}]}])})
+        if peers:
+            files['http/_peers.conf'] = cn.peers_conf(['10.99.0.9'])
+        return files
+
+    def test_every_location_has_a_value_for_each_variable_it_reads_or_logs(self):
+        for peers in (False, True):
+            for geoip in (False, True):
+                with self.subTest(peers=peers, geoip=geoip):
+                    self.assertEqual(unset_log_variables(self.files(peers, geoip)), [])
+
+    def test_the_check_finds_a_port_80_server_without_the_sets(self):
+        files = self.files(True, False)
+        files['http/web.conf'] = re.sub(r'(listen 80;\n    server_name web\.example\.test;\n)(    set [^\n]*\n)+', r'\1', files['http/web.conf'])
+        missing = unset_log_variables(files)
+        self.assertTrue(any('server_name web.example.test location ^~ /.well-known/acme-challenge/' in m and 'sfe_resource' in m
+                            for m in missing), missing)
+        self.assertTrue(any('location @sfe_acme_peers' in m for m in missing), missing)
+
+    def test_a_certificate_check_is_logged_as_the_resources_with_verdict_acme(self):
+        files = self.files(True, False)
+        http = next(k for a, k in _block(_tokens(files['nginx.conf']), files) if a[0] == 'http')
+        servers = [k for a, k in http if a[0] == 'server']
+        port80 = next(k for k in servers if (['listen', '80'], None) in k and (['server_name', 'web.example.test'], None) in k)
+        self.assertIn((['set', '$sfe_resource', 'web'], None), port80)
+        acme = next(k for a, k in port80 if a[:3] == ['location', '^~', '/.well-known/acme-challenge/'])
+        self.assertIn((['set', '$sfe_verdict', 'acme'], None), acme)
+        self.assertNotIn('auth_request', str(port80), 'no sign-in and no rule before a certificate check')
 
 
 class Waf(unittest.TestCase):

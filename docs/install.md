@@ -79,7 +79,7 @@ The password is never part of it: give it in `STORAGEFORGE_ADMIN_PASSWORD`. Nor 
 | Option | What it does |
 | :--- | :--- |
 | `--branch NAME` | Run `main`, `mcp`, `proxy`, `mcp-proxy` or `sf-files` instead of the latest release |
-| `--ref REF` | Run this tag or commit |
+| `--ref REF` | Run this tag or commit instead of the latest release, such as a fix that is not released yet: a commit hash (full or short) or a tag on one of the repository's branches, checked out as it is. Not with `--branch`. With `--edge` or `--exit` it runs instead of the `proxy` branch, and the next run without it goes back to that branch. On a Proxmox VE host it is passed on to the run in the container. A commit, unlike a release tag, does not name its branch, so the StorageForge stack's update channel (`STORAGEFORGE_UPDATE_CHANNEL`) is then `main`: once the fix is released, run the installer again without `--ref` (with `--branch` for another branch than `main`) |
 | `--dir DIR` | Clone into this folder |
 | `--postgres` | Use PostgreSQL: makes a `POSTGRES_PASSWORD` and sets `COMPOSE_FILE` in `.env`, so later `docker compose` commands take both files |
 | `--localhost` | Publish the web UI on 127.0.0.1 only (`STORAGEFORGE_HTTPS_BIND`) |
@@ -137,7 +137,7 @@ The keys are `dir`, `branch` (`release`, `main`, `mcp`, `proxy`, `mcp-proxy` or 
 - No password or key goes in it. A key such as `admin_password` or a value that looks like a Tailscale key is refused. `admin_password_file` and `tailscale_authkey_file` name files that hold one, on their first line; each must be yours or root's, and no one else may read or write it (mode 0600). `STORAGEFORGE_ADMIN_PASSWORD` and `STORAGEFORGE_TS_AUTHKEY` win over them, and `--tailscale-authkey-file` given as an option wins over `STORAGEFORGE_TS_AUTHKEY`. An option about Tailscale (`--tailscale-authkey-file`, `--tailscale-hostname`) wins over `tailscale=no` in the file.
 - In a terminal, it asks the questions with the file's answers already chosen, as `--interactive` does. With `--non-interactive`, or with no terminal, it installs straight through.
 - `edge=yes`, `domain`, `bind` and `edge_public` install SF Edge's controller alone ([SF Edge on its own](edge-standalone.md)), with `dir`, `branch`, `port`, `admin_user`, `admin_email` and `admin_password_file`; the StorageForge stack's keys and the `tailscale` ones are refused with it.
-- `exit=yes`, `exit_token_file`, `exit_wg_port` and `exit_devices_port` install an SF Edge exit ([With install.sh](edge-exit.md#with-installsh)); the StorageForge stack's keys and the `tailscale` ones are refused with it.
+- `exit=yes`, `exit_token_file`, `exit_wg_port`, `exit_devices_port` and `exit_nameserver` install an SF Edge exit ([With install.sh](edge-exit.md#with-installsh)); the StorageForge stack's keys and the `tailscale` ones are refused with it.
 
 Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- --branch mcp --localhost`. To read the script before it runs, download it first: `curl -fsSL …/install.sh -o install.sh && less install.sh && sh install.sh`. Then go on at [Back up the vault secret now](#back-up-the-vault-secret-now).
 
@@ -685,6 +685,7 @@ docker compose up -d --build
 ```
 
 - **Before an upgrade,** read its *Upgrade notes* in the [changelog](../CHANGELOG.md). Some ask you to run a host's access script again.
+- **A fix that is not released yet:** run the installer again with `--ref COMMIT` (a commit or tag on one of the repository's branches; not with `--branch`), or check that commit out above instead of a release. The same goes for SF Edge: `install.sh --edge --ref COMMIT` for the edge controller, `install.sh --exit --ref COMMIT` for an exit ([the exit](edge-exit.md#with-installsh)).
 - **The upgrade to the sign-in service** is easiest with the installer: run it again (below). By hand, see [Upgrading to the sign-in service](#upgrading-to-the-sign-in-service).
 - **Migrations** run on start, and the web UI is unavailable while they run.
 - **To be told about releases, or have them installed,** see [Updates](operations.md#updates).

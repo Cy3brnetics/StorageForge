@@ -843,7 +843,8 @@ changes.register('edge-configure', {'group': 'Network', 'label': 'Set up edge ex
       added=True),
     F('resource', 'name', 'First resource (optional)', placeholder='files'),
     F('domain', 'text', 'Its domain', placeholder='files.example.org'),
-    F('protocol', 'choice', 'Protocol', options=['https', 'http'], default='https'),
+    F('protocol', 'choice', 'What the exit speaks to the target (visitors always get HTTPS): https if the target serves TLS, http if '
+      'it serves plain HTTP', options=['https', 'http'], default='https'),
     F('exits', 'text', 'Its exits (name:active|standby|drain, space-separated; active by default)', placeholder='exit1:active exit2:active',
       added=True),
     F('exit', 'name', 'Its exit (plans saved before several exits)', placeholder='exit1'),

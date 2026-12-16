@@ -117,8 +117,10 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
             nt['requests'] += 1
             nt['in'] += _int(line.get('bytes_in'))
             nt['out'] += _int(line.get('bytes_out'))
-            if line.get('verdict') == 'relay':
-                counted += 1          # passed on for another exit's remote device: counted there, by the exit that decided
+            if line.get('verdict') in ('relay', 'acme'):
+                # relay: passed on for another exit's remote device, counted there by the exit that decided; acme: a certificate
+                # authority checking a challenge, not a visitor of the resource
+                counted += 1
                 continue
             status, verdict = _int(line.get('status')), _text(line.get('verdict'), 10)
             denied = verdict in ('deny', 'close')

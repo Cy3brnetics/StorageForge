@@ -4,6 +4,8 @@
 # pulls its signed bundles for ever. With arguments it runs storageforge-edge-exit with them instead:
 #   docker compose -f docker/edge-exit/compose.yml exec exit storageforge-edge-exit status
 set -eu
+# Nothing is made readable to others by default: what nginx's workers, NSD and Authelia read, the exit gives its group and mode
+# itself, after making it.
 umask 077
 if [ "$#" -gt 0 ]; then
   exec storageforge-edge-exit "$@"

@@ -431,9 +431,14 @@ $('#failoverform').addEventListener('submit', (ev) => {
   plan('failover-set', Object.fromEntries(['ttl', 'heard_seconds', 'down_after', 'up_after', 'probe_every'].map((k) => [k, Number(f[k].value)])));
 });
 
-// How a resource is balanced, rate limited and how hard its WAF looks: one prompt each, empty to leave it as it is.
+// What the exit speaks to a resource's targets, how it is balanced, rate limited and how hard its WAF looks: one prompt each, empty
+// to leave it as it is. The protocol changes within its kind only (http and https, tcp and udp): the plan refuses the rest.
 function tuneResource(r) {
   const params = { name: r.name };
+  const kinds = r.protocol === 'http' || r.protocol === 'https' ? 'https (the target serves TLS) or http (plain HTTP)' : 'tcp or udp';
+  const proto = prompt(`What the exit speaks to its targets: ${kinds}. Visitors reach an HTTP resource over HTTPS either way (empty: leave it)`, r.protocol);
+  if (proto === null) return;
+  if (proto.trim() && proto.trim() !== r.protocol) params.protocol = proto.trim();
   const bal = prompt('Balancing across its targets: round_robin, least_conn or ip_hash (empty: leave it)', r.balance || '');
   if (bal === null) return;
   if (bal.trim()) params.balance = bal.trim();
@@ -991,7 +996,7 @@ function changeDomain(d) {
   const wc = confirm(`A wildcard certificate for *.${d.name}? OK for yes, Cancel for no.`);
   if (wc !== d.wildcard) p.wildcard = wc;
   if (d.hosting === 'exits') {
-    const ex = prompt('The exits that are its nameservers, in order (ns1, ns2…)', d.exits.join(', '));
+    const ex = prompt('The exits that are its nameservers, in order (ns1, ns2…; one exit is both ns1 and ns2)', d.exits.join(', '));
     if (ex === null) return;
     if (ex.trim() !== d.exits.join(', ')) p.exits = splitList(ex);
     const sec = prompt('An external secondary, as name address (empty: none)', d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '');

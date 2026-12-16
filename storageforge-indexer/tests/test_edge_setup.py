@@ -442,6 +442,19 @@ class Checklist(Case):
         self.assertEqual(fu['status'], 'action')
         self.assertIn('Every exit has joined', fu['text'])
 
+    def test_one_nameserver_exit_is_ns1_and_ns2_at_the_registrar(self):
+        got = self.save(domains=[{'name': 'example.org', 'kind': 'external', 'hosting': 'exits', 'exits': ['exit1']}])
+        dom = self.item(edgesetup.status(self.conn), 'registrar')['domains'][0]
+        self.assertEqual([n['value'] for n in dom['nameservers']], ['ns1.example.org', 'ns2.example.org'], 'as the edge controller serves it')
+        self.assertEqual([(g['name'], g['value'], g['exit']) for g in dom['glue']],
+                         [('ns1.example.org', td.PUBLIC, 'exit1'), ('ns2.example.org', td.PUBLIC, 'exit1')])
+        self.assertIn('no redundancy', dom['one_server'])
+        note = next(n for n in got['notes'] if n.startswith('example.org:'))
+        self.assertIn(f'ns1.example.org, ns2.example.org with glue ns1.example.org = {td.PUBLIC}, ns2.example.org = {td.PUBLIC}', note)
+        self.assertIn('A second exit takes ns2.example.org', note)
+        self.save()
+        self.assertIsNone(self.item(edgesetup.status(self.conn), 'registrar')['domains'][0]['one_server'], 'two exits: no warning')
+
     def test_a_save_again_keeps_the_marks_of_what_it_left_as_it_was(self):
         got = self.save()
         self.assertTrue(got['password_stored'])

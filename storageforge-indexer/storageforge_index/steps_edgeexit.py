@@ -330,6 +330,9 @@ def _check_dnat(conn, c, h, p, say):
                 'TCP or UDP resources on other ports are not forwarded by this step')
     say('note', 'the guest\'s default gateway has to be this host (its replies come back through it), and a Proxmox VE firewall that filters forwarded '
                 'traffic has to let these ports through to the guest')
+    if p.get('dns') == 'yes':
+        say('note', 'on a host install.sh --exit set up, its private bridge\'s forward chain (table ip storageforge_lxc) lets 53 through, and the exit '
+                    'it installed publishes 53, only when it ran with --exit-nameserver: run it again with that option')
     if p.get('rollback'):
         say('note', f'undone by itself in {p["rollback"]} minutes unless the next signed run from the controller, which needs the path to work, stops the timer')
 

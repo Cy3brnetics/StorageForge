@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from storageforge_edge import compile_nginx as cn
-from storageforge_edge import edgeexits, plans
+from storageforge_edge import edgeexits, edgesites, plans, resourceexits
 from storageforge_edge import exit as ex
 
 from test_edge_sites import ALL, NFT, SiteCase
@@ -109,6 +109,72 @@ class ExitPlans(SiteCase):
         self.plan('resource-change', name='files', balance='round_robin')
         self.plan('target-add', resource='files', site='home', address='192.168.1.11', port=443, backup=True)
         self.assertRegex(self.exit_files()[0]['http/files.conf'], r'server [0-9.]+:20001 weight=1 max_fails=3 fail_timeout=30s backup;')
+
+    def test_http_and_https_change_one_for_the_other_keeping_exits_targets_and_rules(self):
+        self.plan('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['192.0.2.0/24']}}])
+        self.assertIn('proxy_ssl_server_name on;', self.exit_files()[0]['http/files.conf'], 'https: the exit speaks TLS to its targets')
+        p = self.make('resource-change', name='files', protocol='http')
+        self.assertEqual((p['changes'][0]['before']['protocol'], p['changes'][0]['after']['protocol']), ('https', 'http'))
+        self.assertIn('the exit speaks http to its targets', p['summary'])
+        with self.e.ctl.connect() as conn:
+            done = plans.apply(self.e.ctl, conn, p['id'], 'authelia:alice', ALL, reconfirm='authelia-totp')
+            exits = resourceexits.exits_of(conn, 'files')
+            targets = edgesites.targets(conn, resource='files')
+        self.assertIn('exit1', done['published']['made'])
+        self.assertEqual([(x['exit'], x['role']) for x in exits], [('exit1', 'active'), ('exit2', 'standby')])
+        self.assertEqual([(t['address'], t['port'], t['weight']) for t in targets], [('192.168.1.10', 443, 2)])
+        conf = self.exit_files()[0]['http/files.conf']
+        self.assertNotIn('proxy_ssl', conf)
+        self.assertIn('192.0.2.0/24 1;', conf, 'its rules are kept')
+        self.assertIn('weight=2 max_fails=3', conf, 'its target is kept')
+        self.assertIn('listen 443 ssl;', conf, 'visitors still reach it over HTTPS')
+        self.plan('resource-change', name='files', protocol='https')
+        self.assertIn('proxy_ssl_server_name on;', self.exit_files()[0]['http/files.conf'])
+        self.refused('resource-change', 'changes nothing', name='files', protocol='https')
+        self.refused('resource-change', 'one of http, https, tcp, udp', name='files', protocol='ftp')
+        self.refused('resource-change', 'Remove it and add it again as tcp', name='files', protocol='tcp')
+
+    def test_tcp_and_udp_change_one_for_the_other_when_its_port_and_targets_allow_it(self):
+        self.plan('site-allow', name='home', allowed=['192.168.1.10:443', '192.168.1.53:53/udp', '192.168.1.53:53'])
+        self.plan('resource-add', name='dns', domain='dns.example.org', protocol='tcp', port=5353)
+        self.plan('target-add', resource='dns', site='home', address='192.168.1.53', port=53)
+        self.plan('resource-exit', name='dns', exit='exit1')
+        self.plan('rules-set', resource='dns', rules=[{'action': 'allow', 'match': {'source': ['192.0.2.0/24']}}])
+        self.refused('resource-change', 'Remove it and add it again as https', name='dns', protocol='https')
+        self.plan('resource-change', name='dns', protocol='udp')
+        self.assertIn('listen 5353 udp;', self.exit_files()[0]['stream/dns.conf'])
+        self.assertIn('192.0.2.0/24', self.exit_files()[0]['stream/dns.conf'], 'its rules are kept')
+        self.assertRegex(self.targets_conf('home'), r'forward dns udp \d+ .* 192\.168\.1\.53:53')
+        self.plan('resource-change', name='dns', protocol='tcp')
+        # the target on the allow list as tcp only: udp is refused, and so is a plan made before the allow list changed
+        early = self.make('resource-change', name='dns', protocol='udp')
+        self.plan('site-allow', name='home', allowed=['192.168.1.10:443', '192.168.1.53:53'])
+        self.refused('resource-change', r'192\.168\.1\.53:53/udp is not on home\'s allow list', name='dns', protocol='udp')
+        with self.e.ctl.connect() as conn, self.assertRaisesRegex(plans.PlanError, 'could not be applied'):
+            plans.apply(self.e.ctl, conn, early['id'], 'authelia:alice', ALL, reconfirm='authelia-totp')
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(conn.execute("SELECT protocol FROM edge_resources WHERE name = 'dns'").fetchone()[0], 'tcp')
+        self.plan('site-allow', name='home', allowed=['192.168.1.10:443', '192.168.1.53:53', '192.168.1.53:53/udp'])
+        self.plan('resource-add', name='dns2', domain='dns2.example.org', protocol='udp', port=5353)
+        self.refused('resource-change', 'udp port 5353 is another resource', name='dns', protocol='udp')
+
+    def test_an_allow_list_or_target_planned_before_a_protocol_switch_is_checked_again_when_applied(self):
+        self.plan('site-allow', name='home', allowed=['192.168.1.10:443', '192.168.1.53:53/udp', '192.168.1.53:53', '192.168.1.54:53'])
+        self.plan('resource-add', name='dns', domain='dns.example.org', protocol='tcp', port=5353)
+        self.plan('target-add', resource='dns', site='home', address='192.168.1.53', port=53)
+        self.plan('resource-exit', name='dns', exit='exit1')
+        drop_udp = self.make('site-allow', name='home', allowed=['192.168.1.10:443', '192.168.1.53:53', '192.168.1.54:53'])
+        add_54 = self.make('target-add', resource='dns', site='home', address='192.168.1.54', port=53)
+        self.plan('resource-change', name='dns', protocol='udp')
+        for early in (drop_udp, add_54):         # each was fine for tcp; for udp it would forward what the site does not allow
+            with self.e.ctl.connect() as conn, self.assertRaisesRegex(plans.PlanError, 'could not be applied'):
+                plans.apply(self.e.ctl, conn, early['id'], 'authelia:alice', ALL, reconfirm='authelia-totp')
+        conf = self.targets_conf('home')
+        self.assertNotIn('192.168.1.54:53', conf)
+        self.assertRegex(conf, r'forward dns udp \d+ .* 192\.168\.1\.53:53')
+        with self.e.ctl.connect() as conn:
+            self.assertIn('192.168.1.53:53/udp', json.loads(conn.execute(
+                "SELECT allowed_targets_json FROM edge_sites WHERE name = 'home'").fetchone()[0]))
 
     def test_acme_settings_need_the_settings_right_and_reach_the_exit(self):
         with self.e.ctl.connect() as conn, self.assertRaises(plans.PlanError) as cm:

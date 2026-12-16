@@ -33,10 +33,18 @@ class Fake:
 
 
 class FakePowerDNS(Fake):
+    # PowerDNS's own default-soa-content: what a zone made without an SOA got before the hidden primary's configuration set one
+    DEFAULT_SOA = 'a.misconfigured.dns.server.invalid hostmaster.@ 0 10800 3600 604800 3600'
+
     def __init__(self, zone='example.com', key=TOKEN):
         super().__init__(zone)
         self.key, self.meta, self.tsig, self.notified, self.crypto = key, {}, {}, [], {}
         self.kinds = {zone: 'Native'} if zone else {}
+        self.soa = {zone: f'ns1.{zone}. h.{zone}. 1 1 1 1 1'} if zone else {}   # zone -> the SOA's content, as PowerDNS keeps it
+        self.default_soa = self.DEFAULT_SOA
+
+    def serial(self, zone):
+        return int(self.soa[zone].split()[2])
 
     def _fq(self, zone, name):
         return (zone + '.') if name == '@' else f'{name}.{zone}.'
@@ -57,6 +65,8 @@ class FakePowerDNS(Fake):
                 return _j(409, {'error': 'Conflict'})
             self.zones[z] = {('@', 'NS'): {'ttl': 3600, 'values': sorted(p.get('nameservers') or [])}} if p.get('nameservers') else {}
             self.kinds[z] = p.get('kind', 'Native')
+            given = [r['content'] for rs in p.get('rrsets') or [] if rs['type'] == 'SOA' for r in rs['records']]
+            self.soa[z] = given[0] if given else self.default_soa.replace('@', z)
             return _j(201, {'name': p['name']})
         if rest == '/tsigkeys':
             if method == 'GET':
@@ -80,19 +90,22 @@ class FakePowerDNS(Fake):
         if sub == '' and method == 'GET':
             rrsets = [{'name': self._fq(z, n), 'type': t, 'ttl': s['ttl'], 'records': [{'content': v, 'disabled': False} for v in s['values']],
                        'comments': []} for (n, t), s in sorted(self.zones[z].items())]
-            rrsets.append({'name': z + '.', 'type': 'SOA', 'ttl': 3600, 'records': [{'content': f'ns1.{z}. h.{z}. 1 1 1 1 1', 'disabled': False}]})
+            rrsets.append({'name': z + '.', 'type': 'SOA', 'ttl': 3600, 'records': [{'content': self.soa.setdefault(z, f'ns1.{z}. h.{z}. 1 1 1 1 1'), 'disabled': False}]})
             return _j(200, {'name': z + '.', 'id': z + '.', 'kind': self.kinds.get(z), 'rrsets': rrsets})
         if sub == '' and method == 'PATCH':
             for rs in p['rrsets']:
                 name = rs['name'].rstrip('.')
                 rel = '@' if name == z else name[:-len(z) - 1]
-                if rs['changetype'] == 'DELETE':
+                if rs['type'] == 'SOA':
+                    self.soa[z] = rs['records'][0]['content']
+                elif rs['changetype'] == 'DELETE':
                     self.zones[z].pop((rel, rs['type']), None)
                 else:
                     self.zones[z][(rel, rs['type'])] = {'ttl': rs['ttl'], 'values': sorted(r['content'] for r in rs['records'])}
             return _j(204)
         if sub == '' and method == 'DELETE':
             self.zones.pop(z)
+            self.soa.pop(z, None)
             return _j(204)
         if sub == '/notify':
             self.notified.append(z)
