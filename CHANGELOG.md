@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15 — 2026-12-15
 
 ### Fixed
 - **A command that hangs on a host no longer holds a scan or a plan forever.** A command's timeout killed ssh, but over the shared master connection that was not enough: the master kept the command's error output open while the host's side ran, and the controller waited on it until that side ended, which for a command stuck on the host (a dead network mount, say) was never: a scan sat at "Reading the host" for hours. When the command has not ended a moment after its timeout, the master connection is now stopped too, and the next command opens a new one; other commands riding on it at that moment fail as on a lost connection. A timeout now says which host and how long (`ssh root@host: no answer within 90 s (the command was stopped)`) instead of printing ssh's whole command line. The same limit now covers the git survey (an hour), the container survey (15 minutes), the checksum pass (stopped after 30 minutes with nothing from the host, and then the scan finishes without new checksums instead of staying unfinished) and a TrueNAS step's command, which could also wait forever once it had timed out. The mount check in the host's inventory (`findmnt --verify`) gets 20 seconds like the rest of it, so a dead mount no longer freezes it. A local command is stopped with every process it started.
