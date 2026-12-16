@@ -200,8 +200,9 @@ class PowerDNS(Provider):
             self.req('PATCH', f'/zones/{self.zid(zone)}', {'rrsets': rrsets})
 
     # the hidden primary's extras
-    def create_zone(self, zone: str, nameservers: list[str], kind: str = 'Master', soa: str | None = None, soa_ttl: int = 3600) -> None:
-        body = {'name': zone + '.', 'kind': kind, 'nameservers': nameservers, 'soa_edit_api': 'DEFAULT'}
+    def create_zone(self, zone: str, nameservers: list[str], kind: str = 'Master', soa: str | None = None, soa_ttl: int = 3600,
+                    soa_edit: str = '') -> None:
+        body = {'name': zone + '.', 'kind': kind, 'nameservers': nameservers, 'soa_edit_api': 'DEFAULT', 'soa_edit': soa_edit}
         if soa:                  # else PowerDNS makes one from its default-soa-content
             body['rrsets'] = [{'name': zone + '.', 'type': 'SOA', 'ttl': soa_ttl, 'records': [{'content': soa, 'disabled': False}]}]
         self.req('POST', '/zones', body)
@@ -217,6 +218,9 @@ class PowerDNS(Provider):
     def set_soa(self, zone: str, content: str, ttl: int = 3600) -> None:
         self.req('PATCH', f'/zones/{self.zid(zone)}', {'rrsets': [{'name': zone + '.', 'type': 'SOA', 'ttl': ttl, 'changetype': 'REPLACE',
                                                                     'records': [{'content': content, 'disabled': False}]}]})
+
+    def set_soa_edit(self, zone: str, kind: str) -> None:
+        self.req('PUT', f'/zones/{self.zid(zone)}', {'soa_edit': kind})
 
     def delete_zone(self, zone: str) -> None:
         self.req('DELETE', f'/zones/{self.zid(zone)}', ok=(200, 204, 404))

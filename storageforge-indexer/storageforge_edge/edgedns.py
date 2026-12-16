@@ -48,6 +48,11 @@ import re
 import secrets
 import time
 
+import dns.exception
+import dns.message
+import dns.query
+import dns.rdatatype
+
 from . import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgenet, lanpush, seal, store
 
 KINDS = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'dnskey-add', 'dnskey-revoke')
@@ -61,6 +66,9 @@ TSIG_ALGORITHM = 'hmac-sha256'
 KEY_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 MAX_KEYS, MAX_SCOPES = 100, 50
 SETTLE_EVERY = 900
+SIGNATURES = 'dns_signatures'         # the setting check_signatures keeps what the exits serve in
+# new signatures come each week, when the old ones have 7 days left, and an exit has them within the SOA's refresh (3 hours)
+SIGNATURE_DAYS, SIGNATURE_TIMEOUT = 5, 3
 SENDS: dict = {}                      # tests: {'primary' or a provider kind: send}, so nothing reaches a network
 LAN_KINDS = ('technitium', 'pihole', 'adguard', 'opnsense')
 
@@ -866,7 +874,8 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
         host = target(ctl, conn, d)
         primary = d['hosting'] in ('exits', 'internal')
         if primary and _ensure_primary_zone(conn, host, d) and d['hosting'] == 'exits':
-            host.notify(zone)    # an SOA put right: at once, so a failure further on does not leave the exits on the old one till its refresh
+            # an SOA or its SOA-EDIT put right: at once, so a failure further on does not leave the exits on the old one till its refresh
+            host.notify(zone)
         caps = host.capabilities
         # a host's least TTL is taken where it is higher (deSEC's 3600 for a 60 an ACME client asks for), and never above the most
         want = {_skey(r['name'], r['type']): {**r, 'ttl': max(min(r['ttl'], dr.MAX_TTL), caps['min_ttl'])} for r in rrsets(conn, zone)
@@ -928,16 +937,24 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
 
 
 def _ensure_primary_zone(conn, host, d: dict) -> bool:
-    """The zone on the hidden primary, made with its SOA (ns1.<zone>) or that SOA put right, and its transfer settings. Returns
-    whether the SOA of a zone already there was put right, so the exits are notified."""
+    """The zone on the hidden primary, made with its SOA (ns1.<zone>) or that SOA put right, and its transfer settings. A zone the
+    exits serve has dnsprimary.SOA_EDIT, so its serial goes up when PowerDNS signs it anew. Returns whether the SOA or the SOA-EDIT of
+    a zone already there was put right, so the exits are notified."""
     zone = d['name']
     z = host.zone(zone)
     wrote = _soa(host, zone, z)
+    edit = dnsprimary.SOA_EDIT if d['hosting'] == 'exits' else ''
+    fixed = False
     if z is None:
         host.create_zone(zone, nameservers(d) if d['hosting'] == 'exits' else [f'ns1.{zone}.'],
-                         'Master' if d['hosting'] == 'exits' else 'Native', soa=wrote, soa_ttl=dnsprimary.SOA_TTL)
-    elif wrote:
-        host.set_soa(zone, wrote, dnsprimary.SOA_TTL)
+                         'Master' if d['hosting'] == 'exits' else 'Native', soa=wrote, soa_ttl=dnsprimary.SOA_TTL, soa_edit=edit)
+    else:
+        if edit and z.get('soa_edit') != edit:        # made before the controller set it; never taken off: the serial would go back
+            host.set_soa_edit(zone, edit)
+            fixed = True
+        if wrote:
+            host.set_soa(zone, wrote, dnsprimary.SOA_TTL)
+            fixed = True
     if d['hosting'] == 'exits':
         network = edgenet.load(conn)
         tsig = [r[0] for r in conn.execute('SELECT name FROM edge_dns_tsig WHERE exit IN (%s)' % ','.join('?' * len(d['exits'])),
@@ -950,7 +967,7 @@ def _ensure_primary_zone(conn, host, d: dict) -> bool:
         host.set_metadata(zone, 'TSIG-ALLOW-AXFR', tsig)
         host.set_metadata(zone, 'ALSO-NOTIFY', notify)
         host.set_metadata(zone, 'ALLOW-AXFR-FROM', allow)
-    return bool(wrote) and z is not None
+    return fixed
 
 
 def _soa(host, zone: str, z: dict | None) -> str | None:
@@ -1295,12 +1312,49 @@ def private_names(conn, resource: str) -> list[str]:
     return [f'{resource}.{row[0]}'] if row and row[0] else []
 
 
+# ── the signatures the exits serve ──────────────────────────────────
+def served_expiry(zone: str, address: str) -> int | None:
+    """When the signature over the zone's SOA, as the nameserver at address serves it, expires (epoch seconds); None: no answer, or
+    an unsigned one. Over TCP, at the exit's public address: as a resolver sees it."""
+    q = dns.message.make_query(zone + '.', dns.rdatatype.SOA, want_dnssec=True)
+    try:
+        r = dns.query.tcp(q, address, port=53, timeout=SIGNATURE_TIMEOUT)
+    except (dns.exception.DNSException, OSError, ValueError):
+        return None
+    ends = [rd.expiration for rr in r.answer if rr.rdtype == dns.rdatatype.RRSIG for rd in rr]
+    return min(ends) if ends else None
+
+
+def check_signatures(conn) -> dict:
+    """{zone: {exit: expiry}} for each signed domain the exits serve, kept for alerts(). An exit that does not answer is left out:
+    that it is down is another alert's to say (node-silent)."""
+    network, ask, out = edgenet.load(conn), SENDS.get('signatures') or served_expiry, {}
+    for d in domains(conn):
+        if d['hosting'] != 'exits' or not d['dnssec']:
+            continue
+        for x in d['exits']:
+            address = _endpoint(network, x)
+            end = ask(d['name'], address) if address else None
+            if end:
+                out.setdefault(d['name'], {})[x] = int(end)
+    store.set_setting(conn, SIGNATURES, json.dumps(out, sort_keys=True))
+    return out
+
+
 # ── alerts (monitor.py) ─────────────────────────────────────────────
-def alerts(conn) -> list[tuple[str, str, str, str, str]]:
+def alerts(conn, now: int | None = None) -> list[tuple[str, str, str, str, str]]:
     """[(kind, subject, level, title, text)]: dns-sync when a domain could not be pushed, dns-drift when its host has records
-    changed by someone else."""
+    changed by someone else, dns-signatures when an exit serves signatures that end within SIGNATURE_DAYS (check_signatures)."""
+    now = int(now if now is not None else time.time())
+    ends = json.loads(store.get_setting(conn, SIGNATURES) or '{}')
     out = []
     for d in domains(conn):
+        old = {x: t for x, t in ends.get(d['name'], {}).items() if d['dnssec'] and x in d['exits'] and t - now < SIGNATURE_DAYS * 86400}
+        if old:
+            when = ', '.join(f'{x}: {time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))}' for x, t in sorted(old.items()))
+            out.append(('dns-signatures', d['name'], 'crit', f'DNSSEC signatures of {d["name"]} are running out',
+                        f'An exit serves {d["name"]} with signatures that end soon ({when}): it has not transferred the zone since the hidden '
+                        'primary signed it anew. Once they end, resolvers that check DNSSEC no longer answer for the domain.'))
         if d['sync_error']:
             out.append(('dns-sync', d['name'], 'crit', f'DNS of {d["name"]} could not be updated',
                         f'The records of {d["name"]} could not be pushed: {d["sync_error"][:300]}'))

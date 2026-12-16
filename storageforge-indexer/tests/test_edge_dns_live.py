@@ -199,6 +199,9 @@ class HiddenPrimary(LiveCase):
             self.assertEqual(self.ask(nsd, '127.0.0.1', f'{n}.example.org', 'A', exitdns.PORT)['values'], ['203.0.113.7'], 'glue: the exit\'s public address')
         soa = self.ask(nsd, '127.0.0.1', 'example.org', 'SOA', exitdns.PORT)['values']
         self.assertEqual([v.split()[:2] for v in soa], [['ns1.example.org.', 'hostmaster.example.org.']], 'not PowerDNS\'s default primary name')
+        with self.e.ctl.connect() as conn:
+            z = edgedns.target(self.e.ctl, conn, d).zone('example.org')
+        self.assertEqual(z['soa_edit'], dnsprimary.SOA_EDIT, 'taken by the real PowerDNS: the serial goes up when it signs anew')
         # a change reaches it by NOTIFY: the SOA refresh is hours, this is seconds
         self.plan('records-set', zone='example.org', set=[{'name': 'www', 'type': 'A', 'ttl': 300, 'values': ['192.0.2.11']}])
         start = time.time()
