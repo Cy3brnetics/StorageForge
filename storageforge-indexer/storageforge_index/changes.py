@@ -1473,6 +1473,9 @@ automount_own() { local u where; u=$(automount_unit "$1"); [[ -n $u ]] || return
   where=$(systemctl show -p FragmentPath --value -- "$u" 2>/dev/null) || return 0
   case $where in ''|/run/systemd/generator*|/run/systemd/transient*) ;; *) printf '%s' "$where" ;; esac; return 0; }
 mount_fs() { SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); fs = $(i + 1) } END { print fs }' "${SF_MOUNTINFO:-/proc/self/mountinfo}"; }
+# What is mounted below a path, from the kernel's table under its real path: findmnt -r writes a space as \x20, and lists real paths,
+# so matching the path as given missed both. umount -l takes those along, so they are never left to it
+mounts_inside() { SF_T="$(mi_esc "$1")" awk 'index($5, ENVIRON["SF_T"] "/") == 1 { gsub(/\\040/, " ", $5); print $5 }' "${SF_MOUNTINFO:-/proc/self/mountinfo}" | paste -sd' ' -; }
 # What holds a mount open, one line each: the processes with their folder, root, program, a file or a mapped file in it, from the
 # links in /proc, which name the path without looking at it (readlink; a stat would hang on a dead server). Then those stuck on any
 # network server (D state, waiting in rpc or nfs/cifs/fuse): a process stuck in a stat of the path holds it with no file open in
@@ -1481,7 +1484,9 @@ holders() { set +e; local r proc=${SF_PROC:-/proc} p pid l seen=' ' links
   r=$(real_path "$1")
   holder() { local p=$proc/$1 k v rest st= uid= cmd who stuck=
     while read -r k v rest; do case $k in State:) st=$v ;; Uid:) uid=$v ;; esac; done 2>/dev/null <"$p/status"
-    cmd=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline"); cmd=${cmd% }; [[ -n $cmd ]] || cmd="[$(cat "$p/comm" 2>/dev/null)]"
+    # one line each, of a length that fits one: a sh -c with a script in it has newlines, and a cmdline may be pages long
+    cmd=$(tr '\0\n\t' '   ' 2>/dev/null <"$p/cmdline"); cmd=${cmd% }; ((${#cmd} <= 200)) || cmd="${cmd:0:200}..."
+    [[ -n $cmd ]] || cmd="[$(tr -d '\n' 2>/dev/null <"$p/comm")]"
     who=$(id -nu "$uid" 2>/dev/null) || who=$uid; [[ $st == D ]] && stuck=', stuck (D state)'
     printf 'pid %s %s: %s%s%s\n' "$1" "${who:-?}" "$cmd" "$stuck" "${2:+, $2}"; seen+="$1 "; }
   for p in "$proc"/[0-9]*; do
@@ -1512,12 +1517,30 @@ show_holders() { local out rc=0 n=0 line
   ((rc == 0)) || info "  (reading /proc did not finish in ${SF_PROBE_WAIT:-10} s: there may be more)"
   return 0
 }
-# Whether the server of a network mount answers: stat -f asks it (statfs is not cached). Given SF_PROBE_WAIT (10) s, then killed.
-# --apply only: unmount_now runs after act, so a report never looks
-server_answers() { in_time "${SF_PROBE_WAIT:-10}" stat -f -- "$1" >/dev/null; (($? != 124)); }
+# Whether the server of a network mount answers. stat -f asks it (statfs is not cached), given SF_PROBE_WAIT (10) s, then killed. A slow
+# one is not a gone one: on a slow link full of a live writer's WRITEs statfs waits behind them, so a stat that does not return is only
+# taken for gone when the server's port takes no connection either (nfs 2049, smb 445, or the port= of the mount). Where that cannot be
+# asked (another filesystem, no temp file, no /dev/tcp), it answers: the safe side. --apply only: unmount_now runs after act, so a report
+# never looks
+server_answers() { local fs src opts host port rc
+  in_time "${SF_PROBE_WAIT:-10}" stat -f -- "$1" >/dev/null; (($? == 124)) || return 0
+  read -r fs src opts < <(SF_T="$(mi_esc "$1")" awk '$5 == ENVIRON["SF_T"] { for (i = 7; i < NF && $i != "-"; i++); l = $(i + 1) " " $(i + 2) " " $(i + 3) } END { print l }' "${SF_MOUNTINFO:-/proc/self/mountinfo}")
+  case $fs in
+    nfs|nfs4) host=${src%%:/*}; host=${host#[}; host=${host%]}; port=2049 ;;
+    cifs|smb3) host=${src#//}; host=${host%%/*}; port=445 ;;
+    *) return 0 ;;
+  esac
+  [[ ,$opts, =~ ,port=([1-9][0-9]*), ]] && port=${BASH_REMATCH[1]}
+  [[ -n $host && $host != "$src" ]] || return 0
+  tcp_open "$host" "$port"; rc=$?
+  ((rc == 0 || rc == 125))            # connected, or could not even ask
+}
+# tcp_open HOST PORT: 0 when it takes a connection; bounded as the stat, and run with nothing of ours open
+tcp_open() { in_time "${SF_PROBE_WAIT:-10}" "${BASH:-bash}" -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" >/dev/null; }
 # Unmount. A network mount whose umount is still waiting after 30 s (its server gone) is detached instead. One that refuses (busy) is a
-# problem, and never forced while its server answers: whoever holds it may still write to it. When its server does not answer either,
-# it is gone and nothing more can reach it: what holds it stays stuck until a reboot, and only a lazy detach lets the run go on
+# problem, and never detached while its server answers: whoever holds it may still write to it. When its server does not answer either,
+# it is gone and nothing more can reach it: what holds it stays stuck until a reboot, and only a lazy detach lets the run go on. Lazy
+# only (no -f): -f cuts off the I/O still queued for the server, which a server that is only slow would have taken
 unmount_now() { local tgt=$1 fs pid i
   fs=$(mount_fs "$tgt")
   case $fs in nfs|nfs4|cifs|smb3|9p|ceph|glusterfs|fuse.glusterfs|fuse.sshfs|fuse.rclone|davfs|fuse.davfs2) ;; *) try umount -- "$tgt"; return ;; esac
@@ -1531,9 +1554,11 @@ unmount_now() { local tgt=$1 fs pid i
       try umount -c -- "$tgt" && return 0
       info "something uses $tgt: stop it, then rerun. What holds it:"; show_holders "$tgt"; return 1
     fi
-    info "$tgt ($fs) is in use and its server did not answer in ${SF_PROBE_WAIT:-10} s: it is gone, nothing more can be written to it, so it is detached (umount -f -l). What holds it stays stuck until the server is back or a reboot:"
+    i=$(mounts_inside "$tgt")       # a lazy detach takes them along, and nothing would show they are still mounted
+    if [[ -n $i ]]; then conflict "$tgt is in use, its server does not answer, and it has mounts inside it ($i): unmount those first, then rerun"; return 1; fi
+    info "$tgt ($fs) is in use and its server does not answer (no statfs reply in ${SF_PROBE_WAIT:-10} s, no connection to it): it is gone, nothing more can be written to it, so it is detached lazily (umount -l, without -f: what is still waiting to be written is not cut off). What holds it stays stuck until the server is back or a reboot:"
     show_holders "$tgt"
-    try umount -f -l -c -- "$tgt"; return
+    try umount -l -c -- "$tgt"; return
   fi
   mounted_real "$tgt" || return 0
   info "$tgt ($fs) did not answer in ${SF_UMOUNT_WAIT:-30} s, its server gone: detaching it (umount -f -l)"
@@ -1886,7 +1911,7 @@ t_unmount() { local tgt=$1 have inner auto own reload=
   have=$(fstab_line "$tgt"); auto=$(automount_of "$tgt"); own=$(automount_own "$tgt")
   [[ -z $own ]] || info "$(basename -- "$own") is an enabled unit of its own ($own): it mounts $tgt again at boot. Disable it to keep it off"
   if ! mounted_real "$tgt" && [[ -z $have && -z $auto ]]; then ok "not mounted, no fstab line"; return 0; fi
-  inner=$(findmnt -rn -o TARGET | awk -v t="$tgt/" 'index($0, t) == 1' | paste -sd' ' -) || true
+  inner=$(mounts_inside "$tgt") || true
   [[ -z $inner ]] || { conflict "mounted inside $tgt: $inner"; return 0; }
   if mounted_real "$tgt" && act "umount $tgt"; then unmount_now "$tgt" || return 0; ok "unmounted"; fi
   if [[ -n $auto ]] && act "stop $auto (it mounts $tgt again on its next use)"; then

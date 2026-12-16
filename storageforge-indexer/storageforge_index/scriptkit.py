@@ -654,11 +654,12 @@ CIFS_KERNEL = r"""cifs_kernel() { # the mount needs cifs and, for iocharset=utf8
 # It also looks at every target in the file, and one on a network mount whose server is gone never returns (cachyos-x8664's
 # /mnt/net/data01-tr01, 2026-12-16: an Unmount step sat at its fstab edit for good): it gets SF_VERIFY_WAIT (20) s, then
 # fstab_errors prints FSTAB_HUNG, a line no error of findmnt's looks like, and fstab_judge checks the lines of the mounts that answer.
-FSTAB_ERRORS = r"""# in_time N CMD...: CMD's output for N s at most; 124 when it had to be killed. It holds nothing of ours (the plan's lock on fd 9, the
+FSTAB_ERRORS = r"""# in_time N CMD...: CMD's output for N s at most; 124 when it had to be killed, 125 when it could not be run (no temp file: never
+# taken for "did not answer", which would read a full /tmp as a dead server). It holds nothing of ours (the plan's lock on fd 9, the
 # log's pipe), and once killed it is not waited for: a process stuck on a server that is gone dies when the kernel lets it, so
 # timeout(1), which waits for it, is not used. Plain bash, sleep and kill, so busybox hosts and hosts without timeout do the same
 in_time() { local n=$1 f pid rc=0 start=$SECONDS; shift
-  f=$(mktemp) || return 124
+  f=$(mktemp 2>/dev/null) && [[ -n $f ]] || return 125
   "$@" >"$f" 2>&1 </dev/null 9>&- & pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     # disowned: bash would print "Killed" when it next looked at its jobs
@@ -672,15 +673,19 @@ FSTAB_HUNG='?? findmnt --verify did not finish'
 fstab_errors() { local tab=${1:-/etc/fstab} out rc=0
   command -v findmnt >/dev/null || return 0
   out=$(in_time "${SF_VERIFY_WAIT:-20}" findmnt --verify --tab-file "$tab") || rc=$?
-  if ((rc == 124)); then printf '%s\n' "$FSTAB_HUNG"; return 0; fi
+  # not run at all (125) is no pass either: as unverifiable as one that hung
+  if ((rc == 124 || rc == 125)); then printf '%s\n' "$FSTAB_HUNG"; return 0; fi
   printf '%s\n' "$out" | awk '/^[0-9]+ parse errors?,/ { next } /parse error/ { print; next } /^[^ \t]/ { t = $0; next } /\[E\]/ { sub(/^[ \t]+/, ""); print t ": " $0 }' | sort -u
 }
 # TAB with the lines of what is mounted from the network (or by an automount, which mounts it when looked at) at its target, or
-# above it, made comments: they keep their place, so a parse error names the same line number. Read from the kernel's table only
-fstab_reachable() { local tab=$1 out=$2
-  awk 'FNR == NR { for (i = 7; i < NF && $i != "-"; i++); if ($(i + 1) ~ /^(nfs4?|cifs|smb3|smbfs|9p|ceph|glusterfs|davfs|fuse|fuse\..*|autofs)$/) net[$5] = 1; next }
-       !/^[[:space:]]*(#|$)/ { for (m in net) if ($2 == m || index($2, m "/") == 1) { print "#"; next } } { print }' \
-    "${SF_MOUNTINFO:-/proc/self/mountinfo}" "$tab" >"$out"
+# above it, made comments: they keep their place, so a parse error names the same line number. Read from the kernel's table only.
+# A line not in OTHER (the other side of the edit) is what the edit changed and is always kept: left out, an edit to a mounted share's
+# own line would pass unchecked. If that one hangs findmnt too, nothing could be checked, and the edit is not kept
+fstab_reachable() { local tab=$1 out=$2 other=$3
+  awk 'FILENAME == ARGV[1] { was[$0] = 1; next }
+       FILENAME == ARGV[2] { for (i = 7; i < NF && $i != "-"; i++); if ($(i + 1) ~ /^(nfs4?|cifs|smb3|smbfs|9p|ceph|glusterfs|davfs|fuse|fuse\..*|autofs)$/) net[$5] = 1; next }
+       !/^[[:space:]]*(#|$)/ && ($0 in was) { for (m in net) if ($2 == m || index($2, m "/") == 1) { print "#"; next } } { print }' \
+    "$other" "${SF_MOUNTINFO:-/proc/self/mountinfo}" "$tab" >"$out"
 }
 # fstab_judge PREV BEFORE: the errors /etc/fstab has now that PREV (its copy from before the edit, whose errors were BEFORE) did not,
 # in FSTAB_ADDED. FSTAB_CHECK: full; partial when findmnt did not finish on the whole file and the lines of network mounts were
@@ -689,9 +694,9 @@ fstab_judge() { local prev=$1 now= t
   FSTAB_BEFORE=$2; FSTAB_ADDED=; FSTAB_CHECK=full
   [[ $FSTAB_BEFORE == *"$FSTAB_HUNG"* ]] || now=$(fstab_errors)
   if [[ $FSTAB_BEFORE == *"$FSTAB_HUNG"* || $now == *"$FSTAB_HUNG"* ]]; then
-    FSTAB_CHECK=partial; t=$(mktemp)    # one name for both: a parse error names the file
-    fstab_reachable "$prev" "$t"; FSTAB_BEFORE=$(fstab_errors "$t")
-    if [[ $FSTAB_BEFORE != *"$FSTAB_HUNG"* ]]; then fstab_reachable /etc/fstab "$t"; now=$(fstab_errors "$t"); fi; rm -f "$t"
+    FSTAB_CHECK=partial; t=$(mktemp) || { FSTAB_CHECK=none; FSTAB_BEFORE=; return 0; }    # one name for both: a parse error names the file
+    fstab_reachable "$prev" "$t" /etc/fstab; FSTAB_BEFORE=$(fstab_errors "$t")
+    if [[ $FSTAB_BEFORE != *"$FSTAB_HUNG"* ]]; then fstab_reachable /etc/fstab "$t" "$prev"; now=$(fstab_errors "$t"); fi; rm -f "$t"
     if [[ $FSTAB_BEFORE == *"$FSTAB_HUNG"* || $now == *"$FSTAB_HUNG"* ]]; then FSTAB_CHECK=none; FSTAB_BEFORE=; return 0; fi
   fi
   FSTAB_ADDED=$(comm -13 <(printf '%s\n' "$FSTAB_BEFORE") <(printf '%s\n' "$now") | sed '/^$/d')

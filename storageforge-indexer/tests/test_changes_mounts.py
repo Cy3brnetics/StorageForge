@@ -36,7 +36,7 @@ top() {   # the kernel takes off the mount on top: the last line for the path
   mv "$SF_MOUNTINFO.new" "$SF_MOUNTINFO"; }
 again() { [[ -z ${REMOUNT:-} ]] || grep " $1 " "$SF_MOUNTINFO.orig" | tail -1 >>"$SF_MOUNTINFO"; }   # the automount mounts it again at once
 case " $* " in
-  *" -f -l "*) top "${@: -1}"; again "${@: -1}" ;;           # detached
+  *" -l "*) top "${@: -1}"; again "${@: -1}" ;;              # detached
   *" -c "*) [[ -n ${BUSY:-} ]] && { echo "umount: ${@: -1}: target is busy." >&2; exit 32; }
            exec sleep 5 ;;                                   # the server is gone: never answers
   *) top "${@: -1}"; again "${@: -1}" ;;
@@ -55,22 +55,37 @@ case $1 in
 esac
 """
 AUTO = 'mnt-net-data01\\x2dtr01.automount'
-# stat -f asks the server: it answers at once, or (DEAD) never; killed as a process stuck on a gone server is, by SIGKILL
+# What hangs on a dead server, as it does there: the process killed, something of it stays (a process in D state outlives SIGKILL until the
+# kernel lets go) with every fd it was given still open. Its pid goes in $T/pids, for the test to clean up
+STUCK = 'sleep 30 & echo $! >>"$T/pids"; wait'
+# stat -f asks the server: it answers at once, or (DEAD) never
 STAT = r"""#!/bin/bash
 echo "stat $*" >>"$T/stat.log"
-[[ -z ${DEAD:-} ]] || exec sleep 30
-"""
+[[ -z ${DEAD:-} ]] || { @STUCK@; }
+""".replace('@STUCK@', STUCK)
+# the server's port, asked by tcp_open: it takes a connection when UP is set (the server only slow), else it is refused
+TCP = 'tcp_open() { echo "tcp $*" >>"$T/tcp.log"; [[ -n ${UP:-} ]]; }\n'
 # findmnt --verify stats every target in the tab file: it hangs while one of them is on a dead mount (HANG: a pattern of such lines; HANG=all:
 # always). An error for a line marked sfbad, as findmnt gives it. Other uses (the inner mounts of t_unmount) find nothing
 FINDMNT = r"""#!/bin/bash
 [[ $1 == --verify ]] || exit 0
 echo "findmnt $*" >>"$T/findmnt.log"
 tab=${@: -1}
-[[ ${HANG:-} == all ]] && exec sleep 30
-[[ -n ${HANG:-} ]] && grep -v '^#' "$tab" | grep -q -- "$HANG" && exec sleep 30
+[[ ${HANG:-} == all ]] && { @STUCK@; }
+[[ -n ${HANG:-} ]] && grep -v '^#' "$tab" | grep -q -- "$HANG" && { @STUCK@; }
 grep -v '^#' "$tab" | grep -q sfbad && { printf '/mnt/c\n   [E] unreachable on boot required target\n'; exit 1; }
 exit 0
-"""
+""".replace('@STUCK@', STUCK)
+
+
+def stuck_ones_go(t):
+    """The sleeps left by a fake that hung, which outlive the test otherwise."""
+    pids = t / 'pids'
+    for pid in (pids.read_text().split() if pids.exists() else ()):
+        try:
+            os.kill(int(pid), 9)
+        except (ProcessLookupError, ValueError):
+            pass
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
@@ -78,6 +93,7 @@ class Script(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.t, True)
+        self.addCleanup(stuck_ones_go, self.t)
         (self.t / 'mountinfo').write_text(MOUNTINFO)
         (self.t / 'umount').write_text(UMOUNT)
         (self.t / 'umount').chmod(0o755)
@@ -89,12 +105,13 @@ class Script(unittest.TestCase):
             (self.t / name).chmod(0o755)
         self.log = self.t / 'log'
 
-    def bash(self, code, apply=False, stderr='', real_fstab=False, **env):
+    def bash(self, code, apply=False, stderr='', real_fstab=False, real_tcp=False, **env):
         fn = bash_fn(SRC, 'unmount_now') + bash_fn(SRC, 't_unmount') + scriptkit.FSTAB_ERRORS
         if real_fstab:     # the fstab edit checked by the fake findmnt (on PATH), not stubbed
             fn += 'unset -f findmnt; reload_systemd() { :; }; STAMP=t\n' + FSTAB_FNS
         fn = fn.replace('/etc/fstab', str(self.t / 'fstab'))   # never this machine's
-        body = PRELUDE.replace('fstab_line() { :; }; ', '') + HELPERS + ONE_LINERS.replace('/etc/fstab', str(self.t / 'fstab')) + fn + code
+        body = PRELUDE.replace('fstab_line() { :; }; ', '') + HELPERS + ONE_LINERS.replace('/etc/fstab', str(self.t / 'fstab')) + fn
+        body += ('' if real_tcp else TCP) + code      # never a connection to the addresses of the tests' table
         r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=20, env={
             **os.environ, 'PATH': f'{self.t}:{os.environ["PATH"]}', 'LOG': str(self.log), 'SF_MOUNTINFO': str(self.t / 'mountinfo'),
             'SF_UMOUNT_WAIT': '1', 'APPLY': '1' if apply else '0', 'T': str(self.t), 'TODAY': '2026-12-15', **env})
@@ -172,11 +189,71 @@ class Script(unittest.TestCase):
         start = time.monotonic()
         out = self.bash('unset -f stat; t_unmount /mnt/net/data01-tr01', apply=True, BUSY='1', DEAD='1', SF_PROBE_WAIT='1', **self.holding())
         self.assertLess(time.monotonic() - start, 6, 'the probe waits SF_PROBE_WAIT, not for the server')
-        self.assertIn('info: /mnt/net/data01-tr01 (nfs4) is in use and its server did not answer in 1 s: it is gone, nothing more can be written to it', out)
+        self.assertIn('info: /mnt/net/data01-tr01 (nfs4) is in use and its server does not answer (no statfs reply in 1 s, no connection to it): '
+                      'it is gone, nothing more can be written to it, so it is detached lazily (umount -l, without -f', out)
         self.assertIn('info:   pid 4200 4242: bash, stuck (D state)', out)
         self.assertIn('ok: unmounted', out)
-        self.assertEqual(self.calls().splitlines(), ['umount -c -- /mnt/net/data01-tr01', 'umount -f -l -c -- /mnt/net/data01-tr01'])
+        self.assertEqual((self.t / 'tcp.log').read_text(), 'tcp 10.0.0.5 2049\n')
+        # never -f: it would cut off what is still queued for the server
+        self.assertEqual(self.calls().splitlines(), ['umount -c -- /mnt/net/data01-tr01', 'umount -l -c -- /mnt/net/data01-tr01'])
         self.assertNotIn('data01-tr01', (self.t / 'mountinfo').read_text())
+
+    def test_a_busy_mount_whose_server_is_only_slow_is_never_detached(self):
+        # statfs waits behind a live writer's WRITEs on a slow link, but the server takes a connection: it is there
+        out = self.bash('unset -f stat; t_unmount /mnt/net/data01-tr01', apply=True, BUSY='1', DEAD='1', UP='1', SF_PROBE_WAIT='1',
+                        stderr='umount: /mnt/net/data01-tr01: target is busy.\n', **self.holding())
+        self.assertIn('conflict: failed: umount -c -- /mnt/net/data01-tr01', out)
+        self.assertIn('info:   pid 4100 root: vim /mnt/net/data01-tr01/notes.txt', out)
+        self.assertNotIn('-l', self.calls())
+        self.assertIn('data01-tr01', (self.t / 'mountinfo').read_text())
+
+    def test_the_server_port_comes_from_the_mount(self):
+        (self.t / 'mountinfo').write_text(MOUNTINFO + '96 22 0:64 / /mnt/v6 rw - nfs [fd00::5]:/v6 rw,vers=3,port=2050,proto=tcp\n'
+                                                      '97 22 0:65 / /mnt/fuse rw - fuse.sshfs me@host:/x rw\n')
+        out = self.bash('unset -f stat; for m in /mnt/net/data01-tr01 "/mnt/my share" /mnt/v6 /mnt/fuse; do server_answers "$m" && echo "$m: answers" || echo "$m: gone"; done',
+                        DEAD='1', SF_PROBE_WAIT='1')
+        self.assertEqual(out.splitlines(), ['/mnt/net/data01-tr01: gone', '/mnt/my share: gone', '/mnt/v6: gone',
+                                            '/mnt/fuse: answers'])     # nothing to ask that one: the safe side
+        self.assertEqual((self.t / 'tcp.log').read_text(), 'tcp 10.0.0.5 2049\ntcp nas 445\ntcp fd00::5 2050\n')
+
+    def test_tcp_open_takes_a_connection_or_says_it_cannot(self):
+        import socket
+        with socket.socket() as srv:
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            with socket.socket() as closed:          # bound, never listening: refused
+                closed.bind(('127.0.0.1', 0))
+                shut = closed.getsockname()[1]
+                out = self.bash(f'tcp_open 127.0.0.1 {port}; echo "open=$?"; tcp_open 127.0.0.1 {shut}; echo "shut=$?"', real_tcp=True, SF_PROBE_WAIT='3')
+        rc = dict(line.split('=') for line in out.split())
+        self.assertEqual(rc['open'], '0')
+        self.assertNotIn(rc['shut'], ('0', '124', '125'))
+
+    def test_no_temp_file_is_no_dead_server(self):
+        # in_time could not run the stat at all: that says nothing of the server
+        out = self.bash('unset -f stat; in_time 1 true; echo "rc=$?"; server_answers /mnt/net/data01-tr01 && echo answers || echo gone',
+                        DEAD='1', SF_PROBE_WAIT='1', TMPDIR=str(self.t / 'nowhere'))
+        self.assertEqual(out, 'rc=125\nanswers\n')
+        self.assertFalse((self.t / 'stat.log').exists())
+        self.assertFalse((self.t / 'tcp.log').exists())
+        self.assertEqual(self.bash('fstab_errors', TMPDIR=str(self.t / 'nowhere')), scriptkit_hung())
+
+    def test_mounts_inside_are_found_under_a_space_and_a_symlinked_parent(self):
+        (self.t / 'var' / 'mnt').mkdir(parents=True)
+        (self.t / 'mnt').symlink_to(self.t / 'var' / 'mnt')
+        real = (self.t / 'var' / 'mnt').resolve()
+        (self.t / 'mountinfo').write_text(MOUNTINFO + '98 92 8:33 / /mnt/my\\040share/local\\040disk rw - ext4 /dev/sdc1 rw\n'
+                                          f'99 22 0:66 / {real}/nas rw - cifs //nas/x rw\n100 99 8:34 / {real}/nas/in rw - ext4 /dev/sdd1 rw\n')
+        self.assertEqual(self.bash('mounts_inside "/mnt/my share"; mounts_inside /mnt/net/data01-tr01'), '/mnt/my share/local disk\n\n')
+        out = self.bash('t_unmount "/mnt/my share"', apply=True)
+        self.assertEqual(out, 'conflict: mounted inside /mnt/my share: /mnt/my share/local disk\n')
+        self.assertEqual(self.calls(), '')
+        # unmount_now on its own does not leave them to a lazy detach either
+        out = self.bash(f'unset -f stat; unmount_now {self.t}/mnt/nas; echo "rc=$?"', apply=True, BUSY='1', DEAD='1', SF_PROBE_WAIT='1')
+        self.assertIn(f'has mounts inside it ({real}/nas/in)', out)
+        self.assertTrue(out.endswith('rc=1\n'))
+        self.assertNotIn('-l', self.calls())
 
     def test_a_long_list_of_holders_is_cut(self):
         env = self.proc(*[(5000 + i, 0, 'S', 'x', f'cat{i}', {'cwd': '/mnt/net/data01-tr01'}, '') for i in range(13)])
@@ -189,8 +266,26 @@ class Script(unittest.TestCase):
     def test_the_probe_holds_no_lock_of_the_plan(self):
         lock = self.t / 'lock'
         self.bash(f'unset -f stat; exec 9>{lock}; flock -n 9; server_answers /mnt/net/data01-tr01 || echo gone', DEAD='1', SF_PROBE_WAIT='1')
+        self.assertTrue((self.t / 'pids').exists(), 'what the stat left behind is still there')
         r = subprocess.run(['flock', '-n', str(lock), 'true'])
         self.assertEqual(r.returncode, 0, 'the stat left hanging held the lock')
+
+    def test_a_hung_findmnt_holds_no_lock_of_the_plan(self):
+        lock = self.t / 'lock'
+        out = self.bash(f'exec 9>{lock}; flock -n 9; unset -f findmnt; fstab_errors', HANG='all', SF_VERIFY_WAIT='1')
+        self.assertEqual(out, scriptkit_hung())
+        self.assertTrue((self.t / 'pids').exists())
+        r = subprocess.run(['flock', '-n', str(lock), 'true'])
+        self.assertEqual(r.returncode, 0, 'the findmnt left hanging held the lock')
+
+    def test_a_holder_started_with_a_script_is_one_line(self):
+        long = 'x' * 500
+        env = self.proc((123, 0, 'S', 'x', 'sh -c line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12',
+                         {'cwd': '/mnt/net/data01-tr01'}, ''),
+                        (124, 0, 'S', 'x', f'python3 {long}', {'cwd': '/mnt/net/data01-tr01'}, ''))
+        out = self.bash('show_holders /mnt/net/data01-tr01', **env)
+        self.assertEqual(out.splitlines(), ['info:   pid 123 root: sh -c line1 line2 line3 line4 line5 line6 line7 line8 line9 line10 line11 line12',
+                                            'info:   pid 124 root: python3 ' + 'x' * (200 - len('python3 ')) + '...'])
 
     def dead_neighbour(self, fstab):
         """data01-tr01 to take out, and SuperShare01 still mounted from a server that is gone: findmnt --verify hangs on its line."""
@@ -214,6 +309,22 @@ class Script(unittest.TestCase):
         self.assertIn('findmnt --verify did not finish in 1 s, a mount in it does not answer. The edit only comments a line out, which adds no error: kept', out)
         self.assertIn('ok: fstab line commented out', out)
         self.assertIn('# storageforge-disabled', (self.t / 'fstab').read_text())
+
+    def test_an_edit_of_a_mounted_shares_own_line_is_still_checked(self):
+        # data01-tr01 is mounted from the network, as SuperShare01 is: its line, which the edit changes, is checked all the same
+        self.dead_neighbour('10.0.0.5:/data01 /mnt/net/data01-tr01 nfs4 _netdev 0 0\n10.0.0.9:/s /mnt/net/SuperShare01 nfs4 _netdev 0 0\n')
+        edit = (f'fstab_backup; sed -i "/data01/s|_netdev 0 0|_netdev,@ 0 0 # @|" {self.t}/fstab\n'
+                'if fstab_verify; then echo KEPT; else echo PUT-BACK; fi\n')
+        out = self.bash(edit.replace('@', 'sfbad'), apply=True, real_fstab=True, HANG='SuperShare01', SF_VERIFY_WAIT='1')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('info:   /mnt/c: [E] unreachable on boot required target', out)
+        self.assertNotIn('sfbad', (self.t / 'fstab').read_text())
+        # the dead one's own line: it hangs findmnt even alone, so nothing could check it
+        edit = f'fstab_backup; sed -i "/SuperShare01/s|_netdev|_netdev,soft|" {self.t}/fstab\nif fstab_verify; then echo KEPT; else echo PUT-BACK; fi\n'
+        out = self.bash(edit, apply=True, real_fstab=True, HANG='SuperShare01', SF_VERIFY_WAIT='1')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('the edit could not be checked, so', out)
+        self.assertNotIn('soft', (self.t / 'fstab').read_text())
 
     def add_line(self, bad=''):
         code = (f'fstab_backup; echo "srv:/c {self.t}/c nfs4 nofail 0 0 {bad}" >>{self.t}/fstab\n'
@@ -320,6 +431,73 @@ class Script(unittest.TestCase):
     def test_no_task_of_the_script_asks_mountpoint_any_more(self):
         body = SRC[SRC.index('CHANGE_BODY_3 = r"""'):SRC.index('CHANGE_TAIL = r"""')]
         self.assertNotIn('mountpoint -q', body)
+
+
+def scriptkit_hung():
+    return scriptkit.FSTAB_ERRORS.split("FSTAB_HUNG='")[1].split("'")[0] + '\n'
+
+
+@unittest.skipUnless(shutil.which('bash'), 'needs bash')
+class OtherFstabEdits(unittest.TestCase):
+    """The same bounded check where a share's deploy (shares.py) and a reinstall (reinstall.py) add a line to /etc/fstab."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.addCleanup(stuck_ones_go, self.t)
+        (self.t / 'findmnt').write_text(FINDMNT)
+        (self.t / 'findmnt').chmod(0o755)
+        (self.t / 'fstab').write_text('10.0.0.9:/s /mnt/net/SuperShare01 nfs4 _netdev 0 0\n')
+        (self.t / 'mountinfo').write_text(MOUNTINFO + '95 22 0:63 / /mnt/net/SuperShare01 rw - nfs4 10.0.0.9:/s rw\n')
+
+    def run_bash(self, code, **env):
+        stubs = ('ok() { echo "ok: $*"; }; info() { echo "info: $*"; }; conflict() { echo "conflict: $*"; }; doing() { echo "doing: $*"; }\n'
+                 'missing() { echo "missing: $*"; }; backup() { :; }; durable() { :; }\n')
+        r = subprocess.run(['bash', '-c', stubs + code.replace('/etc/fstab', str(self.t / 'fstab'))], capture_output=True, text=True, timeout=20, env={
+            **os.environ, 'PATH': f'{self.t}:{os.environ["PATH"]}', 'SF_MOUNTINFO': str(self.t / 'mountinfo'), 'T': str(self.t),
+            'SF_VERIFY_WAIT': '1', 'APPLY': '1', **env})
+        self.assertEqual(r.stderr, '')
+        return r.stdout, (self.t / 'fstab').read_text()
+
+    def reinstall(self, line, **env):
+        from storageforge_index import reinstall
+        return self.run_bash(scriptkit.FSTAB_ERRORS + bash_fn(reinstall.BODY, 'fstab_line') + f'fstab_line {self.t}/c {line!r}; echo "rc=$?"\n', **env)
+
+    def test_reinstall_takes_out_a_line_nothing_could_check(self):
+        out, fstab = self.reinstall('srv:/c /mnt/c nfs4 nofail 0 0', HANG='all')
+        self.assertIn('rc=1', out)
+        self.assertIn('could not be checked, so it was taken out', out)
+        self.assertNotIn('srv:/c', fstab)
+
+    def test_reinstall_checks_a_line_beside_a_dead_mount(self):
+        out, fstab = self.reinstall('srv:/c /mnt/c nfs4 nofail 0 0 # sfbad', HANG='SuperShare01')
+        self.assertIn('rc=1', out)
+        self.assertIn('conflict: findmnt --verify rejects this line', out)
+        self.assertNotIn('srv:/c', fstab)
+        out, fstab = self.reinstall('srv:/c /mnt/c nfs4 nofail 0 0', HANG='SuperShare01')
+        self.assertIn('rc=0', out)
+        self.assertIn('srv:/c', fstab)
+
+    def shares(self, line, **env):
+        from storageforge_index import shares
+        from test_lab_findings import functions
+        code = scriptkit.FSTAB_ERRORS + functions(shares.SHARES_BODY_3, 'fstab_before', 'fstab_after')
+        return self.run_bash(code + f'fstab_before; echo {line!r} >>/etc/fstab\nif fstab_after "the line for /mnt/c"; then echo KEPT; else echo PUT-BACK; fi\n', **env)
+
+    def test_shares_puts_back_a_line_nothing_could_check(self):
+        out, fstab = self.shares('srv:/c /mnt/c nfs4 nofail 0 0', HANG='all')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('the line for /mnt/c could not be checked', out)
+        self.assertNotIn('srv:/c', fstab)
+
+    def test_shares_checks_a_line_beside_a_dead_mount(self):
+        out, fstab = self.shares('srv:/c /mnt/c nfs4 nofail 0 0 # sfbad', HANG='SuperShare01')
+        self.assertIn('PUT-BACK', out)
+        self.assertIn('findmnt --verify rejects the line for /mnt/c', out)
+        out, fstab = self.shares('srv:/c /mnt/c nfs4 nofail 0 0', HANG='SuperShare01')
+        self.assertIn('KEPT', out)
+        self.assertIn('the lines of what is mounted from the network were left out of the check', out)
+        self.assertIn('srv:/c', fstab)
 
 
 class SameTask(Fleet):
