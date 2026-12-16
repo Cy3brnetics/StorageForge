@@ -679,8 +679,8 @@ fstab_errors() { local tab=${1:-/etc/fstab} out rc=0
 }
 # TAB with the lines of what is mounted from the network (or by an automount, which mounts it when looked at) at its target, or
 # above it, made comments: they keep their place, so a parse error names the same line number. Read from the kernel's table only.
-# A line not in OTHER (the other side of the edit) is what the edit changed and is always kept: left out, an edit to a mounted share's
-# own line would pass unchecked. If that one hangs findmnt too, nothing could be checked, and the edit is not kept
+# A line not in OTHER (the other side of the edit) is what the edit changed and is always kept: left out, an edit to the line of a
+# mounted share would pass unchecked. If that one hangs findmnt too, nothing could be checked, and the edit is not kept
 fstab_reachable() { local tab=$1 out=$2 other=$3
   awk 'FILENAME == ARGV[1] { was[$0] = 1; next }
        FILENAME == ARGV[2] { for (i = 7; i < NF && $i != "-"; i++); if ($(i + 1) ~ /^(nfs4?|cifs|smb3|smbfs|9p|ceph|glusterfs|davfs|fuse|fuse\..*|autofs)$/) net[$5] = 1; next }
