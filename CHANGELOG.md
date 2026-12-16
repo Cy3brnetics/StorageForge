@@ -2,10 +2,12 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.4 — 2026-12-16
 
 ### Fixed
 - **An exit takes its configuration again once it has its GeoIP databases.** With the DB-IP Lite databases fetched, the exit wrote `default=` with no value in its `geoip2` blocks, which the GeoIP2 module refuses (`invalid setting "default=" for "$sfe_country"`). Every bundle then failed its check and the old files were kept, so no resource, rule or DNS zone reached the exit, its nameserver did not start, and its nginx stopped at each start. The setting is gone: an address the databases do not know is empty by the module's own default, which a deny by country or network still denies. The image's self-test now also checks the sample set with both databases there, so the build fails on a block this nginx refuses. The fix is in the exit's image (`storageforge-edgeexit`): build it again and recreate the exit. [The exit](docs/edge-exit.md)
+- **A network mount whose server is gone can be unmounted while processes are stuck on it.** The unmount task stopped at "busy", which such a mount stays until a reboot. It now asks the server first, within a time limit. If the server answers, or the task cannot tell, a busy mount is left alone as before and the task names what holds it (process, user, command). If the server is gone (the file system does not answer and its port takes no connection), the mount is detached (`umount -l`, never forced, so nothing a slow server still has queued is cut off) and what stays stuck on it is named. It is not detached when something else is mounted inside it. [Plans and scripts](docs/plans-and-scripts.md)
+- **Checking `/etc/fstab` after an edit no longer hangs on another dead mount.** `findmnt --verify` looks at every mount in the file, so one dead server froze the step. The check now has a time limit, and is then made again without the network mounts' lines. When even that does not finish, commenting a line out is kept, and a line that was added or changed is put back as a conflict, since it could not be checked. The shares deploy and the rebuild script use the same check.
 
 ## 0.6.15.3 — 2026-12-15
 
