@@ -466,15 +466,22 @@ def enroll(db, conn, host: str, password: str, admin_user: str | None = None, ac
            remove: bool = False, admin_key: str | None = None) -> dict:
     """Set deploy access up on host (or remove it) with sudo once, bind the deploy key, and prove a signed run works."""
     from .access import sudo_run
-    from .preflight import facts_from_scan, findings
+    from .preflight import facts_from_scan, findings, recheck
     actor = actor or actor_name()
     name, addr = canonical(conn, host), connect_address(conn, host)
     if conn.scalar('SELECT count(*) FROM network_devices WHERE name = :n', {'n': name}):
         raise DeployError(f'{name} is a network device: it takes changes from the management planner, not deploys')
     if not remove:      # a host deploys can't run on: say so before any password goes anywhere
-        crit = [i['text'] for i in findings(facts_from_scan(conn, name)) if i['level'] == 'crit']
+        facts = facts_from_scan(conn, name)
+        crit = [i['text'] for i in findings(facts) if i['level'] == 'crit']
+        if crit:            # the scan may be older than the fix: ask the host again before refusing
+            try:
+                crit = [i['text'] for i in findings(recheck(db, conn, name, facts)) if i['level'] == 'crit']
+                why = ''
+            except Exception as exc:  # noqa: BLE001 - any failure to ask leaves the scan's answer, and says so
+                why = f' (from its last scan: asking it again failed: {str(exc).strip()[-200:] or type(exc).__name__})'
         if crit:
-            raise RemoteError(f'{name} cannot run deploys: ' + '; '.join(crit))
+            raise RemoteError(f'{name} cannot run deploys: ' + '; '.join(crit) + why)
     with Vault(db, conn).unlock() as v:
         signer_pub, deploy_pub = ensure_keys(v)
         mldsa_pub = None if remove else ensure_pq_key(v)
