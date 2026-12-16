@@ -794,9 +794,11 @@ def save_export(db, conn: Conn, host: str, body: dict, index: int | None, actor:
     return {'host': srv['name'], 'index': index, 'export': exports[index]}
 
 
-def remove_export(db, conn: Conn, host: str, index: int, was: dict | None = None) -> dict:
-    """Take a share out of the design. One already deployed stays on the host until the next deploy rewrites the config."""
-    from . import graph
+def remove_export(db, conn: Conn, host: str, index: int, was: dict | None = None, actor: str = '') -> dict:
+    """Take a share out of the design. One the host still serves, as the last scan found it in its own config (taken over, or written by
+    an earlier deploy), is also queued for removal there (oldshares.py), so the next shares deploy takes it off the host: without that
+    the design forgets it, the host keeps serving it, and with no other share in the design there is no deploy to run at all."""
+    from . import graph, oldshares
     bp = graph.stored_blueprint(conn, host)
     exports = (bp or {}).get('exports') or []
     if was:
@@ -807,8 +809,22 @@ def remove_export(db, conn: Conn, host: str, index: int, was: dict | None = None
         raise ValueError('this share was found by the scan: remove it on the host, the next scan drops it')
     gone = exports.pop(index)
     graph.store_blueprint(conn, bp)
-    graph.rebuild_host(db, conn, bp['metadata']['host'])
-    return {'removed': gone}
+    name = bp['metadata']['host']
+    graph.rebuild_host(db, conn, name)
+    # the share as the host has it: a taken-over one under its old name, else its own
+    on_host = gone['takeover'] if isinstance(gone.get('takeover'), dict) else gone
+    key = {'protocol': on_host.get('protocol') or on_host.get('proto') or gone.get('protocol'), 'name': on_host.get('name'), 'path': on_host.get('path')}
+    out = {'removed': gone, 'queued': [], 'note': ''}
+    try:
+        found = next((s for s in oldshares.listing(conn, name)['shares'] if share_key(s) == share_key(key)), None)
+    except LookupError:
+        found = None                                   # a planned host: nothing is on it yet
+    if found and not found['queued']:
+        if found['removable']:
+            out['queued'] = oldshares.queue(db, conn, name, [{k: found[k] for k in ('protocol', 'name', 'path')}], actor or 'web')['queued']
+        else:
+            out['note'] = f'it stays on {name}: {found["reason"]}'
+    return out
 
 
 @site.stamped

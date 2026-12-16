@@ -197,6 +197,40 @@ class Queue(Old):
         self.assertEqual(merged['share_removals'], self.design()['share_removals'])
 
 
+class RemoveTakenOver(Old):
+    """Remove on a share taken over into the design (the owner's rpi01docker, 2026-12-15: "the share deletion still dosnt seem to stage
+    and deploy right"): it used to leave the design only, then sat on the host as "on the host only" and needed a second Remove.
+    One Remove now queues its removal from the host's own config too, so the next deploy takes it off the host."""
+
+    def test_one_remove_takes_it_out_of_the_design_and_queues_it_off_the_host(self):
+        shares.save_export(self.db, self.conn, 'nas', {'protocol': 'NFSv4.2', 'path': '/srv/old', 'rules': [{'clients': '*', 'options': 'ro'}]},
+                           None, 'test', NFS_OLD, takeover=True)
+        i = next(j for j, e in enumerate(self.design()['exports']) if e.get('path') == '/srv/old')
+        res = shares.remove_export(self.db, self.conn, 'nas', i, None, 'gabe')
+        self.assertEqual(res['queued'], [{'protocol': 'NFS', 'name': '/srv/old', 'path': '/srv/old'}])
+        self.assertEqual(res['note'], '')
+        [r] = self.design()['share_removals']
+        self.assertEqual((r['path'], r['by']), ('/srv/old', 'gabe'))
+        self.assertIn('nas', shares.designed_hosts(self.conn))           # the deploy has something to do though no share is designed
+        self.assertIn('remove NFS /srv/old from /etc/exports', shares.script(self.conn, 'nas'))
+
+    def test_one_that_cannot_go_says_why_and_stays_out_of_the_design(self):
+        z = {'protocol': 'NFS', 'name': '/tank/z', 'path': '/tank/z'}
+        shares.save_export(self.db, self.conn, 'nas', {'protocol': 'NFSv4.2', 'path': '/tank/z', 'rules': [{'clients': '*', 'options': 'rw'}]},
+                           None, 'test', z, takeover=True)
+        i = next(j for j, e in enumerate(self.design()['exports']) if e.get('path') == '/tank/z')
+        res = shares.remove_export(self.db, self.conn, 'nas', i)
+        self.assertEqual(res['queued'], [])
+        self.assertIn('sharenfs', res['note'])
+        self.assertNotIn('share_removals', self.design())
+
+    def test_a_planned_share_queues_nothing(self):
+        res = shares.save_export(self.db, self.conn, 'nas', {'protocol': 'NFSv4.2', 'path': '/srv/new', 'rules': [{'clients': '*', 'options': 'ro'}]},
+                                 None, 'test')
+        out = shares.remove_export(self.db, self.conn, 'nas', res['index'])
+        self.assertEqual((out['queued'], out['note']), ([], ''))
+
+
 class EarlierInstall(Old):
     """A share in the controller's own file that this controller's design does not hold: written by an earlier install (the owner's
     rpi01docker, 2026-12-15: "it is not in /etc/exports or /etc/exports.d" for both of its shares). Every shares deploy writes that
