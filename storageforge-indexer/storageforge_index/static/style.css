@@ -556,6 +556,48 @@ dialog.swdlg[open] { display: flex; }
 .swclient .row { flex-wrap: nowrap; } .swclient input { flex: 1; min-width: 0; } .swclient select { max-width: 40%; }
 #swmain input[type=text], #swmain select { background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 9px; }
 
+/* edge wizard (edgewizard.js): the share wizard's frame, its own step bodies */
+#ewbody { padding: 14px 16px 24px; overflow: auto; gap: 12px; }
+#ewside { padding: 14px 16px; overflow: auto; border-left: 1px solid var(--line); background: var(--panel-2); }
+#ewside h3, #ewbody h3 { margin: 6px 0 0; }
+#ewbody h3:first-child { margin-top: 0; }
+#ewbody input:not([type=checkbox]):not([type=radio]), #ewbody select { background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 9px; color: var(--fg); font-size: 13.5px; min-width: 0; width: 100%; box-sizing: border-box; }
+#ewbody input[type=checkbox], #ewbody input[type=radio], .ewdlg .check input { flex: none; width: auto; margin: 0; }
+.ewdlg .swfoot .grow { flex: 1; margin: 0; min-width: 0; }
+.ewhint { margin: 0; max-width: 80ch; line-height: 1.45; }
+.ewnote { padding: 8px 10px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
+.ewchoices { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+.ewchoice { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel-2); cursor: pointer; line-height: 1.4; }
+.ewchoice:hover { border-color: var(--accent); }
+.ewchoice.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--panel-2)); }
+.ewchoice .row { gap: 8px; }
+.ewtag { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; background: var(--raise); color: var(--muted); white-space: nowrap; }
+.ewform { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 14px; align-items: end; }
+.ewform .field.col.port { width: auto; }
+.ewform .ewbtn { display: flex; align-items: end; }
+.ewhosts { display: flex; flex-direction: column; gap: 6px; }
+.ewhost { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.ewhost > label { gap: 10px; cursor: pointer; min-width: 0; }
+.ewhost.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--panel-2)); }
+.ewhost.off { opacity: .62; } .ewhost.off > label { cursor: default; }
+.ewhost .ewwhy { grid-column: 1 / -1; margin: 0 0 0 24px; color: var(--muted); }
+.ewhost .ewsub { grid-column: 1 / -1; margin-left: 24px; max-width: 280px; }
+.ewtop { align-items: flex-start; } .ewtop > .ewform { flex: 1; min-width: 0; }
+.ewchip { padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 99px; }
+.ewmore > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
+.ewmore[open] > summary { margin-bottom: 8px; }
+.ewmore > .card { margin-bottom: 8px; }
+.ewfacts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 12px; margin: 0; font-size: 13px; }
+.ewfacts dt { color: var(--muted); }
+.ewfacts dd { margin: 0; overflow-wrap: anywhere; }
+#ewside .ewfacts { grid-template-columns: minmax(0, 1fr); gap: 2px; } #ewside .ewfacts dd { margin-bottom: 8px; }
+.ewreview { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+button.linkish { all: unset; cursor: pointer; color: var(--accent); }
+button.linkish:hover:not(:disabled) { text-decoration: underline; }
+button.linkish:disabled { color: var(--muted); cursor: default; }
+button.linkish:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 860px) { #ewside { border-left: 0; border-top: 1px solid var(--line); } #ewside.sofar { display: none; } }
+
 /* tasks view (tasks.js) */
 .tasksview { position: absolute; inset: 0; z-index: 3; display: grid; grid-template-columns: 250px minmax(0, 1fr); background: var(--bg); }
 .tasksview[hidden] { display: none; }
