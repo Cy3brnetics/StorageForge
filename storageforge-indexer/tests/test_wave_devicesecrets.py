@@ -594,7 +594,7 @@ class RealSshd(unittest.TestCase):
         psk = wg_key()
         t = self.transport(posix=True)
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
-            t.run(f'k={psk}; sleep 3', timeout=1)        # the ControlMaster keeps ssh's output open until the command ends, as before
+            t.run(f'k={psk}; sleep 3', timeout=1)        # stopped at its time: ssh killed, and the master too when it holds the output open (remote.Deadline)
         self.assertNotIn(psk, str(caught.exception))
 
 

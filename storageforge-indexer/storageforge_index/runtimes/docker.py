@@ -381,8 +381,13 @@ def to_host_path(path: str, containers: list[dict]) -> str:
     return best[1].rstrip('/') + path[len(best[0]):] if best else path
 
 
+STREAM_TIMEOUT = 900     # seconds for one container survey of a host: a backstop for a docker that no longer answers
+
+
 def _stream(t, script: str, items: list[str] | None = None) -> str:
     proc = t.stream(script, stdin=items is not None)
+    from ..remote import Deadline
+    deadline = Deadline(t, proc, STREAM_TIMEOUT)     # a docker that no longer answers must not hold the scan forever
     if items is not None:
         def feed():
             try:
@@ -399,11 +404,20 @@ def _stream(t, script: str, items: list[str] | None = None) -> str:
     from ..remote import StderrTail
     err = StderrTail(proc.stderr)
     from ..remote import read_capped
-    raw = read_capped(proc, 'docker inventory')
-    proc.wait()
-    err.join(5)
-    proc.stdout.close()
-    proc.stderr.close()
+    expired = False
+    try:
+        raw = read_capped(proc, 'docker inventory')
+        proc.wait()
+        expired = deadline.expired.is_set()          # before the closes: a limit reached while closing is not a timeout
+    finally:
+        err.join(5)
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        deadline.done()
+    deadline.raise_if(expired, 'the container survey', STREAM_TIMEOUT)
     import hashlib
     t.check_stream(proc, hashlib.sha256(raw).hexdigest(), err.tail, 'the container survey')      # signed on the host (scansign.py)
     return raw.decode('utf-8', 'replace')
