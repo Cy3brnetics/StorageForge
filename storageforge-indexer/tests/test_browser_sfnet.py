@@ -1,22 +1,25 @@
 """The StorageForge network's page in a real browser (roadmap section 2.1): make the network, add members, see what the readings
 confirm, rotate a key, remove a member, save the plan, and the findings. Needs playwright and its chromium."""
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:
     sync_playwright = None
 
-from storageforge_index import server, sfnet, sfnetwork, users
+from storageforge_index import server, sfnet, sfnetwork, users, vault
 from storageforge_index.db import Database
 from test_sfnet import key
 from signin import sign_in_page
 
 PW = 'correct horse battery staple'
+VAULT_SECRET = 'v' * 48
 HOSTS = (('ctl', '10.42.0.2'), ('nas', '10.42.0.10'), ('pi', '10.42.0.20'))
 
 
@@ -29,6 +32,11 @@ class BrowserSfnet(unittest.TestCase):
         cls.db = Database(f'sqlite:///{cls.tmp.name}/idx.db')
         conn = cls.db.connect()
         cls.db.migrate(conn)
+        # the preshared keys of the pairs are made and kept in the vault
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VAULT_SECRET})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        vault.Vault(cls.db, conn, VAULT_SECRET.encode()).init()
         users.create(conn, 'admin', PW, 'admin')
         users.create(conn, 'viewer', PW, 'viewer')
         for name, address in HOSTS:
@@ -51,7 +59,9 @@ class BrowserSfnet(unittest.TestCase):
     def setUp(self):
         self.conn = self.db.connect()
         self.addCleanup(self.conn.close)
-        self.conn.execute("DELETE FROM settings WHERE key = 'sfnet'")
+        self.conn.execute("DELETE FROM settings WHERE key IN ('sfnet', :p)", {'p': sfnetwork.PSK_KEY})
+        self.conn.execute('DELETE FROM secret_installs')
+        self.psk = {}
         self.conn.execute("DELETE FROM security_measurements WHERE kind = 'infra'")
         self.errors = []
 
@@ -70,7 +80,7 @@ class BrowserSfnet(unittest.TestCase):
         self.page.wait_for_selector('#sfn-summary, #sfn-none')
 
     def read(self, host, own, peers=None, waiting=None):
-        iface = {'name': 'sf0', 'public_key': key(own), 'listen_port': 51903, 'peers': [{'public_key': key(k), 'allowed_ips': a} for k, a in (peers or {}).items()]}
+        iface = {'name': 'sf0', 'public_key': key(own), 'listen_port': 51903, 'peers': [{'public_key': key(k), 'allowed_ips': a, **self.psk} for k, a in (peers or {}).items()]}
         if waiting:
             iface['next_public_key'] = key(waiting)
         self.conn.execute("DELETE FROM security_measurements WHERE host = :h AND kind = 'infra'", {'h': host})
@@ -78,12 +88,17 @@ class BrowserSfnet(unittest.TestCase):
                           {'h': host, 't': int(time.time()), 'd': json.dumps({'access': {'wireguard': [iface]}})})
 
     def settled(self):
-        """ctl, nas and pi as members with keys 1, 2 and 3 and every peer in place."""
+        """ctl, nas and pi as members with keys 1, 2 and 3 and every peer in place, each pair with its preshared key on both ends."""
         sfnetwork.create(self.conn, 'test')
         for i, (host, _) in enumerate(HOSTS, 1):
             sfnetwork.join(self.conn, host, 'test')
             self.read(host, i)
         sfnetwork.observe(self.conn)
+        sfnetwork._ensure_psk(self.conn, sfnetwork.load(self.conn), 'test', lambda: vault.Vault(self.db, self.conn).unlock())
+        for host, peers in sfnetwork._psk_of(self.conn).items():
+            for name in peers.values():
+                sfnetwork.record_installs(self.db, host, [name], f'storageforge-psk-set {name}\n')
+        self.psk = {'psk': True}
         a = {1: ['10.203.0.1/32'], 2: ['10.203.0.2/32'], 3: ['10.203.0.3/32']}
         for i, (host, _) in enumerate(HOSTS, 1):
             self.read(host, i, {k: v for k, v in a.items() if k != i})
@@ -207,7 +222,7 @@ class BrowserSfnet(unittest.TestCase):
         self.assertEqual(self.page.evaluate('() => document.activeElement.textContent'), 'Remove', 'focus comes back to where it was')
         self.assertEqual(sfnet.member(sfnetwork.load(self.conn), 'ctl')['state'], 'active', 'and Escape removed nothing')
         self.assertEqual(self.page.evaluate("() => [...document.querySelectorAll('#infrabox th')].map((e) => e.textContent)"),
-                         ['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions'])
+                         ['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions', 'Pair', 'Key', 'Ends'])
         self.assertEqual(self.errors, [])
 
     def test_an_account_that_may_only_look_sees_the_members_and_no_way_to_change_them(self):

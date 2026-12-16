@@ -348,11 +348,11 @@ function noticeDialog({ title, body = '', close = 'OK' }) {
   });
 }
 
-/* formDialog({ title, body, fields, confirm, cancel }) → Promise<{name: value}|null>. A field is { name, label, value, placeholder, hint,
+/* formDialog({ title, body, fields, confirm, cancel, danger }) → Promise<{name: value}|null>. danger makes the button red. A field is { name, label, value, placeholder, hint,
    type, required, maxlength, inputmode, multiline, rows, validate(value) → a message to refuse it with, or '' }. multiline makes it a
    <textarea>, for a value of several lines (a PEM key, rclone config lines): an <input> drops the line breaks of what is pasted into it.
    type 'checkbox' gives true or false, and value: true ticks it. */
-function formDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 'Cancel' }) {
+function formDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 'Cancel', danger = false }) {
   return new Promise((resolve) => {
     const id = `sf-dlg-${++sfSeq}`;
     let answer = null;
@@ -369,7 +369,7 @@ function formDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 
       String(body).split('\n\n').filter(Boolean).map((t) => sfNode('p', { class: 'muted' }, t)),
       fields.map((f, i) => sfNode('label', { class: 'sf-field' }, sfNode('span', {}, f.label), inputs[i], f.hint ? sfNode('small', {}, f.hint) : null)),
       err,
-      sfNode('div', { class: 'sf-actions' }, no, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, confirm)));
+      sfNode('div', { class: 'sf-actions' }, no, sfNode('button', { type: 'submit', class: `sf-btn ${danger ? 'danger' : 'pri'}` }, confirm)));
     const dlg = sfModal(form, id);
     form.addEventListener('submit', (ev) => {
       ev.preventDefault();

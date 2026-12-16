@@ -167,7 +167,7 @@ class BrowserOsInstall(unittest.TestCase):
         self.assertEqual([t['type'] for t in plans['nas: install nas-rocky']['tasks']], ['os-install'])
         after = plans['nas: desktop on nas-rocky']['tasks']
         self.assertEqual([t['type'] for t in after], ['os-running', 'dux-install', 'desktop-profile'])
-        self.assertEqual((after[1]['params']['compositor'], after[1]['params']['user'], after[2]['params']), ('hyprland', 'scan', {'profile': 'fleet', 'user': 'scan', 'compositor': 'hyprland'}))
+        self.assertEqual((after[1]['params']['compositor'], after[1]['params']['user'], after[2]['params']), ('hyprland', 'scan', {'profile': 'fleet@1', 'user': 'scan', 'compositor': 'hyprland'}), 'the plan names the version of the profile it was made with')
 
     def test_a_system_that_is_there_is_started_or_removed_by_a_plan_and_a_cancelled_question_changes_nothing(self):
         self.sign_in()
@@ -320,7 +320,7 @@ class BrowserOsInstall(unittest.TestCase):
         for add in ('Add a key', 'Add a window rule', 'Add a display'):
             page.click(f'#desk-editor button:has-text("{add}")')
         unnamed = page.evaluate("""() => [...document.querySelectorAll('#os2 input, #os2 select, #os2 button, #desk input, #desk select, #desk button')]
-            .filter((e) => !(e.getAttribute('aria-label') || e.closest('label')?.textContent.trim() || e.textContent.trim()))
+            .filter((e) => e.type !== 'hidden' && !(e.getAttribute('aria-label') || e.closest('label')?.textContent.trim() || e.textContent.trim()))
             .map((e) => e.outerHTML.slice(0, 120))""")
         self.assertEqual(unnamed, [])
         self.assertEqual(page.get_attribute('#os2', 'aria-labelledby'), 'os2head')
