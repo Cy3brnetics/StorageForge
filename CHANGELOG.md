@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **Setting up deploy access asks the host again before refusing it on its last scan's word.** The set-up refused a host from what its last scan found, without asking the host, so a host that got sudo (or bash, or systemd) after that scan was told "no sudo: deploys run through it. Install sudo, then rescan" until a full rescan. When the scan says something a deploy needs is missing, the controller now checks the host again as the scan user (read-only: bash, sudo, the init system and OpenSSH's version) and goes ahead if it is there now. When the host cannot be asked, the refusal says it comes from the last scan and why asking again failed.
+
 ## 0.6.15.1 — 2026-12-15
 
 ### Fixed

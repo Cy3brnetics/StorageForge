@@ -87,6 +87,44 @@ class Enroll(unittest.TestCase):
         self.assertEqual(self.sudo, [], 'sudo_run was never called')
         self.assertEqual(self.bindings(), [])
 
+    def test_a_scan_older_than_sudo_is_checked_again_before_refusing(self):
+        self.host('pve', 'pm apt-get\ninit systemd\nprobed 1\nhave bash\n')          # scanned before sudo was installed
+        asked = []
+        def live(db, conn, host, facts, timeout=30):
+            asked.append(host)
+            return {**facts, 'sudo': 'yes'}
+        with mock.patch('storageforge_index.preflight.recheck', live):
+            self.assertEqual(self.enroll('pve')['state'], 'ready')
+        self.assertEqual(asked, ['pve'])
+        self.assertEqual(len(self.sudo), 1)
+
+    def test_still_missing_or_unreachable_it_is_refused_and_says_why(self):
+        self.host('pve', 'pm apt-get\ninit systemd\nprobed 1\nhave bash\n')
+        with mock.patch('storageforge_index.preflight.recheck', lambda db, conn, host, facts, timeout=30: facts), \
+                self.assertRaisesRegex(RemoteError, r'pve cannot run deploys: no sudo: deploys run through it\. Install sudo, then rescan$'):
+            self.enroll('pve')
+        with self.assertRaisesRegex(RemoteError, r'no sudo.*\(from its last scan: asking it again failed: .+\)'):
+            self.enroll('pve')                                   # no scan key bound to it here: the real recheck cannot log in
+        self.assertEqual(self.sudo, [])
+
+    def test_the_live_check_reads_what_the_host_says(self):
+        from storageforge_index import preflight
+
+        class T:
+            def __init__(self, out): self.out = out
+            def run(self, script, timeout=120):
+                self.script = script
+                return self.out
+        import contextlib
+        for out, want in (('have bash\nhave sudo\ninit systemd\nopenssh 9.9\n', {'bash': 'yes', 'sudo': 'yes', 'init': 'systemd', 'openssh': '9.9'}),
+                          ('have bash\ninit other\n', {'bash': 'yes', 'sudo': '', 'init': 'other', 'openssh': '7.4'})):
+            t = T(out)
+            with mock.patch('storageforge_index.gitrepos.open_host_transport', lambda *a, **k: contextlib.nullcontext(t)):
+                got = preflight.recheck(self.db, self.conn, 'nas', {'openssh': '7.4', 'sudo': '', 'pm': 'apt-get'})
+            self.assertEqual({k: got[k] for k in want}, want)
+            self.assertEqual(got['pm'], 'apt-get', 'what it does not ask stays the scan\'s')
+            self.assertIn('command -v "$c"', t.script)
+
     def test_a_set_up_that_fails_on_the_host_is_audited_and_binds_nothing(self):
         def refused(*_a, **_k):
             raise RemoteError('sudo: 1 incorrect password attempt')

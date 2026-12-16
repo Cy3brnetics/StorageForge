@@ -99,6 +99,30 @@ def facts_from_scan(conn, host: str) -> dict:
     return facts
 
 
+# What a deploy cannot do without, asked of the host again (as the scan user, read-only) before a scan's answer refuses it: a host that
+# got sudo after its last scan (the owner's cvo-pmx101, 2026-12-15: "sudo is installed") was refused until a full rescan.
+LIVE = r"""PATH="$PATH:/usr/sbin:/sbin"
+for c in bash sudo; do command -v "$c" >/dev/null 2>&1 && echo "have $c"; done
+if [ -d /run/systemd/system ]; then echo 'init systemd'; else echo 'init other'; fi
+v=$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9]*\.[0-9]*\).*/\1/p'); [ -n "$v" ] && echo "openssh $v"
+exit 0"""
+
+
+def recheck(db, conn, host: str, facts: dict, timeout: int = 30) -> dict:
+    """facts with what LIVE says now in place of the scan's: bash, sudo, the init system and OpenSSH's version. Raises when the host
+    cannot be asked (no scan key bound to it, ssh fails)."""
+    from .gitrepos import open_host_transport
+    with open_host_transport(db, conn, host, 'scan') as t:
+        out = t.run(LIVE, timeout=timeout)
+    words = [line.split(None, 1) for line in (out or '').splitlines() if len(line.split(None, 1)) == 2]
+    have = {v.strip() for k, v in words if k == 'have'}
+    got = {'bash': 'yes' if 'bash' in have else '', 'sudo': 'yes' if 'sudo' in have else ''}
+    for key in ('init', 'openssh'):
+        if v := next((v.strip() for k, v in words if k == key), None):
+            got[key] = v
+    return {**facts, **got}
+
+
 def findings(facts: dict, now: float | None = None) -> list[dict]:
     """[{level, text}] for what these facts mean for deploys. A fact the source could not tell is left out."""
     out = []
