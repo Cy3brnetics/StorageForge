@@ -24,3 +24,11 @@ ignore:
     package:
       name: net-snmp-agent-libs
       type: apk
+  # Accepted by the owner on 2026-12-16, and not a false match: the x86 cpu entry area's address can be found despite KASLR.
+  # arch/x86/mm/cpu_entry_area.c is compiled into the enclave's kernel and upstream has no fix, so security/vex.json does not call it
+  # not affected. It takes a local user who runs code of their own, and the enclave's virtual machine runs one program and has no
+  # users; that kernel has no KASLR for it to defeat. Remove this entry when a 6.18 release fixes it, and decide it again if the
+  # enclave ever runs a second program.
+  - vulnerability: CVE-2023-3640
+    package:
+      name: linux-kernel
