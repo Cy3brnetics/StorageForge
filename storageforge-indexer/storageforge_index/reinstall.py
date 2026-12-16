@@ -17,7 +17,7 @@ import time
 from . import __version__, pqpolicy
 from .hostconfig import CONFIG_PATH, REBUILT_MARK
 from .moves import host_slug
-from .scriptkit import CIFS_KERNEL, HELPERS, PACKAGES, REMOTE, comments, need_tuple, one_line
+from .scriptkit import CIFS_KERNEL, FSTAB_ERRORS, HELPERS, PACKAGES, REMOTE, comments, need_tuple, one_line
 from .when import moment
 
 # filesystem or layer -> the program that shows its tools are there, then packages for apt, dnf, pacman, zypper
@@ -186,20 +186,27 @@ home_on() { # user home uid gid
 }
 
 fstab_line() { # target line: 0 when the line is there or was added
-  local t=$1 line=$2 esc have before=0
+  local t=$1 line=$2 esc have before
   esc=$(awk -v s="$t" 'BEGIN { gsub(/\\/, "\\134", s); gsub(/ /, "\\040", s); gsub(/\t/, "\\011", s); gsub(/#/, "\\043", s); gsub(/\\/, "\\\\", s); print s }')
   have=$(awk -v t="$esc" '!/^[[:space:]]*#/ && $2 == t' /etc/fstab 2>/dev/null)
   if [[ $have == "$line" ]]; then ok "fstab line for $t"; return 0; fi
   if [[ -n $have && $(awk '{print $1, $3}' <<<"$have") == "$(awk '{print $1, $3}' <<<"$line")" ]]; then ok "fstab line for $t (with its own options)"; return 0; fi
   if [[ -n $have ]]; then conflict "fstab already has another line for $t, left alone: $have (saved: $line)"; return 1; fi
   if ((!APPLY)); then missing "fstab: $line"; return 1; fi
-  command -v findmnt >/dev/null && findmnt --verify >/dev/null 2>&1 && before=1
+  # only errors the line adds reject it, and findmnt is bounded: a network mount whose server is gone hangs it (fstab_errors)
+  before=$(fstab_errors)
   [[ -n ${FSTAB_SAVED:-} ]] || { backup /etc/fstab; FSTAB_SAVED=1; }
   local prev; prev=$(mktemp); cp -a /etc/fstab "$prev"
   printf '# restored by StorageForge\n%s\n' "$line" >>/etc/fstab
   mkdir -p -- "$t"
-  if ((before)) && ! findmnt --verify >/dev/null 2>&1; then
-    cat "$prev" >/etc/fstab; rm -f "$prev"; conflict "findmnt --verify rejects this line, so it was taken out: $line"; return 1
+  fstab_judge "$prev" "$before"
+  if [[ $FSTAB_CHECK == none ]]; then
+    cat "$prev" >/etc/fstab; rm -f "$prev"
+    conflict "findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in /etc/fstab does not answer: this line could not be checked, so it was taken out: $line. Unmount what does not answer, then rerun"; return 1
+  fi
+  if [[ -n $FSTAB_ADDED ]]; then
+    cat "$prev" >/etc/fstab; rm -f "$prev"; conflict "findmnt --verify rejects this line, so it was taken out: $line"
+    while IFS= read -r have; do info "  $have"; done <<<"$FSTAB_ADDED"; return 1
   fi
   rm -f "$prev"; doing "fstab: $line"; RELOAD=1; return 0
 }
@@ -320,7 +327,7 @@ def script(version: dict, conn=None) -> str:
     if conn is not None:        # which hosts --host may reach with classical key exchange too
         out.append(pqpolicy.shell_vars(conn).rstrip('\n'))
     # --host runs before HELPERS: the key exchange functions it calls come with it
-    body = (BODY.replace('@@REMOTE@@', pqpolicy.SHELL_FN + REMOTE).replace('@@HELPERS@@', HELPERS).replace('@@PACKAGES@@', PACKAGES + CIFS_KERNEL)
+    body = (BODY.replace('@@REMOTE@@', pqpolicy.SHELL_FN + REMOTE).replace('@@HELPERS@@', HELPERS + FSTAB_ERRORS).replace('@@PACKAGES@@', PACKAGES + CIFS_KERNEL)
             .replace('@@MARK@@', REBUILT_MARK).replace('@@WHEN@@', when).replace('@@NOTE@@', note).replace('@@NAME@@', re.sub(r'[^A-Za-z0-9._-]', '_', name)).replace('@@QNAME@@', _q(name)))
     out.append(body)
     out.append(f'LAYERED={int(bool(b.get("has_md") or b.get("has_lvm") or b.get("crypt")))}\n')

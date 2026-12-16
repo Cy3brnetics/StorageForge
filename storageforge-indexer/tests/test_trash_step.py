@@ -18,6 +18,14 @@ PRELUDE = ('set -euo pipefail; ok() { echo "ok: $*"; }; conflict() { echo "confl
            'TODAY=2026-11-19; STAMP=101500\n')
 
 
+def mount_helpers() -> str:
+    """real_path, mi_esc and mounted: t_trash asks mountinfo whether a path is a mount point, never stat on the path itself."""
+    text = next(v for v in vars(changes).values() if isinstance(v, str) and '\nmounted() {' in v)
+    start = text.index('\nreal_path() {') + 1
+    end = text.index('\n', text.index('\nmounted() {') + 1) + 1
+    return text[start:end]
+
+
 def function(name: str) -> str:
     """One bash function, as the change scripts carry it."""
     text = next(v for v in vars(changes).values() if isinstance(v, str) and f'\n{name}() {{' in v)
@@ -34,7 +42,7 @@ class Base(unittest.TestCase):
         self.bin = self.top / 'bin'
         self.bin.mkdir()
         # fs_top is the folder of the test: the real one is /tmp, and a test writes no trash folder there
-        self.bash = PRELUDE + f'fs_top() {{ printf %s {self.top}; }}\n' + function('trash_home') + function('t_trash')
+        self.bash = PRELUDE + f'fs_top() {{ printf %s {self.top}; }}\n' + mount_helpers() + function('trash_home') + function('t_trash')
 
     def trash(self, path, apply=True, home=None, extra=''):
         env = {'PATH': f'{self.bin}:/usr/bin:/bin', 'APPLY': '1' if apply else '0', 'SF_TRASH_HOME': str(home or self.home)}

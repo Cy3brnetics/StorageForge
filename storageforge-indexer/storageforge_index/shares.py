@@ -1535,20 +1535,25 @@ mount_share() { # a mount left from before its server was rebuilt answers "stale
 @@FSTAB_ERRORS@@
 fstab_before() { local fstab=${SF_FSTAB:-/etc/fstab}; FSTAB_PREV=$(mktemp); cp -a "$fstab" "$FSTAB_PREV"; FSTAB_ERRS=$([[ $fstab == /etc/fstab ]] && fstab_errors || true); }
 fstab_after() { # what was added, for the message
-  local fstab=${SF_FSTAB:-/etc/fstab} now new old
+  local fstab=${SF_FSTAB:-/etc/fstab} old
   if [[ $fstab != /etc/fstab ]]; then rm -f "$FSTAB_PREV"; return 0; fi
-  now=$(fstab_errors)
-  new=$(comm -13 <(printf '%s\n' "$FSTAB_ERRS") <(printf '%s\n' "$now") | sed '/^$/d')
-  if [[ -n $new ]]; then
+  fstab_judge "$FSTAB_PREV" "$FSTAB_ERRS"
+  if [[ $FSTAB_CHECK == none ]]; then    # a network mount that does not answer kept findmnt from checking even the other lines
+    cat "$FSTAB_PREV" >"$fstab"; durable "$fstab"; rm -f "$FSTAB_PREV"
+    conflict "findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in $fstab does not answer: $1 could not be checked, so $fstab was put back as it was. Unmount what does not answer, then rerun"
+    return 1
+  fi
+  [[ $FSTAB_CHECK == full ]] || info "findmnt --verify did not finish in ${SF_VERIFY_WAIT:-20} s, a mount in $fstab does not answer: the lines of what is mounted from the network were left out of the check"
+  if [[ -n $FSTAB_ADDED ]]; then
     cat "$FSTAB_PREV" >"$fstab"; durable "$fstab"; rm -f "$FSTAB_PREV"
     conflict "findmnt --verify rejects $1, so $fstab was put back as it was:"
-    while IFS= read -r old; do info "$old"; done <<<"$new"
+    while IFS= read -r old; do info "$old"; done <<<"$FSTAB_ADDED"
     return 1
   fi
   rm -f "$FSTAB_PREV"
-  if [[ -n $FSTAB_ERRS ]]; then
+  if [[ -n $FSTAB_BEFORE ]]; then
     info "findmnt --verify already complained about other lines of $fstab (left alone):"
-    while IFS= read -r old; do info "  $old"; done <<<"$FSTAB_ERRS"
+    while IFS= read -r old; do info "  $old"; done <<<"$FSTAB_BEFORE"
   fi
   return 0
 }
