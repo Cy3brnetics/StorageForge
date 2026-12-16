@@ -53,7 +53,7 @@ class Wizard(Base):
         dlg = page.locator('dialog.ewdlg')
         dlg.wait_for()
         # 1 Placement: each choice says what it means
-        self.assertIn('the management survives the loss of every site', dlg.inner_text())
+        self.assertIn('the management survives the loss of every site', dlg.inner_text().lower())
         page.click('dialog.ewdlg button:has-text("Next")')
         self.assertIn('Pick the host', page.inner_text('#ewmsg'))
         page.select_option('dialog.ewdlg select[aria-label="The edge controller\'s host"]', 'exit1')

@@ -17,7 +17,7 @@ async function edgeView(content) {
   const bar = el('div', { class: 'row wrap' });
   const may = can('plans.edit');
   if (!v.connection) {
-    if (may) bar.append(button('Set up…', () => openEdgeWizard('setup'), 'btn primary'));
+    if (may) bar.append(button('Set up…', () => openEdgeWizard('setup'), 'btn pri'));
     if (can('security.manage')) bar.append(button('Adopt an existing install…', () => openEdgeAdopt(content), 'btn'));
     kids.push(bar, text('p', 'No edge controller is connected.', 'muted'));
     content.replaceChildren(...kids);
@@ -103,17 +103,20 @@ function openEdgeAdopt(content) {
         await postJSON('/api/edge/adopt', { url: url.value, token: token.value, tls_sha256: sha.value });
         token.value = ''; dlg.close(); dlg.remove(); await edgeView(content);
       } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
-    }, 'btn primary'), button('Close', () => { dlg.close(); dlg.remove(); }, 'btn')));
+    }, 'btn pri'), button('Close', () => { dlg.close(); dlg.remove(); }, 'btn')));
   document.body.append(dlg);
   dlg.showModal();
 }
 
 // ── the wizard ──────────────────────────────────────────────────────
+// One dialog in the share wizard's frame: the steps along the top (any step already reached can be clicked), the step itself, what has
+// been chosen so far beside it, and Back / Next at the bottom. Its answers and the plans they make are the same whatever the layout.
 async function openEdgeWizard(mode = 'setup') {
   try { EW.cand = await getJSON('/api/edge/candidates'); } catch (err) { notify(err.message, 'error'); return; }
   const last = (EW.cand.state || {}).answers;
   EW.mode = mode;
   EW.step = 0;
+  EW.far = 0;
   EW.saved = null;
   EW.a = last && mode !== 'setup' ? JSON.parse(JSON.stringify(last)) : {
     placement: 'exit', controller: { host: '', domain: '', port: 8470, bind: '', public_ok: false, main_host: '' }, exits: [], sites: [], domains: [], resource: null };
@@ -134,17 +137,73 @@ async function openEdgeWizard(mode = 'setup') {
   ewRender();
 }
 
+// to step i: back at once; forward only through the checks of each step on the way, stopping at the first that fails
+function ewGo(i) {
+  while (EW.step < i) {
+    const why = ewCheck();
+    if (why) { ewRender(); ewSay(why); return; }
+    EW.step += 1;
+  }
+  EW.step = i;
+  EW.far = Math.max(EW.far, i);
+  ewRender();
+}
+function ewSay(why) { const m = $('#ewmsg'); if (m) { m.textContent = why; m.className = 'st-failed small grow'; } }
+
 function ewRender() {
-  const steps = el('ol', { class: 'swsteps row', 'aria-label': 'Steps' }, ...EW_STEPS.map((s, i) => el('li', { class: i === EW.step ? 'on' : '', 'aria-current': i === EW.step ? 'step' : 'false' }, `${i + 1}. ${s}`)));
-  const body = el('div', { class: 'stack', id: 'ewbody' });
+  const last = EW_STEPS.length - 1;
+  const steps = el('ol', { class: 'swsteps', 'aria-label': 'Steps' }, ...EW_STEPS.map((t, i) => el('li', {
+    class: i === EW.step ? 'cur' : i <= EW.far ? 'done' : '', 'aria-current': i === EW.step ? 'step' : 'false' },
+  el('button', { type: 'button', disabled: i > EW.far, onclick: () => ewGo(i) }, text('b', String(i + 1)), t))));
+  const body = el('section', { class: 'stack', id: 'ewbody' });
   [ewPlacement, ewExits, ewSites, ewDomains, ewResource, ewReview][EW.step](body);
-  const msg = el('p', { id: 'ewmsg', role: 'status', class: 'small' });
-  const nav = el('div', { class: 'row' },
-    button('Back', () => { EW.step -= 1; ewRender(); }, 'btn'), el('span', { class: 'grow' }),
-    EW.step < EW_STEPS.length - 1 ? button('Next', () => { const why = ewCheck(); if (why) { msg.textContent = why; msg.className = 'st-failed small'; return; } EW.step += 1; ewRender(); }, 'btn primary') : '',
-    button('Close', () => EW.dlg.close(), 'btn'));
-  nav.firstChild.disabled = EW.step === 0;
-  EW.dlg.replaceChildren(el('h2', {}, EW.mode === 'add' ? 'Add hosts to the edge' : EW.mode === 'move' ? 'Move the edge controller' : 'Set up the edge'), steps, body, msg, nav);
+  const side = el('aside', { id: 'ewside', class: 'stack' });
+  ewSide(side);
+  const next = EW.step < last
+    ? el('button', { type: 'button', class: 'btn pri', onclick: () => ewGo(EW.step + 1) }, `Next: ${EW_STEPS[EW.step + 1]} →`)
+    : EW.saved ? null : button('Save the plan', ewSave, 'btn pri');
+  EW.dlg.replaceChildren(
+    el('header', { class: 'row swhead' }, el('h2', {}, EW.mode === 'add' ? 'Add hosts to the edge' : EW.mode === 'move' ? 'Move the edge controller' : 'Set up the edge'),
+      steps, el('span', { class: 'grow' }), button('Close', () => EW.dlg.close(), 'btn ghost sm')),
+    el('div', { class: 'swbody' }, body, side),
+    el('footer', { class: 'row swfoot' }, EW.step ? button('← Back', () => ewGo(EW.step - 1), 'btn ghost') : null,
+      el('p', { id: 'ewmsg', role: 'status', class: 'small grow' }), next));
+}
+
+// what has been chosen so far, each part a link back to its step; on the last step, what saving does
+function ewSide(side) {
+  if (EW.step === EW_STEPS.length - 1) {
+    side.append(el('h3', {}, 'What saving does'),
+      text('p', 'It saves change plans: one, or up to four when this controller reaches the edge controller over the edge network. They put up the edge '
+        + 'controller\'s container, Docker where it is missing, a one-time token per node into the vault, each exit and site container, the Proxmox VE '
+        + 'forwards, and the exits\' addresses, domains and first resource.', 'small'),
+      text('p', 'They are checked against the index like any plan. Nothing is installed until you apply them from Changes.', 'muted small'));
+    return;
+  }
+  side.classList.add('sofar');            // on a narrow screen the step needs the room; the review shows the same
+  side.append(el('h3', {}, 'So far'));
+  const dl = el('dl', { class: 'ewfacts' });
+  for (const [label, value, step] of ewRows()) {
+    dl.append(el('dt', {}, el('button', { type: 'button', class: 'linkish', disabled: step > EW.far, onclick: () => ewGo(step) }, label)),
+      el('dd', { class: value ? '' : 'muted' }, value || 'none yet'));
+  }
+  side.append(dl);
+}
+
+// the answers as [part, what, step], for the side panel and the review
+function ewRows() {
+  const a = EW.a;
+  const c = a.controller;
+  const place = { exit: 'on an exit', site: 'on a site host', beside: 'beside this controller' }[a.placement] || a.placement;
+  const ctl = ewAdopted() ? `${EW.cand.state.connection.url} (adopted: left as it is)`
+    : c.host ? `${c.host}, https://${c.domain || '…'}:${c.port || 8470} (${a.placement})` : `${place}, no host picked`;
+  const r = a.resource;
+  return [['Edge controller', ctl, 0],
+    ['Exits', a.exits.map((e) => (e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`)).join('; '), 1],
+    ['Sites', a.sites.map((s) => `${s.host}: allows ${s.allow || 'nothing yet'}`).join('; '), 2],
+    ['Domains', a.domains.map((d) => `${d.name || '(no name)'} (${d.kind})${d.kind === 'internal' ? '' : d.hosting === 'exits'
+      ? `: nameservers ${d.exits.map((x, i) => `ns${i + 1}.${d.name} (${x})`).join(', ') || 'none picked'}` : ': its DNS kept by hand'}`).join('; '), 3],
+    ['First resource', r ? `${r.name || '(no name)'} at ${r.domain || '(no domain)'}, rule: ${r.rule}; exits: ${ewResourceAnswer(a).exits.map((x) => `${x.exit} (${x.role})`).join(', ') || 'none'}` : '', 4]];
 }
 
 function ewCheck() {
@@ -202,6 +261,9 @@ function ewSelect(obj, key, options, label) {
   return s;
 }
 
+function ewHint(s, cls = 'muted small') { return text('p', s, `ewhint ${cls}`); }
+function ewCheckbox(obj, key, label) { return el('label', { class: 'check' }, ewToggle(obj, key), el('span', {}, label)); }
+
 function ewPlacement(body) {
   const a = EW.a;
   if (EW.mode === 'move') {
@@ -214,139 +276,159 @@ function ewPlacement(body) {
     body.append(text('p', `The edge controller at ${c.url} was installed by hand and adopted. This wizard adds and removes its nodes and leaves its own container as it is.`, 'muted small'));
     return;
   }
-  const box = el('fieldset', { class: 'stack' }, el('legend', {}, 'Where the edge controller runs'));
+  const names = { exit: 'On an exit', site: 'On a site host', beside: 'Beside this controller' };
+  const choices = el('div', { class: 'ewchoices', role: 'radiogroup', 'aria-label': 'Where the edge controller runs' });
   for (const [k, says] of Object.entries(EW.cand.placements)) {
     const r = el('input', { type: 'radio', name: 'ewplace', value: k });
     r.checked = a.placement === k;
     r.addEventListener('change', () => { a.placement = k; ewRender(); });
-    box.append(el('label', { class: 'row' }, r, el('span', {}, el('b', {}, { exit: 'On an exit', site: 'On a site host', beside: 'Beside this controller' }[k]), ` — ${says}`)));
+    const said = says.replace(/^[^:]*:\s*/, '');
+    const why = said.charAt(0).toUpperCase() + said.slice(1);            // the API's text starts with the choice's own name
+    const cut = why.indexOf('. ');
+    const lede = cut < 0 ? why : why.slice(0, cut + 1);
+    const more = cut < 0 ? '' : why.slice(cut + 2);
+    const card = el('label', { class: `ewchoice${r.checked ? ' on' : ''}` }, el('span', { class: 'row nowrap' }, r, el('b', {}, names[k] || k),
+      k === 'exit' ? text('span', 'recommended', 'ewtag') : null), text('span', lede, 'small'));
+    if (more && r.checked) card.append(text('span', more, 'muted small'));
+    choices.append(card);
   }
   const hosts = EW.cand.controller.map((h) => [h.host, h.ok ? h.host : `${h.host} (${h.why.join('; ')})`]);
   const host = ewSelect(a.controller, 'host', [['', 'Pick a host'], ...hosts], 'The edge controller\'s host');
   for (const o of host.options) { const h = EW.cand.controller.find((x) => x.host === o.value); if (h && !h.ok) o.disabled = true; }
   host.addEventListener('change', () => ewRender());          // the address it is published on by default is that host's
-  body.append(box,
-    ewField('Its host', host),
-    ewField('The name browsers and nodes reach it by', ewInput(a.controller, 'domain', { placeholder: 'edge.example.net' })),
-    ewField('Port', ewInput(a.controller, 'port', { type: 'number', min: 1024, max: 65535 })),
-    ewField('Published on (address)', ewInput(a.controller, 'bind', { placeholder: ewDefaultBind() })),
-    text('p', `Empty: ${ewDefaultBind()}, the host's LAN address, or 127.0.0.1 when it has none. Its page is never put on the internet unless you say so below: from elsewhere, reach it from a device of an exit (edge-admin.edge.internal), once you turn that on on its page.`, 'muted small'),
-    ewField('This controller runs on', ewSelect(a.controller, 'main_host', [['', 'Not one of these hosts, or on the same LAN'], ...EW.cand.controller.map((h) => [h.host, h.host])], 'The host this controller runs on')),
-    text('p', 'When this controller cannot reach the page\'s address (an exit on the internet, this controller at home), it reaches it over the edge network instead: its host becomes a device of the exit there, set up by a plan of its own.', 'muted small'),
-    el('label', { class: 'row' }, ewToggle(a.controller, 'public_ok'), 'I want my management page on the internet'),
-    text('p', 'Only for a page published on a public address, or on every address of a host that has one. It stays behind the sign-in service with a second factor, and a warning stays here and on the edge controller for as long as it is.', 'muted small'),
-    text('p', 'Its page is behind its own sign-in service with a second factor; its nodes\' API takes only signed requests. This controller signs its requests to it with its own key and keeps a backup of it every night.', 'muted small'));
+  body.append(el('h3', {}, 'Where should the edge controller run?'), choices,
+    el('div', { class: 'ewform' },
+      field('Its host', host, 'grow'),
+      field('Its name, for browsers and nodes', ewInput(a.controller, 'domain', { placeholder: 'edge.example.net' }), 'grow'),
+      field('Port', ewInput(a.controller, 'port', { type: 'number', min: 1024, max: 65535 }), 'port')),
+    el('h3', {}, 'Its management page'),
+    el('div', { class: 'ewform' },
+      field('Published on (address)', ewInput(a.controller, 'bind', { placeholder: ewDefaultBind() }), 'grow'),
+      field('This controller runs on', ewSelect(a.controller, 'main_host', [['', 'Not one of these hosts, or on the same LAN'], ...EW.cand.controller.map((h) => [h.host, h.host])], 'The host this controller runs on'), 'grow')),
+    ewHint(`Empty: ${ewDefaultBind()}, the host's LAN address, or 127.0.0.1 when it has none. From elsewhere, reach it from a device of an exit (edge-admin.edge.internal) once you turn that on on its page. When this controller cannot reach the page's address, it reaches it over the edge network: its host becomes a device of the exit, set up by a plan of its own.`),
+    ewCheckbox(a.controller, 'public_ok', 'I want my management page on the internet'),
+    ewHint('Only for a page on a public address. It stays behind the sign-in service with a second factor, and a warning stays here and on the edge controller for as long as it is.'),
+    ewHint('Always: the page is behind its own sign-in with a second factor, its nodes\' API takes only signed requests, and this controller signs its own requests with its key and backs it up every night.', 'small ewnote'));
+}
+
+function ewHostRow(h, chosen, toggle, extra) {
+  const cb = el('input', { type: 'checkbox', value: h.host, 'aria-describedby': `ewwhy-${h.host}` });
+  cb.checked = !!chosen;
+  cb.disabled = !h.ok && !(chosen && chosen.via);
+  cb.addEventListener('change', () => toggle(cb.checked));
+  const addr = (h.public && h.public.length ? h.public : h.private || []).join(', ');
+  const row = el('div', { class: `ewhost${chosen ? ' on' : ''}${cb.disabled ? ' off' : ''}` },
+    el('label', { class: 'row nowrap' }, cb, el('b', {}, h.host), addr ? text('span', addr, 'mono small muted') : null),
+    h.needs_docker && h.ok ? text('span', extra || 'Docker is installed first', 'ewtag') : el('span'));
+  const why = el('p', { id: `ewwhy-${h.host}`, class: 'small ewwhy' }, h.why.join('; '));
+  why.hidden = !h.why.length;
+  row.append(why);
+  return row;
 }
 
 function ewExits(body) {
   const a = EW.a;
-  body.append(text('p', `An exit needs a public address, tcp 80 and 443 and udp ${EW.cand.wg_port} (the edge network) free, and a supported distribution. Docker is installed first where there is none.`, 'muted small'));
-  const list = el('div', { class: 'stack', role: 'group', 'aria-label': 'Exits' });
-  for (const h of EW.cand.exits) {
+  body.append(el('h3', {}, 'Which hosts are exits?'),
+    ewHint(`An exit is a host on the internet that serves your sites' services. It needs a public address, tcp 80 and 443 and udp ${EW.cand.wg_port} (the edge network) free, and a supported distribution.`));
+  const list = el('div', { class: 'ewhosts', role: 'group', 'aria-label': 'Exits' });
+  const ordered = [...EW.cand.exits].sort((x, y) => Number(y.ok) - Number(x.ok));
+  for (const h of ordered) {
     const chosen = a.exits.find((e) => e.host === h.host);
-    const cb = el('input', { type: 'checkbox', value: h.host, 'aria-describedby': `ewwhy-${h.host}` });
-    cb.checked = !!chosen;
-    cb.disabled = !h.ok && !(chosen && chosen.via);
-    cb.addEventListener('change', () => {
-      if (cb.checked) a.exits.push({ host: h.host, devices_port: '', via: null }); else a.exits = a.exits.filter((e) => e.host !== h.host);
+    const row = ewHostRow(h, chosen, (on) => {
+      if (on) a.exits.push({ host: h.host, devices_port: '', via: null }); else a.exits = a.exits.filter((e) => e.host !== h.host);
       ewRender();
     });
-    const why = el('p', { id: `ewwhy-${h.host}`, class: 'small' }, h.why.join('; '));
-    const row = el('div', { class: `card stack ${cb.disabled ? 'muted' : ''}` },
-      el('label', { class: 'row' }, cb, el('b', {}, h.host), text('span', h.public.join(', ') || 'no public address', 'mono small'),
-        h.needs_docker && h.ok ? text('span', 'Docker is installed first', 'small') : ''), why);
-    why.hidden = !h.why.length;
-    if (chosen) {
-      row.append(el('div', { class: 'row wrap' },
-        ewField('Remote devices\' port (udp, optional)', ewInput(chosen, 'devices_port', { type: 'number', placeholder: '51821' }))));
-    }
+    if (chosen) row.append(el('div', { class: 'ewsub' }, field('Remote devices\' port (udp, optional)', ewInput(chosen, 'devices_port', { type: 'number', placeholder: '51821' }), 'grow')));
     list.append(row);
   }
+  if (!ordered.length) list.append(ewHint('No host has been scanned yet. Scan a host with a public address first.'));
   body.append(list);
-  if (EW.cand.proxmox.length) {
-    body.append(el('b', {}, 'An exit in a guest behind a Proxmox VE host\'s public address'));
-    for (const p of EW.cand.proxmox) {
-      const guestHosts = EW.cand.exits.filter((h) => h.host !== p.host && h.scanned).map((h) => [h.host, h.host]);
-      const pick = { guest_host: '', iface: 'vmbr0', public: p.public[0] || '', new_name: '', kind: 'vm', storage: 'local-lvm', ip: '', gateway: '' };
-      const add = button('Use this guest as an exit', () => {
-        if (!pick.guest_host) return;
-        a.exits = a.exits.filter((e) => e.host !== pick.guest_host);
-        a.exits.push({ host: pick.guest_host, devices_port: '', via: { pve: p.host, iface: pick.iface, public: pick.public, guest: '' } });
-        ewRender();
-      }, 'btn sm');
-      const make = button('Make a new Debian 13 guest for it', () => {
-        if (!pick.new_name) return;
-        a.exits.push({ host: '', via: { pve: p.host, new: { kind: pick.kind, hostname: pick.new_name, storage: pick.storage, ip: pick.ip || 'dhcp', gateway: pick.gateway } } });
-        ewRender();
-      }, 'btn sm');
-      body.append(el('div', { class: 'card stack' }, el('b', {}, `${p.host} (${p.public.join(', ')})`),
-        text('p', `Its forwards: tcp 80 and 443 and udp ${EW.cand.wg_port} to the guest (and its remote devices' port, when it has one), never 22 or 8006 and never the edge controller's page, with a rollback timer.`, 'muted small'),
-        el('div', { class: 'row wrap' }, ewField('A scanned guest', ewSelect(pick, 'guest_host', [['', 'Pick one'], ...guestHosts], 'Guest')), ewField('Public interface', ewInput(pick, 'iface')),
-          ewField('Public address', ewInput(pick, 'public')), add),
-        el('div', { class: 'row wrap' }, ewField('Or a new one, named', ewInput(pick, 'new_name', { placeholder: 'exit1' })),
-          ewField('as', ewSelect(pick, 'kind', [['vm', 'a VM'], ['lxc', 'an LXC container']], 'Kind')), ewField('Storage', ewInput(pick, 'storage')),
-          ewField('Address/prefix', ewInput(pick, 'ip', { placeholder: '10.10.10.20/24' })), ewField('Gateway', ewInput(pick, 'gateway', { placeholder: '10.10.10.1' })), make)));
-    }
-    const vias = a.exits.filter((e) => e.via);
-    if (vias.length) body.append(infTable(['Exit', 'Behind', 'Remove'], vias.map((e) => [e.host || `new: ${e.via.new.hostname}`, e.via.pve,
-      button('Remove', () => { a.exits = a.exits.filter((x) => x !== e); ewRender(); }, 'btn sm')])));
+  if (!EW.cand.proxmox.length) return;
+  const vias = a.exits.filter((e) => e.via);
+  const box = el('details', { class: 'ewmore', open: vias.length > 0 }, el('summary', {}, 'Or: an exit in a guest behind a Proxmox VE host\'s public address'));
+  for (const p of EW.cand.proxmox) {
+    const guestHosts = EW.cand.exits.filter((h) => h.host !== p.host && h.scanned).map((h) => [h.host, h.host]);
+    const pick = { guest_host: '', iface: 'vmbr0', public: p.public[0] || '', new_name: '', kind: 'vm', storage: 'local-lvm', ip: '', gateway: '' };
+    const add = button('Use this guest', () => {
+      if (!pick.guest_host) return;
+      a.exits = a.exits.filter((e) => e.host !== pick.guest_host);
+      a.exits.push({ host: pick.guest_host, devices_port: '', via: { pve: p.host, iface: pick.iface, public: pick.public, guest: '' } });
+      ewRender();
+    }, 'btn sm');
+    const make = button('Make a new Debian 13 guest', () => {
+      if (!pick.new_name) return;
+      a.exits.push({ host: '', via: { pve: p.host, new: { kind: pick.kind, hostname: pick.new_name, storage: pick.storage, ip: pick.ip || 'dhcp', gateway: pick.gateway } } });
+      ewRender();
+    }, 'btn sm');
+    box.append(el('div', { class: 'card stack' }, el('b', {}, `${p.host} (${p.public.join(', ')})`),
+      ewHint(`Forwards tcp 80 and 443 and udp ${EW.cand.wg_port} to the guest (and its remote devices' port, when it has one), never 22 or 8006 and never the edge controller's page, with a rollback timer.`),
+      el('div', { class: 'ewform' }, field('A scanned guest', ewSelect(pick, 'guest_host', [['', 'Pick one'], ...guestHosts], 'Guest'), 'grow'),
+        field('Public interface', ewInput(pick, 'iface'), 'grow'), field('Public address', ewInput(pick, 'public'), 'grow'), el('div', { class: 'ewbtn' }, add)),
+      el('div', { class: 'ewform' }, field('Or a new one, named', ewInput(pick, 'new_name', { placeholder: 'exit1' }), 'grow'),
+        field('As', ewSelect(pick, 'kind', [['vm', 'a VM'], ['lxc', 'an LXC container']], 'Kind'), 'grow'), field('Storage', ewInput(pick, 'storage'), 'grow'),
+        field('Address/prefix', ewInput(pick, 'ip', { placeholder: '10.10.10.20/24' }), 'grow'), field('Gateway', ewInput(pick, 'gateway', { placeholder: '10.10.10.1' }), 'grow'),
+        el('div', { class: 'ewbtn' }, make))));
   }
+  if (vias.length) box.append(infTable(['Exit', 'Behind', ''], vias.map((e) => [e.host || `new: ${e.via.new.hostname}`, e.via.pve,
+    button('Remove', () => { a.exits = a.exits.filter((x) => x !== e); ewRender(); }, 'btn sm')])));
+  body.append(box);
 }
 
 function ewSites(body) {
   const a = EW.a;
-  body.append(text('p', 'A site runs a connector that calls out to its exits and opens no port. Its allow list is what resources may be pointed at there: address:port, or address:port/udp.', 'muted small'));
-  for (const h of EW.cand.sites) {
+  body.append(el('h3', {}, 'Which hosts are sites?'),
+    ewHint('A site is a host at home or in the office whose services you publish. It runs a connector that calls out to the exits, so it opens no port. Its allow list is what resources may point at there: address:port, or address:port/udp.'));
+  const list = el('div', { class: 'ewhosts', role: 'group', 'aria-label': 'Sites' });
+  for (const h of [...EW.cand.sites].sort((x, y) => Number(y.ok) - Number(x.ok))) {
     const chosen = a.sites.find((s) => s.host === h.host);
-    const cb = el('input', { type: 'checkbox', value: h.host });
-    cb.checked = !!chosen;
-    cb.disabled = !h.ok;
-    cb.addEventListener('change', () => { if (cb.checked) a.sites.push({ host: h.host, allow: '' }); else a.sites = a.sites.filter((s) => s.host !== h.host); ewRender(); });
-    const row = el('div', { class: `card stack ${h.ok ? '' : 'muted'}` }, el('label', { class: 'row' }, cb, el('b', {}, h.host),
-      h.needs_docker && h.ok ? text('span', 'No container runtime: the Toolbox\'s Docker install runs first', 'small') : ''));
-    if (h.why.length) row.append(text('p', h.why.join('; '), 'small'));
-    if (chosen) row.append(ewField('Allows', ewInput(chosen, 'allow', { placeholder: `${h.private[0] || '192.168.1.10'}:443`, size: 50 })));
-    body.append(row);
+    const row = ewHostRow(h, chosen, (on) => {
+      if (on) a.sites.push({ host: h.host, allow: '' }); else a.sites = a.sites.filter((s) => s.host !== h.host);
+      ewRender();
+    }, 'The Toolbox\'s Docker install runs first');
+    if (chosen) row.append(el('div', { class: 'ewsub' }, field('Allows', ewInput(chosen, 'allow', { placeholder: `${h.private[0] || '192.168.1.10'}:443` }), 'grow')));
+    list.append(row);
   }
+  body.append(list);
 }
 
 const ewExitNames = () => EW.a.exits.filter((e) => e.host).map((e) => e.host.split('.')[0].toLowerCase());
 
 function ewDomains(body) {
   const a = EW.a;
-  body.append(text('p', 'Optional. A domain keeps all of its records on the edge controller, as plain records you can edit, import and export. '
-    + 'External: on the internet, with the exits as its nameservers (ns1, ns2… of the domain itself, set at its registrar with their glue) or its DNS '
-    + 'kept where it is. Internal: private networks only, for remote devices and the LAN. A domain whose DNS is at a provider (deSEC, Hetzner, '
-    + 'Cloudflare and others) is added on the edge controller\'s page, where its token is typed and sealed: it never passes through a plan here.', 'muted small'));
+  body.append(el('h3', {}, 'Domains (optional)'),
+    ewHint('Each domain keeps its records on the edge controller, as plain records you can edit, import and export. External domains are on the internet, with the exits as their nameservers or their DNS kept where it is; internal ones are for private networks only.'),
+    ewHint('A domain whose DNS is at a provider (deSEC, Hetzner, Cloudflare and others) is added on the edge controller\'s page instead: its token is typed and sealed there and never passes through a plan here.'));
   for (const d of a.domains) {
     const row = el('div', { class: 'card stack', 'aria-label': `Domain ${d.name || ''}` });
     const kind = ewSelect(d, 'kind', [['external', 'external: on the internet'], ['internal', 'internal: private networks only']], 'Kind');
     kind.addEventListener('change', () => ewRender());
-    row.append(el('div', { class: 'row wrap' }, ewField('Domain', ewInput(d, 'name', { placeholder: 'example.org' })), ewField('Kind', kind)));
+    const fields = el('div', { class: 'ewform' }, field('Domain', ewInput(d, 'name', { placeholder: 'example.org' }), 'grow'), field('Kind', kind, 'grow'));
+    row.append(el('div', { class: 'row nowrap start ewtop' }, fields,
+      button('Remove', () => { a.domains = a.domains.filter((x) => x !== d); ewRender(); }, 'btn ghost sm')));
     if (d.kind === 'external') {
       const hosting = ewSelect(d, 'hosting', [['exits', 'the exits are its nameservers'], ['manual', 'its DNS stays where it is (by hand)']], 'Where its DNS lives');
       hosting.addEventListener('change', () => ewRender());
-      row.append(ewField('Where its DNS lives', hosting));
+      fields.append(field('Where its DNS lives', hosting, 'grow'));
       if (d.hosting === 'exits') {
-        const boxes = ewExitNames().map((x, i) => {
+        const names = ewExitNames();
+        const boxes = names.map((x) => {
           const cb = el('input', { type: 'checkbox', value: x, 'aria-label': `Nameserver ${x}` });
           cb.checked = d.exits.includes(x);
           cb.addEventListener('change', () => { d.exits = cb.checked ? [...d.exits, x] : d.exits.filter((y) => y !== x); ewRender(); });
-          return el('label', { class: 'row' }, cb, `${x}`, d.exits.includes(x) ? text('span', ` as ns${d.exits.indexOf(x) + 1}.${d.name || 'the domain'}`, 'muted small') : '');
+          return el('label', { class: 'check ewchip' }, cb, el('span', {}, x), d.exits.includes(x) ? text('span', ` as ns${d.exits.indexOf(x) + 1}.${d.name || 'the domain'}`, 'muted') : '');
         });
-        row.append(el('div', { class: 'row wrap' }, ...boxes));
+        row.append(el('div', { class: 'stack' }, text('span', 'Its nameservers', 'small muted'),
+          names.length ? el('div', { class: 'row wrap' }, ...boxes) : ewHint('Pick an exit first.')));
         if (d.exits.length === 1) row.append(text('p', 'One nameserver only: registries ask for two. Pick a second exit, or add an external secondary on the edge controller\'s page.', 'st-warn small'));
-        row.append(text('p', 'Each exit that is a nameserver publishes port 53 (udp and tcp); behind a Proxmox VE host, 53 is forwarded to it too.', 'muted small'));
+        row.append(ewHint('Each exit that is a nameserver publishes port 53 (udp and tcp); behind a Proxmox VE host, 53 is forwarded to it too.'));
       }
     }
-    const wc = el('input', { type: 'checkbox', 'aria-label': 'Wildcard certificate' });
-    wc.checked = !!d.wildcard;
-    wc.addEventListener('change', () => { d.wildcard = wc.checked; });
-    row.append(el('label', { class: 'row' }, wc, `A wildcard certificate (*.${d.name || 'domain'}), proved over DNS`),
-      button('Remove', () => { a.domains = a.domains.filter((x) => x !== d); ewRender(); }, 'btn sm'));
+    const wc = ewToggle(d, 'wildcard');
+    wc.setAttribute('aria-label', 'Wildcard certificate');
+    row.append(el('label', { class: 'check' }, wc, el('span', {}, `A wildcard certificate (*.${d.name || 'domain'}), proved over DNS`)));
     body.append(row);
   }
-  body.append(button('Add a domain', () => { a.domains.push({ name: '', kind: 'external', hosting: 'exits', exits: [], wildcard: false }); ewRender(); }, 'btn sm'));
+  body.append(el('div', { class: 'row' }, button('+ Add a domain', () => { a.domains.push({ name: '', kind: 'external', hosting: 'exits', exits: [], wildcard: false }); ewRender(); }, 'btn sm')));
 }
 
 function ewResource(body) {
@@ -354,24 +436,32 @@ function ewResource(body) {
   const on = el('input', { type: 'checkbox' });
   on.checked = !!a.resource;
   on.addEventListener('change', () => { a.resource = on.checked ? { name: '', domain: '', roles: {}, site: '', address: '', port: '', rule: 'none', sources: '' } : null; ewRender(); });
-  body.append(el('label', { class: 'row' }, on, 'Publish a first resource now (optional)'));
-  if (!a.resource) { body.append(text('p', 'Resources can be added later on the edge controller\'s page.', 'muted small')); return; }
+  body.append(el('h3', {}, 'A first resource (optional)'),
+    ewHint('A resource is one service of a site, published on a name through the exits. More can be added later on the edge controller\'s page.'),
+    el('label', { class: 'check' }, on, el('span', {}, 'Publish a first resource now (optional)')));
+  if (!a.resource) return;
   const r = a.resource;
   const sites = a.sites.map((s) => [s.host.split('.')[0].toLowerCase(), s.host]);
   r.roles = ewRoles(r);
   const exitRows = a.exits.filter((e) => e.host).map((e) => {
     const n = ewNode(e.host);
     if (!(n in r.roles)) r.roles[n] = 'active';
-    return ewField(`${n} (${e.host})`, ewSelect(r.roles, n, EW_ROLES, `Role on exit ${n}`));
+    return field(`${n} (${e.host})`, ewSelect(r.roles, n, EW_ROLES, `Role on exit ${n}`), 'grow');
   });
-  body.append(el('div', { class: 'row wrap' }, ewField('Name', ewInput(r, 'name', { placeholder: 'files' })), ewField('Domain', ewInput(r, 'domain', { placeholder: 'files.example.org' }))),
-  el('fieldset', { class: 'stack' }, el('legend', {}, 'Its exits'), ...(exitRows.length ? exitRows : [text('p', 'Pick an exit first.', 'muted small')]),
-    text('p', 'Every exit it is on gets its configuration, certificate, WAF and access rules. Its DNS records hold the healthy active exits, else the healthy standbys, and are never left empty. An exit in a guest made by this plan is added to it later, on the edge controller\'s page.', 'muted small')),
-  el('div', { class: 'row wrap' }, ewField('Site', ewSelect(r, 'site', [['', '(none yet)'], ...sites], 'Site')), ewField('Address', ewInput(r, 'address', { placeholder: '192.168.1.10' })),
-    ewField('Port', ewInput(r, 'port', { type: 'number', placeholder: '443' }))),
-  el('div', { class: 'row wrap' }, ewField('Who may reach it', ewSelect(r, 'rule', [['none', 'nobody yet (add a rule later)'], ['public', 'everyone (behind the WAF)'], ['addresses', 'these addresses']], 'Rule')),
-    ewField('Addresses', ewInput(r, 'sources', { placeholder: '198.51.100.0/24' }))),
-  text('p', 'With no rule it serves nobody: access is deny by default. Sign-in rules are set on the edge controller\'s page, with its portal.', 'muted small'));
+  const rule = ewSelect(r, 'rule', [['none', 'nobody yet (add a rule later)'], ['public', 'everyone (behind the WAF)'], ['addresses', 'these addresses']], 'Rule');
+  rule.addEventListener('change', () => ewRender());
+  const who = el('div', { class: 'ewform' }, field('Who may reach it', rule, 'grow'));
+  if (r.rule === 'addresses') who.append(field('Addresses', ewInput(r, 'sources', { placeholder: '198.51.100.0/24' }), 'grow'));
+  body.append(el('div', { class: 'card stack' },
+    el('div', { class: 'ewform' }, field('Name', ewInput(r, 'name', { placeholder: 'files' }), 'grow'), field('Domain', ewInput(r, 'domain', { placeholder: 'files.example.org' }), 'grow')),
+    el('div', { class: 'ewform' }, field('Site', ewSelect(r, 'site', [['', '(none yet)'], ...sites], 'Site'), 'grow'),
+      field('Address', ewInput(r, 'address', { placeholder: '192.168.1.10' }), 'grow'), field('Port', ewInput(r, 'port', { type: 'number', placeholder: '443' }), 'port')),
+    who,
+    ewHint(r.rule === 'none' ? 'With no rule it serves nobody: access is deny by default. Sign-in rules are set on the edge controller\'s page, with its portal.'
+      : r.rule === 'public' ? 'Anyone on the internet can reach it, through the WAF.' : 'Only these addresses can reach it, through the WAF.', r.rule === 'public' ? 'st-warn small' : 'muted small')),
+  el('h3', {}, 'Its exits'),
+  el('div', { class: 'card stack' }, exitRows.length ? el('div', { class: 'ewform' }, ...exitRows) : ewHint('Pick an exit first.'),
+    ewHint('Every exit it is on gets its configuration, certificate, WAF and access rules. Its DNS records hold the healthy active exits, else the healthy standbys, and are never left empty. An exit in a guest made by this plan is added to it later, on the edge controller\'s page.')));
 }
 
 function ewAnswers() {
@@ -394,20 +484,21 @@ function ewResourceAnswer(a) {
 }
 
 function ewReview(body) {
-  const a = EW.a;
-  const rows = [['Edge controller', ewAdopted() ? `${EW.cand.state.connection.url} (adopted: left as it is)` : `${a.controller.host}, https://${a.controller.domain}:${a.controller.port} (${a.placement})`],
-    ...a.exits.map((e) => ['Exit', e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`]),
-    ...a.sites.map((s) => ['Site', `${s.host}: allows ${s.allow || 'nothing yet'}`]),
-    ...a.domains.map((d) => ['Domain', `${d.name} (${d.kind})${d.kind === 'internal' ? '' : d.hosting === 'exits' ? `: nameservers ${d.exits.map((x, i) => `ns${i + 1}.${d.name} (${x})`).join(', ')}` : ': its DNS kept by hand'}`]),
-    ...(a.resource ? [['First resource', `${a.resource.name} at ${a.resource.domain}, rule: ${a.resource.rule}; exits: ${ewResourceAnswer(a).exits.map((x) => `${x.exit} (${x.role})`).join(', ') || 'none'}`]] : [])];
-  body.append(infTable(['Part', 'What'], rows),
-    text('p', 'This saves the change plans (one, or up to four when this controller reaches the edge controller over the edge network): the edge controller\'s container, Docker where it is missing, a one-time token per node from the edge controller into the vault, each exit and site container, the Proxmox VE forwards, and the exits\' addresses, domains and first resource. It is checked against the index like any plan, and nothing is installed until you apply it from Changes.', 'muted small'));
+  body.append(el('h3', {}, 'Check and save'));
+  const dl = el('dl', { class: 'ewfacts ewreview' });
+  for (const [label, value, step] of ewRows()) {
+    dl.append(el('dt', {}, label), el('dd', { class: value ? '' : 'muted' }, value || 'none',
+      ' ', el('button', { type: 'button', class: 'linkish small', onclick: () => ewGo(step) }, 'Change')));
+  }
   const out = el('div', { id: 'ewsaved' });
-  body.append(button('Save the plan', async () => {
-    try {
-      const r = await (await postJSON('/api/edge/plan', { answers: ewAnswers() })).json();
-      EW.saved = r;
-      out.replaceChildren(ewSaved(r));
-    } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
-  }, 'btn primary'), out);
+  if (EW.saved) out.append(ewSaved(EW.saved));
+  body.append(dl, out);
+}
+
+async function ewSave() {
+  const out = $('#ewsaved');
+  try {
+    EW.saved = await (await postJSON('/api/edge/plan', { answers: ewAnswers() })).json();
+    ewRender();
+  } catch (err) { if (out) out.replaceChildren(text('p', err.message, 'st-failed')); }
 }
