@@ -187,7 +187,12 @@ The connector runs in a container on a machine of the site's network, from the D
 [docker/edge-site/compose.yml](../storageforge-indexer/docker/edge-site/compose.yml):
 
     install -m 0600 /dev/null edge-site.token && $EDITOR edge-site.token      # the token, one line
-    docker compose -f compose.yml up -d
+    ./install.sh
+
+Run this from `storageforge-indexer/docker/edge-site` for source installs and upgrades.
+For LAN DNS, add `-f compose.dns.yml`. Once the connector reports status, the script
+runs `docker builder prune -f` on that host. Set `STORAGEFORGE_PRUNE_BUILD_CACHE=0`
+to keep the cache. Generated setup kits use prebuilt images and skip this step.
 
 A site joins through an exit that has joined already (the first by name, or `site add ... --via EXIT` on the command line): add the
 exits first. The token names that exit and everything else the connector needs; it is never given this controller's address.

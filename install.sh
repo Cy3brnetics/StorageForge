@@ -815,6 +815,7 @@ $second"
    Its page is published on this machine only. For a browser elsewhere, run this installer again with
    --edge --bind <this machine's LAN or Tailscale address>."
 
+    prune_build_cache
     cat <<EOF
 
 SF Edge's controller ($target) is running in $app, published on $addr:$port
@@ -965,6 +966,7 @@ install_exit() {
     done
     udp="$exit_wg/udp${exit_dev:+, $exit_dev/udp}, $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
     tcp='80/tcp, 443/tcp'; [ "$exit_ns" != yes ] || tcp='80/tcp, 443/tcp, 53/tcp, 53/udp'
+    prune_build_cache
     cat <<EOF
 
 The SF Edge exit ($target) runs in $ed: deny by default, behind its WAF. It publishes $tcp and $udp,
