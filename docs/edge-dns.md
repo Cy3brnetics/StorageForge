@@ -67,8 +67,13 @@ apply reaches the exits in seconds.
   before that, with PowerDNS's default primary name `a.misconfigured.dns.server.invalid`, is put right at the next write of the
   domain (any applied change, or the controller's settle every 15 minutes), its serial raised and the exits notified.
 - **DNSSEC** is optional per domain (ECDSA P-256, algorithm 13, signed by the hidden primary). The page shows the DS records to give
-  the registrar. It is classical, a recorded exception in the crypto inventory: there is no post-quantum algorithm a resolver
-  validates.
+  the registrar. The primary makes new signatures each Thursday (00:00 UTC), good for three weeks from the Thursday before, and the
+  serial it serves goes up with them (PowerDNS's `SOA-EDIT` `INCEPTION-INCREMENT`), so the exits transfer the zone again within
+  three hours, the SOA's refresh, while the old signatures still have a week left. The controller sets this on each zone the exits
+  serve, also on one made before it did. Every 15 minutes it asks each exit, at its public address (TCP port 53, so the controller's
+  host has to be let out to it), until when its signatures are good: less than 5 days raises the critical alert `dns-signatures`. An
+  exit that does not answer raises none here. DNSSEC is classical, a recorded exception in the crypto inventory: there is no
+  post-quantum algorithm a resolver validates.
 
 ### At a DNS provider
 
@@ -277,7 +282,7 @@ database.
 | What | How |
 | :--- | :--- |
 | Records, validation, zone files, AXFR import | unit tests (`test_edge_dnsrecords.py`) |
-| Plans, managed records, pins and overrides, drift, import and export, the hidden primary's zones, their SOA and its repair, one exit as `ns1` and `ns2`, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped API and its refusals, the LAN pushes, the wizard's domains | unit and route tests against stand-ins (`test_edge_dns.py`, `test_edge_dnsproviders.py`) |
+| Plans, managed records, pins and overrides, drift, import and export, the hidden primary's zones, their SOA and its repair, its serial at each signing, the alert on signatures running out, one exit as `ns1` and `ns2`, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped API and its refusals, the LAN pushes, the wizard's domains | unit and route tests against stand-ins (`test_edge_dns.py`, `test_edge_dnsproviders.py`) |
 | deSEC, Hetzner, Cloudflare, OVH, Gandi, Technitium, Pi-hole, AdGuard Home, OPNsense | **stand-ins of their APIs only**, written from their documentation: never the real services |
 | PowerDNS as the hidden primary and an exit's NSD transferring with its TSIG key, following a NOTIFY, refusing a transfer without a key | the pinned PowerDNS image and the exit's image in Docker (`test_edge_dns_live.HiddenPrimary`) |
 | acme.sh's own `dns_pdns` against the PowerDNS-compatible API, with Pebble validating the TXT at the hidden primary; a change outside a key's scope refused | the exit's image, the pinned PowerDNS and Pebble images in Docker (`test_edge_dns_live.AcmeDnsPdns`) |

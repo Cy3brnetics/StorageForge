@@ -37,6 +37,13 @@ SOA = 'ns1.{zone}. hostmaster.{zone}. 0 10800 3600 604800 3600'
 # a.misconfigured.dns.server.invalid. The controller writes the SOA itself as well (soa()), and puts right a zone made before this
 SOA_CONTENT = 'ns1.@ hostmaster.@ 0 10800 3600 604800 3600'
 SOA_TTL = 3600
+# SOA-EDIT of a zone the exits serve. PowerDNS signs as it answers, with signatures good for three weeks, made anew each Thursday, and
+# the exits transfer a zone again only when its serial goes up: without this a zone nobody changes is served with its old signatures
+# until they expire. INCEPTION-INCREMENT serves YYYYMMDD01 of that Thursday when the zone's own serial is older, the zone's own
+# serial + 1 when it is of that day or the two after it, and else the zone's own, so it goes up with each signing and each change and
+# never back (tried on PowerDNS 5.0.10 with its clock moved). INCEPTION-EPOCH does nothing here: the serials are dates (2026121601),
+# which are above any epoch time (1797379200).
+SOA_EDIT = 'INCEPTION-INCREMENT'
 API_CERT, API_KEY = 'dns-api.crt', 'dns-api.key'
 
 
@@ -63,7 +70,7 @@ def config_text(api_key: str, notify_to: str | None = None) -> str:
         'primary=yes', 'secondary=no', 'dnsupdate=no',
         'api=yes', f'api-key={api_key}', 'webserver=yes', 'webserver-address=127.0.0.1', f'webserver-port={API_PORT}',
         'webserver-allow-from=127.0.0.0/8,::1/128',
-        'default-api-rectify=yes', 'default-ttl=3600',  # SOA-EDIT-API is set when the controller makes a zone
+        'default-api-rectify=yes', 'default-ttl=3600',  # SOA-EDIT-API and SOA-EDIT are each zone's, set by the controller
         f'default-soa-content={SOA_CONTENT}',
         # transfers only with a zone's TSIG key or from the addresses its ALLOW-AXFR-FROM names; NOTIFY only to its ALSO-NOTIFY
         'allow-axfr-ips=', 'disable-axfr=no', f'only-notify={notify_to or PRIVATE}',
