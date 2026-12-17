@@ -185,18 +185,20 @@ def _monitor_rows(conn) -> list[dict]:
 def _dns_rows(conn) -> list[dict]:
     """Domains and their DNS (edgedns.py): DNSSEC, zone transfers to the exits, the providers' APIs, the hidden primary's API behind
     the link, and the keys for the PowerDNS-compatible API (pdnsapi.py)."""
-    from . import link
-    rows = conn.execute('SELECT name, hosting, provider, dnssec FROM edge_domains').fetchall()
-    signed = [r['name'] for r in rows if r['dnssec']]
+    from . import dnsproviders, edgedns, link
+    rows = edgedns.domains(conn)
+    signed = [f'{r["name"]} ({edgedns.algorithm_text(r["dnssec_algorithm"])})' for r in rows if r['dnssec']]
+    used = sorted({r['dnssec_algorithm'] for r in rows if r['dnssec']}) or [dnsproviders.DNSSEC_DEFAULT]
     exits = [r['name'] for r in rows if r['hosting'] == 'exits']
     providers = sorted({r['provider'] for r in rows if r['hosting'] == 'provider' and r['provider']})
     keys = conn.execute('SELECT count(*) FROM edge_dns_keys').fetchone()[0]
     first = link.GROUPS.split(':')[0]
-    out = [row('dns-dnssec', 'Domains', 'DNSSEC signatures of domains served by the exits', 'ECDSA P-256 (algorithm 13)',
+    out = [row('dns-dnssec', 'Domains', 'DNSSEC signatures of domains served by the exits',
+               '; '.join(f'{dnsproviders.DNSSEC_ALGORITHMS[n][1]} (algorithm {n})' for n in used),
                'classical-exception' if signed else 'pq',
                (f'Recorded exception: DNSSEC has no post-quantum algorithm a resolver validates. Signed: {", ".join(signed)}. Without '
                 'it a resolver cannot tell a forged answer; with it the signature is classical.') if signed else
-               'No domain is signed. DNSSEC, when turned on for a domain, is classical (ECDSA P-256), a recorded exception: no '
+               'No domain is signed. DNSSEC, when turned on for a domain, is classical (ECDSA P-256, P-384 or Ed25519), a recorded exception: no '
                'post-quantum algorithm is one a resolver validates.'),
            row('dns-tsig', 'Domains', 'Zone transfers and NOTIFY between the hidden primary and the exits', 'TSIG HMAC-SHA256, inside the '
                'edge network\'s WireGuard (X25519 + a preshared key)', 'classical-exception',
@@ -316,7 +318,7 @@ ACCOUNTED = {
     'storageforge_edge/plans.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
-    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
+    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
     'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target', 'exit-signin'), 'ecdh': 'exit-tls',
                                            'nist-curve': ('exit-tls', 'exit-to-target')},
     'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
@@ -328,9 +330,10 @@ ACCOUNTED = {
     'storageforge_edge/site.py': {'ecdsa': 'site-dns-ca', 'nist-curve': 'site-dns-ca'},
     'storageforge_edge/devicedns.py': {'ecdsa': 'device-dns-ca', 'nist-curve': 'device-dns-ca', 'x25519': 'device-dns-tls'},
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
-    'storageforge_edge/dnsproviders.py': {'x25519': 'dns-provider-tls', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
-    'storageforge_edge/edgedns.py': {'x25519': ('dns-tsig', 'dns-provider-tls'), 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},
-    'storageforge_edge/static/edge.html': {'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec'},  # the Domains form's DNSSEC box says what it signs with
+    'storageforge_edge/dnsproviders.py': {'x25519': 'dns-provider-tls', 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec',
+                                          'ed25519': 'dns-dnssec', 'rsa': 'dns-dnssec'},
+    'storageforge_edge/edgedns.py': {'x25519': ('dns-tsig', 'dns-provider-tls'), 'ecdsa': 'dns-dnssec', 'nist-curve': 'dns-dnssec',
+                                     'ed25519': 'dns-dnssec', 'rsa': 'dns-dnssec'},
     'storageforge_edge/link.py': {'x25519': 'dns-primary-api', 'nist-curve': 'dns-primary-api'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

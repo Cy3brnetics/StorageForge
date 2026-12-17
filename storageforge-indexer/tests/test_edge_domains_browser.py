@@ -75,6 +75,12 @@ class DomainsPage(unittest.TestCase):
         self.assertTrue(page.is_visible('#provfields input[name=sec_token]'), 'deSEC asks for a token')
         self.assertIn('stand-in', page.inner_text('#provfields'))
         self.assertEqual(page.get_attribute('#provfields input[name=sec_token]', 'type'), 'password')
+        self.assertTrue(page.is_hidden('#domainform select[name=dnssec_algorithm]'), 'a provider signs with its own')
+        page.select_option('#domainform select[name=hosting]', 'exits')
+        self.assertTrue(page.is_visible('#domainform select[name=dnssec_algorithm]'))
+        self.assertEqual(page.input_value('#domainform select[name=dnssec_algorithm]'), '13')
+        self.assertEqual(page.locator('#domainform select[name=dnssec_algorithm] option').all_inner_texts(),
+                         ['ECDSA P-256, algorithm 13 (the default)', 'ECDSA P-384, algorithm 14', 'Ed25519, algorithm 15'])
         page.select_option('#domainform select[name=hosting]', 'manual')
         page.check('#domainform input[name=wildcard]')
         page.click('#domainform button.pri')
