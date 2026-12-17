@@ -177,6 +177,10 @@ git checkout --quiet --detach "$newest" || die "could not check out $newest"
 say "building and starting ${newest#v}"
 if start; then
   say "installed ${newest#v}"
+  if [ "${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}" = 1 ]; then
+    say "Removing dangling build cache on this Docker host"
+    docker builder prune -f || say "warning: Docker could not prune the build cache"
+  fi
   exit 0
 fi
 
