@@ -79,3 +79,14 @@ Grype 0.122.1 and Trivy over the runtime image. Trivy: no criticals. The kernel'
 | :-- | :-- | :-- |
 | CVE-2026-89147 | net-snmp-tools, net-snmp-libs, net-snmp-agent-libs | **Not in the image, in `.grype.yaml`**. The flaw is in snmpd's SMUX module. The image has no snmpd, and no net-snmp library or tool in it has a SMUX symbol or string. No release fixes it. Remove the entries when Wolfi marks net-snmp fixed |
 | CVE-2023-3640 | linux-kernel | **Accepted by the owner on 2026-12-16, in `.grype.yaml`.** The x86 cpu entry area's address can be found despite KASLR. `arch/x86/mm/cpu_entry_area.c` is compiled in, upstream has no fix, and the enclave's kernel has no KASLR, so the address is fixed there. It needs a local user who can run code, and the enclave runs one program. `vex.json` does not call it not affected, as the file is compiled in. Remove the entry when a 6.18 release fixes it |
+
+## Rescan, 2026-12-17: three glibc findings
+Grype (latest, CI) over the runtime image failed on three High findings in `glibc-2.44` 2.44-r32, published the same day. Wolfi's newest build, 2.44-r35, still matches all three, and none has a fixed version. Checked in the runtime image: no setuid or setgid file (`find / -xdev -perm /6000`), no `/usr/lib/gconv` module for CP1255, only the `C.utf8` locale, no program in `/usr/bin` or `/usr/sbin` that calls `catopen`, and the app runs as uid 10001.
+
+| CVE | Package | Decision |
+| :-- | :-- | :-- |
+| CVE-2026-136270 | glibc-2.44 | **Not reachable, in `.grype.yaml`**. `OUTPUT_CHARSET` reaches AT_SECURE programs unsanitized; the image has no setuid or setgid program. |
+| CVE-2026-146838 | glibc-2.44 | **Not reachable, in `.grype.yaml`**. `MB_CUR_MAX` is 1 for CP1255, so `wcrtomb` can overflow; the image has no CP1255 conversion module or locale. Python's own `cp1255` codec does not use glibc. |
+| CVE-2026-146837 | glibc-2.44 | **Accepted, in `.grype.yaml`**. `catopen` follows `LANG` values with `/` or `..`; only someone who sets the process's environment can use it, and they can already run code there. |
+
+Remove the entries when Wolfi marks `glibc-2.44` fixed; decide them again if the image gains a setuid program or gconv modules.

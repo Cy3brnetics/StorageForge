@@ -1,4 +1,4 @@
-# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15 and 2026-12-16).
+# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15, 2026-12-16 and 2026-12-17).
 # Grype reads this file from the directory it runs in, or with --config .grype.yaml. Each entry says when it comes out.
 ignore:
   # http.client accepts chunk sizes such as "-1" or "0x10". No released Python fixes it (3.16.0 will), and Wolfi has no
@@ -32,3 +32,21 @@ ignore:
   - vulnerability: CVE-2023-3640
     package:
       name: linux-kernel
+  # Three glibc findings published 2026-12-17, none fixed in any glibc release or Wolfi build (2.44-r35, the newest, still matches).
+  # Checked in the runtime image: it has no setuid or setgid file, no gconv module (so no CP1255 conversion), only the C.utf8
+  # locale, no program in /usr/bin or /usr/sbin that calls catopen, and the app runs as uid 10001. CVE-2026-136270 needs an
+  # AT_SECURE (setuid) program to pass OUTPUT_CHARSET to; CVE-2026-146838 needs the CP1255 charset; CVE-2026-146837 needs an
+  # attacker who sets LANG in the process's environment, who can then run what they like there anyway. Remove these entries when
+  # Wolfi's glibc-2.44 is marked fixed, and decide them again if the image gains a setuid program or gconv modules.
+  - vulnerability: CVE-2026-136270
+    package:
+      name: glibc-2.44
+      type: apk
+  - vulnerability: CVE-2026-146838
+    package:
+      name: glibc-2.44
+      type: apk
+  - vulnerability: CVE-2026-146837
+    package:
+      name: glibc-2.44
+      type: apk
