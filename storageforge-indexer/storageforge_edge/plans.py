@@ -442,7 +442,7 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         defs = edgepolicy.resource_defaults(conn)
         def_waf = defs['waf_mode'] if http else 'none'
         def_bal = defs['balance']
-        def_login = defs['login'] if http and defs['login'] in ('none', 'authelia') else 'none'
+        def_login = defs['login'] if http else 'none'        # pin with no PIN set yet refuses (403), and the findings say so
         after = {'domain': domain, 'protocol': protocol, 'waf': def_waf if http else 'none (not HTTP)',
                  'login': def_login, 'state': 'new', 'access': NOBODY, 'balance': def_bal}
         kept = {'name': name, 'domain': domain, 'protocol': protocol}
@@ -1014,6 +1014,11 @@ def _row(r) -> dict:
     return {'id': r[0], 'kind': r[1], 'params': json.loads(r[2]), 'changes': json.loads(r[3]), 'summary': r[4], 'state': r[5],
             'created_at': r[6], 'created_by': r[7], 'decided_at': r[8], 'decided_by': r[9],
             'result': json.loads(r[10]) if r[10] else None}
+
+
+def shown(plan: dict) -> dict:
+    """The plan as the API gives it: without a PIN's hash, from which a short PIN is quickly found."""
+    return {**plan, 'params': {k: v for k, v in plan['params'].items() if k not in ('pin_hash', 'pin_version')}}
 
 
 _SELECT = ('SELECT plan_id, kind, params_json, changes_json, summary, state, created_at, created_by, decided_at, decided_by, result_json '

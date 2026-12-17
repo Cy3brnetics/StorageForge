@@ -174,6 +174,15 @@ Before a request hits a service, the edge network evaluates all active layers (M
 Service) and drops the request if it breaks any one of them. Unpermitted exit/site pairs are refused at plan time and
 excluded from WireGuard links, exit upstreams and site firewalls.
 
+- **Groups add up.** When the master rules require one group and a service another, a visitor must be in both. The sign-in
+  rules of one layer must name the same users and groups.
+- **Sign-in and a PIN do not combine.** If a layer sends a request to the sign-in and the service asks for a PIN, it is
+  refused (403), and the service's Rules page says so.
+- **Remote devices** whose exit passes them on to another exit are held to both exits' rules and permissions.
+- **TCP and UDP services** take the default rules only when all of them fit and the default has no sign-in or PIN.
+  Otherwise they start with no rules, which denies everyone.
+- **Clearing a PIN** leaves the service's other rules as they are. The review shows who gets in without it.
+
 Under **HTTPS and sign-in setup**, point public DNS at the active exits. Allow TCP 80 for HTTP-01 validation and TCP 443
 for HTTPS. The exit redirects ordinary HTTP requests and automatically obtains and renews certificates, even with
 an HTTP target. Let’s Encrypt is the default. An administrator can change the ACME account or authority for **all exits**.

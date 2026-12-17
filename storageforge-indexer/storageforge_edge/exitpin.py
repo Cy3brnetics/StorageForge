@@ -4,7 +4,7 @@ Each HTTP resource with login='pin' keeps a salted scrypt hash and a version tok
 in exit/pinauth.json (0600, never plaintext). nginx asks this service on 127.0.0.1:PIN_PORT (/check) via auth_request:
 
     valid signed cookie (bound to resource, host, hash version and expiry)  -> 200 OK
-    missing, expired or rotated cookie                                       -> 401 with Location: /.sfe-pin?rd=<path>
+    missing, expired or rotated cookie                                       -> 401 with Location: https://<host>/.sfe-pin?rd=<path>
     unknown resource or missing hash                                         -> 403 (fail closed)
 
 Visitors sign in at /.sfe-pin (proxied to /form), which serves a plain white-labelled page (never names any product), verifies a
@@ -18,8 +18,8 @@ import base64
 import hashlib
 import hmac
 import html
-import http.cookies
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -175,7 +175,8 @@ def safe_redirect(rd: str | None) -> str:
     if not isinstance(rd, str):
         return '/'
     s = rd.strip()
-    if not s or not s.startswith('/') or s.startswith('//') or '\\' in s or '\r' in s or '\n' in s or len(s) > 1024:
+    if not s or not s.startswith('/') or s.startswith('//') or '\\' in s or len(s) > 1024 \
+            or any(ord(c) < 0x21 or ord(c) > 0x7e for c in s):       # a browser drops a tab in a URL: "/<tab>/host" is "//host" to it
         return '/'
     if s.startswith('/.sfe-pin'):
         return '/'
@@ -279,6 +280,17 @@ def render_form(host: str, rd: str, csrf: str, brand: str = '', label: str = '',
     return body.encode('utf-8')
 
 
+def client_key(client: str) -> str:
+    """Who the limit counts: an IPv4 address, or an IPv6 /64, since one subscriber has a whole /64 to send from."""
+    try:
+        ip = ipaddress.ip_address(client)
+    except ValueError:
+        return client
+    if ip.version == 6:
+        return str(ip.ipv4_mapped) if ip.ipv4_mapped else str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
+
+
 class Limiter:
     """Per-(client, resource) brute-force backoff for failed PIN attempts."""
 
@@ -325,6 +337,7 @@ class PinAuth:
     def __init__(self, state: Path | None = None, port: int | None = None, cfg: dict | None = None):
         self.key = load_key(state)
         self.limiter = Limiter()
+        self._asking = threading.Lock()      # one guess at a time: a burst cannot pass the limit before its failures count
         self._lock = threading.Lock()
         self._cfg: dict = cfg or {'version': 1, 'brand': '', 'resources': {}}
         self._port = pin_port() if port is None else int(port)
@@ -371,23 +384,22 @@ class PinAuth:
                 host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').strip().lower()
                 proto = (self.headers.get('X-Forwarded-Proto') or 'https').strip().lower()
                 client = (self.headers.get('X-Real-IP') or self.client_address[0] or '').strip()
-                return res, host, proto, client
+                return res, host, proto, client_key(client)
 
             def _cookie(self, name: str) -> str:
                 raw = self.headers.get('Cookie') or ''
                 if not raw:
                     return ''
-                jar = http.cookies.SimpleCookie()
-                try:
-                    jar.load(raw)
-                except http.cookies.CookieError:
-                    return ''
-                m = jar.get(name)
-                return m.value if m else ''
+                # by hand: SimpleCookie drops every cookie when the service behind sets one it cannot read (JSON, say)
+                for part in raw.split(';'):
+                    k, _, v = part.strip().partition('=')
+                    if k == name:
+                        return v
+                return ''
 
             def do_GET(self):
                 parts = urllib.parse.urlsplit(self.path)
-                res_name, host, _proto, _client = self._ctx()
+                res_name, host, proto, _client = self._ctx()
                 rec, brand = outer._resource(res_name)
                 if parts.path == '/check':
                     if not rec or not host:
@@ -396,7 +408,8 @@ class PinAuth:
                     if verify_cookie_value(outer.key, res_name, host, rec['ver'], tok):
                         return self._send(200, b'ok', extra={'X-Sfe-Pin-Auth': 'ok'})
                     rd = safe_redirect(self.headers.get('X-Original-URI') or '/')
-                    loc = '/.sfe-pin?rd=' + urllib.parse.quote(rd, safe='/')
+                    # a full URL: nginx's error_page takes a path as an internal redirect, and the browser would get a 302 to nowhere
+                    loc = f'{"http" if proto == "http" else "https"}://{host}/.sfe-pin?rd=' + urllib.parse.quote(rd, safe='/')
                     return self._send(401, b'pin required', extra={'Location': loc})
                 if parts.path == '/form':
                     if not rec or not host:
@@ -438,19 +451,22 @@ class PinAuth:
                     page = render_form(host, rd, new_csrf, brand=brand, label=rec.get('label', ''),
                                        error='Session expired. Please try again.')
                     return self._send(400, page, 'text/html; charset=utf-8')
-                wait = outer.limiter.blocked_for(client, res_name)
+                with outer._asking:
+                    wait = outer.limiter.blocked_for(client, res_name)
+                    good = not wait and verify_pin(secret, rec['hash'])
+                    lock = 0 if wait or good else outer.limiter.fail(client, res_name)
+                    if good:
+                        outer.limiter.clear(client, res_name)
                 if wait:
                     page = render_form(host, rd, new_csrf, brand=brand, label=rec.get('label', ''),
                                        error=f'Too many failed attempts. Try again in {wait} seconds.')
                     return self._send(429, page, 'text/html; charset=utf-8', extra={'Retry-After': str(wait)})
-                if verify_pin(secret, rec['hash']):
-                    outer.limiter.clear(client, res_name)
+                if good:
                     exp = int(time.time()) + rec['ttl']
                     val = make_cookie_value(outer.key, res_name, host, rec['ver'], exp)
                     sec = '; Secure' if proto == 'https' else ''
                     cookie = f'{cookie_name(res_name)}={val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={rec["ttl"]}{sec}'
                     return self._send(303, b'', extra={'Set-Cookie': cookie, 'Location': rd})
-                lock = outer.limiter.fail(client, res_name)
                 msg = (f'Too many failed attempts. Try again in {lock} seconds.' if lock else 'Incorrect PIN or password.')
                 page = render_form(host, rd, new_csrf, brand=brand, label=rec.get('label', ''), error=msg)
                 return self._send(429 if lock else 401, page, 'text/html; charset=utf-8',

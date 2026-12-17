@@ -1,11 +1,13 @@
 """Per-resource PIN/password auth, layered edge rules (master, exit/entrance node, site node),
 resource defaults, and entrance/site routing permissions."""
+import concurrent.futures
 import http.client
 import json
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -64,7 +66,7 @@ class PinCryptoAndService(unittest.TestCase):
         # Unauthenticated check -> 401 + redirect location to /.sfe-pin?rd=...
         st, hdrs, _ = req('GET', '/check', {**base, 'X-Original-URI': '/docs/report.pdf'})
         self.assertEqual(st, 401)
-        self.assertEqual(hdrs['Location'], '/.sfe-pin?rd=/docs/report.pdf')
+        self.assertEqual(hdrs['Location'], 'https://files.example.org/.sfe-pin?rd=/docs/report.pdf')
 
         # Form renders white-labelled HTML with security headers and zero product name
         st, hdrs, body = req('GET', '/form?rd=/docs/report.pdf', base)
@@ -234,7 +236,7 @@ class PolicyPlansAndCompilation(unittest.TestCase):
             self.assertIn('# policy layer master: deny rules (default pass)', conf1)
             self.assertIn('# policy layer exit:exit1: allowlist (default deny)', conf1)
             self.assertIn('# policy layer site:site1: allowlist (default deny)', conf1)
-            self.assertIn('map "${sfe_app_p0_verdict}:${sfe_app_p1_verdict}:${sfe_app_p2_verdict}:${sfe_app_res_verdict}" $sfe_app_verdict', conf1)
+            self.assertIn('map "${sfe__p0_app_verdict}:${sfe__p1_app_verdict}:${sfe__p2_app_verdict}:${sfe__res_app_verdict}" $sfe_app_verdict', conf1)
             self.assertIn('"~(?:^|:)close(?::|$)" close;', conf1)
             self.assertIn('"~(?:^|:)deny(?::|$)" deny;', conf1)
             self.assertIn('default deny;', conf1)
@@ -386,6 +388,149 @@ class PolicyPlansAndCompilation(unittest.TestCase):
             ok2, said2 = edgeexit.check(bundle, state, firewall_rights=False)
             self.assertFalse(ok2)
             self.assertIn('invalid PIN hash', said2)
+
+
+ANYONE = {'action': 'allow', 'match': {'source': ['any']}}
+
+
+def _group(*groups, **match):
+    return {'action': 'require-group', 'groups': list(groups), 'match': {'source': ['any'], **match}}
+
+
+class EveryLayerCounts(unittest.TestCase):
+    """What the review of 2026-12-17 found: ways a request got past one of the layers, or past the PIN."""
+
+    def setUp(self):
+        self.e = Edge()
+        self.addCleanup(self.e.close)
+        self.e.join('exit1', 'exit')
+
+    def add(self, conn, name='app', protocol='https', **p):
+        _apply(self.e.ctl, conn, 'resource-add', {'name': name, 'domain': f'{name}.example.org', 'protocol': protocol, **p})
+
+    def test_a_master_group_and_a_service_group_are_both_required(self):
+        res = {'name': 'app', 'domain': 'app.example.org', 'protocol': 'https', 'login': 'none', 'rules': [_group('admins', 'ops')],
+               'policy_layers': [{'name': 'master', 'rules': [_group('staff')]}]}
+        rules = cn.authelia_access_control([res], {})['rules']
+        self.assertEqual([r.get('subject') for r in rules if r['policy'] == 'two_factor'],
+                         [[['group:staff', 'group:admins'], ['group:staff', 'group:ops']], [['group:staff']]])
+        self.assertEqual([r['policy'] for r in rules], ['two_factor', 'deny', 'two_factor', 'deny'])
+        # any signed-in user for the service is still only the master's group
+        rules = cn.authelia_access_control([{**res, 'login': 'authelia', 'rules': [ANYONE]}], {})['rules']
+        self.assertTrue(all(r['policy'] == 'deny' or r['subject'] == [['group:staff']] for r in rules))
+
+    def test_a_layer_names_one_set_of_users_or_groups(self):
+        with self.e.ctl.connect() as conn, self.assertRaisesRegex(plans.PlanError, 'different users or groups'):
+            plans.make(self.e.ctl, conn, 'policy-rules-set', {'scope': 'master', 'rules': [_group('staff', path='/a'), _group('admins')]},
+                       'authelia:alice', ('settings',))
+
+    def test_a_master_sign_in_never_stands_in_for_the_pin(self):
+        text = cn.rule_blocks('sfe_app', [ANYONE], {}, 'pin', policy_layers=[{'name': 'master', 'rules': [_group('staff')]}])
+        combined = text[text.index('# combined'):].split('}\n')[0]
+        patterns = [(re.compile(m[0]), m[1]) for m in re.findall(r'"~([^"]+)" (\w+);', combined)]
+        got = lambda value: next((v for rx, v in patterns if rx.search(value)), 'deny')
+        self.assertEqual({v: got(v) for v in ('login:pin', 'pass:pin', 'login:allow', 'pass:allow', 'pass:deny', 'deny:allow', 'login:login')},
+                         {'login:pin': 'deny', 'pass:pin': 'pin', 'login:allow': 'login', 'pass:allow': 'allow', 'pass:deny': 'deny',
+                          'deny:allow': 'deny', 'login:login': 'login'})
+        with self.e.ctl.connect() as conn:
+            self.add(conn, profile='pin', pin='4821')
+            _apply(self.e.ctl, conn, 'policy-rules-set', {'scope': 'master', 'rules': [_group('staff')]})
+            self.assertIn('pin-and-sign-in', [f['code'] for f in edgeexits.findings(conn, 'app')])
+
+    def test_no_resource_name_can_take_over_a_layers_variable(self):
+        layers = [{'name': 'master', 'rules': [{'action': 'deny', 'match': {'source': ['203.0.113.0/24']}}]}]
+        made = lambda name: set(re.findall(r'(?m)^(?:map|geo) .*?(\$\w+) \{$', cn.rule_blocks(cn.var(name), [ANYONE], {}, policy_layers=layers)))
+        for other in ('app-p0', 'app-res'):
+            self.assertEqual(made('app') & made(other), set())
+        text = cn.rule_blocks('sfe_app', [ANYONE], {}, policy_layers=layers)
+        self.assertEqual(set(re.findall(r'\$\{?(sfe_\w+)', text)) - {x[1:] for x in made('app')}, set(), 'used and never defined')
+
+    def test_a_default_pin_is_not_dropped_and_leaves_no_open_service(self):
+        with self.e.ctl.connect() as conn:
+            _apply(self.e.ctl, conn, 'resource-defaults-set', {'login': 'pin', 'rules': [ANYONE]})
+            self.add(conn)
+            self.assertEqual(edgeexits.resource_row(conn, 'app')['login'], 'pin')
+            self.assertIn('no-pin', [f['code'] for f in edgeexits.findings(conn, 'app')])
+            self.add(conn, 'ssh', 'tcp', port=2222)
+            self.assertEqual(edgeexits.rules_of(conn, 'ssh'), [])
+            # a deny by path does not fit TCP: the allow after it is not taken alone
+            _apply(self.e.ctl, conn, 'resource-defaults-set', {'login': 'none', 'rules': [{'action': 'deny', 'match': {'path': '/admin'}}, ANYONE]})
+            self.add(conn, 'db', 'tcp', port=5432)
+            self.assertEqual(edgeexits.rules_of(conn, 'db'), [])
+            _apply(self.e.ctl, conn, 'resource-defaults-set', {'login': 'none', 'rules': [ANYONE]})
+            self.add(conn, 'game', 'udp', port=27015)
+            self.assertEqual(len(edgeexits.rules_of(conn, 'game')), 1)
+
+    def test_clearing_a_pin_says_who_gets_in_without_it(self):
+        with self.e.ctl.connect() as conn:
+            self.add(conn, profile='pin', pin='4821')
+            p = plans.make(self.e.ctl, conn, 'pin-set', {'resource': 'app', 'clear': True}, 'authelia:alice', ('change',))
+            self.assertIn('public to everyone', p['changes'][0]['after']['access without it'])
+
+    def test_the_api_never_gives_a_pins_hash(self):
+        with self.e.ctl.connect() as conn:
+            self.add(conn, profile='pin', pin='4821')
+            p = plans.make(self.e.ctl, conn, 'pin-set', {'resource': 'app', 'pin': '9999'}, 'authelia:alice', ('change',))
+            self.assertIn('scrypt$', json.dumps(p))
+            self.assertNotIn('scrypt$', json.dumps(plans.shown(p)))
+        c = self.e.browser('victor', 'viewer')
+        for path in ('/api/plans', '/api/plans?state=planned', f'/api/plans/{p["id"]}'):
+            r = c.get(path)
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            self.assertNotIn('scrypt$', r.get_data(as_text=True))
+
+    def test_the_pin_page_opens_for_a_rule_by_path_and_stays_shut_for_a_denied_address(self):
+        rules = [{'action': 'deny', 'match': {'source': ['203.0.113.0/24']}}, {'action': 'allow', 'match': {'source': ['any'], 'path': '/app', 'methods': ['GET']}}]
+        kept, layers = cn.pin_page_rules(rules, 'pin', [{'name': 'master', 'rules': [{'action': 'deny', 'match': {'path': '/x'}}]}])
+        self.assertEqual(kept, [rules[0], {'action': 'allow', 'match': {'source': ['any']}}])
+        self.assertEqual(layers, [{'name': 'master', 'rules': []}])
+        self.assertIsNone(cn.pin_page_rules([ANYONE], 'pin', []))
+
+    def test_passing_on_to_another_exit_is_no_way_around_a_rule_or_a_permission(self):
+        for n, k in (('exit2', 'exit'), ('site1', 'site')):
+            self.e.join(n, k)
+        block = [{'action': 'deny', 'match': {'source': ['203.0.113.0/24']}}]
+        with self.e.ctl.connect() as conn:
+            _apply(self.e.ctl, conn, 'site-add', {'name': 'site1', 'allowed': ['192.168.1.10:443']})
+            _apply(self.e.ctl, conn, 'resource-add', {'name': 'app', 'protocol': 'https', 'audience': 'private'})
+            _apply(self.e.ctl, conn, 'resource-exit', {'name': 'app', 'exits': [{'exit': 'exit2', 'role': 'active'}]})
+            _apply(self.e.ctl, conn, 'target-add', {'resource': 'app', 'site': 'site1', 'address': '192.168.1.10', 'port': 443})
+            _apply(self.e.ctl, conn, 'policy-rules-set', {'scope': 'exit:exit2', 'rules': block})
+            made = lambda: edgeexits.model(conn, None, set(), 'app', 'exit1', relay=[{'exit': 'exit2', 'address': '10.99.0.2'}])
+            self.assertEqual([x['name'] for x in made()['policy_layers']], ['exit:exit2'])
+            self.assertEqual(len(made()['targets']), 1)
+            _apply(self.e.ctl, conn, 'node-permissions-set', {'node': 'site1', 'kind': 'site', 'mode': 'allowlist', 'allowed_exits': ['exit2']})
+            self.assertEqual(made()['targets'], [])
+
+    def test_redirects_cookies_and_addresses(self):
+        for bad in ('/\t/evil.example', '//evil.example', '/\\evil.example', '/a\x00', 'https://evil.example'):
+            self.assertEqual(exitpin.safe_redirect(bad), '/', bad)
+        self.assertEqual(exitpin.safe_redirect('/a%20b?x=1&y=2'), '/a%20b?x=1&y=2')
+        self.assertEqual(exitpin.client_key('2001:db8:1:2:3::4'), exitpin.client_key('2001:db8:1:2:ffff::9'))
+        self.assertNotEqual(exitpin.client_key('2001:db8:1:2::4'), exitpin.client_key('2001:db8:1:3::4'))
+        self.assertEqual(exitpin.client_key('::ffff:198.51.100.7'), '198.51.100.7')
+
+    def test_a_burst_of_guesses_is_held_to_the_limit_and_odd_cookies_do_no_harm(self):
+        h = exitpin.hash_pin('4821')
+        svc = exitpin.PinAuth(port=0, cfg=exitpin.parse(exitpin.config_text({'app': {'hash': h, 'ver': exitpin.pin_version(h), 'ttl': 3600, 'label': ''}})))
+        port = svc.start()
+        self.addCleanup(svc.close)
+        host = 'app.example.org'
+        base = {'X-Sfe-Resource': 'app', 'X-Forwarded-Host': host, 'X-Real-IP': '198.51.100.9'}
+        good = exitpin.make_cookie_value(svc.key, 'app', host, exitpin.pin_version(h), int(time.time()) + 600)
+
+        def ask(method, path, headers, body=None):
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
+            try:
+                c.request(method, path, body=body, headers={**base, **headers})
+                return c.getresponse().status
+            finally:
+                c.close()
+        self.assertEqual(ask('GET', '/check', {'Cookie': 'prefs={"a":1}; sfe_pin_app=' + good}), 200)
+        form = urllib.parse.urlencode({'pin': '0000', 'csrf': exitpin._csrf_token(svc.key, 'app', host, int(time.time() // exitpin.CSRF_BUCKET))})
+        with concurrent.futures.ThreadPoolExecutor(20) as pool:
+            got = list(pool.map(lambda _: ask('POST', '/form', {}, form), range(20)))
+        self.assertEqual((got.count(401), got.count(429)), (4, 16))
 
 
 if __name__ == '__main__':

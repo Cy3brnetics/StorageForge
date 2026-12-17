@@ -407,17 +407,17 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     # ── plans ────────────────────────────────────────────────────────
     @route('/api/plans', 'view')
     def api_plans():
-        return jsonify(plans=plans.listing(conn(), pending=request.args.get('state') == 'planned'), kinds={k: plans.PERMISSION[k] for k in plans.KINDS})
+        return jsonify(plans=[plans.shown(p) for p in plans.listing(conn(), pending=request.args.get('state') == 'planned')], kinds={k: plans.PERMISSION[k] for k in plans.KINDS})
 
     @route('/api/plans/<int:plan_id>', 'view')
     def api_plan(plan_id: int):
         plan = plans.get(conn(), plan_id)
-        return (jsonify(plan), 200) if plan else (jsonify(error='no such plan'), 404)
+        return (jsonify(plans.shown(plan)), 200) if plan else (jsonify(error='no such plan'), 404)
 
     @route('/api/plans', 'change', ('POST',))
     def api_plan_new():
         b = body()
-        return jsonify(plans.make(ctl, conn(), b.get('kind'), b.get('params') or {}, actor(), g.user['permissions']))
+        return jsonify(plans.shown(plans.make(ctl, conn(), b.get('kind'), b.get('params') or {}, actor(), g.user['permissions'])))
 
     @route('/api/plans/<int:plan_id>/discard', 'change', ('POST',))
     def api_plan_discard(plan_id: int):

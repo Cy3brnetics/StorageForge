@@ -69,6 +69,7 @@ import datetime as dt
 import hashlib
 import html
 import ipaddress
+import itertools
 import json
 import re
 
@@ -256,6 +257,32 @@ def _policy_verdict_of(rule: dict, stream: bool = False) -> str:
     return 'pass'
 
 
+PAGE_FIELDS = ('path', 'path_exact', 'path_regex', 'methods')
+
+
+def pin_page_rules(rules: list[dict], login: str, policy_layers: list[dict] | None) -> tuple[list[dict], list[dict]] | None:
+    """The rules and layers that decide who sees the PIN page, or None when the resource's own verdict does. The page has its own
+    path and takes a POST, so a rule for /app only, or for GET only, would refuse the page itself and nobody could enter the PIN.
+    Paths and methods are left out here; addresses, countries, hours and the rest still decide. The request that follows the PIN
+    is judged by the full rules."""
+    layers = policy_layers or []
+    if not any((r.get('match') or {}).get(f) for rs in (rules, *[x.get('rules') or [] for x in layers]) for r in rs for f in PAGE_FIELDS):
+        return None
+
+    def strip(rs, keep):
+        out = []
+        for r in rs:
+            m = r.get('match') or {}
+            if any(m.get(f) for f in PAGE_FIELDS):
+                if not keep(r):
+                    continue
+                m = {k: v for k, v in m.items() if k not in PAGE_FIELDS} or {'source': ['any']}
+            out.append({**r, 'match': m})
+        return out
+    return (strip(rules, lambda r: verdict_of(r, login) == 'pin'),
+            [{**x, 'rules': strip(x.get('rules') or [], lambda r: r['action'] != 'deny')} for x in layers])
+
+
 class _Blocks:
     """The geo and map blocks of one resource, each condition one variable."""
 
@@ -303,14 +330,14 @@ def client_addresses(m: dict, clients: dict | None) -> list[str] | None:
     return out
 
 
-def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict, prefix: str = 'r') -> str:
+def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
     """The flag of rule i (1-based): a variable, or the constant 1 or 0."""
     m = rule.get('match') or {}
     if b.stream and (rule['action'] in ('allow-no-login', 'require-group') or any(m.get(f) for f in accessrules.HTTP_ONLY)):
-        return '0'                                       # HTTP-only policy rule cannot match a TCP/UDP stream (fail closed)
+        return '0'                                       # an HTTP-only policy rule cannot match a TCP/UDP stream
     deny = rule['action'] == 'deny'
     flags: list[str] = []
-    n = f'{prefix}{i}'
+    n = f'r{i}'
     devices = client_addresses(m, b.clients)
     if devices is not None:
         if not devices:
@@ -354,8 +381,8 @@ def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict, prefix: str = 'r') -
 
 
 def _emit_verdict_maps(b: _Blocks, stem: str, rules: list[dict], lists: dict, verdicts: list[str], default_verdict: str,
-                       prefix: str = 'r', suffix: str = '', with_rkey: bool = True) -> None:
-    flags = [_rule_flag(b, i, r, lists, prefix=prefix) for i, r in enumerate(rules, 1)]
+                       with_rkey: bool = True) -> None:
+    flags = [_rule_flag(b, i, r, lists) for i, r in enumerate(rules, 1)]
     live = [(i, f, v) for i, (f, v) in enumerate(zip(flags, verdicts), 1)]
     src = q(''.join('1' if f == '1' else '0' if f == '0' else '${' + f[1:] + '}' for _, f, _ in live)) if live else '""'
     keys = {i: accessrules.rule_key(r) for i, r in enumerate(rules, 1)}
@@ -363,7 +390,7 @@ def _emit_verdict_maps(b: _Blocks, stem: str, rules: list[dict], lists: dict, ve
     if with_rkey:
         targets.append(('rkey', lambda i, v: keys[i]))
     for name, pick in targets:
-        b.lines.append(f'map {src} ${stem}_{suffix}{name} {{')
+        b.lines.append(f'map {src} ${stem}_{name} {{')
         b.lines.append(f'    default {default_verdict if name == "verdict" else "default"};')
         for pos, (i, f, v) in enumerate(live):
             if f == '0':
@@ -383,17 +410,25 @@ def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', 
         _emit_verdict_maps(b, stem, rules, lists, [verdict_of(r, login) for r in rules], 'deny')
         return '\n'.join(b.lines) + '\n'
     layer_vars = []
+    # a layer's variables and the resource's own verdict start with sfe__, which no resource's can: resource app's layers would
+    # otherwise share names with a resource called app-p0 or app-res, and nginx lets the later map win without a word
+    short = stem.removeprefix('sfe_')
     for idx, layer in enumerate(layers):
+        lstem = f'sfe__p{idx}_{short}'
+        lb = _Blocks(lstem, stream, clients)
         lrules = layer['rules']
         has_allow = any(r['action'] in accessrules.ALLOWS for r in lrules)
         lverdicts = [_policy_verdict_of(r, stream=stream) for r in lrules]
         b.lines.append(f'# policy layer {layer.get("name", idx)}: ' + ('allowlist (default deny)' if has_allow else 'deny rules (default pass)'))
-        _emit_verdict_maps(b, stem, lrules, lists, lverdicts, 'deny' if has_allow else 'pass',
-                           prefix=f'p{idx}_r', suffix=f'p{idx}_', with_rkey=False)
-        layer_vars.append(f'${{{stem}_p{idx}_verdict}}')
+        _emit_verdict_maps(lb, lstem, lrules, lists, lverdicts, 'deny' if has_allow else 'pass', with_rkey=False)
+        b.lines += lb.lines
+        layer_vars.append(f'${{{lstem}_verdict}}')
     b.lines.append('# resource rules: first match in rule order; no rule matching is deny')
-    _emit_verdict_maps(b, stem, rules, lists, [verdict_of(r, login) for r in rules], 'deny', prefix='r', suffix='res_', with_rkey=True)
-    combo = q(':'.join([*layer_vars, f'${{{stem}_res_verdict}}']))
+    rstem = f'sfe__res_{short}'
+    rb = _Blocks(rstem, stream, clients)
+    _emit_verdict_maps(rb, rstem, rules, lists, [verdict_of(r, login) for r in rules], 'deny')
+    b.lines += rb.lines
+    combo = q(':'.join([*layer_vars, f'${{{rstem}_verdict}}']))
     b.lines += [
         '# combined verdict across master, node and resource layers: any deny or close drops the request',
         f'map {combo} ${stem}_verdict {{',
@@ -402,15 +437,16 @@ def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', 
         '    "~(?:^|:)deny(?::|$)" deny;',
         '    "~^(?:pass:)+allow$" allow;',
         '    "~^(?:pass:)+pin$" pin;',
-        '    "~^(?:(?:pass|login):)+(?:allow|login|pin)$" login;',
+        # a layer's sign-in and the resource's PIN: one request can be asked only one of them, so it gets the default, deny
+        '    "~^(?:(?:pass|login):)+(?:allow|login)$" login;',
         '}',
         f'map {combo} ${stem}_rule {{',
         '    default policy;',
-        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${stem}_res_rule;',
+        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${rstem}_rule;',
         '}',
         f'map {combo} ${stem}_rkey {{',
         '    default policy;',
-        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${stem}_res_rkey;',
+        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${rstem}_rkey;',
         '}',
     ]
     return '\n'.join(b.lines) + '\n'
@@ -541,6 +577,11 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
     login = layer_login or any(verdict_of(x, login_mode) == 'login' for x in res['rules'])
     has_pin = any(verdict_of(x, login_mode) == 'pin' for x in res['rules'])
     pin_on = bool(res.get('pin_configured')) and has_pin
+    gate, page = f'{stem}_verdict', pin_page_rules(res['rules'], login_mode, res.get('policy_layers')) if pin_on else None
+    if page:
+        gate = f'sfe__pinpage_{stem.removeprefix("sfe_")}_verdict'
+        out.insert(2, '# who sees the PIN page: the rules without their paths and methods\n'
+                   + rule_blocks(gate.removesuffix('_verdict'), page[0], lists, login_mode, clients=res.get('clients'), policy_layers=page[1]))
 
     def proxy_lines(identity: str) -> list[str]:
         lines = ['        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
@@ -582,8 +623,8 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
         if pin_on:
             out += ['    location = /.sfe-pin-check {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
                     '        include @CONF@/common/pin-ask.conf;', '    }',
-                    '    location = /.sfe-pin {', f'        if (${stem}_verdict = close) {{ return 444; }}',
-                    f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                    '    location = /.sfe-pin {', f'        if (${gate} = close) {{ return 444; }}',
+                    f'        if (${gate} = deny) {{ return 403; }}',
                     '        limit_req zone=sfe__pin burst=15 nodelay;', '        client_max_body_size 4k;',
                     '        include @CONF@/common/pin-page.conf;', '    }']
         if signin:
@@ -624,8 +665,8 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
             pin_locs = ['    location = /.sfe-pin-check {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
                         '        include @CONF@/common/pin-ask.conf;', '    }',
                         '    location = /.sfe-pin {', f'        if (${stem}_client = 0) {{ return 444; }}',
-                        f'        if (${stem}_verdict = close) {{ return 444; }}',
-                        f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                        f'        if (${gate} = close) {{ return 444; }}',
+                        f'        if (${gate} = deny) {{ return 403; }}',
                         '        limit_req zone=sfe__pin burst=15 nodelay;', '        client_max_body_size 4k;',
                         '        include @CONF@/common/pin-page.conf;', '    }']
         head = ['    location / {', f'        if (${stem}_client = 0) {{ return 444; }}', f'        if (${stem}_verdict = close) {{ return 444; }}']
@@ -1388,10 +1429,10 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
         if res['protocol'] not in HTTP_PROTOCOLS:
             continue
         login = res.get('login') or 'none'
-        layer_logins = [(0, r) for layer in (res.get('policy_layers') or []) for r in (layer.get('rules') or [])
-                        if _policy_verdict_of(r, stream=False) == 'login']
+        # every layer must be met: its users and groups are asked for together with (and not instead of) the resource's own
+        layer_who = [who for who in (layer_subject(x.get('rules') or [], x.get('name') or 'policy') for x in res.get('policy_layers') or [])
+                     if who is not None]
         logins = [(i, r) for i, r in enumerate(res.get('rules') or [], 1) if verdict_of(r, login) == 'login']
-        all_logins = layer_logins + logins
         for k, (i, r) in enumerate(logins):
             blind = [f for f in NGINX_ONLY if (r.get('match') or {}).get(f)]
             later = [j for j, x in logins[k + 1:] if _subject(x) != _subject(r)]
@@ -1400,7 +1441,8 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
                 raise CompileError(f'{res["name"]}: rule {i} needs a sign-in and matches by {", ".join(blind)}, which the sign-in cannot '
                                    f'see, and rule {later[0]} after it needs a sign-in for other users or groups: the sign-in would '
                                    f'use rule {i} for both. Put rule {later[0]} first, or tell them apart by path or address')
-        for i, r in all_logins:
+        # what a layer alone sends to the sign-in matches none of the resource's sign-in rules: it comes last
+        for i, r in [*logins, *([(0, {'action': 'allow', 'match': {}})] if layer_who else [])]:
             m = r.get('match') or {}
             cond: dict = {'domain': [res['domain']]}
             src = m.get('source') or []
@@ -1419,13 +1461,32 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
                 cond['resources'] = res_rx
             if m.get('methods'):
                 cond['methods'] = list(m['methods'])
-            subject = [[f'user:{u}'] for u in m.get('users') or []] + [[f'group:{g}'] for g in (m.get('groups') or []) + (r.get('groups') or [])]
+            # Authelia reads the outer list as or, each inner one as and
+            sets = [s for s in (*layer_who, _subjects(r)) if s]
+            subject = [list(dict.fromkeys(x)) for x in itertools.product(*sets)] if sets else []
             if subject:
                 rules.append({**cond, 'policy': 'two_factor', 'subject': subject})
                 rules.append({**cond, 'policy': 'deny'})
             else:
                 rules.append({**cond, 'policy': 'two_factor'})
     return {'default_policy': 'deny', 'rules': rules}
+
+
+def _subjects(r: dict) -> list[str]:
+    m = r.get('match') or {}
+    return [f'user:{u}' for u in m.get('users') or []] + [f'group:{g}' for g in (m.get('groups') or []) + (r.get('groups') or [])]
+
+
+def layer_subject(rules: list[dict], name: str = 'policy') -> list[str] | None:
+    """Who a policy layer's sign-in rules let in: None when the layer asks for no sign-in. Its sign-in rules must all name the same
+    users and groups: the sign-in service is not told which of them matched, so with two it would let one rule's users in by the other."""
+    asks = [r for r in rules if _policy_verdict_of(r) == 'login']
+    if not asks:
+        return None
+    if len({_subject(r) for r in asks}) > 1:
+        raise CompileError(f'{name}: its sign-in rules name different users or groups. A policy layer can ask for one set of them: put '
+                           'them in one rule, or use the rules of each service')
+    return _subjects(asks[0])
 
 
 def _subject(r: dict) -> tuple:

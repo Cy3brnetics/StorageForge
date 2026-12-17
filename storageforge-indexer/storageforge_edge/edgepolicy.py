@@ -114,11 +114,14 @@ def set_rules(conn: sqlite3.Connection, scope: str, rules: list[dict]) -> None:
                      (scope, i, json.dumps(r, sort_keys=True)))
 
 
-def check_rules(conn: sqlite3.Connection, rules, lists: dict | None = None) -> list[dict]:
+def check_rules(conn: sqlite3.Connection, rules, lists: dict | None = None, layer: bool = True) -> list[dict]:
     from . import edgeexits
     try:
-        return accessrules.validate_rules(rules, 'http', lists if lists is not None else edgeexits.lists_of(conn))
-    except accessrules.AccessError as exc:
+        out = accessrules.validate_rules(rules, 'http', lists if lists is not None else edgeexits.lists_of(conn))
+        if layer:
+            cn.layer_subject(out, 'policy')
+        return out
+    except (accessrules.AccessError, cn.CompileError) as exc:
         raise PolicyError(str(exc)) from None
 
 
@@ -147,20 +150,21 @@ def list_used_by_policies(conn: sqlite3.Connection, list_name: str) -> list[str]
 
 def check_lists_against_policies(conn: sqlite3.Connection, lists: dict) -> None:
     for (scope,) in conn.execute('SELECT DISTINCT scope FROM edge_policy_rules ORDER BY scope').fetchall():
-        check_rules(conn, rules_of(conn, scope), lists)
+        check_rules(conn, rules_of(conn, scope), lists, layer=scope != DEFAULTS_SCOPE)
 
 
 def policy_layers_for(conn: sqlite3.Connection, exit_name: str | None = None,
-                      sites: list[str] | set[str] | None = None) -> list[dict]:
+                      sites: list[str] | set[str] | None = None, via: list[str] | None = None) -> list[dict]:
     """Ordered non-empty policy layers that apply before a resource's own rules: master -> exit -> site(s)."""
     layers: list[dict] = []
     master = rules_of(conn, MASTER_SCOPE)
     if master:
         layers.append({'name': MASTER_SCOPE, 'rules': master})
-    if exit_name:
-        er = rules_of(conn, exit_scope(exit_name))
+    # via: the exits a relayed request passes on to. They see the first exit's address, not the visitor's, so it applies their rules
+    for x in dict.fromkeys([*([exit_name] if exit_name else []), *(via or [])]):
+        er = rules_of(conn, exit_scope(x))
         if er:
-            layers.append({'name': exit_scope(exit_name), 'rules': er})
+            layers.append({'name': exit_scope(x), 'rules': er})
     for s in sorted(set(sites or ())):
         sr = rules_of(conn, site_scope(s))
         if sr:
@@ -284,20 +288,23 @@ def check_resource_defaults(conn: sqlite3.Connection, p: dict) -> dict:
         out['login'] = 'authelia'
     elif out['profile'] == 'pin':
         out['login'] = 'pin'
-    rules = check_rules(conn, p['rules']) if 'rules' in p and p['rules'] is not None else cur['rules']
+    rules = check_rules(conn, p['rules'], layer=False) if 'rules' in p and p['rules'] is not None else cur['rules']
     return {**out, 'rules': rules}
 
 
 def defaults_rules_for_protocol(conn: sqlite3.Connection, protocol: str) -> list[dict]:
-    """Filter default rules to those valid for a newly added resource's protocol."""
-    kind = 'http' if protocol in cn.HTTP_PROTOCOLS else protocol
-    out = []
-    for r in rules_of(conn, DEFAULTS_SCOPE):
-        try:
-            out.append(accessrules.validate(r, kind, None))
-        except accessrules.AccessError:
-            continue
-    return out
+    """The default rules for a new resource, all of them or none. A TCP or UDP resource cannot have a sign-in, a PIN or a rule by
+    path: taking only the rules that fit would leave its allow rules without what narrowed them, so it starts with none (deny)."""
+    rules = rules_of(conn, DEFAULTS_SCOPE)
+    if protocol in cn.HTTP_PROTOCOLS:
+        return rules
+    d = resource_defaults(conn)
+    if d['login'] != 'none' or d['profile'] not in ('', 'public'):
+        return []
+    try:
+        return [accessrules.validate(r, protocol, None) for r in rules]
+    except accessrules.AccessError:
+        return []
 
 
 # ── node routing permissions ─────────────────────────────────────────
@@ -563,6 +570,7 @@ def plan(conn: sqlite3.Connection, kind: str, p: dict) -> tuple[dict, list[dict]
                 raise PolicyError('that changes nothing')
             new_login = 'none' if info['login'] == 'pin' else info['login']
             after = _pin_diff({'set': False, 'login': new_login, 'ttl': ttl, 'label': ''})
+            after['access without it'] = cn.access_summary(edgeexits.rules_of(conn, name), new_login)
             return ({'resource': name, 'clear': True, 'login': new_login},
                     [_change(conn, f'pin:{name}', after)],
                     f'clear PIN / password authentication on {name}')
@@ -594,7 +602,7 @@ def plan(conn: sqlite3.Connection, kind: str, p: dict) -> tuple[dict, list[dict]
     if kind == 'policy-rules-set':
         scope = str(p.get('scope') or '').strip()
         parse_scope(conn, scope)
-        rules = check_rules(conn, p.get('rules'))
+        rules = check_rules(conn, p.get('rules'), layer=scope != DEFAULTS_SCOPE)
         if rules == rules_of(conn, scope):
             raise PolicyError('that changes nothing')
         after = {

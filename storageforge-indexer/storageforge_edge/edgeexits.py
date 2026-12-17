@@ -238,7 +238,11 @@ def model(conn, network: dict | None, links_: set, name: str, exit_: str, relay:
         res['audience'], res['signin'], res['relayed'] = 'private', None, [r['exit'] for r in relay]
         res['targets'] = [{'address': r['address'], 'port': res['relay_port'], 'weight': 1, 'backup': False, 'site': f'exit {r["exit"]}',
                            'target': 'passed on by exit ' + r['exit']} for r in relay] if res['relay_port'] else []
-        res['policy_layers'] = edgepolicy.policy_layers_for(conn, exit_, target_sites)
+        # passing on through another exit is no way around this exit's own permissions: every site behind it must be one it may reach
+        no = next((why for s in target_sites for ok, why in [edgepolicy.exit_may_route_site(conn, exit_, s, name)] if not ok), None)
+        if no:
+            res['targets'], res['policy_blocked'] = [], no
+        res['policy_layers'] = edgepolicy.policy_layers_for(conn, exit_, target_sites, via=[r['exit'] for r in relay])
     else:
         res['targets'] = _site_targets(conn, network, links_, name, exit_)
         res['policy_layers'] = edgepolicy.policy_layers_for(conn, exit_, target_sites)
@@ -538,6 +542,14 @@ def findings(conn, name: str) -> list[dict]:
         out.append({'level': 'warn', 'rule': None, 'code': 'outside-portal',
                     'text': f'{res["domain"]} is not under {portal["cookie_domain"]}, the domain of exit {res["exit"]}\'s sign-in portal: '
                             'its sign-in rules refuse (403)'})
+    if any(cn.verdict_of(r, res['login']) == 'pin' for r in res['rules']):
+        sites = sorted({t['site'] for t in edgesites.targets(conn, resource=name)})
+        asks = sorted({x['name'] for e in resourceexits.names_of(conn, name) or [None] for x in edgepolicy.policy_layers_for(conn, e, sites)
+                       if any(cn._policy_verdict_of(r) == 'login' for r in x['rules'])})
+        if asks:
+            out.append({'level': 'warn', 'rule': None, 'code': 'pin-and-sign-in',
+                        'text': f'the {", ".join(asks)} rules ask for a sign-in and this service for a PIN: a request cannot be asked both, '
+                                'so what those rules send to the sign-in is refused (403). Use the sign-in here instead of the PIN'})
     for block in edgepolicy.routing_blocks_for_resource(conn, name):
         out.append({'level': 'warn', 'rule': None, 'code': 'routing-permission', 'text': block})
     return out
