@@ -486,13 +486,14 @@ class LinkUpgradesInPlace(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         for sub in ('want', 'state', 'keys', 'bin'):
             (self.d / sub).mkdir()
+        self.said = open(self.d / 'said', 'w+')
+        self.addCleanup(self.said.close)
         # a wg that is not there: the link reports and does nothing, every pass
         self.prog = self.d / 'storageforge-sfnet-link'
         self.put(sfcontroller.LINK)
         env = {**os.environ, 'SF_WG_WANT': str(self.d / 'want'), 'SF_WG_STATE': str(self.d / 'state'), 'SF_WG_DIR': str(self.d / 'keys'),
                'SF_WG_EVERY': '1', 'PATH': f'{self.d / "bin"}:/usr/bin:/bin'}
-        self.p = subprocess.Popen(['bash', str(self.prog), 'run'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: self.p.stderr.close())
+        self.p = subprocess.Popen(['bash', str(self.prog), 'run'], env=env, stdout=subprocess.DEVNULL, stderr=self.said)
         self.addCleanup(self.stop)
 
     def stop(self):
@@ -534,15 +535,19 @@ class LinkUpgradesInPlace(unittest.TestCase):
     def test_a_program_bash_cannot_read_or_others_can_write_is_left_alone(self):
         self.assertTrue(self.wait(str(sfcontroller.LINK_VERSION)))
         self.put(sfcontroller.LINK.replace(f'VERSION={sfcontroller.LINK_VERSION}\n', 'VERSION=98\n', 1) + '\nif then fi\n')
-        self.assertFalse(self.wait('98', 5), 'a program bash cannot read is not run')
+        self.refused(1, 'a program bash cannot read')
         self.put(sfcontroller.LINK.replace(f'VERSION={sfcontroller.LINK_VERSION}\n', 'VERSION=96\n', 1), mode=0o777)
-        self.assertFalse(self.wait('96', 5), 'nor one anybody may write')
-        self.assertEqual(self.version(), str(sfcontroller.LINK_VERSION))
-        self.assertIn('it is not taken', self.stop_and_log())
+        self.refused(2, 'one anybody may write')
 
-    def stop_and_log(self) -> str:
-        self.stop()
-        return self.p.stderr.read()
+    def refused(self, times: int, what: str, within: float = 60):
+        """The link has looked at the new program and said it is not taken, and goes on as it was. How soon depends on the machine: it
+        looks once a pass, and takes a program that stayed the same for two."""
+        until = time.monotonic() + within
+        while (self.d / 'said').read_text().count('it is not taken') < times:
+            self.assertLess(time.monotonic(), until, f'{what}: the link said nothing of it')
+            time.sleep(0.2)
+        self.assertFalse(self.wait('98', 3) or self.version() == '96', f'{what} is not run')
+        self.assertEqual(self.version(), str(sfcontroller.LINK_VERSION))
 
 
 if __name__ == '__main__':
