@@ -28,7 +28,7 @@ import time
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx as cn, compile_workers as cw, devicedns, edgedevices, edgelogin, edgenet, edgesites, resourceexits, store
+from . import brand, compile_nginx as cn, compile_workers as cw, devicedns, edgedevices, edgelogin, edgenet, edgepolicy, edgesites, exitpin, resourceexits, store
 
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
@@ -83,8 +83,8 @@ def set_rules(conn, resource: str, rules: list[dict]) -> None:
 
 
 def used_by(conn, name: str) -> list[str]:
-    """The resources with a rule that names this list."""
-    out = set()
+    """The resources and policy layers with a rule that names this list."""
+    out = set(edgepolicy.list_used_by_policies(conn, name))
     for resource, rule in conn.execute('SELECT resource, rule_json FROM edge_rules').fetchall():
         if f'@{name}' in ((json.loads(rule).get('match') or {}).get('source') or []):
             out.add(resource)
@@ -98,7 +98,13 @@ def check_list(conn, name, entries, comment='') -> dict:
         raise ExitConfError(str(exc)) from None
     lists = {**lists_of(conn), rec['name']: rec['entries']}
     for resource in used_by(conn, rec['name']):        # every resource that names it must still compile with what it now holds
+        if resource.startswith('policy:'):
+            continue
         check_rules(conn, resource, rules_of(conn, resource), lists)
+    try:
+        edgepolicy.check_lists_against_policies(conn, lists)
+    except edgepolicy.PolicyError as exc:
+        raise ExitConfError(str(exc)) from None
     return rec
 
 
@@ -182,7 +188,8 @@ def check_bans(entries, what: str = 'ban', against: list[dict] | None = None) ->
 
 def resource_row(conn, name: str) -> dict | None:
     row = conn.execute('SELECT name, domain, protocol, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
-                       'exclusions_json, public_port, forward_identity, audience, relay_port, dns_pinned FROM edge_resources WHERE name = ?',
+                       'exclusions_json, public_port, forward_identity, audience, relay_port, dns_pinned, '
+                       'pin_hash, pin_version, pin_ttl, pin_label FROM edge_resources WHERE name = ?',
                        (name,)).fetchone()
     if not row:
         return None
@@ -191,14 +198,18 @@ def resource_row(conn, name: str) -> dict | None:
             'standby': next((e['exit'] for e in exits if e['role'] == 'standby'), None), 'balance': row[3] or 'round_robin',
             'waf_mode': row[4], 'detect_until': row[5], 'paranoia': row[6], 'login': row[7], 'rate_limit': row[8] or cn.DEFAULT_RATE,
             'exclusions': json.loads(row[9] or '[]'), 'port': row[10], 'forward_identity': bool(row[11]), 'audience': row[12] or 'public',
-            'relay_port': row[13], 'dns_pinned': bool(row[14])}
+            'relay_port': row[13], 'dns_pinned': bool(row[14]),
+            'pin_configured': bool(row[15]), 'pin_hash': row[15], 'pin_version': row[16],
+            'pin_ttl': int(row[17] or exitpin.DEFAULT_TTL), 'pin_label': row[18] or ''}
 
 
 def _site_targets(conn, network, links_: set, name: str, exit_: str) -> list[dict]:
     """A resource's targets as this exit reaches them: each site connector's edge network address and the port it listens on for
-    the target. A target whose site is not a peer of this exit yet is left out."""
+    the target. A target whose site is not a peer of this exit yet, or whose routing permission refuses this exit, is left out."""
     out = []
     for t in edgesites.targets(conn, resource=name):
+        if not edgepolicy.exit_may_route_site(conn, exit_, t['site'], name)[0]:
+            continue
         m = edgenet.member(network, t['site']) if network else None
         if not m or m['state'] != 'active' or (exit_, t['site']) not in links_ or t['listen_port'] is None:
             continue
@@ -208,21 +219,33 @@ def _site_targets(conn, network, links_: set, name: str, exit_: str) -> list[dic
 
 
 def model(conn, network: dict | None, links_: set, name: str, exit_: str, relay: list[dict] | None = None) -> dict:
-    """The resource on one exit: its rules and its targets as that exit reaches them. relay: [{'exit', 'address'}], the exits
+    """The resource on one exit: its rules, active policy layers and its targets as that exit reaches them. relay: [{'exit', 'address'}], the exits
     that serve it, when this exit does not and passes it on to them for its remote devices: then it is private here, whatever its
     audience, and its targets are those exits' relay ports on the edge network."""
     res = resource_row(conn, name)
-    res['rules'] = rules_of(conn, name)
+    ok_res, why_res = edgepolicy.exit_may_route_resource(conn, exit_, name)
+    res['rules'] = rules_of(conn, name) if ok_res else []
     res['clients'] = edgedevices.client_map(conn, exit_)
     portal = edgelogin.portal_of(conn, exit_)
     res['signin'] = portal if portal and res['protocol'] in cn.HTTP_PROTOCOLS and not edgelogin.outside(portal, res['domain']) else None
     from . import edgedns
-    if relay is not None:
+    target_sites = sorted({t['site'] for t in edgesites.targets(conn, resource=name)})
+    if not ok_res:
+        res['targets'] = []
+        res['policy_blocked'] = why_res
+        res['policy_layers'] = []
+    elif relay is not None:
         res['audience'], res['signin'], res['relayed'] = 'private', None, [r['exit'] for r in relay]
         res['targets'] = [{'address': r['address'], 'port': res['relay_port'], 'weight': 1, 'backup': False, 'site': f'exit {r["exit"]}',
                            'target': 'passed on by exit ' + r['exit']} for r in relay] if res['relay_port'] else []
+        # passing on through another exit is no way around this exit's own permissions: every site behind it must be one it may reach
+        no = next((why for s in target_sites for ok, why in [edgepolicy.exit_may_route_site(conn, exit_, s, name)] if not ok), None)
+        if no:
+            res['targets'], res['policy_blocked'] = [], no
+        res['policy_layers'] = edgepolicy.policy_layers_for(conn, exit_, target_sites, via=[r['exit'] for r in relay])
     else:
         res['targets'] = _site_targets(conn, network, links_, name, exit_)
+        res['policy_layers'] = edgepolicy.policy_layers_for(conn, exit_, target_sites)
     if res['protocol'] in cn.HTTP_PROTOCOLS and res['audience'] != 'private':
         res['cert'] = edgedns.cert_folder(conn, res['domain']) or res['domain']
     res['private_names'] = edgedns.private_certs(conn, name) if res['audience'] != 'public' else []
@@ -468,6 +491,14 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                 have.add(cert)
     files.update(edgedns.exit_files(conn, network, name))
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains, **({'site_csrs': site_csrs} if site_csrs else {})}, sort_keys=True)
+    pin_resources = {
+        m['name']: {'hash': m['pin_hash'], 'ver': m['pin_version'], 'ttl': m['pin_ttl'], 'label': m['pin_label']}
+        for m in models
+        if m['protocol'] in cn.HTTP_PROTOCOLS and m.get('pin_configured') and m.get('pin_hash') and m.get('pin_version')
+        and any(cn.verdict_of(r, m.get('login') or 'none') == 'pin' for r in m.get('rules') or [])
+    }
+    if pin_resources:
+        files[exitpin.FILE] = exitpin.config_text(pin_resources, brand.get(conn)['display_name'] or '')
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,
                                      'devices': len(clients['cfg']['peers']) if clients else 0,
@@ -489,7 +520,7 @@ def bundle_files(conn, network, links_, name: str, now: int | None = None, users
     files = exit_files(conn, network, links_, name, now, users, staff)
     if files is None:
         return None
-    return [(f'exit/{k}', 0o600 if k in (edgedevices.FILE, devicedns.FILE) else 0o644, v) for k, v in sorted(files.items())]
+    return [(f'exit/{k}', 0o600 if k in (edgedevices.FILE, devicedns.FILE, exitpin.FILE) else 0o644, v) for k, v in sorted(files.items())]
 
 
 def findings(conn, name: str) -> list[dict]:
@@ -511,4 +542,14 @@ def findings(conn, name: str) -> list[dict]:
         out.append({'level': 'warn', 'rule': None, 'code': 'outside-portal',
                     'text': f'{res["domain"]} is not under {portal["cookie_domain"]}, the domain of exit {res["exit"]}\'s sign-in portal: '
                             'its sign-in rules refuse (403)'})
+    if any(cn.verdict_of(r, res['login']) == 'pin' for r in res['rules']):
+        sites = sorted({t['site'] for t in edgesites.targets(conn, resource=name)})
+        asks = sorted({x['name'] for e in resourceexits.names_of(conn, name) or [None] for x in edgepolicy.policy_layers_for(conn, e, sites)
+                       if any(cn._policy_verdict_of(r) == 'login' for r in x['rules'])})
+        if asks:
+            out.append({'level': 'warn', 'rule': None, 'code': 'pin-and-sign-in',
+                        'text': f'the {", ".join(asks)} rules ask for a sign-in and this service for a PIN: a request cannot be asked both, '
+                                'so what those rules send to the sign-in is refused (403). Use the sign-in here instead of the PIN'})
+    for block in edgepolicy.routing_blocks_for_resource(conn, name):
+        out.append({'level': 'warn', 'rule': None, 'code': 'routing-permission', 'text': block})
     return out

@@ -498,7 +498,7 @@ body > .tab-body > h1 { margin-bottom: var(--s3); }
   #app:has(#menubtn) #menubtn { display: inline-flex; }
   #app:has(#menubtn)::after { content: none; }
   #app:has(#menubtn) #tabs { background: var(--surface); }
-  #app:has(#menubtn) #tabs { position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(300px, 85vw); height: auto; top: 0;
+  #app:has(#menubtn) #tabs { position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(300px, 85vw); height: 100vh; height: 100dvh; top: 0;
     transform: translateX(-102%); visibility: hidden; transition: transform 200ms var(--ease), visibility 0s linear 200ms;
     box-shadow: var(--shadow-3); padding-top: var(--s4); }
   #app.navopen:has(#menubtn) #tabs { transform: none; visibility: visible; transition: transform 200ms var(--ease); }

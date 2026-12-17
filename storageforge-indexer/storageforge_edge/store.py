@@ -577,6 +577,30 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE edge_domains ADD COLUMN dnssec_algorithm INTEGER NOT NULL DEFAULT 13;
     """,
+    # 16: per-resource PIN/password auth (exitpin.py), layered policy rules (master, defaults, exit:<name>, site:<name>),
+    # and node routing permissions (edgepolicy.py)
+    """
+    ALTER TABLE edge_resources ADD COLUMN pin_hash TEXT;
+    ALTER TABLE edge_resources ADD COLUMN pin_version TEXT;
+    ALTER TABLE edge_resources ADD COLUMN pin_ttl INTEGER NOT NULL DEFAULT 43200;
+    ALTER TABLE edge_resources ADD COLUMN pin_label TEXT NOT NULL DEFAULT '';
+    CREATE TABLE edge_policy_rules (
+        scope TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        rule_json TEXT NOT NULL,
+        PRIMARY KEY (scope, position)
+    );
+    CREATE TABLE edge_node_permissions (
+        node TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('exit', 'site')),
+        mode TEXT NOT NULL DEFAULT 'all' CHECK (mode IN ('all', 'allowlist')),
+        allowed_sites_json TEXT NOT NULL DEFAULT '[]',
+        allowed_resources_json TEXT NOT NULL DEFAULT '[]',
+        allowed_exits_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER,
+        updated_by TEXT
+    );
+    """,
 ]
 
 

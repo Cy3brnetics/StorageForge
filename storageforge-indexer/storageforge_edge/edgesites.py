@@ -34,7 +34,9 @@ import json
 import re
 import time
 
-from . import drops, edgenet, edgepath, tokens
+from storageforge_index import accessrules
+
+from . import drops, edgenet, edgepath, edgepolicy, tokens
 
 TARGETS_FILE = 'targets.conf'
 CHECK = ('storageforge-edge-site', 'check', '{staging}')
@@ -264,10 +266,20 @@ def site_files(conn, network: dict | None, links_: set, name: str) -> str | None
         m = edgenet.member(network, p['name'])
         exits[p['name']] = m
         lines.append(f'exit {p["name"]} {m["address"]} {p["endpoint"] or "-"}')
+    pol = edgepolicy.site_firewall_policy(conn, name)
+    if pol['block_all']:
+        lines.append('policy block_all')
+    else:
+        for w in pol['windows']:
+            d = ','.join(w['days']) if w['days'] else '-'
+            h = w['hours'] or '-'
+            lines.append(f'window {d} {h}')
     for t in targets(conn, name):
-        reach = [e for e in t['exits'] if e in exits]
+        if pol['block_all']:
+            continue
+        reach = [e for e in t['exits'] if e in exits and edgepolicy.exit_may_route_site(conn, e, name, t['resource'])[0]]
         if not reach or t['listen_port'] is None:
-            continue                      # its exit is not a peer yet (no key, not enrolled): nothing may reach it
+            continue                      # its exit is not a peer yet or lacks permission: nothing may reach it
         host = f'[{t["address"]}]' if ':' in t['address'] else t['address']
         lines.append(f'forward {t["resource"]} {t["proto"]} {t["listen_port"]} {",".join(reach)} {host}:{t["port"]}')
     return '\n'.join(lines) + '\n'
@@ -280,7 +292,8 @@ def off_text(name: str) -> str:
 
 def parse_targets(text: str) -> dict:
     """targets.conf as the connector reads it, or SiteError. Strict: every word is checked, since each reaches nft and nginx."""
-    out = {'site': None, 'off': False, 'iface': None, 'address': None, 'prefix': None, 'listen': None, 'exits': {}, 'forwards': []}
+    out = {'site': None, 'off': False, 'iface': None, 'address': None, 'prefix': None, 'listen': None, 'exits': {}, 'forwards': [],
+           'block_all': False, 'windows': []}
     seen_ports = set()
     for n, raw in enumerate(str(text).splitlines(), 1):
         line = raw.strip()
@@ -328,6 +341,18 @@ def parse_targets(text: str) -> dict:
             seen_ports.add((proto, int(port)))
             address, tport, _ = parse_target(f'{target}/{proto}')
             out['forwards'].append({'resource': resource, 'proto': proto, 'port': int(port), 'exits': names, 'address': address, 'target_port': tport})
+        elif w == ['policy', 'block_all']:
+            out['block_all'] = True
+        elif w[0] == 'window' and len(w) == 3:
+            days = [] if w[1] == '-' else [d for d in w[1].split(',') if d]
+            hours = '' if w[2] == '-' else w[2]
+            if any(d not in accessrules.DAYS for d in days):
+                raise SiteError(f'{where}: invalid days in window')
+            if hours and (not accessrules.HOURS.fullmatch(hours) or hours[:5] == hours[6:]):
+                raise SiteError(f'{where}: invalid hours in window')
+            if not days and not hours:
+                raise SiteError(f'{where}: window requires days or hours')
+            out['windows'].append({'days': days, 'hours': hours})
         else:
             raise SiteError(f'{where}: not a line this connector reads ({w[0][:20]!r})')
     if out['off']:
@@ -415,11 +440,14 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept']
     for name, (addr, port) in sorted(dial.items()):
         L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {wg} counter accept comment {_q("WireGuard from exit " + name)}')
-    for f in t['forwards']:
-        for name in f['exits']:
-            ex = t['exits'][name]['address']
-            L.append(f'\t\tiifname "{iface}" {_fam(ex)} saddr {ex} {_fam(me)} daddr {me} {f["proto"]} dport {f["port"]} counter accept '
-                     f'comment {_q(f"{f["resource"]} from exit {name}")}')
+    if not t.get('block_all'):
+        win_clauses = [c for w in (t.get('windows') or []) for c in accessrules._when(w)] or ['']
+        for f in t['forwards']:
+            for name in f['exits']:
+                ex = t['exits'][name]['address']
+                for clause in win_clauses:
+                    L.append(f'\t\tiifname "{iface}" {_fam(ex)} saddr {ex} {_fam(me)} daddr {me} {f["proto"]} dport {f["port"]} {clause}counter accept '
+                             f'comment {_q(f"{f["resource"]} from exit {name}")}')
     if dns:
         L += _dns_lines(iface, dns)
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',

@@ -10,9 +10,9 @@ from test_edge_domains_browser import PRODUCT, sync_playwright
 from test_edge_sites import SiteCase
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_edge' / 'static'
-TABS = ['nodes', 'plans', 'resources', 'domains', 'workers', 'devices', 'lists', 'exits', 'sites', 'setup', 'network', 'relays', 'tokens',
+TABS = ['nodes', 'plans', 'resources', 'domains', 'workers', 'policy', 'devices', 'lists', 'exits', 'sites', 'setup', 'network', 'relays', 'tokens',
         'monitor', 'visitors', 'settings', 'audit', 'crypto']
-SIMPLE = ['nodes', 'plans', 'resources', 'domains', 'devices', 'exits', 'sites', 'setup', 'monitor', 'visitors', 'settings']
+SIMPLE = ['nodes', 'plans', 'resources', 'domains', 'policy', 'devices', 'exits', 'sites', 'setup', 'monitor', 'visitors', 'settings']
 
 
 class TheMarkup(unittest.TestCase):
@@ -154,6 +154,42 @@ class TheFrame(SiteCase):
         page.click('#editor button.pri')
         page.wait_for_selector('#review[open]')
         self.assertIn('auth.example.org', page.inner_text('#diff'))
+        self.assertEqual((self.errors, self.dialogs), ([], []))
+
+    def test_pin_profile_and_policy_tab(self):
+        self.plan('site-add', name='home', allowed=['192.168.1.10:443'])
+        self.plan('resource-exit', name='files', exit='exit1')
+        page = self.open('/#tab=resources')
+        page.click('#tab-resources [data-add=resourceform]')
+        page.fill('#editor input[name=name]', 'secret-app')
+        page.fill('#editor input[name=domain]', 'secret.example.org')
+        page.select_option('#editor select[name=profile]', 'pin')
+        page.fill('#editor input[name=profilepin]', '482910')
+        page.fill('#editor input[name=profilepinlabel]', 'Team PIN')
+        page.click('#editor button.pri')
+        page.wait_for_selector('#review[open]')
+        diff = page.inner_text('#diff')
+        self.assertIn('pin', diff)
+        self.assertNotIn('482910', diff, 'plaintext PIN must never appear in plan diff')
+        page.click('#reviewclose')
+        page.click('#tabs button[data-tab=policy]')
+        page.wait_for_selector('#tab-policy:not([hidden])')
+        self.assertEqual(page.inner_text('#pagetitle'), 'Policy & defaults')
+        page.click('#masteredit')
+        page.wait_for_selector('#policyeditor:not([hidden])')
+        page.fill('#policyruleform input[name=country]', 'KP')
+        page.click('#policyruleform button:has-text("Put it in the draft")')
+        page.click('#policyplan')
+        page.wait_for_selector('#review[open]')
+        self.assertIn('country=KP', page.inner_text('#diff'))
+        page.click('#reviewclose')
+        page.click('#policyexits button:has-text("Permissions")')
+        page.select_option('#editor select >> nth=0', 'allowlist')
+        page.fill('#editor input >> nth=0', 'home')
+        page.click('#editor button.pri')
+        page.wait_for_selector('#review[open]')
+        self.assertIn('allowlist', page.inner_text('#diff'))
+        self.assertEqual(PRODUCT.findall(page.content()), [])
         self.assertEqual((self.errors, self.dialogs), ([], []))
 
     def test_simple_phone_draft_survives_switch_to_advanced(self):

@@ -4,7 +4,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ## 0.6.15.8 — 2026-12-17
 
-Changes to the edge only (the `proxy` and `mcp-proxy` branches). This branch changes nothing but its version.
+### Added
+- **Edge PIN / password auth on resources.** Protect any HTTP or HTTPS resource with an arbitrary PIN code or password (4–128 characters, stored only as a salted `scrypt` hash; never persisted in plaintext in plans, audit logs or bundles), available as a **Public with PIN / password** profile or via **PIN / password…** on a resource. Exits serve a white-labelled prompt page at `/.sfe-pin` with CSRF protection, brute-force lockout and versioned `HttpOnly` signed cookies that invalidate immediately when the PIN is rotated or cleared.
+- **Layered edge rules, resource defaults and node routing permissions.** Added **Access → Policy & defaults** for a global **Master rule-set**, **Resource defaults** inherited by new services, per-exit (entrance) node rules, and per-site (egress) node rules. Requests are dropped before reaching a service if they break any layer. Entrance/exit nodes and site nodes can be restricted to explicit allowlists of permitted sites, exits and services, enforced at plan time, WireGuard link generation, exit compilation and the site connector's firewall.
 
 ## 0.6.15.7 — 2026-12-17
 
