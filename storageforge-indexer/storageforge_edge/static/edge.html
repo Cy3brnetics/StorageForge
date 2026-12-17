@@ -85,10 +85,10 @@
   </nav>
   <div id="navscrim" class="scrim" hidden></div>
 
-  <div class="bannerbox"><p id="banner" class="msg bad" hidden></p><button id="bannerclose" class="btn ghost sm icon msgclose" type="button" aria-label="Dismiss" data-icon="close"></button></div>
+  <div class="bannerbox"><p id="banner" role="alert" class="msg bad" hidden></p><button id="bannerclose" class="btn ghost sm icon msgclose" type="button" aria-label="Dismiss" data-icon="close"></button></div>
   <div class="notes">
-    <p id="modenote" class="callout" hidden><span class="grow">The page now opens in Simple mode. Switch to Advanced for everything.</span>
-      <button id="modenoteadv" class="btn sm" type="button">Switch to Advanced</button>
+    <p id="modenote" class="callout" hidden><span class="grow">Simple mode</span>
+      <button id="modenoteadv" class="btn sm" type="button">Show advanced tools</button>
       <button id="modenoteclose" class="btn ghost sm icon" type="button" aria-label="Dismiss" data-icon="close"></button></p>
     <p id="advnote" class="callout" hidden><span class="grow">This is an advanced page.</span>
       <button id="advshow" class="btn sm" type="button">Show advanced options</button></p>
@@ -96,11 +96,28 @@
   <div id="toast" role="status" aria-live="polite" hidden></div>
 
   <section id="tab-nodes" class="tab-body">
+    <div id="summary" class="metrics"></div>
+    <div id="attention" role="status"></div>
+    <p class="msg bad" id="auditwarning" hidden>Audit verification failed. Check the audit log before making changes.</p>
+    <div class="row jobs" data-need="change">
+      <button class="btn pri" data-icon="plus" data-add="resourceform">Add a service</button>
+      <button class="btn" data-icon="phone" data-add="deviceform">Add a device</button>
+      <button class="btn" data-icon="site" data-go="setup">Add a host</button>
+      <button class="btn" data-icon="at" data-add="domainform" data-need="settings">Add a domain</button>
+    </div>
+    <div id="start" class="card" data-need="change" hidden>
+      <h2>Publish your first service</h2>
+      <ol><li>Connect an exit and a site with <b>Add a host</b>.</li>
+        <li>Add a service and choose its exits. New services deny all traffic by default.</li>
+        <li>In Sites, add an allowed target. Then open Rules on the service to grant access.</li></ol>
+    </div>
+    <h2 id="hostlist" tabindex="-1">Hosts</h2>
+    <table id="nodes"><thead><tr><th>Name</th><th>Kind</th><th>State</th><th class="adv">Bundle applied / made</th><th>Last pull</th><th class="adv">Last report</th><th></th></tr></thead><tbody></tbody></table>
+    <details class="adv"><summary>Controller details and recent bundles</summary>
     <div class="cards" id="ovcards"></div>
-    <h2>Nodes</h2>
-    <table id="nodes"><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Bundle applied / made</th><th>Last pull</th><th>Last report</th><th></th></tr></thead><tbody></tbody></table>
     <h2>Bundles</h2>
     <table id="bundles"><thead><tr><th>Node</th><th>Serial</th><th>Made</th><th>By</th><th>Size</th></tr></thead><tbody></tbody></table>
+    </details>
   </section>
 
   <section id="tab-tokens" class="tab-body" hidden>
@@ -116,8 +133,10 @@
   </section>
 
   <section id="tab-resources" class="tab-body" hidden>
-    <form id="resourceform" class="card row" data-need="change">
-      <b>Add a resource</b>
+    <button class="btn pri simpleonly" data-icon="plus" data-add="resourceform" data-need="change">Add a service</button>
+    <form id="resourceform" class="adv card row" data-need="change">
+      <b>Add a service</b>
+      <p class="wide muted">After review, choose exits, add a target in Sites and set access rules. All traffic is denied until you allow it.</p>
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
       <label class="field">Domain <input name="domain" placeholder="files.example.org (none when private)"></label>
       <label class="field">Who reaches it <select name="audience"><option value="public">the internet (public)</option>
@@ -125,16 +144,16 @@
       <label class="field">Protocol to its targets <select name="protocol"><option value="https">https: the target serves TLS</option>
         <option value="http">http: the target serves plain HTTP</option><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
-      <label class="field">Internal domain (private only) <select name="zone"><option value="">none</option></select></label>
-      <button class="btn pri">Plan it</button>
+      <label class="field">Internal domain for devices <select name="zone"><option value="">none</option></select></label>
+      <button class="btn pri">Review change</button>
     </form>
-    <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
+    <details class="guide"><summary>Protocols and access rules</summary><p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
       The protocol is what the exit speaks to the resource's targets: https when a target serves TLS itself, http when it serves
       plain HTTP (an nginx on port 80, say). Visitors reach an HTTP resource over HTTPS with the exit's certificate either way.
       Tune… changes it between http and https, or between tcp and udp, keeping its exits, targets and rules. A private resource
-      is never on the internet: remote devices reach it as name.edge.internal (Devices).</p>
-    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>To its targets</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+      is never on the internet: remote devices reach it as name.edge.internal (Devices).</p></details>
+    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th class="adv">To its targets</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="exiteditor" class="card" hidden>
       <h2 id="exittitle">Exits</h2>
@@ -184,12 +203,12 @@
   </section>
 
   <section id="tab-exits" class="tab-body" hidden>
-    <p class="muted">Each exit's health, judged by the controller from when it last pulled or reported and from the other exits' probes
+    <details class="guide"><summary>Health checks and failover</summary><p class="muted">Each exit's health, judged by the controller from when it last pulled or reported and from the other exits' probes
       of each resource it serves, through its public address (as a visitor comes) and over the edge network. A change of health
       moves the resources' DNS records at once, without a plan to review: each such move is in the audit log and raises an alert.
-      Drain an exit to take it out of DNS for every resource while keeping it configured.</p>
-    <table id="exits"><thead><tr><th>Exit</th><th>Health</th><th>Heard from</th><th>Nameserver</th><th>Last 24 hours</th><th>Resources (role, health, in DNS)</th><th></th></tr></thead><tbody></tbody></table>
-    <div class="card">
+      Drain an exit to take it out of DNS for every resource while keeping it configured.</p></details>
+    <table id="exits"><thead><tr><th>Exit</th><th>Health</th><th>Heard from</th><th class="adv">Nameserver</th><th>Last 24 hours</th><th>Resources (role, health, in DNS)</th><th></th></tr></thead><tbody></tbody></table>
+    <div class="card adv">
       <h2>How the records follow the exits</h2>
       <p class="muted">TTL: how long resolvers keep the records (each DNS host's minimum applies; Domains shows what each takes).
         An exit is down once it has looked down for the down delay, and up again once it has looked up for the up delay, so a short
@@ -227,13 +246,15 @@
       <h3>WAF: last matches</h3>
       <table id="monwaf"><thead><tr><th>Time</th><th>Client</th><th>Request</th><th>Rule</th><th>Blocked</th></tr></thead><tbody></tbody></table>
     </div>
+    <div class="adv">
     <h2>Encrypted DNS of remote devices</h2>
     <p class="muted">Questions each device asked its exit over DNS over HTTPS or over TLS, as the exits count them (no name, unless an
       exit logs names: Devices). Kept as each exit's DNS setting says, 14 days at most.</p>
     <table id="mondns"><thead><tr><th>Exit</th><th>Device</th><th>Questions</th><th>No such name</th><th>Refused</th><th>Failed</th></tr></thead><tbody></tbody></table>
-    <h2>Exits and sites</h2>
-    <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Last pull</th><th>Bundle applied / made</th><th>Tunnel handshakes</th><th>Certificates</th><th>Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
-    <div class="card">
+        </div>
+<h2>Exits and sites</h2>
+    <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Last pull</th><th class="adv">Bundle applied / made</th><th class="adv">Tunnel handshakes</th><th>Certificates</th><th class="adv">Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
+    <div class="card adv">
       <h2>Where alerts go</h2>
       <p class="muted">A webhook gets a JSON post; an email goes through your SMTP server over STARTTLS. The SMTP password and the webhook's
         token are set on the controller's host (alerts secret), never here. Each alert is sent when it opens, again each day it stays
@@ -284,12 +305,14 @@
       <label class="field">Note <input name="comment" maxlength="200"></label>
       <button class="btn pri">Plan it</button>
     </form>
+    <div class="adv">
     <table id="vnever"><thead><tr><th>Never banned</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
     <form id="neverform" class="row" data-need="settings">
       <label class="field">Never ban <input name="address" placeholder="your office's address"></label>
       <label class="field">Note <input name="comment" maxlength="200"></label>
       <button class="btn">Plan it</button>
     </form>
+    </div>
   </section>
 
   <section id="tab-lists" class="tab-body" hidden>
@@ -306,23 +329,26 @@
   </section>
 
   <section id="tab-devices" class="tab-body" hidden>
-    <form id="deviceform" class="card grid" data-need="change">
+    <button class="btn pri simpleonly" data-icon="plus" data-add="deviceform" data-need="change">Add a device</button>
+    <form id="deviceform" class="adv card grid" data-need="change">
       <b>Add a device</b>
+      <p class="wide muted">Create a tunnel in the WireGuard app and paste its public key below, or generate a key here. Save the configuration when you apply the change.</p>
       <label class="field">Device name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="alex-phone"></label>
       <label class="field">Person (their sign-in name) <input name="owner" required placeholder="alex"></label>
       <label class="field">Exit <select name="exit"></select></label>
       <label class="field">Groups <input name="groups" placeholder="family, laptops"></label>
       <label class="field">The device's public key <input name="public_key" maxlength="44" placeholder="44 characters, ending in ="></label>
       <label class="check"><input type="checkbox" name="make"> make the key here instead (shown once in the file and a QR code, never kept)</label>
-      <span class="row"><button class="btn pri">Plan it</button></span>
+      <span class="row"><button class="btn pri">Review change</button></span>
     </form>
-    <p class="muted">A phone, tablet or laptop reaches the private resources its rules allow, from anywhere, with the WireGuard app it
+    <details class="guide"><summary>How device access works</summary><p class="muted">A phone, tablet or laptop reaches the private resources its rules allow, from anywhere, with the WireGuard app it
       already has. It is known by its key, not by a sign-in, and reaches only the exit's proxy: never a network, never the internet
       through the exit. Best: make a tunnel in the device's WireGuard app and paste its public key here, so its private key never
-      leaves it. Applying the plan shows the configuration once; revoking a device takes it off its exit at once.</p>
-    <dl id="devnet" class="facts"></dl>
+      leaves it. Applying the plan shows the configuration once; revoking a device takes it off its exit at once.</p></details>
+    <dl id="devnet" class="facts adv"></dl>
     <h2>Devices</h2>
-    <table id="devices"><thead><tr><th>Person</th><th>Device</th><th>Exit</th><th>Address</th><th>Key</th><th>Last handshake</th><th>Reached (14 days)</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="devices"><thead><tr><th>Person</th><th>Device</th><th>Exit</th><th>Address</th><th class="adv">Key</th><th>Last handshake</th><th class="adv">Reached (14 days)</th><th></th></tr></thead><tbody></tbody></table>
+    <div class="adv">
     <h2>Encrypted DNS</h2>
     <p class="muted">Each exit's DNS for its devices, also as DNS over HTTPS and DNS over TLS, so a device can set it as its system's
       encrypted DNS (Android's Private DNS, an Apple profile, Windows, systemd-resolved). Off until turned on. On the public address only
@@ -340,9 +366,10 @@
       <label class="field">Other names over DNS over TLS to (address#name, up to 3) <input name="upstream" placeholder="9.9.9.9#dns.quad9.net"></label>
       <span class="row"><button id="dnsplan" class="btn pri" type="button">Plan it</button><button id="dnscancel" class="btn" type="button">Cancel</button></span>
     </div>
-    <h2>Private resources</h2>
+        </div>
+<h2>Private resources</h2>
     <table id="privres"><thead><tr><th>Resource</th><th>Name on devices</th><th>Protocol</th><th>Exits</th><th>Who reaches it</th></tr></thead><tbody></tbody></table>
-    <div class="card">
+    <div class="card adv">
       <h2>Keeping it always on</h2>
       <p class="muted">The tunnel only carries the private resources and their names: everything else goes the device's usual way,
         so it can stay on all the time.</p>
@@ -419,28 +446,31 @@
   </section>
 
   <section id="tab-sites" class="tab-body" hidden>
-    <form id="siteform" class="card row" data-need="change">
+    <button class="btn pri simpleonly" data-icon="plus" data-add="siteform" data-need="change">Add a site</button>
+    <form id="siteform" class="adv card row" data-need="change">
       <b>Add a site</b>
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="home"></label>
       <label class="field">Host <input name="host" placeholder="nas.lan (optional)"></label>
       <label class="field">Targets it allows <input name="allowed" placeholder="192.168.1.10:443, 192.168.1.20:53/udp"></label>
-      <button class="btn pri">Plan it</button>
+      <button class="btn pri">Review change</button>
     </form>
-    <p class="muted">A site is a network your services live on. Its connector runs there in a container, calls out to its exits and
+    <details class="guide"><summary>How sites connect</summary><p class="muted">A site is a network your services live on. Its connector runs there in a container, calls out to its exits and
       forwards only to the targets of the resources it serves: everything else is dropped, counted and logged. A resource can only
-      be given a target its site allows. Applying the plan shows the connector's one-time token once.</p>
+      be given a target its site allows. Applying the plan shows the connector's one-time token once.</p></details>
     <table id="sites"><thead><tr><th>Site</th><th>State</th><th>Host</th><th>Address</th><th>Exits</th><th>Targets</th><th>Allows</th><th></th></tr></thead><tbody></tbody></table>
     <h2>Targets</h2>
-    <form id="targetform" class="card row" data-need="change">
+    <button class="btn pri simpleonly" data-icon="plus" data-add="targetform" data-need="change">Add a target</button>
+    <form id="targetform" class="adv card row" data-need="change">
       <label class="field">Resource <input name="resource" required placeholder="files"></label>
       <label class="field">Site <input name="site" required placeholder="home"></label>
       <label class="field">Address <input name="address" required placeholder="192.168.1.10"></label>
       <label class="field">Port <input name="port" required inputmode="numeric" placeholder="443"></label>
       <label class="field">Weight <input name="weight" inputmode="numeric" placeholder="1"></label>
       <label class="check"><input type="checkbox" name="backup"> backup: only when the others are down</label>
-      <button class="btn pri">Plan it</button>
+      <button class="btn pri">Review change</button>
     </form>
     <table id="targets"><thead><tr><th>Resource</th><th>Site</th><th>Target</th><th>Listens on</th><th>Exits</th><th></th></tr></thead><tbody></tbody></table>
+    <div class="adv">
     <h2>Encrypted DNS for a site's LAN</h2>
     <p class="muted">A site's connector can also be the DNS of its own LAN: plain DNS, DNS over TLS and DNS over HTTPS on a LAN address
       of its machine. Names of resources on that site answer with their address on the LAN, so nothing goes out through an exit and
@@ -468,10 +498,12 @@
       <span class="row"><button id="sitednsplan" class="btn pri" type="button">Plan it</button><button id="sitednscancel" class="btn" type="button">Cancel</button></span>
     </div>
     <div id="sitednsshown" class="card" hidden></div>
+    </div>
   </section>
 
   <section id="tab-domains" class="tab-body" hidden>
-    <form id="domainform" class="card grid" data-need="settings">
+    <button class="btn pri simpleonly" data-icon="plus" data-add="domainform" data-need="settings">Add a domain</button>
+    <form id="domainform" class="adv card grid" data-need="settings">
       <b>Add a domain</b>
       <label class="field">Domain <input name="name" required placeholder="example.org"></label>
       <label class="field">Kind <select name="kind"><option value="external">external: on the internet</option>
@@ -489,14 +521,14 @@
       <label class="check"><input type="checkbox" name="wildcard"> a wildcard certificate (*.domain, proved over DNS-01)</label>
       <label class="field" data-for="internal">Push its records to the LAN's DNS server (optional) <select name="lan"><option value="">no: the controller answers it</option></select></label>
       <div id="lanfields" class="stack" data-for="internal"></div>
-      <span class="row"><button class="btn pri">Plan it</button></span>
+      <span class="row"><button class="btn pri">Review change</button></span>
     </form>
-    <p class="muted">Every domain keeps all of its records here, as plain records you can read, edit, import and export, wherever its
+    <details class="guide"><summary>How DNS changes work</summary><p class="muted">Every domain keeps all of its records here, as plain records you can read, edit, import and export, wherever its
       DNS lives. Records the controller makes for resources are labelled and can be pinned or overridden; yours always win. Changes are
       plans: reviewed, confirmed with your second factor, then written where the DNS lives. If someone changes the records there, the
       difference is shown and waits for you: it is never overwritten silently. An internal domain is answered on private networks only,
-      to remote devices by their exit and on the LAN by the controller (or the server it is pushed to).</p>
-    <table id="domains"><thead><tr><th>Domain</th><th>Kind</th><th>Where its DNS lives</th><th>Nameservers</th><th>Certificates</th><th>Resources</th><th>State</th><th></th></tr></thead><tbody></tbody></table>
+      to remote devices by their exit and on the LAN by the controller (or the server it is pushed to).</p></details>
+    <table id="domains"><thead><tr><th>Domain</th><th>Kind</th><th>Where its DNS lives</th><th class="adv">Nameservers</th><th>Certificates</th><th>Resources</th><th>State</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="zone" class="card" hidden>
       <h2 id="zonetitle">Records</h2>
@@ -540,6 +572,7 @@
         <button id="zoneclose" type="button" class="btn ghost">Close</button></p>
     </div>
 
+    <div class="adv">
     <h2>API keys (PowerDNS-compatible)</h2>
     <p class="muted">For a Proxmox VE cluster's SDN DNS plugin and for ACME clients (acme.sh's dns_pdns), which speak the PowerDNS API.
       A key reaches only the zones, names and types it is given; its changes apply at once, without a plan, are audited and labelled with
@@ -552,7 +585,8 @@
       <label class="field">Types <input name="types" placeholder="TXT"></label>
       <span class="row"><button class="btn pri">Plan it</button></span>
     </form>
-    <table id="dnskeys"><thead><tr><th>Key</th><th>May change</th><th>Made</th><th>Last used</th><th>Changes</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="dnskeys"><thead><tr><th class="adv">Key</th><th>May change</th><th>Made</th><th>Last used</th><th>Changes</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
   </section>
 
   <section id="tab-network" class="tab-body" hidden>
@@ -564,7 +598,7 @@
       <button class="btn" type="button" id="netrenew">New preshared keys for every pair…</button>
     </div>
     <h2>Members</h2>
-    <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th>Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th class="adv">Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
     <h2>Pairs</h2>
     <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
   </section>
@@ -603,7 +637,7 @@
     <h2>Switches</h2>
     <table id="ringswitches"><thead><tr><th>When</th><th>Node</th><th>Peer</th><th>From</th><th>To</th><th>Why</th></tr></thead><tbody></tbody></table>
     <h3>Probes</h3>
-    <table id="netprobes"><thead><tr><th>Node</th><th>Kind</th><th>May relay</th><th>Pings</th><th>Last report</th></tr></thead><tbody></tbody></table>
+    <table id="netprobes"><thead><tr><th>Node</th><th>Kind</th><th>May relay</th><th>Pings</th><th class="adv">Last report</th></tr></thead><tbody></tbody></table>
     <h3>Matrix</h3>
     <table id="netmatrix"><thead><tr><th>From</th><th>To</th><th>State</th><th>Since</th><th>Round trip</th><th>Handshake</th></tr></thead><tbody></tbody></table>
   </section>
@@ -629,10 +663,10 @@
     </form>
   </section>
 
-  <section id="tab-plans" class="tab-body" hidden>
-    <div id="review" class="card" hidden>
+    <dialog id="review" class="panel" aria-labelledby="reviewtitle" hidden>
+      <div class="dockhead"><strong>Changes</strong><button id="reviewclose" class="btn">Close</button></div>
       <h2>Review: <span id="reviewtitle"></span></h2>
-      <p class="muted">Nothing has changed yet. Read the diff, then confirm it is you with your second factor to apply it.</p>
+      <p id="reviewhint" class="muted">Nothing has changed yet. Read the diff, then confirm it is you with your second factor to apply it.</p>
       <pre id="diff" class="diff"></pre>
       <form id="applyform" class="row">
         <label class="field">Code from your authenticator app <input id="applycode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8"></label>
@@ -640,7 +674,7 @@
         <button class="btn" type="button" id="applykey">Apply with a security key</button>
         <button class="btn ghost" type="button" id="discard">Discard</button>
       </form>
-      <p id="applymsg" class="msg" hidden></p>
+      <p role="status" id="applymsg" class="msg" hidden></p>
       <div id="shown" class="card once" hidden>
         <b>Shown once.</b> Copy it now: it is not kept and cannot be shown again.
         <pre id="shownvalue"></pre>
@@ -651,8 +685,20 @@
         <div id="shownkit" class="stack" hidden></div>
         <div id="showndns" class="stack" hidden></div>
       </div>
-    </div>
-    <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th>Decided</th><th></th></tr></thead><tbody></tbody></table>
+    </dialog>
+    <dialog id="editor" class="panel showadv" aria-labelledby="editname">
+      <div class="dockhead"><h2 id="editname"></h2><button id="editclose" class="btn">Close</button></div>
+      <div id="editbody"></div>
+      <p id="editerror" class="msg bad" role="alert" hidden></p>
+    </dialog>
+    <dialog id="queue" class="panel" aria-labelledby="queuetitle">
+      <div class="dockhead"><h2 id="queuetitle">Pending changes</h2><button id="queueclose" class="btn">Close</button></div>
+      <div id="pending" class="stack"></div>
+      <button class="btn" id="historybtn">See change history</button>
+    </dialog>
+
+  <section id="tab-plans" class="tab-body" hidden>
+    <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th class="adv">Decided</th><th></th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-audit" class="tab-body" hidden>
@@ -693,7 +739,7 @@
       <table id="portals"><thead><tr><th>Exit</th><th>Portal</th><th>Cookie for</th><th></th></tr></thead><tbody></tbody></table>
       <p id="loginusers" class="muted small"></p>
     </div>
-    <div class="card">
+    <div class="card adv">
       <h2>Certificates of published resources</h2>
       <p class="muted">The exits get each resource's certificate from this ACME authority over HTTP-01, through port 80 of the exit,
         and renew it 30 days before it ends. With no directory, Let's Encrypt. The email gets the authority's expiry warnings.</p>
@@ -703,7 +749,7 @@
         <button class="btn pri">Plan it</button>
       </form>
     </div>
-    <div class="card">
+    <div class="card adv">
       <h2>Certificate</h2>
       <dl id="certinfo" class="facts"></dl>
     </div>

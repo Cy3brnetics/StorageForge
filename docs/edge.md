@@ -136,6 +136,25 @@ or forwarded to it; only its page is published, for you, on the address you chos
 - **What remains of hairpin NAT**: none of it is needed for management. A browser in the LAN reaching a resource at the exit's public
   address behind a Proxmox VE host still needs the host's NAT reflection, which the forwards do not add.
 
+## Using the edge admin page
+
+**Overview** shows hosts, services, open alerts and pending changes. Select a host’s **Details** to check its last report
+or review removal. The sidebar groups pages by task. On a phone, use the menu at the top left. The arrow keys move through
+the sidebar and expand or collapse groups. Browser Back and Forward return to previous pages.
+
+**Simple** opens by default. Use **Advanced** at the bottom of the sidebar for access lists, edge functions, network settings,
+relays, enrolment tokens, audit history and crypto details. It also shows extra controls on everyday pages, including failover
+timers on Exits and API keys on Domains. Your account menu remembers mode and theme in this browser. Switching modes leaves
+your permissions unchanged.
+
+To publish a service, choose **Add a service**, enter its name and audience, and review the proposed change. After applying it,
+choose **Exits** on the service, add an allowed target under **Sites**, then use **Rules** to grant access. New services deny
+traffic until a rule allows it. **More** holds tuning, sign-in and removal actions.
+
+The **Changes** button in the header lists pending plans. The sidebar’s **Changes** page includes recent decisions.
+Closing a review leaves the plan pending until someone applies or discards it. Applying requires a second factor.
+Save any one-time keys, profiles or host files before closing the panel. They cannot be reopened from history.
+
 ## Its own page: not on the internet
 
 The edge controller's page (and the admin API behind the same proxy) is published on one address of its host, and the deploy never
@@ -150,7 +169,7 @@ picks every address or a public one:
 
 A public address, or 0.0.0.0 or :: on a host that has a public one (or whose network has not been read), is a critical item in the
 plan's check and the wizard refuses it, unless you tick **I want my management page on the internet**. With it the check warns, and
-both sides keep a standing warning while it stays that way: `mgmt-public` on the edge controller's Monitoring tab and
+both sides keep a standing warning while it stays that way: `mgmt-public` on the edge controller's Alerts & traffic page and
 `edge-mgmt-public` in StorageForge's notification center.
 
 **On an exit's host**, the exit is on the internet: a table of its own (`inet storageforge_edge_ui`, loaded before Docker's

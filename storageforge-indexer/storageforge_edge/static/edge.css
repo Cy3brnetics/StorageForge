@@ -48,3 +48,62 @@
 
 /* Exits: a resource per line */
 #exitpick select { min-width: 9em; }
+
+/* Overview and quick actions */
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s4); margin-bottom: var(--s5); }
+.metrics .stat { gap: var(--s3); padding: var(--s5); }
+.metrics .label { display: flex; align-items: center; gap: var(--s2); }
+.metrics svg { color: var(--accent-text); }
+.metrics b { font-size: 30px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.metrics .stat:first-child { background: var(--accent); border-color: var(--accent); }
+.metrics .stat:first-child :is(.label, svg, b) { color: var(--accent-ink); }
+.metrics .stat:first-child:hover { background: var(--accent-hover); }
+#attention:not(:empty) { display: flex; gap: var(--s2); margin-bottom: var(--s4); }
+#start ol { margin: 0; padding-inline-start: 20px; }
+#start li + li { margin-top: var(--s2); }
+.guide, .simpleonly, #tab-nodes details { margin-block: var(--s3); }
+.guide summary, #tab-nodes summary { color: var(--accent-text); font-weight: 500; cursor: pointer; margin-bottom: var(--s3); }
+#app:not(.simple) .simpleonly, #editbody form > b:first-child, #tabs .navclose { display: none; }
+#app.navopen #tabs .navclose { display: inline-flex; }
+
+/* Native dialogs keep keyboard focus in the open panel and restore it on close. */
+body:has(.panel[open]) { overflow: hidden; }
+.panel { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(520px, 100vw); max-width: 100%;
+  height: 100dvh; max-height: 100%; padding: 0 var(--s5) var(--s6); border: 0; border-left: 1px solid var(--border);
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow-3); overflow-wrap: anywhere; overscroll-behavior: contain; }
+.panel[open] { animation: shell-slide 180ms var(--ease); }
+.panel::backdrop { background: rgb(10 22 34 / 32%); }
+.panel > * { margin-bottom: var(--s4); }
+.panel .dockhead { position: sticky; top: 0; z-index: 1; padding-inline: 0; justify-content: space-between; }
+.panel .card { padding: 0; border: none; box-shadow: none; }
+.panel .once { padding: var(--s4); }
+.panel .field, .panel .row > .field { width: 100%; flex-basis: 100%; }
+.panel .grid { grid-template-columns: minmax(0, 1fr); }
+#pending .btn { text-align: left; white-space: normal; height: auto; justify-content: flex-start; }
+#review #diff { margin-bottom: var(--s4); }
+#review:has(#shown:not([hidden])) #diff { max-height: 18vh; }
+#editor form.adv { display: flex; flex-direction: column; align-items: stretch; }
+@media (max-width: 940px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); }
+  .metrics .stat { padding: var(--s3); }
+  .jobs > button { flex: 1 1 40%; }
+}
+@media (max-width: 420px) {
+  .metrics .label { font-size: 12px; gap: 4px; }
+  .metrics svg { width: 16px; }
+}
+.more[open] { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.more[open] .btn { margin: 2px; }
+.more summary { cursor: pointer; }
+.jobs { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.jobs .pri svg { color: inherit; background: transparent; }
+#modenote { align-items: center; flex-wrap: nowrap; gap: var(--s2); padding: var(--s2) var(--s3); }
+#modenote .grow { flex: 1 1 auto; }
+#hostlist { scroll-margin-top: calc(var(--head-h) + 12px); }
+#hostlist:focus { outline: none; }
+@media (max-width: 600px) {
+  .jobs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jobs > button { white-space: normal; padding: var(--s2); gap: 4px; }
+  .jobs svg { flex: none; padding: 4px; }
+  #modenote .grow { font-size: 12px; }
+}

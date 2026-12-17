@@ -60,6 +60,8 @@ class DomainsPage(unittest.TestCase):
         page.fill('#applycode', next(self.codes))
         page.click('#applyform button[type=submit]')
         page.wait_for_selector('#applymsg.good')
+        if page.is_hidden('#shown'):
+            page.click('#reviewclose')
 
     def test_a_domain_its_records_drift_a_key_and_the_export(self):
         page = self.page
@@ -120,6 +122,7 @@ class DomainsPage(unittest.TestCase):
         page.click('#driftadopt')
         self.assertIn('adopt the drift of example.org', self.reviewed('adopt the drift of example.org'))
         page.click('#discard')
+        page.click('#reviewclose')
         # a key for Proxmox or an ACME client: scoped, shown once, then only listed
         page.click('button[data-tab=domains]')
         page.wait_for_selector('#pdnsurl:text("/api/v1")')
@@ -133,6 +136,10 @@ class DomainsPage(unittest.TestCase):
         key = page.inner_text('#shownvalue').strip()
         self.assertGreater(len(key), 30)
         self.assertIn('X-API-Key', page.inner_text('#shownhelp'))
+        page.keyboard.press('Escape')
+        self.assertTrue(page.is_visible('#shown'))
+        page.click('#reviewclose')
+        self.assertEqual(page.text_content('#shownvalue'), '')
         page.click('button[data-tab=domains]')
         page.wait_for_selector('#dnskeys :text("acme")')
         self.assertNotIn(key, page.inner_text('#tab-domains'), 'the key is shown once, never listed')

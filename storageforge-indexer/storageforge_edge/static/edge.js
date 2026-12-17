@@ -61,6 +61,8 @@ async function touchKey(options) {
 // ── who is signed in, and the brand ─────────────────────────────────
 function showSignin(why) {
   me = null;
+  for (const dialog of $$('dialog[open]')) dialog.close();
+  clearShown();
   $('#app').hidden = true;
   $('#signin').hidden = false;
   if (why && why.status === 403) {          // signed in at the portal, but in no group that has a role here
@@ -102,11 +104,24 @@ async function signedIn(data) {
   if (r.mode === 'advanced' || r.mode === 'simple') Shell.mode.set(r.mode);      // a one-shot &mode=… in a link, then kept
   if (!Shell.mode.chosen()) $('#modenote').hidden = false;                   // once: the page now opens in simple mode
   Shell.mode.apply();
+  $('#summary').replaceChildren(metric('Hosts', '–', 'nodes', 'network', 'hosts'),
+    metric('Services', '–', 'resources', 'globe', 'services'), metric('Open alerts', '–', 'monitor', 'activity', 'openalerts'),
+    metric('Pending changes', '–', 'plans', 'changes', 'waiting'));
+  if (HAS_WINDOW) {
+    refreshStatus();
+    Shell.refreshEvery(() => {
+      if (!me) return;
+      refreshStatus();
+      if (['monitor', 'exits'].includes(current) && !$('dialog[open], .tab-body table:focus-within')) {
+        return loaders[current](true);
+      }
+    }, 30000);
+  }
   await show(r.tab || 'nodes', { open: r.open, pane: r.pane });
 }
 
 // ── pages ───────────────────────────────────────────────────────────
-const loaders = {};
+const loaders = Object.create(null);
 let current = null;
 
 // A page an account may not open goes to the overview: the audit log needs audit, adding a host needs change.
@@ -116,6 +131,8 @@ function allowed(tab) {
 
 async function show(tab, how = {}) {
   if (!allowed(tab)) tab = 'nodes';
+  if ($('#editor').open) closeEditor();
+  if ($('#queue').open) $('#queue').close();
   current = tab;
   title(tab);
   Shell.nav.select(tab);
@@ -129,23 +146,189 @@ async function show(tab, how = {}) {
   try { await loaders[tab](); } catch (err) { if (err.status !== 401) say($('#banner'), err.message); }
 }
 
-Shell.init({ mode: () => { $('#modenote').hidden = true; if (current) show(current); } });
+// Status polling is independent of form loaders so typing survives a refresh.
+let statusRequest = 0;
+async function refreshStatus() {
+  if (!me) return;
+  const id = ++statusRequest;
+  try {
+    const s = await api('GET', '/api/status');
+    if (id !== statusRequest) return;
+    badge(s.waiting, '#planbadge', '#traycount');
+    badge(s.dns, '#dnsbadge');
+    badge(s.exits, '#exitbadge');
+    badge(s.alerts, '#alertbadge');
+    $('#waiting').textContent = s.waiting;
+    $('#openalerts').textContent = s.alerts;
+    const issues = [], chips = [];
+    for (const [tab, count, label] of [['exits', s.exits, 'Unhealthy exits'], ['domains', s.dns, 'DNS issues']]) {
+      if (!count) continue;
+      const onclick = () => show(tab, {push: true});
+      issues.push(el('button', {class:'btn sm danger', onclick}, label + ' · ' + count));
+      chips.push(el('button', {class:'chip bad', onclick}, label + ' · ' + count));
+    }
+    $('#attention').replaceChildren(...issues);
+    $('#chips').replaceChildren(...chips);
+  } catch (err) {
+    if (me && id === statusRequest) $('#chips').textContent = 'Status unavailable';
+  }
+}
+
+function metric(label, value, tab, pic, id) {
+  const onclick = () => {
+    if (tab === 'nodes') $('#hostlist').focus();
+    else if (tab === 'plans') $('#traybtn').click();
+    else show(tab, {push: true});
+  };
+  return el('button', {class: 'stat', onclick},
+    el('span', {class: 'label'}, icon(pic), label), el('b', id ? {id} : {}, value));
+}
+
+function updateMode() {
+  $('#modenote').hidden = true;
+  $('#advnote').hidden = Shell.mode.get() !== 'simple' || !hasClass($('#tabs .tab.on'), 'adv');
+}
+
+for (const b of $$('[data-go]')) b.onclick = () => show(b.dataset.go, {push: true});
+for (const table of $$('.tab-body table')) table.classList.add('cards');
+
+// Reuse the same form, event handlers and draft in both modes.
+let restoreForm;
+function edit(title, body) {
+  $('#editname').textContent = title;
+  $('#editbody').replaceChildren(body);
+  say($('#editerror'), '');
+  $('#editor').showModal();
+  const first = $('input:not([type=hidden]),select,textarea', body);
+  if (first) first.focus();
+}
+function closeEditor() {
+  $('#editor').close();
+  for (const secret of $$('#editbody input[type=password]')) secret.value = '';
+  if (restoreForm) restoreForm();
+  restoreForm = null;
+  $('#editbody').replaceChildren();
+}
+$('#editclose').onclick = closeEditor;
+$('#editor').addEventListener('cancel', ev => { ev.preventDefault(); closeEditor(); });
+for (const b of $$('[data-add]')) b.onclick = async () => {
+  const form = $('#' + b.dataset.add);
+  const tab = form.closest('.tab-body').id.slice(4);
+  if (current !== tab) await show(tab, {push: true});
+  if (current !== tab || !may(form.dataset.need) || $('#editor').open) return;
+  const anchor = form.previousElementSibling;
+  restoreForm = () => anchor.after(form);
+  edit(b.textContent, form);
+};
+
+function fieldsEditor(title, fields, submit) {
+  const form = el('form', {class: 'stack'});
+  const inputs = {};
+  for (const [name, label, value, options = {}] of fields) {
+    const field = options.choices
+      ? el('select', {}, ...options.choices.map(([key, text]) => el('option', {value: key}, text)))
+      : el('input', options);
+    if (field.type === 'checkbox') field.checked = !!value;
+    else field.value = value ?? '';
+    inputs[name] = field;
+    form.append(field.type === 'checkbox' ? el('label', {class:'check'}, field, label) : el('label', {class:'field'}, label, field));
+  }
+  form.append(el('button', {class:'btn pri'}, 'Review change'));
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    const values = Object.fromEntries(Object.entries(inputs).map(([k, input]) =>
+      [k, input.type === 'checkbox' ? input.checked : input.value.trim()]));
+    submit(values);
+  };
+  edit(title, form);
+  return inputs;
+}
+
+$('#traybtn').onclick = async () => {
+  const box = $('#pending');
+  box.textContent = 'Loading…';
+  $('#queue').showModal();
+  try {
+    const data = await api('GET', '/api/plans?state=planned');
+    box.replaceChildren(...data.plans.map(p => el('button', {class:'btn', onclick: () => {
+      $('#queue').close();
+      review(p, may(data.kinds[p.kind]));
+    }}, '#' + p.id + ' · ' + p.summary)));
+    if (!data.plans.length) box.textContent = 'No changes waiting for review.';
+  } catch (err) { box.textContent = err.message; }
+};
+$('#queueclose').onclick = () => $('#queue').close();
+$('#historybtn').onclick = () => { $('#queue').close(); show('plans', {push: true}); };
+
+let deciding = false;
+function busy(value) {
+  deciding = value;
+  for (const b of $$('#review button')) b.disabled = value;
+}
+function clearShown() {
+  $('#shownvalue').textContent = '';
+  $('#shownhelp').textContent = '';
+  $('#shown').hidden = true;
+  $('#shownqr').hidden = true;
+  $('#shownqr').removeAttribute('src');
+  $('#showndownload').hidden = true;
+  $('#showndownload').removeAttribute('href');
+  for (const box of $$('#shownkit, #showndns')) {
+    box.hidden = true;
+    box.replaceChildren();
+  }
+}
+function closeReview() {
+  if (deciding) return;
+  clearShown();
+  $('#review').close();
+  $('#review').hidden = true;
+  $('#applycode').value = '';
+  if (reviewing.state === 'applied' || current === 'plans') {
+    const preserve = (current === 'exits' && reviewing.kind !== 'failover-set') ||
+      (current === 'monitor' && reviewing.kind !== 'alerts-set');
+    loaders[current](preserve).catch(err => say($('#banner'), err.message));
+  }
+}
+$('#reviewclose').onclick = closeReview;
+$('#review').addEventListener('cancel', ev => {
+  ev.preventDefault();
+  if ($('#shown').hidden) closeReview();
+});
+if (HAS_WINDOW) window.addEventListener('beforeunload', ev => {
+  if (deciding || !$('#shown').hidden) { ev.preventDefault(); ev.returnValue = true; }
+});
+
+Shell.init({mode: updateMode});
 Shell.nav.init((tab) => show(tab, { push: true }));
 Shell.route.listen((r) => show(r.tab || 'nodes', { open: r.open, pane: r.pane }));
 Shell.menu($('#accountbtn'), $('#accountmenu'));
-$('#traybtn').addEventListener('click', () => show('plans', { push: true }));
+
 $('#advshow').addEventListener('click', () => { Shell.mode.set('advanced'); $('#advnote').hidden = true; $('#modenote').hidden = true; });
 $('#modenoteclose').addEventListener('click', () => { Shell.mode.set(Shell.mode.get()); $('#modenote').hidden = true; });
-$('#modenoteadv').addEventListener('click', () => { Shell.mode.set('advanced'); $('#modenote').hidden = true; if (current) show(current); });
+$('#modenoteadv').addEventListener('click', () => { Shell.mode.set('advanced'); $('#modenote').hidden = true; updateMode(); });
 $('#bannerclose').addEventListener('click', () => say($('#banner'), ''));
 
 // ── plans: make one, review it, apply it ────────────────────────────
+let planning = false;
 async function plan(kind, params) {
+  if (planning) return;
+  planning = true;
+  const editor = $('#editbody').firstElementChild;
+  const button = editor && $('#editbody button.pri');
+  if (button) button.disabled = true;
   try {
     const p = await api('POST', '/api/plans', { kind, params });
-    await show('plans');
+    refreshStatus();
+    if (editor !== $('#editbody').firstElementChild || $('dialog[open]:not(#editor)')) {
+      toast('Change saved for review in Changes.');
+      return;
+    }
+    if (editor) closeEditor();
+    if (kind === 'domain-add') for (const secret of $$('#domainform input[type=password]')) secret.value = '';
     review(p);
-  } catch (err) { say($('#banner'), err.message); }
+  } catch (err) { say($(editor && $('#editor').open ? '#editerror' : '#banner'), err.message); }
+  finally { planning = false; if (button) button.disabled = false; }
 }
 
 function diffText(changes) {
@@ -171,31 +354,33 @@ function diffText(changes) {
   return lines.join('\n');
 }
 
-function review(p) {
+function review(p, permitted = true) {
   reviewing = p;
   $('#review').hidden = false;
+  if (!$('#review').open) $('#review').showModal();
+  $('#review').scrollTop = 0;
+  $('#reviewclose').textContent = 'Close';
+  $('#reviewhint').hidden = p.state !== 'planned' || !permitted;
   $('#reviewtitle').textContent = `#${p.id} ${p.summary}`;
   const pre = $('#diff');
   pre.replaceChildren(...diffText(p.changes).split('\n').map((line) =>
     el('span', { class: line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : '' }, `${line}\n`)));
-  $('#applyform').hidden = p.state !== 'planned';
+  $('#applyform').hidden = p.state !== 'planned' || !permitted;
   $('#applycode').value = '';
   say($('#applymsg'), p.state === 'planned' ? '' : `This plan is ${p.state}.`, p.state === 'applied');
-  $('#shown').hidden = true;
-  $('#shownqr').hidden = true;
-  $('#shownqr').removeAttribute('src');
-  $('#showndownload').hidden = true;
-  $('#showndownload').removeAttribute('href');
+  clearShown();
   $('#shownhelp').hidden = true;
-  $('#shownkit').hidden = true;
-  $('#shownkit').replaceChildren();
-  $('#showndns').hidden = true;
-  $('#showndns').replaceChildren();
-  if (p.state === 'planned') $('#applycode').focus();
+  if (!$('#applyform').hidden) $('#applycode').focus();
 }
 
 async function applyWith(confirmation) {
+  if (deciding) return;
+  busy(true);
   try {
+    if (confirmation.method === 'webauthn') {
+      const options = await api('POST', '/api/reconfirm/webauthn', {});
+      confirmation.credential = await touchKey(options);
+    }
     const done = await api('POST', `/api/plans/${reviewing.id}/apply`, confirmation);
     review(done.plan);
     if (done.shown_once.token) {
@@ -204,7 +389,10 @@ async function applyWith(confirmation) {
     }
     if (done.shown_once.device) showDevice(done.shown_once.device);
     if (done.shown_once.device_dns) showDns(done.shown_once.device_dns, true);
-    if (done.shown_once.site_dns) showSiteDns(done.shown_once.site_dns);
+    if (done.shown_once.site_dns) {
+      showSiteDns(done.shown_once.site_dns, $('#showndns'));
+      $('#shown').hidden = false;
+    }
     if (done.shown_once.kit) showKit(done.shown_once.kit);
     if (done.shown_once.dns_key) {
       $('#shownvalue').textContent = done.shown_once.dns_key.key;
@@ -212,12 +400,17 @@ async function applyWith(confirmation) {
       $('#shownhelp').className = 'muted small';
       $('#shown').hidden = false;
     }
+    if (!$('#shown').hidden) {
+      $('#reviewclose').textContent = 'I saved it · Close';
+      $('#shownvalue').hidden = $('#copyshown').hidden = !$('#shownvalue').textContent;
+      $('#shown').scrollIntoView({block:'nearest'});
+    }
     if (done.plan.kind === 'brand-change') await loadBrand();
-    await loadPlans(false);
+    refreshStatus();
   } catch (err) {
     say($('#applymsg'), err.message);
-    if (err.status === 409) await loadPlans(false);
-  } finally { $('#applycode').value = ''; }
+    if (err.status === 409) refreshStatus();
+  } finally { busy(false); $('#applycode').value = ''; }
 }
 
 $('#applyform').addEventListener('submit', (ev) => {
@@ -225,16 +418,16 @@ $('#applyform').addEventListener('submit', (ev) => {
   applyWith({ method: 'totp', code: $('#applycode').value.trim() });
 });
 
-$('#applykey').addEventListener('click', async () => {
+$('#applykey').onclick = () => applyWith({method: 'webauthn'});
+$('#discard').onclick = async () => {
+  if (deciding) return;
+  busy(true);
   try {
-    const options = await api('POST', '/api/reconfirm/webauthn', {});
-    await applyWith({ method: 'webauthn', credential: await touchKey(options) });
+    review(await api('POST', `/api/plans/${reviewing.id}/discard`, {}));
+    refreshStatus();
   } catch (err) { say($('#applymsg'), err.message); }
-});
-
-$('#discard').addEventListener('click', async () => {
-  try { review(await api('POST', `/api/plans/${reviewing.id}/discard`, {})); await loadPlans(false); } catch (err) { say($('#applymsg'), err.message); }
-});
+  finally { busy(false); }
+};
 
 // A device's configuration, shown once: the text, a download, and with a key made here its QR code for the WireGuard app.
 function showDevice(d) {
@@ -283,13 +476,11 @@ function showDns(x, alone) {
 
 $('#copyshown').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('#shownvalue').textContent));
 
-async function loadPlans(hideReview = true) {
+async function loadPlans() {
   const data = await api('GET', '/api/plans');
-  if (hideReview && (!reviewing || reviewing.state !== 'planned')) $('#review').hidden = true;
-  badge(data.plans.filter((p) => p.state === 'planned').length, '#planbadge', '#traycount');
-  fill($('#plans'), data.plans.map((p) => [String(p.id), p.summary, p.state, when(p.created_at), p.created_by,
+  fill($('#plans'), data.plans.map((p) => [String(p.id), p.summary, pill(p.state), when(p.created_at), p.created_by,
     p.decided_at ? `${when(p.decided_at)} by ${p.decided_by}` : '',
-    el('button', { class: 'btn sm', onclick: () => review(p) }, p.state === 'planned' ? 'Review' : 'View')]));
+    el('button', { class: 'btn sm', onclick: () => review(p, may(data.kinds[p.kind])) }, p.state === 'planned' ? 'Review' : 'View')]));
 }
 loaders.plans = () => loadPlans();
 
@@ -298,21 +489,33 @@ function card(label, value, cls = '') {
   return el('div', { class: `card stat ${cls}` }, el('span', { class: 'muted small' }, label), el('b', {}, value));
 }
 
+function hostDetails(n) {
+  const facts = el('dl', {class:'facts'});
+  for (const [label, value] of [['Kind', n.kind], ['Enrolled', when(n.enrolled_at)], ['Last pull', when(n.last_pull)],
+    ['Bundle applied / made', n.applied_serial + ' / ' + n.bundle_serial], ['Last report', n.last_report?.reason || 'None']]) {
+    facts.append(el('dt', {}, label), el('dd', {}, value));
+  }
+  const body = el('div', {class:'stack'}, facts);
+  if (may('change')) body.append(el('button', {class:'btn danger', onclick: () => plan('node-remove', {name:n.name})}, 'Remove host…'));
+  edit(n.name, body);
+}
+
 loaders.nodes = async () => {
   const o = await api('GET', '/api/overview');
+  $('#hosts').textContent = o.nodes.length;
+  $('#services').textContent = o.resources;
+  $('#start').hidden = !!o.resources;
+  $('#auditwarning').hidden = o.audit.ok;
   $('#ovcards').replaceChildren(
     card('Signing key (Ed25519 + ML-DSA-87)', `${o.fingerprint.slice(0, 16)}…`),
     card('TLS certificate SHA-256', o.tls ? `${o.tls.sha256_colons.slice(0, 23)}…` : 'none'),
-    card('Nodes', String(o.nodes.length)),
     card('Last pull', when(o.last_pull)),
     card('Last backup', when(o.last_backup)),
-    card('Resources', String(o.resources)),
-    card('Plans waiting', String(o.plans_waiting)),
     card('Audit chain', o.audit.ok ? `${o.audit.entries} entries verify` : `BROKEN at ${o.audit.first_bad}`, o.audit.ok ? '' : 'bad'));
   badge(o.plans_waiting, '#planbadge', '#traycount');
-  fill($('#nodes'), o.nodes.map((n) => [n.name, n.kind, n.state, `${n.applied_serial} / ${n.bundle_serial}`, when(n.last_pull),
+  fill($('#nodes'), o.nodes.map((n) => [n.name, n.kind, n.last_report?.ok === false ? pill('Bundle failed', 'bad') : pill(n.state), `${n.applied_serial} / ${n.bundle_serial}`, when(n.last_pull),
     n.last_report ? n.last_report.reason.split('\n')[0] : '',
-    may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('node-remove', { name: n.name }) }, 'Remove…') : '']));
+    el('button', {class:'btn sm', onclick: () => hostDetails(n)}, 'Details')]));
   fill($('#bundles'), o.bundles.map((b) => [b.node, String(b.serial), when(b.created_at), b.created_by, `${b.bytes} bytes`]));
 };
 
@@ -341,34 +544,50 @@ loaders.resources = async () => {
   fill($('#resources'), data.resources.map((r) => {
     const http = r.protocol === 'http' || r.protocol === 'https';
     const acts = el('span', { class: 'row' });
+    acts.append(el('button', {class:'btn sm', onclick: () => openRules(r.name)}, 'Rules…'));
     if (may('change')) {
+      acts.append(el('button', {class:'btn sm', onclick: () => openExits(r.name)}, 'Exits…'));
+      const more = el('details', {class:'more'}, el('summary', {class:'btn sm'}, 'More'));
+      acts.append(more);
       if (http) {
-        acts.append(r.waf === 'block'
-          ? el('button', { class: 'btn sm', onclick: () => { const d = Number(prompt('Detect (log only) for how many days, 1 to 14?', '7')); if (d) plan('resource-change', { name: r.name, waf_mode: 'detect', detect_days: d }); } }, 'Detect…')
+        more.append(r.waf === 'block'
+          ? el('button', { class: 'btn sm', onclick: () => fieldsEditor('Log WAF matches · ' + r.name,
+            [['days', 'Days in detect mode (no blocking)', 7, {type:'number', min:1, max:14, required:true}]],
+            v => plan('resource-change', {name:r.name, waf_mode:'detect', detect_days:Number(v.days)})) }, 'Detect…')
           : el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, waf_mode: 'block' }) }, 'Block'));
-        acts.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
+        more.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
           r.login === 'none' ? 'Login: Authelia' : 'Login: none'));
         const ident = !!r['identity to targets'];
-        acts.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
+        more.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
           onclick: () => plan('resource-change', { name: r.name, forward_identity: !ident }) }, ident ? 'Identity: off' : 'Identity: on'));
       }
-      acts.append(el('button', { class: 'btn sm', onclick: () => openExits(r.name) }, 'Exits…'));
-      acts.append(el('button', { class: 'btn sm', onclick: () => tuneResource(r) }, 'Tune…'));
-      acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
+      more.append(el('button', { class: 'btn sm', onclick: () => tuneResource(r) }, 'Tune…'));
+      more.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
-    acts.prepend(el('button', { class: 'btn sm', onclick: () => openRules(r.name) }, 'Rules…'));
     return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, exitsText(r),
       r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
   }));
 };
+function serviceFields() {
+  const f = $('#resourceform').elements;
+  const stream = ['tcp', 'udp'].includes(f.protocol.value);
+  f.port.closest('label').hidden = !stream;
+  f.port.required = stream;
+  f.domain.closest('label').hidden = f.audience.value === 'private';
+  f.domain.required = f.audience.value !== 'private';
+  f.zone.closest('label').hidden = f.audience.value === 'public';
+}
+$('#resourceform').addEventListener('change', serviceFields);
+if (HAS_WINDOW) serviceFields();
+
 $('#resourceform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
   const params = { name: f.elements.name.value, protocol: f.protocol.value };
-  if (f.domain.value.trim()) params.domain = f.domain.value.trim();
+  if (f.domain.required) params.domain = f.domain.value.trim();
   if (f.audience.value !== 'public') params.audience = f.audience.value;
-  if (f.port.value.trim()) params.port = Number(f.port.value);
-  if (f.zone.value) params.zone = f.zone.value;
+  if (f.port.required) params.port = Number(f.port.value);
+  if (f.audience.value !== 'public' && f.zone.value) params.zone = f.zone.value;
   plan('resource-add', params);
 });
 
@@ -416,7 +635,7 @@ $('#exitclose').addEventListener('click', () => { $('#exiteditor').hidden = true
 // ── exits: health, roles, traffic, drain ───────────────────────────
 const bytes = (n) => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; n = Number(n || 0); while (n >= 1000 && i < u.length - 1) { n /= 1000; i += 1; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; };
 const HEALTH_CLASS = { up: 'good', down: 'bad', degraded: 'bad', unknown: 'muted', drained: 'muted' };
-loaders.exits = async () => {
+loaders.exits = async (refresh = false) => {
   const v = await api('GET', '/api/exits');
   const bad = v.exits.filter((x) => x.health === 'down' || x.health === 'degraded').length;
   $('#exitbadge').hidden = !bad;
@@ -433,10 +652,11 @@ loaders.exits = async () => {
     }
     const t = x.traffic;
     return [el('span', {}, el('b', {}, x.name), el('span', { class: 'muted small mono' }, x.endpoint ? ` ${x.endpoint}` : '')),
-      el('span', { class: HEALTH_CLASS[x.health] || '' }, x.drained ? 'drained' : x.health),
+      x.drained ? pill('drained', 'muted') : pill(x.health),
       age(x.heard_at ? x.heard_age : null), x.nameserver ? 'yes' : 'no',
       `${num(t.requests)} requests, ${num(t.denied)} refused, ${bytes(t.bytes_in)} in, ${bytes(t.bytes_out)} out`, rs, acts];
   }));
+  if (refresh) return;
   const f = $('#failoverform').elements;
   for (const k of ['ttl', 'heard_seconds', 'down_after', 'up_after', 'probe_every']) f[k].value = v.settings[k];
 };
@@ -446,29 +666,25 @@ $('#failoverform').addEventListener('submit', (ev) => {
   plan('failover-set', Object.fromEntries(['ttl', 'heard_seconds', 'down_after', 'up_after', 'probe_every'].map((k) => [k, Number(f[k].value)])));
 });
 
-// What the exit speaks to a resource's targets, how it is balanced, rate limited and how hard its WAF looks: one prompt each, empty
-// to leave it as it is. The protocol changes within its kind only (http and https, tcp and udp): the plan refuses the rest.
 function tuneResource(r) {
-  const params = { name: r.name };
-  const kinds = r.protocol === 'http' || r.protocol === 'https' ? 'https (the target serves TLS) or http (plain HTTP)' : 'tcp or udp';
-  const proto = prompt(`What the exit speaks to its targets: ${kinds}. Visitors reach an HTTP resource over HTTPS either way (empty: leave it)`, r.protocol);
-  if (proto === null) return;
-  if (proto.trim() && proto.trim() !== r.protocol) params.protocol = proto.trim();
-  const bal = prompt('Balancing across its targets: round_robin, least_conn or ip_hash (empty: leave it)', r.balance || '');
-  if (bal === null) return;
-  if (bal.trim()) params.balance = bal.trim();
-  if (r.protocol === 'http' || r.protocol === 'https') {
-    const rate = prompt('Requests a second (or a minute) from one address, as 20r/s or 300r/m (empty: leave it)', r['rate limit'] || '');
-    if (rate === null) return;
-    if (rate.trim()) params.rate_limit = rate.trim();
-    const p = prompt('WAF paranoia level, 1 to 4 (empty: leave it)', String(r.paranoia || ''));
-    if (p === null) return;
-    if (p.trim()) params.paranoia = Number(p);
-    const ex = prompt('CRS rule ids the WAF leaves out for it, separated by commas (empty: none)', (r['WAF exclusions'] || []).join(', '));
-    if (ex === null) return;
-    params.exclusions = splitList(ex).map(Number);
-  }
-  plan('resource-change', params);
+  const http = ['http', 'https'].includes(r.protocol);
+  const fields = [
+    ['protocol', 'Protocol to targets', r.protocol, {choices: http ? [['https','HTTPS (TLS)'], ['http','HTTP (plain text)']] : [['tcp','TCP'], ['udp','UDP']]}],
+    ['balance', 'Load balancing', r.balance || '', {choices: [['','Unchanged'], ['round_robin','Round robin'], ['least_conn','Least connections'], ['ip_hash','IP hash']]}],
+  ];
+  if (http) fields.push(
+    ['rate', 'Requests per address (20r/s or 300r/m)', r['rate limit']],
+    ['paranoia', 'WAF paranoia level', r.paranoia, {type:'number', min:1, max:4}],
+    ['exclusions', 'Excluded CRS rule IDs, separated by commas', (r['WAF exclusions'] || []).join(', ')]);
+  fieldsEditor('Tune · ' + r.name, fields, v => {
+    const params = {name:r.name};
+    if (v.protocol !== r.protocol) params.protocol = v.protocol;
+    if (v.balance) params.balance = v.balance;
+    if (v.rate) params.rate_limit = v.rate;
+    if (v.paranoia) params.paranoia = Number(v.paranoia);
+    if (http) params.exclusions = splitList(v.exclusions).map(Number);
+    plan('resource-change', params);
+  });
 }
 
 // ── a resource's access rules: a draft, planned whole ───────────────
@@ -779,8 +995,9 @@ loaders.sites = async () => {
     const acts = el('span', { class: 'row' });
     if (may('change') && s.state !== 'retired') {
       acts.append(el('button', { class: 'btn sm', onclick: () => {
-        const a = prompt(`The targets ${s.name} allows, as address:port or address:port/udp, separated by commas`, s.allowed.join(', '));
-        if (a !== null) plan('site-allow', { name: s.name, allowed: a });
+        fieldsEditor('Allowed targets · ' + s.name, [
+          ['allowed', 'Addresses with ports, separated by commas (append /udp for UDP)', s.allowed.join(', ')]
+        ], v => plan('site-allow', {name:s.name, allowed:v.allowed}));
       } }, 'Allows…'));
       acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('site-retire', { name: s.name }) }, 'Retire…'));
     }
@@ -804,8 +1021,9 @@ async function loadSiteDns() {
       acts.append(el('button', { class: 'btn sm', onclick: () => siteDnsSetup(x.site) }, 'Setup…'));
       if (may('change')) {
         acts.append(el('button', { class: 'btn sm', onclick: () => {
-          const label = prompt(`A name for the outside client of ${x.site}'s DNS (lower-case letters, digits and -)`);
-          if (label) plan('dns-site-client', { site: x.site, label: label.trim() });
+          fieldsEditor('DNS client · ' + x.site, [
+            ['label', 'Client name (lowercase letters, digits and hyphens)', '', {required:true, pattern:'[a-z0-9-]+'}]
+          ], v => plan('dns-site-client', {site:x.site, label:v.label}));
         } }, 'Token…'));
       }
     }
@@ -849,8 +1067,7 @@ $('#sitednsplan').addEventListener('click', () => {
 });
 $('#sitednscancel').addEventListener('click', () => { $('#sitednsform').hidden = true; });
 // what LAN devices and DHCP are set to, with the connector's own authority to download when it is that one; a token only right after it is made
-function showSiteDns(x) {
-  const box = $('#sitednsshown');
+function showSiteDns(x, box = $('#sitednsshown')) {
   const download = (text, name, type) => el('a', { class: 'btn sm', download: name, href: `data:${type};charset=utf-8,${encodeURIComponent(text)}` }, `Download ${name}`);
   const kids = [el('h3', {}, `Encrypted DNS of ${x.site}'s LAN`),
     el('dl', { class: 'facts' }, el('dt', {}, 'DHCP'), el('dd', {}, x.dhcp), el('dt', {}, 'DNS over HTTPS'), el('dd', {}, el('code', {}, x.doh_url)),
@@ -1009,33 +1226,44 @@ loaders.domains = async () => {
 };
 
 function changeDomain(d) {
-  const p = { name: d.name };
-  const wc = confirm(`A wildcard certificate for *.${d.name}? OK for yes, Cancel for no.`);
-  if (wc !== d.wildcard) p.wildcard = wc;
+  const check = {type:'checkbox'};
+  const fields = [['wildcard', 'Wildcard certificate for *.' + d.name, d.wildcard, check]];
+  const secondary = d.secondary ? d.secondary.name + ' ' + d.secondary.address : '';
+  const provider = d.hosting === 'provider' && domainData.providers.find(x => x.kind === d.provider);
   if (d.hosting === 'exits') {
-    const ex = prompt('The exits that are its nameservers, in order (ns1, ns2…; one exit is both ns1 and ns2)', d.exits.join(', '));
-    if (ex === null) return;
-    if (ex.trim() !== d.exits.join(', ')) p.exits = splitList(ex);
-    const sec = prompt('An external secondary, as name address (empty: none)', d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '');
-    if (sec === null) return;
-    const [sn, sa] = splitList(sec);
-    const had = d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '';
-    if (sec.trim() !== had) p.secondary = sn ? { name: sn, address: sa || '' } : null;
-    const signed = confirm(`Sign ${d.name} with DNSSEC${d.dnssec ? ` (it is: ${d.dnssec_text})` : ''}? OK for yes, Cancel for no.`);
-    if (signed !== d.dnssec) p.dnssec = signed;
-    if (signed && !d.dnssec) {
-      const alg = prompt(`The DNSSEC algorithm, by its number: ${domainData.dnssec_algorithms.map((x) => x.label).join('; ')}. It stays while the domain is signed.`, String(d.dnssec_algorithm));
-      if (alg === null) return;
-      p.dnssec_algorithm = alg.trim();
+    fields.push(['exits', 'Nameserver exits in order, separated by commas', d.exits.join(', ')],
+      ['secondary', 'External secondary (name and address, blank for none)', secondary],
+      ['signed', 'Sign with DNSSEC' + (d.dnssec ? ' · ' + d.dnssec_text : ''), d.dnssec, check]);
+    if (!d.dnssec) fields.push(['algorithm', 'DNSSEC algorithm (fixed while signed)', d.dnssec_algorithm,
+      {choices:domainData.dnssec_algorithms.map(x => [x.number, x.label])}]);
+  }
+  if (provider) {
+    fields.push(['rotate', 'Replace provider credentials', false, check]);
+    for (const k of provider.secrets) fields.push(['secret_' + k, k.replace(/_/g, ' '), '', {type:'password', autocomplete:'new-password'}]);
+  }
+  const inputs = fieldsEditor('Change · ' + d.name, fields, v => {
+    const params = {name:d.name};
+    if (v.wildcard !== d.wildcard) params.wildcard = v.wildcard;
+    if (d.hosting === 'exits') {
+      if (v.exits !== d.exits.join(', ')) params.exits = splitList(v.exits);
+      const [name, address] = splitList(v.secondary);
+      if (v.secondary !== secondary) params.secondary = name ? {name, address:address || ''} : null;
+      if (v.signed !== d.dnssec) params.dnssec = v.signed;
+      if (v.signed && !d.dnssec) params.dnssec_algorithm = v.algorithm;
     }
+    if (v.rotate) params.secret = Object.fromEntries(provider.secrets.map(k => [k, v['secret_' + k]]));
+    plan('domain-change', params);
+  });
+  if (inputs.algorithm) {
+    inputs.signed.onchange = () => { inputs.algorithm.disabled = !inputs.signed.checked; };
+    inputs.signed.onchange();
   }
-  if (d.hosting === 'provider' && confirm(`Give ${d.name} a new provider token? (the one kept is never shown)`)) {
-    const prov = domainData.providers.find((x) => x.kind === d.provider);
-    const secret = {};
-    for (const k of prov.secrets) { const v = prompt(`${k.replace(/_/g, ' ')}`); if (v === null) return; secret[k] = v.trim(); }
-    p.secret = secret;
+  if (provider) {
+    inputs.rotate.onchange = () => {
+      for (const k of provider.secrets) inputs['secret_' + k].disabled = !inputs.rotate.checked;
+    };
+    inputs.rotate.onchange();
   }
-  plan('domain-change', p);
 }
 
 async function openZone(name, scroll = true) {
@@ -1169,8 +1397,9 @@ loaders.network = async () => {
   fill($('#netmembers'), n.members.map((m) => [m.name, m.kind, m.address, m.endpoint || (m.kind === 'exit' ? 'none: sites cannot call it' : 'calls out'),
     m.peers.join(', ') || 'none', m.seal_key ? 'yes' : 'no: enrol it again', m.node ? `${m.node.applied} / ${m.node.made}` : '',
     m.kind === 'exit' && may('change') ? el('button', { class: 'btn sm', onclick: () => {
-      const ep = prompt(`The public address sites call ${m.name} at, as address or address:port`, m.endpoint || '');
-      if (ep) plan('exit-endpoint', { name: m.name, endpoint: ep });
+      fieldsEditor('Endpoint · ' + m.name, [
+        ['endpoint', 'Public address or address:port', m.endpoint, {required:true}]
+      ], v => plan('exit-endpoint', {name:m.name, endpoint:v.endpoint}));
     } }, 'Endpoint…') : '']));
   fill($('#netpairs'), n.pairs.map((p) => [p.ends.join(' and '), p.psk ? (p.renew ? 'yes, renewal asked' : 'yes') : `none: ${p.why}`,
     p.gen ? String(p.gen) : '', when(p.made_at)]));
@@ -1370,7 +1599,7 @@ async function openMonitor(name) {
   $('#mondetail').scrollIntoView({ block: 'start' });
 }
 
-loaders.monitor = async () => {
+loaders.monitor = async (refresh = false) => {
   const [m, a] = await Promise.all([api('GET', '/api/monitor'), api('GET', '/api/alerts')]);
   $('#keepdays').textContent = String(m.keep_days);
   fill($('#alerts'), a.alerts.map((x) => [el('span', { class: `level ${x.level}` }, x.level), x.text, when(x.first_at),
@@ -1388,6 +1617,7 @@ loaders.monitor = async () => {
     ago(n.status_at, m.now)]));
   fill($('#mondns'), m.device_dns.map((d) => [d.exit, d.device === '-' ? '(no device: refused)' : d.device, num(d.queries), num(d.nxdomain),
     num(d.refused), num(d.servfail)]));
+  if (refresh) return;
   const f = $('#alertform').elements;
   f.webhook.value = a.notify.webhook;
   for (const k of ['to', 'from', 'host', 'port', 'user']) f[k].value = a.notify.email[k] || '';
@@ -1493,8 +1723,9 @@ loaders.settings = async () => {
   fill($('#rolemap'), Object.entries(s.role_groups).map(([g, r]) => [g, r]));
   fill($('#portals'), Object.entries(s.portals || {}).map(([exit, p]) => [exit, p.portal || 'none', p.cookie_domain || '',
     may('settings') ? el('button', { class: 'btn sm', onclick: () => {
-      const d = prompt(`The domain of ${exit}'s sign-in portal, as auth.example.org (empty: none)`, p.portal || '');
-      if (d !== null) plan('login-set', { exit, portal: d.trim() });
+      fieldsEditor('Sign-in portal · ' + exit, [
+        ['portal', 'Domain, such as auth.example.org (clear to remove)', p.portal]
+      ], v => plan('login-set', {exit, portal:v.portal}));
     } }, 'Portal…') : '']));
   $('#loginusers').textContent = `${s.login_users || 0} people may sign in to resources.`;
   $('#signinurl').textContent = s.url ? `This page and its sign-in portal: ${s.url}` : 'No domain is set: the sign-in portal is not configured.';

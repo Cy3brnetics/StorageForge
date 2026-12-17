@@ -47,6 +47,7 @@ class ExitsPage(SiteCase):
         page.fill('#applycode', next(self.codes))
         page.click('#applyform button[type=submit]')
         page.wait_for_selector('#applymsg.good')
+        page.click('#reviewclose')
 
     def roles(self):
         with self.e.ctl.connect() as conn:
