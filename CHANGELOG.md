@@ -2,6 +2,12 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## 0.6.15.6 — 2026-12-17
+
+### Changed
+- **Workspace navigation.** Use the sidebar to switch workspaces and fold sections. On smaller screens, open Menu to navigate. Simple mode groups less-used topology tools, search filters and planner options. Advanced keeps them open. The browser remembers these choices per account.
+- **Installer cleanup.** The installer prunes dangling Docker build cache after successful startup.
+
 ## 0.6.15.5 — 2026-12-17
 
 ### Fixed
