@@ -881,7 +881,7 @@ class SfnetDirectoryRoutes(SfnetDirectoryCase):
         self.assertEqual(admin.get('/api/sfnet/directory?script=1').status_code, 400, 'nothing signed yet')
         rec = self.sign(admin, ttl=5)
         self.assertEqual(rec['directory']['expires'] - rec['directory']['issued'], 3600, 'a ttl under an hour is taken as an hour')
-        self.assertEqual(self.sign(admin, ttl=10 ** 9)['directory']['expires'] - int(time.time()), 720 * 3600, 30)
+        self.assertAlmostEqual(self.sign(admin, ttl=10 ** 9)['directory']['expires'] - int(time.time()), 720 * 3600, delta=30)
         self.assertEqual(admin.post('/api/sfnet/directory', json={'ttl': 'soon'}).status_code, 400)
         got = admin.get('/api/sfnet/directory').get_json()
         self.assertEqual(got['signer_public'], self.signer)

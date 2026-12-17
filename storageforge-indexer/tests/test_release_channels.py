@@ -160,6 +160,7 @@ class Installer(unittest.TestCase):
         for v in ('0.7.0', '0.8.0'):
             commit(self.upstream, v, f'mcp {v}')
             git(self.upstream, 'tag', '-a', '-m', v, f'v{v}-mcp')
+        commit(self.upstream, '0.9.0', 'mcp 0.9.0-rc1')           # a commit of its own: of two tags on one, git names the newer
         git(self.upstream, 'tag', '-a', '-m', 'rc', 'v0.9.0-rc1')
         git(self.upstream, 'checkout', '-q', 'main')
         for name, body in (('docker', f'echo "docker $*" >> {self.tmp}/calls'), ('systemctl', f'echo "systemctl $*" >> {self.tmp}/calls'),
