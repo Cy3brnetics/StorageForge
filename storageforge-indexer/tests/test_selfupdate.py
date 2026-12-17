@@ -264,6 +264,7 @@ case "$*" in
   "compose build"*) ! grep -qx "$version" {self.tmp}/unbuildable 2>/dev/null ;;
   "compose up"*) echo "$version" > {self.tmp}/running ;;
   "compose ps -q") echo c1; echo c2 ;;
+  "builder prune -f") echo "Total reclaimed space: 123MB"; exit "${{PRUNE_RC:-0}}" ;;
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
@@ -307,10 +308,21 @@ esac
         git(self.upstream, 'commit', '-q', '--allow-empty', '-m', 'work after the release, on the branch')
         got = self.run_it('apply')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.10'), got.stderr + got.stdout)
-        self.assertEqual(self.calls(), ['0.5.10: compose build --quiet', '0.5.10: compose up -d --remove-orphans --quiet-pull'])
+        self.assertEqual(self.calls(), ['0.5.10: compose build --quiet', '0.5.10: compose up -d --remove-orphans --quiet-pull', '0.5.10: builder prune -f'])
+        self.assertIn('Total reclaimed space: 123MB', got.stdout)
         self.assertIn("the tag's signature is not checked", got.stdout)
         again = self.run_it('apply')
-        self.assertEqual((again.returncode, len(self.calls())), (0, 2), 'a second run has nothing to do')
+        self.assertEqual((again.returncode, len(self.calls())), (0, 3), 'a second run has nothing to do')
+
+    def test_cache_cleanup_is_optional_and_failure_does_not_roll_back(self):
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_PRUNE_BUILD_CACHE='0')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn('0.5.5: builder prune -f', self.calls())
+        release(self.upstream, '0.5.6')
+        got = self.run_it('apply', PRUNE_RC='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stderr)
+        self.assertIn('could not prune', got.stdout + got.stderr)
 
     def test_a_release_that_is_not_healthy_is_taken_back(self):
         release(self.upstream, '0.5.5')
@@ -454,7 +466,7 @@ esac
         got = self.run_it('apply')
         self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.6', ['v0.5.6-mcp']), got.stderr + got.stdout)
         again = self.run_it('apply')
-        self.assertEqual((again.returncode, len(self.calls())), (0, 2), again.stderr)
+        self.assertEqual((again.returncode, len(self.calls())), (0, 3), again.stderr)
         self.assertIn('this is 0.5.6-mcp, the newest release of mcp', again.stdout)
 
     def test_a_clone_on_a_branch_follows_that_branchs_releases(self):

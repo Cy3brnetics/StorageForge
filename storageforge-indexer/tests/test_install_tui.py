@@ -362,11 +362,20 @@ class NonInteractive(Base):
         self.assertIn('STORAGEFORGE_AUTH_DOMAIN=sf.home.lan', env, "the machine's full name, as it has a dot")
         self.assertIn('STORAGEFORGE_TLS_NAMES=sf.home.lan', env, 'and in the certificate')
         self.assertIn('compose up -d --build', self.calls())
+        self.assertLess(self.calls().index('compose exec -T storageforge storageforge-index healthcheck'),
+                        self.calls().index('builder prune -f'))
         self.assertIn('2. Sign in as alice', got.stdout)
         self.assertIn('3. Open https://sf.home.lan:8443', got.stdout)
         self.assertIn('register a second factor', got.stdout)
         self.assertIn('storageforge-index authelia codes', got.stdout)
         self.assertNotIn('authelia migrate', '\n'.join(self.calls()), 'a new installation has no accounts to move')
+
+    def test_cache_opt_out_reaches_the_update_service(self):
+        answers = self.secret_file('answers', 'prune_build_cache=no')
+        got = self.install('--dir', str(self.dir), '--answers', str(answers), '--auto-update')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn('builder prune -f', self.calls())
+        self.assertIn('Environment=STORAGEFORGE_PRUNE_BUILD_CACHE=0', (self.units / 'storageforge-update.service').read_text())
 
     def test_with_the_sign_in_service_and_no_password_the_admin_is_left_to_make_there(self):
         self.authelia_release('0.8.0')
@@ -1148,7 +1157,7 @@ tailscale=no
         self.assertIn('--localhost --port 9443 --auth-domain lab.example.org --features planner', shown)
 
     def test_the_file_it_writes_reads_back_as_the_same_answers(self):
-        values = {'dir': '/srv/my lab', 'branch': 'proxy', 'ref': '', 'postgres': '1', 'localhost': '1', 'port': '9443', 'auth_domain': 'forge.home.arpa',
+        values = {'prune_cache': '0', 'dir': '/srv/my lab', 'branch': 'proxy', 'ref': '', 'postgres': '1', 'localhost': '1', 'port': '9443', 'auth_domain': 'forge.home.arpa',
                   'display_name': "Bob's Lab", 'logo': str(self.logo), 'site_name': 'Home', 'admin_user': 'bob', 'admin_email': 'bob@example.org',
                   'auto': '1', 'features': 'backups moves workloads toolbox', 'start': '1', 'ts': 'join', 'ts_host': 'lab',
                   'ts_keyfile': str(self.secret_file('key', TS_KEY)), 'ts_yes': '0', 'admin_pw': 'correct horse battery', 'ts_key': TS_KEY}
@@ -1157,6 +1166,8 @@ tailscale=no
         first = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=self.env())
         self.assertEqual(first.returncode, 0, first.stderr)
         text = out.read_text()
+        self.assertIn('prune_build_cache=no', text)
+        self.assertIn('STORAGEFORGE_PRUNE_BUILD_CACHE=0 sh', first.stdout)
         self.assertNotIn('correct horse', text)
         self.assertNotIn(TS_KEY, text)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)

@@ -402,6 +402,13 @@ Read the release's *Upgrade notes* first: the one that brings the [sign-in servi
 
 ## Updates
 
+After a successful build and startup check, `install.sh` and `storageforge-update apply` run
+`docker builder prune -f` and print Docker's reclaimed space. This can remove dangling build cache
+from other projects on the same builder. Images and volumes stay in place. A cleanup failure only
+produces a warning. To keep the cache, set `STORAGEFORGE_PRUNE_BUILD_CACHE=0` in the command's
+environment or use `prune_build_cache=no` in the installer answers file. The installer passes this
+choice to the Proxmox container and to the timer service it creates with `--auto-update`.
+
 A release is a signed tag in the git repository StorageForge is published in. Each of the five maintained branches has its own series of release tags, its *channel*:
 
 | Channel | Release tags |
