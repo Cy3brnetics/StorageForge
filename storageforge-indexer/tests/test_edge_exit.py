@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -343,6 +344,10 @@ class Certificates(Workdirs):
         self.assertIn('not at this exit (203.0.113.7)', said[0])
 
 
+def ban(address: str, duration: str = '4h') -> dict:
+    return {'type': 'ban', 'scope': 'Ip', 'value': address, 'duration': duration}
+
+
 class Upkeep(Workdirs):
     def test_bouncer_lines_add_bans_with_their_time_and_take_deleted_ones_out(self):
         lines = ex.bouncer_lines({'new': [{'type': 'ban', 'scope': 'Ip', 'value': '198.51.100.9', 'duration': '3h59m50.1s'},
@@ -351,9 +356,63 @@ class Upkeep(Workdirs):
                                           {'type': 'ban', 'scope': 'Range', 'value': '198.51.100.0/24', 'duration': '1h'},
                                           {'type': 'ban', 'scope': 'Ip', 'value': '198.51.100.11 } ; flush ruleset', 'duration': '1h'}],
                                   'deleted': [{'type': 'ban', 'scope': 'Ip', 'value': '203.0.113.5'}]})
-        self.assertEqual(lines, [f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 14390s }}',
-                                 f'add element inet {cn.TABLE} crowdsec_v6 {{ 2001:db8::9 timeout 600s }}',
-                                 f'delete element inet {cn.TABLE} crowdsec_v4 {{ 203.0.113.5 }}'])
+        v4, v6 = f'element inet {cn.TABLE} crowdsec_v4', f'element inet {cn.TABLE} crowdsec_v6'
+        self.assertEqual(lines, [f'add {v4} {{ 203.0.113.5 }}', f'delete {v4} {{ 203.0.113.5 }}',
+                                 f'add {v4} {{ 198.51.100.9 }}', f'delete {v4} {{ 198.51.100.9 }}', f'add {v4} {{ 198.51.100.9 timeout 14390s }}',
+                                 f'add {v6} {{ 2001:db8::9 }}', f'delete {v6} {{ 2001:db8::9 }}', f'add {v6} {{ 2001:db8::9 timeout 600s }}'])
+
+    def test_a_startup_answer_is_the_whole_list_and_its_ended_bans_are_left_out(self):
+        answer = {'new': [ban('198.51.100.9', '1h'), ban('198.51.100.9', '4h'), ban('198.51.100.9', '2h'), ban('192.0.2.7')],
+                  'deleted': [ban('203.0.113.5', '-5m')]}
+        self.assertEqual(ex.bouncer_lines(answer, ['192.0.2.0/24'], startup=True),
+                         [f'flush set inet {cn.TABLE} crowdsec_v4', f'flush set inet {cn.TABLE} crowdsec_v6',
+                          f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 14400s }}'])
+
+    def test_after_a_failed_poll_the_whole_list_is_asked_for_again(self):
+        """The local API counts an answer as taken once it gave it: changes the firewall did not take are in no later one."""
+        key = self.tmp / 'key'
+        key.write_text('k\n')
+        seen, code = [], [0]
+
+        def poll(answer=b'{}'):
+            def fetch(url):
+                seen.append(url.rsplit('=', 1)[1])
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            return ex.crowdsec_once(fetch=fetch, state=self.state)
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(key)}), \
+                mock.patch.object(ex, '_tool', lambda n: n), mock.patch.object(ex, '_call', lambda *a, **k: (code[0], 'refused')):
+            poll()
+            code[0] = 1
+            self.assertIn('nft refused', poll(json.dumps({'new': [ban('198.51.100.9')]}).encode()))
+            code[0] = 0
+            poll()
+            self.assertIn('not reachable', poll(OSError('timed out')))
+            poll()
+            poll()
+        self.assertEqual(seen, ['true', 'false', 'true', 'false', 'true', 'false'])
+
+    def test_bans_are_kept_for_the_next_start_with_the_time_they_have_left(self):
+        def lines(now, never=(), key=True):
+            env = {'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(self.tmp / 'key')} if key else {}
+            with mock.patch.dict(os.environ, env):
+                return ex.saved_ban_lines(self.state, never, now=now)
+        (self.tmp / 'key').write_text('k\n')
+        self.assertEqual(lines(1000), [], 'nothing heard yet')
+        ex.save_bans(self.state, {'new': [ban('198.51.100.9', '1h'), ban('2001:db8::9', '10m')], 'deleted': []}, True, now=1000)
+        self.assertEqual((self.state / 'crowdsec-bans.json').stat().st_mode & 0o777, 0o600)
+        v4 = f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 3000s }}'
+        self.assertEqual(lines(1600), [v4], 'the other one ended')
+        self.assertEqual(lines(1600, ['198.51.100.0/24']), [], 'never ban')
+        self.assertEqual(lines(1600, key=False), [], 'no bouncer any more')
+        ex.save_bans(self.state, {'new': [ban('203.0.113.5', '1h')], 'deleted': [ban('198.51.100.9')]}, False, now=1600)
+        self.assertEqual(lines(1600), [f'add element inet {cn.TABLE} crowdsec_v4 {{ 203.0.113.5 timeout 3600s }}'])
+        ex.save_bans(self.state, {'new': None}, True, now=1600)
+        self.assertEqual(lines(1600), [], 'a startup answer is the whole list')
+        for bad in ('{', '[]', '{"198.51.100.9 } ; flush ruleset": 9999, "198.51.100.8": "x", "198.51.100.9": 1660}'):
+            (self.state / 'crowdsec-bans.json').write_text(bad)
+            self.assertEqual(lines(1600), [f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 60s }}'] if '1660' in bad else [])
 
     def test_crowdsec_is_asked_with_its_key_and_nothing_happens_without_one(self):
         self.assertIsNone(ex.crowdsec_once(fetch=lambda u: b'{}'))
@@ -423,6 +482,70 @@ class NftCheck(unittest.TestCase):
                              f'nft list set inet {cn.TABLE} crowdsec_v4')
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn('198.51.100.9', p.stdout)
+
+
+@unittest.skipUnless(NFT, 'needs unshare -rn and nft')
+class BansAfterARestart(Workdirs):
+    """crowdsec_once and reload through the kernel's nft, all in one network namespace of the test's own: each step is a process of its
+    own there, as the exit is after a restart, and the run folder is emptied when the container's tmpfs would be."""
+
+    STEP = """
+import json, subprocess, sys
+from pathlib import Path
+from unittest import mock
+from storageforge_edge import exit as ex
+what, state, arg = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+if what == 'poll':
+    print(ex.crowdsec_once(fetch=lambda u: Path(arg).read_bytes()))
+elif what == 'boot':
+    files = ex.sample_set()
+    with mock.patch.object(ex, 'current_set', lambda *a: files), mock.patch.object(ex, 'put_live'), \\
+            mock.patch.object(ex, 'apply_clients', lambda *a: (True, '')), \\
+            mock.patch.object(ex, 'nginx_reload', lambda: (True, '')), mock.patch.object(ex.exitworkers, 'sync', lambda f: ''):
+        for ok, said in ([ex.lockdown()] if arg == 'first' else []) + [ex.reload(state)]:
+            assert ok, said
+elif what == 'bans':
+    out = json.loads(subprocess.check_output(['nft', '-j', 'list', 'set', 'inet', ex.cn.TABLE, 'crowdsec_v4']))
+    els = [e['elem'] for x in out['nftables'] if 'set' in x for e in x['set'].get('elem', [])]
+    print(f'{arg}:', *sorted(f"{e['val']}={e['timeout']}" for e in els))
+"""
+
+    def steps(self, script: str, **answers) -> str:
+        (self.tmp / 'key').write_text('k\n')
+        (self.tmp / 'step.py').write_text(self.STEP)
+        for name, answer in answers.items():
+            (self.tmp / f'{name}.json').write_text(json.dumps(answer))
+        head = (f'cd {self.tmp}\nboot() {{ rm -rf run; nft delete table inet {cn.TABLE} 2>/dev/null || true; {sys.executable} step.py boot state first; }}\n'
+                f'reload() {{ {sys.executable} step.py boot state -; }}\npoll() {{ {sys.executable} step.py poll state $1.json; }}\n'
+                f'bans() {{ {sys.executable} step.py bans state $1; }}\n')
+        env = {**os.environ, 'STORAGEFORGE_EDGE_EXIT_NFT': 'nft', 'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(self.tmp / 'key'),
+               'STORAGEFORGE_EDGE_NODE_STATE': str(self.state), 'PYTHONPATH': str(Path(ex.__file__).parents[1])}
+        p = subprocess.run(['unshare', '-rn', 'bash', '-ec', head + script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def test_a_startup_answer_that_lists_an_ended_ban_bans_the_active_ones(self):
+        """Issue 10: nft refused the whole answer for the ended ban's delete, at every poll, so no ban was enforced."""
+        out = self.steps('boot; poll first; bans one; poll none; bans two',
+                         first={'new': [ban('198.51.100.9')], 'deleted': [ban('45.198.224.235', '-1h')]}, none={'new': None, 'deleted': None})
+        self.assertNotIn('refused', out)
+        self.assertIn('one: 198.51.100.9=14400\n', out)
+        self.assertIn('two: 198.51.100.9=14400\n', out)
+
+    def test_a_ban_that_ended_in_the_set_first_does_not_lose_the_new_ones(self):
+        out = self.steps('boot; poll first; poll change; bans after', first={'new': [ban('198.51.100.9')]},
+                         change={'new': [ban('198.51.100.10'), ban('198.51.100.9', '24h')], 'deleted': [ban('203.0.113.5', '-1s')]})
+        self.assertNotIn('refused', out)
+        self.assertRegex(out, r'after: 198\.51\.100\.10=14400 198\.51\.100\.9=86400\n')
+
+    def test_the_bans_are_in_the_firewall_a_restart_loads_before_crowdsec_answers(self):
+        out = self.steps('boot; poll first; bans before; reload; bans reloaded; boot; bans restarted; poll second; bans synced',
+                         first={'new': [ban('198.51.100.9'), ban('198.51.100.10')]},
+                         second={'new': [ban('198.51.100.10')], 'deleted': [ban('198.51.100.9', '-1m')]})
+        self.assertIn('before: 198.51.100.10=14400 198.51.100.9=14400\n', out)
+        for when in ('reloaded', 'restarted'):
+            self.assertRegex(out, when + r': 198\.51\.100\.10=14[34]\d\d 198\.51\.100\.9=14[34]\d\d\n')
+        self.assertIn('synced: 198.51.100.10=14400\n', out)
 
 
 if __name__ == '__main__':

@@ -382,6 +382,7 @@ MEDIUM = {
     'test_edge_sites.RealNft',              # the site connector's firewall through the kernel's nft, in a namespace of the test's own
     'test_edge_sites.Step',                 # the edge-site step's bash, against a stand-in docker
     'test_edge_exit.NftCheck',              # the exit's firewall tables through nft, checked and loaded in a namespace of the test's own
+    'test_edge_exit.BansAfterARestart',     # CrowdSec's bans through the kernel's nft over restarts, in a namespace of the test's own
     'test_edge_exit_perms.NoDacRootReal',   # the exit's nameserver folders and error pages made by a root with the exit's capabilities only, in a user namespace
     'test_edge_devices.Firewall',           # the client network's firewall through nft, and a device's packets dropped, in namespaces of the test's own
     'test_edge_sitedns.Firewall',           # the site's LAN DNS rules through nft -c, in a namespace of the test's own
