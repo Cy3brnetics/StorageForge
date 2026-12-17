@@ -142,7 +142,15 @@ q() {
     esac
 }
 
+prune_build_cache() {
+    [ "$prune_cache" = 1 ] || return 0
+    say "Removing dangling build cache on this Docker host"
+    $DOCKER builder prune -f || warn "Docker could not prune the build cache"
+}
+
 main() {
+    prune_cache=${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}
+    case $prune_cache in 0|1) ;; *) die "STORAGEFORGE_PRUNE_BUILD_CACHE must be 0 or 1" ;; esac
     dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     ts=''; ts_host=''; ts_key=''; ts_keyfile=''; ts_yes=0   # ts: '' not said, no, join (with a key) or kept (joined before)
@@ -618,6 +626,7 @@ main() {
 
      cd $app && ${sudo_prefix}docker compose logs init-secrets | grep -i fingerprint$tailnet_step"
     fi
+    prune_build_cache
     cat <<EOF
 
 StorageForge $target is running in $app. From here to the first working connection:
@@ -670,6 +679,7 @@ User=$(id -un)
 Environment=STORAGEFORGE_DIR=$app
 Environment=STORAGEFORGE_UPDATE_CHANNEL=$channel
 Environment=STORAGEFORGE_UPDATE_SIGNERS=$signers
+Environment=STORAGEFORGE_PRUNE_BUILD_CACHE=$prune_cache
 ExecStart=$app/docker/update/storageforge-update apply
 UNIT
     $SUDO install -m 644 "$unit" "$units/storageforge-update.service"
@@ -1195,6 +1205,7 @@ lxc_run_inside() {
         pushed="$pushed $LXC_INBOX/ts-authkey"
         echo "tailscale_authkey_file=$LXC_INBOX/ts-authkey" >> "$a"
     fi
+    [ "$prune_cache" = 1 ] || echo "prune_build_cache=no" >> "$a"
     lxc_role_secrets "$a"                      # adds to $pushed too
     lxc_push "$a" answers
     rm -f "$a"
@@ -1743,6 +1754,7 @@ answer() {
         ref) case $v in ''|-*|*[!A-Za-z0-9._/-]*) aerr="ref is a tag or a commit, not $v"; return 1 ;; esac; ref=$v ;;
         postgres) yes_no "$v" || return 1; postgres=$yn ;;
         localhost) yes_no "$v" || return 1; localhost=$yn ;;
+        prune_build_cache) yes_no "$v" || return 1; prune_cache=$yn ;;
         auto_update) yes_no "$v" || return 1; auto=$yn ;;
         port)
             case $v in ''|*[!0-9]*) aerr="port is a number from 1 to 65535, not $v"; return 1 ;; esac
@@ -1807,6 +1819,7 @@ write_answers() {
             printf '#admin_password_file=/root/storageforge-admin-password\n'
         fi
         [ -z "$features" ] || printf 'features=%s\n' "$(features_csv "$features")"
+        printf 'prune_build_cache=%s\n' "$(word "${prune_cache:-1}")"
         printf 'auto_update=%s\n' "$(word "$auto")"
         case $ts in
             join)
@@ -2182,7 +2195,9 @@ step_features() {
 
 # the command that installs the same way with no questions (never the password)
 reproduce() {
-    printf 'curl -fsSL %s | sh -s -- --non-interactive --dir %s' "$INSTALL_URL" "$(q "$dir")"
+    cache_env=''
+    [ "${prune_cache:-1}" = 1 ] || cache_env='STORAGEFORGE_PRUNE_BUILD_CACHE=0 '
+    printf 'curl -fsSL %s | %ssh -s -- --non-interactive --dir %s' "$INSTALL_URL" "$cache_env" "$(q "$dir")"
     [ -z "$branch" ] || printf ' --branch %s' "$branch"
     [ -z "$ref" ] || printf ' --ref %s' "$(q "$ref")"
     [ "$postgres" -eq 0 ] || printf ' --postgres'
