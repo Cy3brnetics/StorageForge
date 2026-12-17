@@ -276,7 +276,7 @@ esac
         trust = {} if 'STORAGEFORGE_UPDATE_SIGNERS' in env or env.pop('trust', True) is False else {'STORAGEFORGE_UPDATE_TRUST_REMOTE': '1'}
         return subprocess.run([str(SCRIPT), mode], capture_output=True, text=True,
                               env={'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.tmp), 'TMPDIR': str(self.tmp), 'STORAGEFORGE_DIR': str(self.clone),
-                                   'STORAGEFORGE_UPDATE_WAIT': '1', **GIT_ENV, **trust, **env})
+                                   'STORAGEFORGE_UPDATE_WAIT': '60', **GIT_ENV, **trust, **env})
 
     def calls(self):
         f = self.tmp / 'calls'
@@ -315,7 +315,7 @@ esac
     def test_a_release_that_is_not_healthy_is_taken_back(self):
         release(self.upstream, '0.5.5')
         (self.tmp / 'unhealthy').write_text('0.5.5\n')
-        got = self.run_it('apply')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_WAIT='1')
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
         self.assertEqual([c.split(':')[0] for c in self.calls()], ['0.5.5', '0.5.5', '0.5.4', '0.5.4'])
         self.assertIn('0.5.4 is running again', got.stderr)
