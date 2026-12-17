@@ -353,10 +353,11 @@ def set_ctl_endpoint(network: dict, name: str, endpoint) -> dict:
 
 def links(conn) -> set[tuple[str, str]]:
     """(exit, site) for every exit a resource lists (in any role: active, standby or drain, resourceexits.py) and every site one of
-    its targets is on, but a retired site's."""
-    rows = conn.execute('SELECT x.exit, t.site FROM edge_resource_exits x JOIN edge_targets t ON t.resource = x.resource').fetchall()
+    its targets is on, but a retired site's or a pair disallowed by node routing permissions."""
+    from . import edgepolicy
+    rows = conn.execute('SELECT x.exit, t.site, x.resource FROM edge_resource_exits x JOIN edge_targets t ON t.resource = x.resource').fetchall()
     retired = {r[0] for r in conn.execute("SELECT name FROM edge_sites WHERE state = 'retired'").fetchall()}
-    return {(e, site) for e, site in rows if e and site not in retired}
+    return {(e, site) for e, site, res in rows if e and site not in retired and edgepolicy.exit_may_route_site(conn, e, site, res)[0]}
 
 
 def exit_mesh(network: dict) -> list[str]:

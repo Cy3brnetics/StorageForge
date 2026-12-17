@@ -54,6 +54,7 @@
     </div>
     <div class="navgroup" data-group="access">
       <button class="navhead" type="button" aria-expanded="true">Access</button>
+      <button data-tab="policy" class="tab" data-icon="shield">Policy &amp; defaults</button>
       <button data-tab="devices" class="tab" data-icon="phone">Devices</button>
       <button data-tab="lists" class="tab adv" data-icon="list">Access lists</button>
     </div>
@@ -147,9 +148,12 @@
         <option value="">Deny by default</option>
         <option value="authenticated">Public with auth · Authelia</option>
         <option value="groups">Public with auth · selected groups</option>
+        <option value="pin">Public with PIN / password</option>
         <option value="public">Public · no sign-in</option>
       </select></label>
       <label class="field" hidden>Allowed groups <input name="profilegroups" placeholder="staff, family"></label>
+      <label class="field" hidden>PIN or password <input name="profilepin" type="password" autocomplete="new-password" minlength="4" maxlength="128" placeholder="4–128 characters"></label>
+      <label class="field" hidden>PIN prompt note (optional) <input name="profilepinlabel" maxlength="120" placeholder="Enter access PIN"></label>
       <p class="wide muted small" id="webhint">Visitors use HTTPS on 443. Exits request certificates automatically from the configured authority (default Let’s Encrypt). Open Rules to set up certificates and a sign-in portal for each exit.</p>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
       <label class="field">Internal domain for devices <select name="zone"><option value="">none</option></select></label>
@@ -176,17 +180,22 @@
 
     <div id="ruleeditor" class="card" hidden>
       <h2 id="ruletitle">Access rules</h2>
+      <div id="policylayers" class="callout" hidden></div>
+      <div id="pinbox" class="row" hidden></div>
       <div id="websetup" hidden>
         <form id="webprofile" class="row" data-need="change">
           <label class="field">HTTPS access profile <select name="profile">
             <option value="">Choose a profile</option>
             <option value="authenticated">Public with auth · Authelia</option>
             <option value="groups">Public with auth · selected groups</option>
+            <option value="pin">Public with PIN / password</option>
             <option value="public">Public · no sign-in</option>
           </select></label>
           <label class="field" hidden>Allowed groups <input name="profilegroups" placeholder="staff, family"></label>
+          <label class="field" hidden>PIN or password <input name="profilepin" type="password" autocomplete="new-password" minlength="4" maxlength="128" placeholder="Leave blank to keep existing PIN"></label>
+          <label class="field" hidden>PIN prompt note (optional) <input name="profilepinlabel" maxlength="120" placeholder="Enter access PIN"></label>
           <button class="btn pri" disabled>Review profile</button>
-          <p class="wide muted small">Applying a profile replaces all saved rules and the login setting together. Unsaved custom rules are excluded. Authenticated profiles refuse access until each exit has a matching portal.</p>
+          <p class="wide muted small">Applying a profile replaces all saved rules and the login setting together. Unsaved custom rules are excluded. Authenticated profiles refuse access until each exit has a matching portal; PIN profiles refuse access until a PIN or password is set.</p>
         </form>
         <details class="guide" open>
           <summary>HTTPS and sign-in setup</summary>
@@ -336,6 +345,82 @@
       <label class="field">Note <input name="comment" maxlength="200"></label>
       <button class="btn">Plan it</button>
     </form>
+    </div>
+  </section>
+
+  <section id="tab-policy" class="tab-body" hidden>
+    <details class="guide"><summary>How layered edge rules and routing permissions work</summary>
+      <p class="muted">Every request is checked in order against the <b>Master rule-set</b>, the <b>Entrance / exit node</b> rules, the
+        <b>Site node</b> rules, and finally the <b>Service</b> rules. If a request breaks any layer, the edge network drops it before
+        it reaches the service. Restricted entrance / exit nodes can only route to the sites and services they are explicitly permitted
+        to reach, and sites only accept traffic from permitted exits.</p></details>
+
+    <div class="card">
+      <div class="row"><h2 class="grow">Master rule-set</h2>
+        <button id="masteredit" class="btn pri sm" type="button" data-need="settings">Edit master rules…</button></div>
+      <p id="mastersummary" class="muted"></p>
+      <ul id="masterrules" class="findings"></ul>
+    </div>
+
+    <div class="card">
+      <div class="row"><h2 class="grow">Resource defaults</h2>
+        <button id="defaultrulesedit" class="btn sm" type="button" data-need="settings">Edit default rules…</button></div>
+      <p class="muted small">Applied automatically when adding a new service unless overridden by a profile.</p>
+      <form id="defaultsform" class="row wrap" data-need="settings">
+        <label class="field">WAF mode <select name="waf_mode"><option value="block">block</option><option value="detect">detect</option></select></label>
+        <label class="field">WAF paranoia <input name="paranoia" type="number" min="1" max="4" value="1"></label>
+        <label class="field">Rate limit <input name="rate_limit" placeholder="20r/s"></label>
+        <label class="field">Load balancing <select name="balance"><option value="round_robin">round_robin</option><option value="least_conn">least_conn</option><option value="ip_hash">ip_hash</option></select></label>
+        <label class="field">Default HTTPS profile <select name="profile">
+          <option value="">Deny by default</option>
+          <option value="authenticated">Public with auth · Authelia</option>
+          <option value="groups">Public with auth · selected groups</option>
+          <option value="pin">Public with PIN / password</option>
+          <option value="public">Public · no sign-in</option>
+        </select></label>
+        <label class="field" hidden>Default allowed groups <input name="profile_groups" placeholder="staff, family"></label>
+        <button class="btn pri">Review defaults</button>
+      </form>
+      <p id="defaultssummary" class="muted small"></p>
+    </div>
+
+    <h2>Entrance / exit node rules &amp; routing permissions</h2>
+    <p class="muted small">Each public exit node evaluates its own rules for every request entering through it, and when restricted can only route to permitted sites and services.</p>
+    <table id="policyexits"><thead><tr><th>Exit node</th><th>Node rules</th><th>Routing permissions</th><th></th></tr></thead><tbody></tbody></table>
+
+    <h2>Site node rules &amp; egress permissions</h2>
+    <p class="muted small">Each site node enforces its own rules before traffic leaves the edge network to a local target, and can restrict which exits and services may reach it.</p>
+    <table id="policysites"><thead><tr><th>Site node</th><th>Node rules</th><th>Egress permissions</th><th></th></tr></thead><tbody></tbody></table>
+
+    <div id="policyeditor" class="card" hidden>
+      <h2 id="policytitle">Policy rules</h2>
+      <p id="policyeffect" class="muted"></p>
+      <table id="policyrules"><thead><tr><th>#</th><th>Then</th><th>From</th><th>When it matches</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
+      <form id="policyruleform" class="grid" data-need="settings">
+        <b id="policyruleformtitle">Add a rule</b>
+        <label class="field">Then <select name="action"><option value="deny">deny</option><option value="allow">allow</option>
+          <option value="allow-no-login">allow, no sign-in</option><option value="require-group">allow these groups after sign-in</option></select></label>
+        <label class="check"><input type="checkbox" name="close"> close the connection (no answer) instead of 403</label>
+        <label class="field">From <input name="source" placeholder="203.0.113.0/24, @office, any"></label>
+        <label class="field">Countries <input name="country" placeholder="DE, FR"></label>
+        <label class="field">Networks (ASN) <input name="asn" placeholder="3320"></label>
+        <label class="field">Path starts with <input name="path" placeholder="/api/"></label>
+        <label class="field">Path is <input name="path_exact" placeholder="/health"></label>
+        <label class="field">Path matches <input name="path_regex" placeholder="^/admin(/|$)"></label>
+        <label class="field">Methods <input name="methods" placeholder="GET, HEAD"></label>
+        <label class="field">Host names <input name="hosts" placeholder="files.example.org"></label>
+        <label class="field">Days <input name="days" placeholder="mon, tue, wed, thu, fri"></label>
+        <label class="field">Hours <input name="hours" placeholder="08:00-18:00"></label>
+        <label class="field">Signed-in users <input name="users" placeholder="alice"></label>
+        <label class="field">Signed-in groups <input name="mgroups" placeholder="staff"></label>
+        <label class="field">Remote devices <input name="device" placeholder="alex-phone, group:family"></label>
+        <label class="field">Devices of people <input name="user" placeholder="alex"></label>
+        <label class="field">Groups let through <input name="groups" placeholder="admins"></label>
+        <label class="field">Note <input name="comment" maxlength="200"></label>
+        <span class="row"><button class="btn">Put it in the draft</button> <button type="button" id="policyrulecancel" class="btn ghost">Cancel</button></span>
+      </form>
+      <p class="row" data-need="settings"><button id="policyplan" class="btn pri">Plan these rules</button>
+        <button id="policyclose" type="button" class="btn ghost">Close</button></p>
     </div>
   </section>
 

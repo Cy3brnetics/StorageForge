@@ -59,7 +59,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, edgepath, exitdns, exitdoh, exitworkers, keys, logship, node as edgenode, samplemmdb, seal, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, edgepath, exitdns, exitdoh, exitpin, exitworkers, keys, logship, node as edgenode, samplemmdb, seal, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -325,7 +325,7 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
     run, logs = run_dir(), logs_dir()
     ids = _nobody()
     acme = run / 'acme'
-    subs = {'@AUDIT@': f'http://127.0.0.1:{audit_port()}/audit', '@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
+    subs = {'@AUDIT@': f'http://127.0.0.1:{audit_port()}/audit', '@PIN_PORT@': str(exitpin.pin_port()), '@CONF@': str(conf_path), '@CERTS@': str(certs_dir(state)), '@ACME@': str(acme), '@LOGS@': str(logs), '@RUN@': str(run),
             '@GROUPS@': _env('STORAGEFORGE_EDGE_EXIT_GROUPS', cn.GROUPS),
             '@WORKER@': exitworkers.addresses()[0], '@WORKER_EXIT@': exitworkers.addresses()[1],
             '@CABUNDLE@': _env('STORAGEFORGE_EDGE_EXIT_CABUNDLE', '/etc/ssl/certs/ca-certificates.crt'), '@RESOLVER@': resolver(),
@@ -621,10 +621,13 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         clients = check_clients(files, state)
         workers = exitworkers.check(files)
         doh = exitdoh.parse(files.get(exitdoh.FILE))
-    except (ExitError, cn.CompileError, exitworkers.ExitWorkerError, exitdoh.DohError, OSError, ValueError, KeyError) as exc:
+        pin = exitpin.parse(files.get(exitpin.FILE))
+    except (ExitError, cn.CompileError, exitworkers.ExitWorkerError, exitdoh.DohError, exitpin.PinError, OSError, ValueError, KeyError) as exc:
         return False, str(exc)
     said = [f'exit: {len([f for f in files if f.startswith("http/")])} http and {len([f for f in files if f.startswith("stream/")])} '
             f'stream resource(s)']
+    if pin and pin['resources']:
+        said.append(f'pin auth: {len(pin["resources"])} resource(s)')
     if clients:
         said.append(clients)
     if workers:
@@ -1691,12 +1694,14 @@ def _boot_firewall(info: dict, out) -> None:
         raise ExitError(said)
 
 
-def stop_parts(proc, signin, secondary, doh, out=sys.stderr) -> None:
+def stop_parts(proc, signin, secondary, doh, out=sys.stderr, pinauth=None) -> None:
     """What SIGTERM stops, nginx first. A part not made yet is None. The counts are flushed last and without waiting: the handler
     runs on the main thread, which may be inside the flush's lock."""
     if proc and proc.poll() is None:
         proc.send_signal(signal.SIGQUIT)
     signin.stop()
+    if pinauth is not None:
+        pinauth.close()
     if secondary is not None:
         secondary.stop()
     if doh is not None:
@@ -1722,6 +1727,12 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                                   file=out)
     print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
     AuditSink()
+    pinauth = exitpin.PinAuth(state)
+    pinauth.start()
+    try:
+        pinauth.sync_files(current_set(state, Path(n.state['root'])))
+    except (exitpin.PinError, OSError, ValueError) as exc:
+        print(f'edge exit: pin auth: {exc}', file=out)
     proc = start_nginx(out)
     signin = Signin(state, out)
 
@@ -1730,7 +1741,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
 
     def _stop(*_):
         probe.stop()
-        stop_parts(proc, signin, secondary, doh, out)
+        stop_parts(proc, signin, secondary, doh, out, pinauth=pinauth)
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -1766,6 +1777,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
             print(f'edge exit: the devices\' DNS: {exc}', file=out)
         try:
             files = current_set(state, Path(n.state['root'])) or {}
+            try:
+                pinauth.sync_files(files)
+            except (exitpin.PinError, OSError, ValueError) as exc:
+                print(f'edge exit: pin auth: {exc}', file=out)
             dns.zones = exitdns.parse_internal(files.get('internal.json'))
             try:
                 dcfg = exitdoh.parse(files.get(exitdoh.FILE), n.name)

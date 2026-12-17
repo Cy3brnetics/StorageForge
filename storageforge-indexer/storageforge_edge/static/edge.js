@@ -10,9 +10,9 @@ let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
 // The page title of each section: the header and the browser tab show it.
-const TITLES = { nodes: 'Overview', plans: 'Changes', resources: 'Services', domains: 'Domains', workers: 'Edge functions', devices: 'Devices',
-  lists: 'Access lists', exits: 'Exits', sites: 'Sites', setup: 'Add a host', network: 'Edge network', relays: 'Relays', tokens: 'Enrolment tokens',
-  monitor: 'Alerts & traffic', visitors: 'Visitors', settings: 'Settings', audit: 'Audit log', crypto: 'Crypto' };
+const TITLES = { nodes: 'Overview', plans: 'Changes', resources: 'Services', domains: 'Domains', workers: 'Edge functions', policy: 'Policy & defaults',
+  devices: 'Devices', lists: 'Access lists', exits: 'Exits', sites: 'Sites', setup: 'Add a host', network: 'Edge network', relays: 'Relays',
+  tokens: 'Enrolment tokens', monitor: 'Alerts & traffic', visitors: 'Visitors', settings: 'Settings', audit: 'Audit log', crypto: 'Crypto' };
 // What each role may do, in words (the account menu).
 const ROLE_WORDS = { viewer: 'Viewer: can look but not change', operator: 'Operator: can view and make changes',
   admin: 'Admin: can change everything, settings too' };
@@ -237,7 +237,7 @@ function fieldsEditor(title, fields, submit) {
   form.onsubmit = ev => {
     ev.preventDefault();
     const values = Object.fromEntries(Object.entries(inputs).map(([k, input]) =>
-      [k, input.type === 'checkbox' ? input.checked : input.value.trim()]));
+      [k, input.type === 'checkbox' ? input.checked : input.type === 'password' ? input.value : input.value.trim()]));
     submit(values);
   };
   edit(title, form);
@@ -291,9 +291,15 @@ function closeReview() {
       if (reviewing.changes.some(c => c.object === 'rules:' + RULES.name || c.object === 'resource:' + RULES.name)) {
         $('#ruleeditor').hidden = true;
         RULES.name = null;
+      } else if (reviewing.kind === 'pin-set') {
+        openRules(RULES.name).catch(err => say($('#banner'), err.message));
       } else if (['login-set', 'acme-set', 'resource-exit'].includes(reviewing.kind)) {
         refreshWebSetup(RULES.name).catch(err => say($('#webstatus'), err.message));
       }
+    }
+    if (current === 'policy' && reviewing.kind === 'policy-rules-set') {
+      $('#policyeditor').hidden = true;
+      POLICY.scope = null;
     }
     loaders[current](preserve).catch(err => say($('#banner'), err.message));
   }
@@ -569,6 +575,8 @@ loaders.resources = async () => {
           : el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, waf_mode: 'block' }) }, 'Block'));
         more.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
           r.login === 'none' ? 'Login: Authelia' : 'Login: none'));
+        more.append(el('button', { class: 'btn sm', onclick: () => openPinEditor(r.name, { set: !!r.pin_set, ttl: r.pin_ttl || 43200, label: r.pin_label || '' }) },
+          r.pin_set ? 'PIN / password…' : 'Set PIN…'));
         const ident = !!r['identity to targets'];
         more.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
           onclick: () => plan('resource-change', { name: r.name, forward_identity: !ident }) }, ident ? 'Identity: off' : 'Identity: on'));
@@ -576,22 +584,52 @@ loaders.resources = async () => {
       more.append(el('button', { class: 'btn sm', onclick: () => tuneResource(r) }, 'Tune…'));
       more.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
+    const loginText = r.login === 'pin' ? (r.pin_set ? 'pin (set)' : 'pin (not set)') : r.login;
     return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, exitsText(r),
-      r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
+      r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), loginText, r.access, acts];
   }));
 };
-function profileFields(form, enabled) {
-  const {profile, profilegroups} = form.elements;
+function openPinEditor(name, pin = {}) {
+  const hrs = Math.max(1, Math.round((pin.ttl || 43200) / 3600));
+  fieldsEditor((pin.set ? 'PIN / password · ' : 'Set PIN / password · ') + name, [
+    ['pin', pin.set ? 'New PIN or password (leave blank to keep current)' : 'PIN or password (4–128 characters)', '',
+      { type: 'password', autocomplete: 'new-password', minlength: 4, maxlength: 128, required: !pin.set }],
+    ['label', 'Prompt note shown to visitors (optional)', pin.label || '', { maxlength: 120 }],
+    ['hours', 'Session duration (hours)', hrs, { type: 'number', min: 1, max: 720, required: true }],
+    ['enable', 'Require this PIN / password on allow rules', true, { type: 'checkbox' }],
+  ], v => {
+    const params = { resource: name, label: v.label, ttl: Math.round(Number(v.hours || 12) * 3600), enable: !!v.enable };
+    if (v.pin) params.pin = v.pin;
+    plan('pin-set', params);
+  });
+}
+function profileFields(form, enabled, hasExistingPin = false) {
+  const { profile, profilegroups, profilepin, profilepinlabel } = form.elements;
   profile.disabled = !enabled;
   profile.closest('label').hidden = !enabled;
   profilegroups.required = enabled && profile.value === 'groups';
   profilegroups.closest('label').hidden = !profilegroups.required;
+  const isPin = enabled && profile.value === 'pin';
+  if (profilepin) {
+    profilepin.required = isPin && !hasExistingPin;
+    profilepin.closest('label').hidden = !isPin;
+  }
+  if (profilepinlabel) {
+    profilepinlabel.closest('label').hidden = !isPin;
+  }
 }
 
 function profileParams(form) {
-  const {profile, profilegroups} = form.elements;
+  const { profile, profilegroups, profilepin, profilepinlabel } = form.elements;
   if (profile.disabled || !profile.value) return {};
-  return profile.value === 'groups' ? {profile: 'groups', groups: splitList(profilegroups.value)} : {profile: profile.value};
+  if (profile.value === 'groups') return { profile: 'groups', groups: splitList(profilegroups.value) };
+  if (profile.value === 'pin') {
+    const out = { profile: 'pin' };
+    if (profilepin && profilepin.value) out.pin = profilepin.value;
+    if (profilepinlabel && profilepinlabel.value.trim()) out.pin_label = profilepinlabel.value.trim();
+    return out;
+  }
+  return { profile: profile.value };
 }
 
 function serviceFields() {
@@ -674,6 +712,9 @@ loaders.exits = async (refresh = false) => {
       `${y.resource}: ${y.role}, `, el('span', { class: HEALTH_CLASS[y.health] || '' }, y.health + (y.pending ? ` (turning ${y.pending})` : '')),
       y.in_dns ? ', in DNS' : ', not in DNS', y.why ? el('span', { class: 'muted small' }, ` (${y.why})`) : ''))) : 'none';
     const acts = el('span', { class: 'row' });
+    if (may('settings')) {
+      acts.append(el('button', { class: 'btn sm', onclick: () => openNodePolicy('exit', x.name) }, 'Policy…'));
+    }
     if (may('change') && x.resources.length) {
       acts.append(x.drained
         ? el('button', { class: 'btn sm', onclick: () => plan('exit-drain', { exit: x.name, drain: false }) }, 'Undrain…')
@@ -717,7 +758,7 @@ function tuneResource(r) {
 }
 
 // ── a resource's access rules: a draft, planned whole ───────────────
-const RULES = { name: null, draft: [], editing: null };
+const RULES = { name: null, draft: [], editing: null, pin: null };
 const splitList = (text) => String(text || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 const MATCH_FIELDS = ['source', 'country', 'asn', 'methods', 'hosts', 'days', 'users', 'device', 'user'];
 const ACTIONS = { allow: 'allow', 'allow-no-login': 'allow, no sign-in', 'require-group': 'allow groups after sign-in', deny: 'deny' };
@@ -790,7 +831,7 @@ $('#ruleclose').addEventListener('click', () => { $('#ruleeditor').hidden = true
 $('#ruleplan').addEventListener('click', () => plan('rules-set', { resource: RULES.name, rules: RULES.draft }));
 
 $('#webprofile').addEventListener('change', ev => {
-  profileFields(ev.currentTarget, true);
+  profileFields(ev.currentTarget, true, !!(RULES.pin && RULES.pin.set));
   $('button', ev.currentTarget).disabled = !ev.currentTarget.elements.profile.value;
 });
 $('#webprofile').addEventListener('submit', ev => {
@@ -806,7 +847,7 @@ async function refreshWebSetup(name) {
 async function webSetup(data) {
   const form = $('#webprofile');
   form.reset();
-  profileFields(form, true);
+  profileFields(form, true, !!(data.pin && data.pin.set));
   $('button', form).disabled = true;
   const box = $('#webstatus');
   box.textContent = 'Loading certificate settings…';
@@ -840,6 +881,36 @@ async function webSetup(data) {
 async function openRules(name) {
   const data = await api('GET', `/api/rules/${encodeURIComponent(name)}`);
   RULES.name = name;
+  RULES.pin = data.pin || { set: false, ttl: 43200, label: '' };
+  const layersBox = $('#policylayers');
+  const layerItems = [];
+  for (const l of (data.policy_layers || [])) {
+    layerItems.push(el('div', {}, el('b', {}, l.label + ': '), l.summary));
+  }
+  for (const b of (data.routing_blocks || [])) {
+    layerItems.push(el('div', { class: 'bad' }, 'Routing blocked: ' + b));
+  }
+  layersBox.hidden = !layerItems.length;
+  if (layerItems.length) {
+    layersBox.replaceChildren(el('div', { class: 'stack grow' }, el('b', {}, 'Evaluated before these resource rules (any deny drops the request)'), ...layerItems));
+  }
+  const pinBox = $('#pinbox');
+  pinBox.hidden = data.kind !== 'http';
+  if (data.kind === 'http') {
+    const hrs = Math.max(1, Math.round((RULES.pin.ttl || 43200) / 3600));
+    const status = RULES.pin.set
+      ? `PIN / password: set (session ${hrs}h${data.login === 'pin' ? ', active' : ', login mode is ' + data.login})`
+      : 'PIN / password: not set';
+    const kids = [el('span', { class: 'grow' }, status)];
+    if (may('change')) {
+      kids.push(el('button', { class: 'btn sm', type: 'button', onclick: () => openPinEditor(name, RULES.pin) },
+        RULES.pin.set ? 'Change PIN…' : 'Set PIN / password…'));
+      if (RULES.pin.set || data.login === 'pin') {
+        kids.push(el('button', { class: 'btn sm danger', type: 'button', onclick: () => plan('pin-set', { resource: name, clear: true }) }, 'Clear PIN…'));
+      }
+    }
+    pinBox.replaceChildren(...kids);
+  }
   $('#websetup').hidden = data.kind !== 'http' || data.audience !== 'public';
   if (!$('#websetup').hidden) webSetup(data).catch(err => say($('#webstatus'), err.message));
   RULES.draft = data.rules.map((r) => JSON.parse(JSON.stringify(r)));
@@ -851,6 +922,168 @@ async function openRules(name) {
   $('#ruleeditor').hidden = false;
   $('#ruleeditor').scrollIntoView({ block: 'start' });
 }
+
+// ── policy, resource defaults, node rules and routing permissions ──
+const POLICY = { data: null, scope: null, label: '', draft: [], editing: null };
+function permSummary(p, kind) {
+  if (!p || p.mode !== 'allowlist') return 'All routes (unrestricted)';
+  const parts = [];
+  if (kind === 'exit' && p.allowed_sites && p.allowed_sites.length) parts.push('sites: ' + p.allowed_sites.join(', '));
+  if (kind === 'site' && p.allowed_exits && p.allowed_exits.length) parts.push('exits: ' + p.allowed_exits.join(', '));
+  if (p.allowed_resources && p.allowed_resources.length) parts.push('services: ' + p.allowed_resources.join(', '));
+  return parts.length ? 'Restricted · ' + parts.join('; ') : 'Restricted · blocks all routes';
+}
+function openNodePerms(kind, node, perms) {
+  const isExit = kind === 'exit';
+  const cur = perms || { mode: 'all', allowed_sites: [], allowed_exits: [], allowed_resources: [] };
+  const availSites = (POLICY.data && POLICY.data.site_names || []).join(', ');
+  const availExits = (POLICY.data && POLICY.data.exit_names || []).join(', ');
+  const availRes = (POLICY.data && POLICY.data.resources || []).join(', ');
+  const fields = [
+    ['mode', 'Routing mode', cur.mode || 'all', { choices: [['all', 'All routes (unrestricted)'], ['allowlist', 'Restricted allowlist only']] }],
+    isExit
+      ? ['allowed_sites', `Permitted sites (comma-separated${availSites ? '; available: ' + availSites : ''})`, (cur.allowed_sites || []).join(', ')]
+      : ['allowed_exits', `Permitted exits (comma-separated${availExits ? '; available: ' + availExits : ''})`, (cur.allowed_exits || []).join(', ')],
+    ['allowed_resources', `Permitted services (comma-separated${availRes ? '; available: ' + availRes : ''})`, (cur.allowed_resources || []).join(', ')],
+  ];
+  fieldsEditor((isExit ? 'Entrance / exit routing permissions · ' : 'Site egress permissions · ') + node, fields, v => {
+    const params = { node, kind, mode: v.mode, allowed_resources: splitList(v.allowed_resources) };
+    if (isExit) params.allowed_sites = splitList(v.allowed_sites);
+    else params.allowed_exits = splitList(v.allowed_exits);
+    plan('node-permissions-set', params);
+  });
+}
+function drawPolicyRules() {
+  const editable = may('settings');
+  fill($('#policyrules'), POLICY.draft.map((r, i) => {
+    const m = r.match || {};
+    const acts = el('span', { class: 'row' });
+    if (editable) {
+      const move = (to) => { if (to < 0 || to >= POLICY.draft.length) return; const [x] = POLICY.draft.splice(i, 1); POLICY.draft.splice(to, 0, x); drawPolicyRules(); };
+      acts.append(el('button', { class: 'btn sm ghost', onclick: () => move(i - 1) }, 'Up'),
+        el('button', { class: 'btn sm ghost', onclick: () => move(i + 1) }, 'Down'),
+        el('button', { class: 'btn sm ghost', onclick: () => editPolicyRule(i) }, 'Edit'),
+        el('button', { class: 'btn sm ghost danger', onclick: () => { POLICY.draft.splice(i, 1); drawPolicyRules(); } }, 'Remove'));
+    }
+    const then = (ACTIONS[r.action] || r.action) + (r.close ? ' (close)' : '') + (r.groups ? `: ${r.groups.join(', ')}` : '');
+    const from = (m.source || []).includes('any') ? 'any address' : (m.source || []).join(', ') || (m.device || m.user ? 'remote devices' : '');
+    return [String(i + 1), then, from, ruleWhen(m), r.comment || '', acts];
+  }));
+  const hasAllow = POLICY.draft.some((r) => r.action !== 'deny');
+  const fall = POLICY.scope === 'defaults' ? 'deny (default for new services)' : (hasAllow ? 'deny (unmatched requests dropped)' : 'pass to next layer');
+  $('#policyrules tbody').append(el('tr', {}, el('td', {}, ''), el('td', {}, fall), el('td', { colspan: '4', class: 'muted' }, 'when no rule above matches')));
+}
+function editPolicyRule(i) {
+  POLICY.editing = i;
+  const f = $('#policyruleform');
+  f.reset();
+  $('#policyruleformtitle').textContent = i === null ? 'Add a rule' : `Change rule ${i + 1}`;
+  if (i === null) return;
+  const r = POLICY.draft[i];
+  const m = r.match || {};
+  f.elements.action.value = r.action;
+  f.elements.close.checked = !!r.close;
+  for (const k of MATCH_FIELDS) f.elements[k].value = (m[k] || []).join(', ');
+  for (const k of ['path', 'path_exact', 'path_regex', 'hours']) f.elements[k].value = m[k] || '';
+  f.elements.mgroups.value = (m.groups || []).join(', ');
+  f.elements.groups.value = (r.groups || []).join(', ');
+  f.elements.comment.value = r.comment || '';
+}
+function openPolicyEditor(scope, label, rules) {
+  POLICY.scope = scope;
+  POLICY.label = label;
+  POLICY.draft = (rules || []).map((r) => JSON.parse(JSON.stringify(r)));
+  $('#policytitle').textContent = label;
+  $('#policyeffect').textContent = scope === 'defaults'
+    ? 'Inherited as initial rules when adding a new service.'
+    : 'Evaluated before service rules. A deny rule blocks matching traffic immediately; adding any allow rule makes this layer default-deny.';
+  editPolicyRule(null);
+  drawPolicyRules();
+  $('#policyeditor').hidden = false;
+  $('#policyeditor').scrollIntoView({ block: 'start' });
+}
+async function openNodePolicy(kind, node) {
+  await show('policy', { push: true });
+  const data = POLICY.data;
+  if (!data) return;
+  const rec = (kind === 'exit' ? data.exits : data.sites)[node];
+  if (rec) openPolicyEditor(`${kind}:${node}`, `${kind === 'exit' ? 'Entrance / exit node' : 'Site node'} ${node} rules`, rec.rules);
+}
+$('#policyruleform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const match = {};
+  for (const k of MATCH_FIELDS) { const v = splitList(f[k].value); if (v.length) match[k] = k === 'asn' ? v.map(Number) : k === 'country' ? v.map((c) => c.toUpperCase()) : v; }
+  for (const k of ['path', 'path_exact', 'path_regex', 'hours']) if (f[k].value.trim()) match[k] = f[k].value.trim();
+  if (splitList(f.mgroups.value).length) match.groups = splitList(f.mgroups.value);
+  const rule = { action: f.action.value, match };
+  if (f.close.checked) rule.close = true;
+  if (splitList(f.groups.value).length) rule.groups = splitList(f.groups.value);
+  if (f.comment.value.trim()) rule.comment = f.comment.value.trim();
+  if (POLICY.editing === null) POLICY.draft.push(rule); else POLICY.draft[POLICY.editing] = rule;
+  editPolicyRule(null);
+  drawPolicyRules();
+});
+$('#policyrulecancel').addEventListener('click', () => editPolicyRule(null));
+$('#policyclose').addEventListener('click', () => { $('#policyeditor').hidden = true; POLICY.scope = null; });
+$('#policyplan').addEventListener('click', () => plan('policy-rules-set', { scope: POLICY.scope, rules: POLICY.draft }));
+$('#masteredit').addEventListener('click', () => openPolicyEditor('master', 'Master rule-set', (POLICY.data && POLICY.data.master.rules) || []));
+$('#defaultrulesedit').addEventListener('click', () => openPolicyEditor('defaults', 'Resource default rules', (POLICY.data && POLICY.data.defaults.rules) || []));
+function defaultsFormFields() {
+  const f = $('#defaultsform').elements;
+  const isGroups = f.profile.value === 'groups';
+  f.profile_groups.required = isGroups;
+  f.profile_groups.closest('label').hidden = !isGroups;
+}
+$('#defaultsform').addEventListener('change', defaultsFormFields);
+$('#defaultsform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('resource-defaults-set', {
+    waf_mode: f.waf_mode.value,
+    paranoia: Number(f.paranoia.value) || 1,
+    rate_limit: f.rate_limit.value.trim() || '20r/s',
+    balance: f.balance.value,
+    profile: f.profile.value,
+    profile_groups: splitList(f.profile_groups.value),
+  });
+});
+loaders.policy = async () => {
+  const data = await api('GET', '/api/policy');
+  POLICY.data = data;
+  $('#mastersummary').textContent = data.master.summary;
+  $('#masterrules').replaceChildren(...(data.master.text || []).map((t, i) => el('li', { class: 'note' }, `${i + 1}. ${t}`)));
+  const df = $('#defaultsform').elements;
+  const ds = data.defaults.settings;
+  df.waf_mode.value = ds.waf_mode;
+  df.paranoia.value = String(ds.paranoia);
+  df.rate_limit.value = ds.rate_limit;
+  df.balance.value = ds.balance;
+  df.profile.value = ds.profile || '';
+  df.profile_groups.value = (ds.profile_groups || []).join(', ');
+  defaultsFormFields();
+  $('#defaultssummary').textContent = 'Default access rules: ' + data.defaults.summary;
+  fill($('#policyexits'), data.exit_names.map((name) => {
+    const rec = data.exits[name];
+    const acts = el('span', { class: 'row' });
+    if (may('settings')) {
+      acts.append(
+        el('button', { class: 'btn sm', onclick: () => openPolicyEditor(`exit:${name}`, `Entrance / exit node ${name} rules`, rec.rules) }, 'Rules…'),
+        el('button', { class: 'btn sm', onclick: () => openNodePerms('exit', name, rec.permissions) }, 'Permissions…'));
+    }
+    return [el('b', {}, name), rec.summary, permSummary(rec.permissions, 'exit'), acts];
+  }));
+  fill($('#policysites'), data.site_names.map((name) => {
+    const rec = data.sites[name];
+    const acts = el('span', { class: 'row' });
+    if (may('settings')) {
+      acts.append(
+        el('button', { class: 'btn sm', onclick: () => openPolicyEditor(`site:${name}`, `Site node ${name} rules`, rec.rules) }, 'Rules…'),
+        el('button', { class: 'btn sm', onclick: () => openNodePerms('site', name, rec.permissions) }, 'Permissions…'));
+    }
+    return [el('b', {}, name), rec.summary, permSummary(rec.permissions, 'site'), acts];
+  }));
+};
 
 // ── rule lists ──────────────────────────────────────────────────────
 loaders.lists = async () => {
@@ -1072,6 +1305,9 @@ loaders.sites = async () => {
   const data = await api('GET', '/api/sites');
   fill($('#sites'), data.sites.map((s) => {
     const acts = el('span', { class: 'row' });
+    if (may('settings') && s.state !== 'retired') {
+      acts.append(el('button', { class: 'btn sm', onclick: () => openNodePolicy('site', s.name) }, 'Policy…'));
+    }
     if (may('change') && s.state !== 'retired') {
       acts.append(el('button', { class: 'btn sm', onclick: () => {
         fieldsEditor('Allowed targets · ' + s.name, [

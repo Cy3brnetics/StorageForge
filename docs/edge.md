@@ -152,8 +152,27 @@ choose **Exits** on the service and add an allowed target under **Sites**. New s
 
 For a public HTTP or HTTPS service, choose an **HTTPS access profile** when adding it or open **Services → Rules**.
 **Public with auth** requires an Authelia sign-in. Choose **selected groups** to require membership in at least one
-listed group. **Public · no sign-in** allows anonymous access from any address. Applying a profile replaces the
-saved rules and login setting together. Use the custom rule editor to keep existing exceptions.
+listed group. **Public with PIN / password** requires an arbitrary per-resource PIN or password (4 to 128 characters,
+stored only as a salted `scrypt` hash and verified by the exit's loopback PIN gate behind a signed `HttpOnly` cookie
+with brute-force lockout). **Public · no sign-in** allows anonymous access from any address. Applying a profile replaces
+the saved rules and login setting together. Use the custom rule editor (and **Set PIN / password…** on any HTTP/HTTPS
+service) to keep existing exceptions such as `allow-no-login` health paths.
+
+Under **Access → Policy & defaults**, administrators can configure layered rules and routing permissions enforced
+across the edge network:
+
+- **Master rule-set**: global rules evaluated before every resource across all exits and sites.
+- **Resource defaults**: default WAF mode, paranoia, rate limit, load balancing, HTTPS profile and default rules
+  inherited by newly added services.
+- **Entrance / exit node rules & routing permissions**: per-exit rules evaluated on every request entering that exit,
+  plus optional allowlist restrictions so an exit can only route to the sites and services it has permission for.
+- **Site node rules & egress permissions**: per-site rules evaluated before traffic leaves the edge network to a local
+  target (with time windows and blanket denies also enforced directly in the site connector's firewall), plus optional
+  allowlist restrictions for which exits and services may reach that site.
+
+Before a request hits a service, the edge network evaluates all active layers (Master → Entrance/exit node → Site node →
+Service) and drops the request if it breaks any one of them. Unpermitted exit/site pairs are refused at plan time and
+excluded from WireGuard links, exit upstreams and site firewalls.
 
 Under **HTTPS and sign-in setup**, point public DNS at the active exits. Allow TCP 80 for HTTP-01 validation and TCP 443
 for HTTPS. The exit redirects ordinary HTTP requests and automatically obtains and renews certificates, even with

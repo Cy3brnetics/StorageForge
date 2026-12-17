@@ -32,7 +32,7 @@ from flask import abort, g, jsonify, request
 from storageforge_index import __version__
 
 from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath,
-               edgesites, edgevisitors, edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
+               edgepolicy, edgesites, edgevisitors, edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -202,17 +202,31 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_resources():
         rows = conn().execute('SELECT name FROM edge_resources ORDER BY name').fetchall()
         c = conn()
-        return jsonify(resources=[{'name': r[0], **plans.current(c, f'resource:{r[0]}'), **plans.current(c, f'route:{r[0]}'),
-                                   'exit_list': resourceexits.exits_of(c, r[0]), 'dns_pinned': bool(edgeexits.resource_row(c, r[0])['dns_pinned']),
-                                   'dns_exits': (exithealth.last_set(c, r[0]) or {}).get('exits'),
-                                   'targets': edgesites.targets(c, resource=r[0])} for r in rows],
+        out = []
+        for (rname,) in rows:
+            rrow = edgeexits.resource_row(c, rname)
+            out.append({'name': rname, **plans.current(c, f'resource:{rname}'), **plans.current(c, f'route:{rname}'),
+                        'exit_list': resourceexits.exits_of(c, rname), 'dns_pinned': bool(rrow['dns_pinned']),
+                        'pin_set': bool(rrow['pin_configured']), 'pin_ttl': rrow['pin_ttl'], 'pin_label': rrow['pin_label'],
+                        'dns_exits': (exithealth.last_set(c, rname) or {}).get('exits'),
+                        'targets': edgesites.targets(c, resource=rname)})
+        return jsonify(resources=out,
                        exits=[n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()],
                        roles=list(resourceexits.ROLES))
 
     @route('/api/exits', 'view')
     def api_exits():
         c = conn()
-        return jsonify(exits=exithealth.exits_view(c), settings=exithealth.settings(c), now=int(time.time()))
+        exits = []
+        for x in exithealth.exits_view(c):
+            rs = edgepolicy.rules_of(c, edgepolicy.exit_scope(x['name']))
+            exits.append({**x, 'policy': {'rules': len(rs), 'summary': edgepolicy.layer_summary(rs, edgepolicy.exit_scope(x['name'])),
+                                          'permissions': edgepolicy.node_permissions(c, x['name'], 'exit')}})
+        return jsonify(exits=exits, settings=exithealth.settings(c), now=int(time.time()))
+
+    @route('/api/policy', 'view')
+    def api_policy():
+        return jsonify(edgepolicy.overview(conn()))
 
     @route('/api/rules/<name>', 'view')
     def api_rules(name: str):
@@ -221,8 +235,18 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         if not res:
             return jsonify(error='no such resource'), 404
         rules = edgeexits.rules_of(c, name)
+        exits = resourceexits.names_of(c, name)
+        sites = sorted({t['site'] for t in edgesites.targets(c, resource=name)})
+        layers = []
+        for scope in (edgepolicy.MASTER_SCOPE, *[edgepolicy.exit_scope(e) for e in exits], *[edgepolicy.site_scope(s) for s in sites]):
+            lr = edgepolicy.rules_of(c, scope)
+            if lr:
+                layers.append({'scope': scope, 'label': edgepolicy.scope_label(scope), 'rules': lr,
+                               'text': [edgeexits.rule_text(r) for r in lr], 'summary': edgepolicy.layer_summary(lr, scope)})
         return jsonify(resource=name, kind=edgeexits.kind_of(c, name), login=res['login'], rules=rules,
-                       audience=res['audience'], domain=res['domain'], exits=resourceexits.names_of(c, name),
+                       audience=res['audience'], domain=res['domain'], exits=exits, sites=sites,
+                       pin={'set': bool(res['pin_configured']), 'ttl': res['pin_ttl'], 'label': res['pin_label']},
+                       policy_layers=layers, routing_blocks=edgepolicy.routing_blocks_for_resource(c, name),
                        text=[edgeexits.rule_text(r) for r in rules], access=compile_nginx.access_summary(rules, res['login']),
                        findings=edgeexits.findings(c, name), lists=sorted(edgeexits.lists_of(c)))
 
@@ -274,7 +298,13 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
 
     @route('/api/sites', 'view')
     def api_sites():
-        return jsonify(sites=edgesites.listing(conn()), targets=edgesites.targets(conn()))
+        c = conn()
+        sites = []
+        for s in edgesites.listing(c):
+            rs = edgepolicy.rules_of(c, edgepolicy.site_scope(s['name']))
+            sites.append({**s, 'policy': {'rules': len(rs), 'summary': edgepolicy.layer_summary(rs, edgepolicy.site_scope(s['name'])),
+                                          'permissions': edgepolicy.node_permissions(c, s['name'], 'site')}})
+        return jsonify(sites=sites, targets=edgesites.targets(c))
 
     @route('/api/site-dns', 'view')
     def api_site_dns():

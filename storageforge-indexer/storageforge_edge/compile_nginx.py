@@ -94,7 +94,7 @@ HTTP_PROTOCOLS = ('http', 'https')
 CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not allowed', 408: 'Too slow', 413: 'Too large',
          414: 'Too long', 429: 'Too many requests', 500: 'Something went wrong', 502: 'Not reachable', 503: 'Not available',
          504: 'Not reachable in time'}
-VERDICTS = ('allow', 'login', 'deny', 'close')
+VERDICTS = ('allow', 'login', 'pin', 'deny', 'close')
 AUDIENCES = ('public', 'private', 'both')
 PRIVATE_SUFFIX = 'edge.internal'
 PEER_ACME_PORT = 8480               # an exit's HTTP-01 tokens, for the other exits, on its edge network address only
@@ -102,8 +102,9 @@ RELAY_PORTS = (39000, 39999)        # a resource's relay port, on the exits that
 AUDIT_PORT = 9471                   # the exit's ModSecurity audit sink (exit.AUDIT_PORT): 127.0.0.1 only
 DNS_DOH_LOCAL = 9472                # the exit's DNS over HTTPS behind nginx: 127.0.0.1 only
 DNS_DOT_LOCAL = 9473                # its DNS over TLS behind nginx's stream (PROXY protocol, then TLS): 127.0.0.1 only
+PIN_AUTH_LOCAL = 9474               # the exit's PIN/password auth service (exitpin.py): 127.0.0.1 only
 # no TCP or UDP resource listens on these, or in RELAY_PORTS: a resource's listener takes the port's wildcard
-RESERVED_PORTS = (PEER_ACME_PORT, AUDIT_PORT, DNS_DOH_LOCAL, DNS_DOT_LOCAL)
+RESERVED_PORTS = (PEER_ACME_PORT, AUDIT_PORT, DNS_DOH_LOCAL, DNS_DOT_LOCAL, PIN_AUTH_LOCAL)
 
 
 class CompileError(ValueError):
@@ -238,7 +239,21 @@ def verdict_of(rule: dict, login: str) -> str:
         return 'login'
     if a == 'allow-no-login':
         return 'allow'
-    return 'login' if login == 'authelia' else 'allow'
+    if login == 'authelia':
+        return 'login'
+    if login == 'pin':
+        return 'pin'
+    return 'allow'
+
+
+def _policy_verdict_of(rule: dict, stream: bool = False) -> str:
+    """Verdict of a single rule inside a policy layer (master, exit, or site): pass, login, deny or close."""
+    a, m = rule['action'], rule.get('match') or {}
+    if a == 'deny':
+        return 'close' if (rule.get('close') and not stream) else 'deny'
+    if not stream and (a == 'require-group' or m.get('users') or m.get('groups')):
+        return 'login'
+    return 'pass'
 
 
 class _Blocks:
@@ -288,12 +303,14 @@ def client_addresses(m: dict, clients: dict | None) -> list[str] | None:
     return out
 
 
-def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
+def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict, prefix: str = 'r') -> str:
     """The flag of rule i (1-based): a variable, or the constant 1 or 0."""
     m = rule.get('match') or {}
+    if b.stream and (rule['action'] in ('allow-no-login', 'require-group') or any(m.get(f) for f in accessrules.HTTP_ONLY)):
+        return '0'                                       # HTTP-only policy rule cannot match a TCP/UDP stream (fail closed)
     deny = rule['action'] == 'deny'
     flags: list[str] = []
-    n = f'r{i}'
+    n = f'{prefix}{i}'
     devices = client_addresses(m, b.clients)
     if devices is not None:
         if not devices:
@@ -336,25 +353,66 @@ def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
     return b.all_of(n, flags)
 
 
-def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False, clients: dict | None = None) -> str:
-    """Every flag of a resource's rules, then ${stem}_verdict, ${stem}_rule (its position) and ${stem}_rkey (accessrules.rule_key:
-    the rule's own name, which stays when others move around it, for the controller's rule hits): first match in rule order, deny
-    by default."""
-    b = _Blocks(stem, stream, clients)
-    flags = [_rule_flag(b, i, r, lists) for i, r in enumerate(rules, 1)]
-    verdicts = [verdict_of(r, login) for r in rules]
+def _emit_verdict_maps(b: _Blocks, stem: str, rules: list[dict], lists: dict, verdicts: list[str], default_verdict: str,
+                       prefix: str = 'r', suffix: str = '', with_rkey: bool = True) -> None:
+    flags = [_rule_flag(b, i, r, lists, prefix=prefix) for i, r in enumerate(rules, 1)]
     live = [(i, f, v) for i, (f, v) in enumerate(zip(flags, verdicts), 1)]
     src = q(''.join('1' if f == '1' else '0' if f == '0' else '${' + f[1:] + '}' for _, f, _ in live)) if live else '""'
-    b.lines.append(f'# first match in rule order; no rule matching is deny')
     keys = {i: accessrules.rule_key(r) for i, r in enumerate(rules, 1)}
-    for name, pick in (('verdict', lambda i, v: v), ('rule', lambda i, v: str(i)), ('rkey', lambda i, v: keys[i])):
-        b.lines.append(f'map {src} ${stem}_{name} {{')
-        b.lines.append(f'    default {"deny" if name == "verdict" else "default"};')
+    targets = [('verdict', lambda i, v: v), ('rule', lambda i, v: str(i))]
+    if with_rkey:
+        targets.append(('rkey', lambda i, v: keys[i]))
+    for name, pick in targets:
+        b.lines.append(f'map {src} ${stem}_{suffix}{name} {{')
+        b.lines.append(f'    default {default_verdict if name == "verdict" else "default"};')
         for pos, (i, f, v) in enumerate(live):
             if f == '0':
                 continue
             b.lines.append(f'    {q("~^" + "0" * pos + "1")} {pick(i, v)};')
         b.lines.append('}')
+
+
+def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False, clients: dict | None = None,
+                policy_layers: list[dict] | None = None) -> str:
+    """Every flag of a resource's rules (and any active policy layers: master, exit, site), then ${stem}_verdict, ${stem}_rule
+    and ${stem}_rkey: first match in rule order per layer, and every layer must pass (deny by default)."""
+    b = _Blocks(stem, stream, clients)
+    layers = [layer for layer in (policy_layers or []) if layer.get('rules')]
+    if not layers:
+        b.lines.append('# first match in rule order; no rule matching is deny')
+        _emit_verdict_maps(b, stem, rules, lists, [verdict_of(r, login) for r in rules], 'deny')
+        return '\n'.join(b.lines) + '\n'
+    layer_vars = []
+    for idx, layer in enumerate(layers):
+        lrules = layer['rules']
+        has_allow = any(r['action'] in accessrules.ALLOWS for r in lrules)
+        lverdicts = [_policy_verdict_of(r, stream=stream) for r in lrules]
+        b.lines.append(f'# policy layer {layer.get("name", idx)}: ' + ('allowlist (default deny)' if has_allow else 'deny rules (default pass)'))
+        _emit_verdict_maps(b, stem, lrules, lists, lverdicts, 'deny' if has_allow else 'pass',
+                           prefix=f'p{idx}_r', suffix=f'p{idx}_', with_rkey=False)
+        layer_vars.append(f'${{{stem}_p{idx}_verdict}}')
+    b.lines.append('# resource rules: first match in rule order; no rule matching is deny')
+    _emit_verdict_maps(b, stem, rules, lists, [verdict_of(r, login) for r in rules], 'deny', prefix='r', suffix='res_', with_rkey=True)
+    combo = q(':'.join([*layer_vars, f'${{{stem}_res_verdict}}']))
+    b.lines += [
+        '# combined verdict across master, node and resource layers: any deny or close drops the request',
+        f'map {combo} ${stem}_verdict {{',
+        '    default deny;',
+        '    "~(?:^|:)close(?::|$)" close;',
+        '    "~(?:^|:)deny(?::|$)" deny;',
+        '    "~^(?:pass:)+allow$" allow;',
+        '    "~^(?:pass:)+pin$" pin;',
+        '    "~^(?:(?:pass|login):)+(?:allow|login|pin)$" login;',
+        '}',
+        f'map {combo} ${stem}_rule {{',
+        '    default policy;',
+        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${stem}_res_rule;',
+        '}',
+        f'map {combo} ${stem}_rkey {{',
+        '    default policy;',
+        f'    "~^(?:(?:pass|login):)+(?:allow|login|pin|deny|close)$" ${stem}_res_rkey;',
+        '}',
+    ]
     return '\n'.join(b.lines) + '\n'
 
 
@@ -391,6 +449,15 @@ def check_resource(res: dict) -> dict:
     out['private_names'] = [[_domain(n), _domain(c)] for n, c in (res.get('private_names') or [])]
     kind = accessrules.kind_of(f'edge:{res["name"]}', res['protocol'])
     out['rules'] = accessrules.validate_rules(res.get('rules') or [], kind, None)
+    checked_layers = []
+    for layer in res.get('policy_layers') or []:
+        if not isinstance(layer, dict):
+            raise CompileError(f'{res["name"]}: invalid policy layer')
+        lrules = accessrules.validate_rules(layer.get('rules') or [], 'http', None)
+        if lrules:
+            checked_layers.append({'name': str(layer.get('name') or 'policy'), 'rules': lrules})
+    out['policy_layers'] = checked_layers
+    out['pin_configured'] = bool(res.get('pin_configured'))
     for t in res.get('targets') or []:
         ipaddress.ip_address(t['address'])
         if type(t['port']) is not int or not 1 <= t['port'] <= 65535 or type(t.get('weight', 1)) is not int or not 1 <= t.get('weight', 1) <= 100:
@@ -462,12 +529,18 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
     public = audience in ('public', 'both')
     out = [f'# resource {name} ({res["protocol"]}://{domain if public else private_name(name)}): written by the edge controller. '
            'Deny by default: what no rule below allows is refused.',
-           rule_blocks(stem, res['rules'], lists, res.get('login') or 'none', clients=res.get('clients')),
+           rule_blocks(stem, res['rules'], lists, res.get('login') or 'none', clients=res.get('clients'),
+                       policy_layers=res.get('policy_layers')),
            f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};']
     if has_targets:
         out.append(upstream(stem, res).rstrip('\n'))
     scheme = 'https' if res['protocol'] == 'https' else 'http'
-    login = any(verdict_of(x, res.get('login') or 'none') == 'login' for x in res['rules'])
+    login_mode = res.get('login') or 'none'
+    layer_login = any(_policy_verdict_of(x, stream=False) == 'login'
+                      for layer in (res.get('policy_layers') or []) for x in layer.get('rules') or [])
+    login = layer_login or any(verdict_of(x, login_mode) == 'login' for x in res['rules'])
+    has_pin = any(verdict_of(x, login_mode) == 'pin' for x in res['rules'])
+    pin_on = bool(res.get('pin_configured')) and has_pin
 
     def proxy_lines(identity: str) -> list[str]:
         lines = ['        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
@@ -506,18 +579,35 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
                 f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
                 f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
         signin = bool(res.get('signin')) and login
+        if pin_on:
+            out += ['    location = /.sfe-pin-check {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
+                    '        include @CONF@/common/pin-ask.conf;', '    }',
+                    '    location = /.sfe-pin {', f'        if (${stem}_verdict = close) {{ return 444; }}',
+                    f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                    '        limit_req zone=sfe__pin burst=15 nodelay;', '        client_max_body_size 4k;',
+                    '        include @CONF@/common/pin-page.conf;', '    }']
         if signin:
             # asked of the exit's Authelia only when the verdict is login; allow answers here at once. $sfe_verdict was set by the
             # request itself (a subrequest shares its variables): its $uri here would be this location's
             out += ['    location = /.sfe-auth {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
+                    *(['        if ($sfe_verdict = pin) { rewrite ^ /.sfe-pin-check last; }'] if pin_on else []),
                     '        include @CONF@/common/signin-ask.conf;', '    }']
         head = ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
         if signin:
-            head += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
+            head += [f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                     *([f'        if (${stem}_verdict = pin) {{ return 403; }}   # no PIN or password set on this resource'] if has_pin and not pin_on else []),
+                     '        auth_request /.sfe-auth;',
                      '        include @CONF@/common/signin-answer.conf;']
+        elif pin_on:
+            head += [f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                     *([f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)'] if login else []),
+                     '        auth_request /.sfe-pin-check;',
+                     '        include @CONF@/common/pin-answer.conf;']
         else:
             if login:
                 head.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
+            if has_pin:
+                head.append(f'        if (${stem}_verdict = pin) {{ return 403; }}   # no PIN or password set on this resource')
             head.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
         ident = 'on' if res.get('forward_identity') and signin else 'off'
         out += location_body(ident, head)
@@ -529,11 +619,27 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
     if audience in ('private', 'both') and client:
         pname, addr = private_name(name), client['address']
         out += [f'# remote devices reach it at {pname}, on the exit\'s client address only, through this proxy', *_guard(stem, client)]
+        pin_locs = []
+        if pin_on:
+            pin_locs = ['    location = /.sfe-pin-check {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
+                        '        include @CONF@/common/pin-ask.conf;', '    }',
+                        '    location = /.sfe-pin {', f'        if (${stem}_client = 0) {{ return 444; }}',
+                        f'        if (${stem}_verdict = close) {{ return 444; }}',
+                        f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                        '        limit_req zone=sfe__pin burst=15 nodelay;', '        client_max_body_size 4k;',
+                        '        include @CONF@/common/pin-page.conf;', '    }']
         head = ['    location / {', f'        if (${stem}_client = 0) {{ return 444; }}', f'        if (${stem}_verdict = close) {{ return 444; }}']
         if login:
             head.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in\'s cookie is not for {PRIVATE_SUFFIX}: device and user tell devices apart')
-        head.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
-        loc = [*location_body('off', head), '    }', *failed('off')]
+        if pin_on:
+            head += [f'        if (${stem}_verdict = deny) {{ return 403; }}',
+                     '        auth_request /.sfe-pin-check;',
+                     '        include @CONF@/common/pin-answer.conf;']
+        else:
+            if has_pin:
+                head.append(f'        if (${stem}_verdict = pin) {{ return 403; }}   # no PIN or password set on this resource')
+            head.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
+        loc = [*pin_locs, *location_body('off', head), '    }', *failed('off')]
         for sname, cert in ((pname, pname), *res['private_names']):    # <name>.edge.internal, and its name in an internal domain
             for port, tls in ((443, True), (80, False)):
                 out += ['server {', f'    listen {addr}:{port}{" ssl" if tls else ""};', *(['    http2 on;'] if tls else []), f'    server_name {sname};']
@@ -731,6 +837,16 @@ def portal_rules(resources: list[dict]) -> list[dict]:
             rule = {'action': 'allow', 'match': m or {'source': ['any']}}
             if rule not in out:
                 out.append(rule)
+        for layer in res.get('policy_layers') or []:
+            for r in layer.get('rules') or []:
+                if _policy_verdict_of(r, stream=False) != 'login':
+                    continue
+                if (r.get('match') or {}).get('device') or (r.get('match') or {}).get('user'):
+                    continue
+                m = {k: v for k, v in (r.get('match') or {}).items() if k in ('source', 'country', 'asn')}
+                rule = {'action': 'allow', 'match': m or {'source': ['any']}}
+                if rule not in out:
+                    out.append(rule)
     return out
 
 
@@ -774,7 +890,8 @@ def stream_conf(res: dict, lists: dict, client: dict | None = None) -> str:
     stem, name = var(res['name']), res['name']
     guard = res['audience'] == 'private'
     out = [f'# resource {name} ({res["protocol"]}, port {res["port"]}): written by the edge controller. Deny by default.',
-           rule_blocks(stem, res['rules'], lists, 'none', stream=True, clients=res.get('clients'))]
+           rule_blocks(stem, res['rules'], lists, 'none', stream=True, clients=res.get('clients'),
+                       policy_layers=res.get('policy_layers'))]
     if res.get('targets'):
         out.append(upstream(stem, res, stream=True).rstrip('\n'))
     if guard:
@@ -847,6 +964,7 @@ http {
     ssl_session_cache shared:sfe_ssl:10m;
     ssl_session_tickets off;
     limit_req_status 429;
+    limit_req_zone $binary_remote_addr zone=sfe__pin:2m rate=20r/m;
     include @CONF@/geoip.conf;
     include @CONF@/clock.conf;
     map $http_upgrade $sfe_connection { default upgrade; "" ""; }
@@ -970,6 +1088,37 @@ def common_files(peers: bool = False) -> dict[str, str]:
         'common/signin-proxy.conf': '# the portal, to the exit\'s Authelia\n'
                                     f'proxy_pass https://{SIGNIN};\n'
                                     + tls_to_signin,
+        'common/pin-ask.conf': '# the question to the exit\'s PIN/password service: never the request body or Authorization\n'
+                               'proxy_pass http://127.0.0.1:@PIN_PORT@/check;\n'
+                               'proxy_pass_request_body off;\n'
+                               'proxy_http_version 1.1;\n'
+                               'proxy_set_header Content-Length "";\n'
+                               'proxy_set_header Connection "";\n'
+                               'proxy_set_header X-Sfe-Resource $sfe_resource;\n'
+                               'proxy_set_header X-Forwarded-Host $host;\n'
+                               'proxy_set_header X-Forwarded-Proto $scheme;\n'
+                               'proxy_set_header X-Original-URI $request_uri;\n'
+                               'proxy_set_header X-Real-IP $remote_addr;\n'
+                               'proxy_set_header Authorization "";\n'
+                               'proxy_set_header Proxy-Authorization "";\n'
+                               'proxy_connect_timeout 2s;\n'
+                               'proxy_read_timeout 5s;\n',
+        'common/pin-answer.conf': '# PIN/password check answer: redirect to /.sfe-pin on 401\n'
+                                  'auth_request_set $sfe_signin $upstream_http_location;\n'
+                                  'error_page 401 =302 $sfe_signin;\n'
+                                  'include @CONF@/common/errors.conf;\n',
+        'common/pin-page.conf': '# the PIN/password prompt page and submission handler\n'
+                                'proxy_pass http://127.0.0.1:@PIN_PORT@/form$is_args$args;\n'
+                                'proxy_http_version 1.1;\n'
+                                'proxy_set_header Connection "";\n'
+                                'proxy_set_header X-Sfe-Resource $sfe_resource;\n'
+                                'proxy_set_header X-Forwarded-Host $host;\n'
+                                'proxy_set_header X-Forwarded-Proto $scheme;\n'
+                                'proxy_set_header X-Real-IP $remote_addr;\n'
+                                'proxy_set_header Authorization "";\n'
+                                'proxy_set_header Proxy-Authorization "";\n'
+                                'proxy_connect_timeout 2s;\n'
+                                'proxy_read_timeout 5s;\n',
     }
 
 
@@ -1239,7 +1388,10 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
         if res['protocol'] not in HTTP_PROTOCOLS:
             continue
         login = res.get('login') or 'none'
+        layer_logins = [(0, r) for layer in (res.get('policy_layers') or []) for r in (layer.get('rules') or [])
+                        if _policy_verdict_of(r, stream=False) == 'login']
         logins = [(i, r) for i, r in enumerate(res.get('rules') or [], 1) if verdict_of(r, login) == 'login']
+        all_logins = layer_logins + logins
         for k, (i, r) in enumerate(logins):
             blind = [f for f in NGINX_ONLY if (r.get('match') or {}).get(f)]
             later = [j for j, x in logins[k + 1:] if _subject(x) != _subject(r)]
@@ -1248,7 +1400,7 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
                 raise CompileError(f'{res["name"]}: rule {i} needs a sign-in and matches by {", ".join(blind)}, which the sign-in cannot '
                                    f'see, and rule {later[0]} after it needs a sign-in for other users or groups: the sign-in would '
                                    f'use rule {i} for both. Put rule {later[0]} first, or tell them apart by path or address')
-        for i, r in logins:
+        for i, r in all_logins:
             m = r.get('match') or {}
             cond: dict = {'domain': [res['domain']]}
             src = m.get('source') or []
@@ -1305,12 +1457,17 @@ def findings(res: dict, lists: dict) -> list[dict]:
         i = finding['rule']
         if finding['code'] == 'public' and verdict_of(rules[i - 1], login) == 'login':
             finding['text'] = f'rule {i} accepts any source address but requires sign-in'
+        elif finding['code'] == 'public' and verdict_of(rules[i - 1], login) == 'pin':
+            finding['text'] = f'rule {i} accepts any source address but requires a PIN or password'
     for i, r in enumerate(rules, 1):
         m = r.get('match') or {}
         if verdict_of(r, login) == 'login' and not res.get('signin'):
             out.append({'level': 'warn', 'rule': i, 'code': 'no-portal',
                         'text': f'rule {i} needs a sign-in, and the exit has no sign-in portal yet (Settings: sign-in portal): it '
                                 'refuses (403) until it has one'})
+        if verdict_of(r, login) == 'pin' and not res.get('pin_configured'):
+            out.append({'level': 'warn', 'rule': i, 'code': 'no-pin',
+                        'text': f'rule {i} requires a PIN or password, and none is set on this resource yet: it refuses (403) until one is set'})
         if r['action'] == 'deny' and (m.get('country') or m.get('asn')):
             out.append({'level': 'note', 'rule': i, 'code': 'geo-closed',
                         'text': f'rule {i} denies by country or network: an address the GeoIP databases do not know is denied by it too'})
@@ -1325,8 +1482,13 @@ def access_summary(rules: list[dict], login: str = 'none') -> str:
     allows = [r for r in rules if r['action'] in accessrules.ALLOWS]
     if not allows:
         return 'deny by default: no rule allows anyone yet, so it serves nobody'
-    if all(verdict_of(r, login) == 'login' for r in allows):
+    verdicts = [verdict_of(r, login) for r in allows]
+    if all(v == 'login' for v in verdicts):
         return f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, sign-in required, then deny'
+    if all(v == 'pin' for v in verdicts):
+        return f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, PIN/password required, then deny'
+    if all(v in ('login', 'pin') for v in verdicts):
+        return f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, sign-in or PIN required, then deny'
     public = any('any' in ((r.get('match') or {}).get('source') or []) and verdict_of(r, login) == 'allow' for r in allows)
     return (f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, then deny' + (': public to everyone' if public else ''))
 

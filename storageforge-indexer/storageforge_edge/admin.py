@@ -264,7 +264,7 @@ def exposure_of(conn, name: str) -> dict:
             paths = [f'{m[k]}{suffix}' for k, suffix in (('path_exact', ''), ('path', '*'), ('path_regex', ' (pattern)')) if m.get(k)]
             no_login.append({'rule': i, 'paths': paths or ['(every path)']})
     http = res['protocol'] in ('http', 'https')
-    sign_in = res['login'] == 'authelia' or any(compile_nginx.verdict_of(r, res['login']) == 'login' for r in rules)
+    sign_in = res['login'] in ('authelia', 'pin') or any(compile_nginx.verdict_of(r, res['login']) in ('login', 'pin') for r in rules)
     return {'name': name, 'domain': res['domain'], 'protocol': res['protocol'], 'audience': res['audience'], 'exit': res['exit'],
             'standby': res['standby'], 'exits': [{'exit': e['exit'], 'role': e['role']} for e in res['exits']], 'port': res['port'], 'waf': (res['waf_mode'] if http else 'none'), 'detect_until': res['detect_until'],
             'login': res['login'], 'sign_in': sign_in, 'public': public, 'serves': bool(allows), 'allow_no_login': no_login,
