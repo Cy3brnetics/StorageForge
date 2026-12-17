@@ -120,7 +120,8 @@ An exit does not try a bundle that failed its check again; it says why in its re
 for the next serial. When the edge controller starts, it compiles every node's files again with its own code and publishes a bundle
 to each node whose files differ from its last one, so a fix in how the configuration is written reaches the exits after an upgrade,
 even one that keeps the same version number. A start that changes nothing publishes nothing; one that does is in the audit log
-(`net-publish`, `at: start`, with the version).
+(`net-publish`, `at: start`, with the version). When that fails (a locked database, say), the controller serves all the same, says
+why in its log, and tries again every minute until it has worked.
 
 A resource's protocol is what the exit speaks **to its targets**, not what visitors use: visitors reach an HTTP resource over HTTPS
 with the exit's certificate whichever it is. `https` is for a target that serves TLS itself (on 443, say), `http` for one that serves
