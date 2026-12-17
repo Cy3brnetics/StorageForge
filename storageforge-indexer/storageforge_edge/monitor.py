@@ -7,6 +7,8 @@ and per node, the alerts, and the notifier that sends them.
     cert-failed     an exit's last try to issue or renew a certificate failed (HTTP-01 or DNS-01), with the reason it gave
     dns-sync        a domain's records could not be written where its DNS lives (edgedns.alerts); dns-drift: they were
                     changed there by someone else, and wait for a person to choose (never overwritten silently)
+    dns-signatures  an exit serves a domain's DNSSEC signatures that end within 5 days (edgedns.check_signatures): it did not
+                    transfer the zone after the weekly signing (crit)
     node-silent     an exit or a site has not pulled for silent_minutes (10)
     node-public-url a node fetched its configuration at the controller's URL, not over the edge network, while the controller is on
                     it (in the last twice silent_minutes)
@@ -475,7 +477,7 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                 out.append(_alert('no-login-wide', f'{name}/{key}', 'warn', f'Rule {f["rule"]} of {name} skips the sign-in widely',
                                   f'{f["text"]}: {edgeexits.rule_text(rules[f["rule"] - 1])}'))
     from . import edgedns, exithealth
-    for kind, subject, level, title, text in edgedns.alerts(conn):
+    for kind, subject, level, title, text in edgedns.alerts(conn, now):
         out.append(_alert(kind, subject, level, title, text))
     for kind, subject, level, title, text in exithealth.alerts(conn, now):
         out.append(_alert(kind, subject, level, title, text))
@@ -532,6 +534,7 @@ def _title_of(kind: str, subject: str) -> str:
             'node-public-url': f'{subject} calls the controller over the edge network only',
             'mgmt-public': 'The controller\'s page is no longer published on the internet',
             'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
+            'dns-signatures': f'DNSSEC signatures of {subject} are fresh again',
             'cert-failed': f'Certificate {subject} was issued',
             'exit-unhealthy': f'Exit {subject} is healthy again', 'dns-failover': f'The records of {subject} hold its active exits again',
             'exits-all-down': f'An exit of {subject} is healthy again', 'dns-pinned-down': f'The pinned records of {subject} hold no down exit'}.get(kind, f'{kind} {subject}')
@@ -567,6 +570,7 @@ def tick(ctl, now: int | None = None, send=None) -> dict:
                     out['dns'] = dns
                     if dns.get('republish'):
                         publish.publish(ctl, conn, 'controller')
+                    edgedns.check_signatures(conn)
                 except Exception as e:      # noqa: BLE001 -- recorded on the domain by settle; the loop goes on
                     out['dns_error'] = str(e)[:200]
         try:
