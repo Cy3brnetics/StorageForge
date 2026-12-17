@@ -31,6 +31,13 @@ class Blocks(unittest.TestCase):
         light_or_medium = sorted(c for c in browser if blocks.block_of(c + '.test_x') != 'heavy' and self.is_test_case(c))
         self.assertEqual(light_or_medium, [], 'Chromium is heavy: put the class in HEAVY')
 
+    def test_a_browser_class_never_runs_beside_one_that_starts_containers(self):
+        import run
+        todo = {'test_agent.RealDocker': ['a', 'b', 'c'], 'test_browser_i18n.BrowserI18n': ['a'], 'test_secretstore.BrowserSecrets': ['a', 'b'], 'test_blocks.Blocks': ['a']}
+        self.assertEqual([[c for c, _ in turn] for turn in run.in_turns(todo)],
+                         [['test_secretstore.BrowserSecrets', 'test_browser_i18n.BrowserI18n'], ['test_agent.RealDocker', 'test_blocks.Blocks']])
+        self.assertEqual(len(run.in_turns({'test_blocks.Blocks': ['a']})), 1)
+
     def test_a_test_id_finds_its_block_by_module_and_class(self):
         name = next(iter(blocks.HEAVY))
         self.assertEqual(blocks.block_of(name + '.test_anything'), 'heavy')
