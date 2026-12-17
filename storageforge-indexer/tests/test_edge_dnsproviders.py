@@ -101,6 +101,14 @@ class PowerDNSExtras(unittest.TestCase):
         self.assertEqual(fake.notified, ['example.org'])
         k = p.add_cryptokey('example.org')
         self.assertTrue(k['ds'])
+        self.assertEqual(k['algorithm'], 'ECDSAP256SHA256', 'the default')
+        for n, name in ((14, 'ECDSAP384SHA384'), (15, 'ED25519')):
+            self.assertEqual(p.add_cryptokey('example.org', n)['algorithm'], name)
+        calls = len(fake.calls)
+        for n in (5, 7, 8, 10, 16):
+            with self.assertRaises(dp.ProviderError):
+                p.add_cryptokey('example.org', n)
+        self.assertEqual(len(fake.calls), calls, 'refused before anything is sent')
         p.delete_zone('example.org')
         self.assertNotIn('example.org', p.zones())
 

@@ -8,6 +8,9 @@
                     served from the exit's image too, with a scoped key): Pebble (Let's Encrypt's test authority) checks the
                     _acme-challenge TXT at the hidden primary and issues the certificate; a change outside the key's scope is refused
 
+    Signing         the pinned PowerDNS image signing a domain with each DNSSEC algorithm offered, and dnspython validating the answers
+                    from the DS the controller shows. It needs no exit's image: STORAGEFORGE_TEST_PDNS=1
+
 Nothing here reaches a real DNS provider or Let's Encrypt. The exit's image is the caller's, built before:
 
     docker build --target edgeexit -t edgeexit-test:1 .
@@ -24,7 +27,15 @@ import time
 import unittest
 import urllib.request
 
-from storageforge_edge import composefiles, dnsprimary, edgedns, edgenet, exitdns
+import dns.dnssec
+import dns.message
+import dns.name
+import dns.query
+import dns.rdata
+import dns.rdatatype
+import dns.rrset
+
+from storageforge_edge import composefiles, dnsprimary, dnsproviders, edgedns, edgenet, exitdns
 
 from test_edge_dns import DnsCase
 
@@ -290,6 +301,92 @@ class AcmeDnsPdns(LiveCase):
             left = [r for r in edgedns.records(conn, 'example.org') if r['name'].startswith('_acme-challenge')]
         self.assertTrue(acts, 'the key\'s changes are audited')
         self.assertEqual(left, [], 'acme.sh removed its record')
+
+
+@unittest.skipUnless(shutil.which('docker') and os.environ.get('STORAGEFORGE_TEST_PDNS'), 'needs docker and STORAGEFORGE_TEST_PDNS')
+class Signing(DnsCase):
+    def setUp(self):
+        super().setUp()
+        if not _have(PDNS_IMAGE):
+            self.skipTest('the pinned PowerDNS image cannot be pulled here')
+        self.name = f'{os.environ.get("STORAGEFORGE_TEST_PREFIX", "sfdns-test")}-sign-{secrets.token_hex(4)}'
+        os.chmod(self._dns.name, 0o755)
+        self.addCleanup(docker, 'rm', '-f', '-v', self.name, check=False)
+        docker('run', '-d', '--rm', '--name', self.name, '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{self._dns.name}:/dns', '--tmpfs', '/tmp',
+               '-p', '127.0.0.1::8081', '-p', '127.0.0.1::5300/tcp', '--entrypoint', '/usr/bin/tini', PDNS_IMAGE, '--', '/bin/sh', '-c',
+               composefiles.DNS_COMMAND + ' --webserver-address=0.0.0.0 --webserver-allow-from=0.0.0.0/0')
+        api, self.port = (int(docker('port', self.name, f'{p}/tcp').stdout.split()[0].rsplit(':', 1)[1]) for p in (8081, 5300))
+        os.environ['STORAGEFORGE_EDGE_DNS_API'] = f'http://127.0.0.1:{api}'
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_DNS_API', None)
+        edgedns.SENDS.pop('primary', None)
+        for _ in range(60):
+            try:
+                with self.e.ctl.connect():
+                    dnsprimary.primary(self.e.ctl).zones()
+                return
+            except (dnsproviders.ProviderError, OSError):
+                time.sleep(1)
+        self.fail('the hidden primary\'s API: ' + docker('logs', '--tail', '30', self.name, check=False).stderr)
+
+    def rrsets(self, name, rtype):
+        q = dns.message.make_query(name, rtype, want_dnssec=True)
+        r = dns.query.tcp(q, '127.0.0.1', port=self.port, timeout=5)
+        return (next((x for x in r.answer if x.rdtype == dns.rdatatype.from_text(rtype)), None),
+                next((x for x in r.answer if x.rdtype == dns.rdatatype.RRSIG), None))
+
+    def validated(self, zone, algorithm):
+        """The chain a resolver follows: the DS shown -> the DNSKEY -> the signatures over the zone's records."""
+        d = self.dom(zone)
+        self.assertIsNone(d['sync_error'])
+        origin = dns.name.from_text(zone)
+        keys, sig = self.rrsets(zone, 'DNSKEY')
+        self.assertEqual([int(k.algorithm) for k in keys], [algorithm])
+        shown = {dns.rdata.from_text('IN', 'DS', t) for t in d['ds']}
+        self.assertIn(dns.dnssec.make_ds(origin, keys[0], 'SHA256'), shown)
+        self.assertEqual({int(x.algorithm) for x in shown}, {algorithm})
+        dns.dnssec.validate(keys, sig, {origin: keys})
+        for name, rtype in ((zone, 'SOA'), (zone, 'NS'), (f'www.{zone}', 'A')):
+            rr, sig = self.rrsets(name, rtype)
+            self.assertEqual({int(s.algorithm) for s in sig}, {algorithm})
+            dns.dnssec.validate(rr, sig, {origin: keys})
+        forged = dns.rrset.from_text(f'www.{zone}', 300, 'IN', 'A', '192.0.2.66')
+        with self.assertRaises(dns.dnssec.ValidationFailure):
+            dns.dnssec.validate(forged, sig, {origin: keys})
+        print(f'{zone}: algorithm {algorithm}, key tag {dns.dnssec.key_id(keys[0])}: DS, DNSKEY, SOA, NS and A validate; a forged A does not')
+
+    def until(self, test, seconds=90):
+        """PowerDNS keeps answers and keys for up to a minute."""
+        end = time.time() + seconds
+        while not test():
+            self.assertLess(time.time(), end, f'not within {seconds} seconds')
+            time.sleep(1)
+
+    def serial(self, zone):
+        return int(self.rrsets(zone, 'SOA')[0][0].serial)
+
+    def test_each_algorithm_offered_signs_and_validates(self):
+        for n in (None, *dnsproviders.DNSSEC_ALGORITHMS):
+            with self.subTest(algorithm=n):
+                zone = f'a{n or "default"}.example.org'
+                self.plan('domain-add', name=zone, hosting='exits', exits=['exit1'], dnssec=True, **({'dnssec_algorithm': n} if n else {}))
+                self.plan('records-set', zone=zone, set=[{'name': 'www', 'type': 'A', 'ttl': 300, 'values': ['192.0.2.10']}])
+                self.validated(zone, n or 13)
+
+    def test_a_domain_unsigned_and_signed_again_with_another(self):
+        zone = 'example.org'
+        self.plan('domain-add', name=zone, hosting='exits', exits=['exit1'], dnssec=True)
+        self.plan('records-set', zone=zone, set=[{'name': 'www', 'type': 'A', 'ttl': 300, 'values': ['192.0.2.10']}])
+        self.validated(zone, 13)
+        self.refused('domain-change', 'its algorithm is not changed', name=zone, dnssec_algorithm=14)
+        at = [self.serial(zone)]
+        self.plan('domain-change', name=zone, dnssec=False)
+        self.until(lambda: self.rrsets(zone, 'DNSKEY') == (None, None) and self.rrsets(zone, 'SOA')[1] is None)
+        at.append(self.serial(zone))
+        self.plan('domain-change', name=zone, dnssec=True, dnssec_algorithm=14)
+        self.until(lambda: self.rrsets(zone, 'DNSKEY')[0] and self.rrsets(zone, 'SOA')[1] and self.rrsets(f'www.{zone}', 'A')[1])
+        self.validated(zone, 14)
+        at.append(self.serial(zone))
+        print('serials signed, unsigned, signed again:', at)
 
 
 if __name__ == '__main__':

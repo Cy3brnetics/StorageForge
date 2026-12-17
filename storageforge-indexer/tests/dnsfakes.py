@@ -124,8 +124,11 @@ class FakePowerDNS(Fake):
         if sub == '/cryptokeys':
             if method == 'GET':
                 return _j(200, list(self.crypto.get(z, [])))
-            k = {'id': len(self.crypto.get(z, [])) + 1, 'keytype': 'csk', 'active': True, 'algorithm': 'ECDSAP256SHA256',
-                 'ds': [f'12345 13 2 {"ab" * 32}', f'12345 13 4 {"cd" * 48}'], 'dnskey': '257 3 13 AAAA'}
+            n = {'ecdsap256sha256': 13, 'ecdsap384sha384': 14, 'ed25519': 15}.get(p['algorithm'])
+            if n is None:
+                return _j(422, {'error': f"Unknown algorithm: {p['algorithm']}"})
+            k = {'id': len(self.crypto.get(z, [])) + 1, 'keytype': 'csk', 'active': True, 'algorithm': p['algorithm'].upper(),
+                 'ds': [f'12345 {n} 2 {"ab" * 32}', f'12345 {n} 4 {"cd" * 48}'], 'dnskey': f'257 3 {n} AAAA'}
             self.crypto.setdefault(z, []).append(k)
             return _j(201, k)
         m = re.fullmatch(r'/cryptokeys/(\d+)', sub)

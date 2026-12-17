@@ -32,9 +32,9 @@ pushes too, and every plan shows them as removals.
     dns-sync                                   change      drift resolved: overwrite the host, or adopt what it has
     dnskey-add, dnskey-revoke                  settings    a scoped key of the PowerDNS-compatible API; the key is shown once
 
-**Crypto** (inventory.py): DNSSEC is ECDSA P-256 (dns-dnssec), zone transfers are signed with TSIG HMAC-SHA256 (dns-tsig), and a
-provider's API is reached over the provider's TLS (dns-provider-tls): classical, recorded exceptions. The secrets themselves are
-sealed with the hybrid X25519 + ML-KEM-1024 seal (seal.py).
+**Crypto** (inventory.py): DNSSEC is ECDSA P-256 unless the domain chose P-384 or Ed25519 (dns-dnssec), zone transfers
+are signed with TSIG HMAC-SHA256 (dns-tsig), and a provider's API is reached over the provider's TLS (dns-provider-tls): classical,
+recorded exceptions. The secrets themselves are sealed with the hybrid X25519 + ML-KEM-1024 seal (seal.py).
 """
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def open_secret(ctl, sealed, context: str) -> dict:
 
 # ── reading ─────────────────────────────────────────────────────────
 _COLS = ('name', 'kind', 'hosting', 'provider', 'options_json', 'secret_json', 'exits_json', 'secondary_json', 'dnssec', 'ds_json',
-         'wildcard', 'lan_json', 'pushed_json', 'drift_json', 'sync_error', 'synced_at', 'created_at', 'updated_at')
+         'wildcard', 'lan_json', 'pushed_json', 'drift_json', 'sync_error', 'synced_at', 'created_at', 'updated_at', 'dnssec_algorithm')
 
 
 def _domain(row) -> dict:
@@ -194,7 +194,7 @@ def view(conn, d: dict) -> dict:
             out['nameservers'].append(f'{d["secondary"]["name"]}. (external secondary)')
         if d.get('secondary'):
             out['external secondary'] = f'{d["secondary"]["name"]} at {d["secondary"]["address"]} (transfers the zone from the exits)'
-        out['DNSSEC'] = 'on (ECDSA P-256: give the registrar the DS records)' if d['dnssec'] else 'off'
+        out['DNSSEC'] = f'on ({algorithm_text(d["dnssec_algorithm"])}: give the registrar the DS records)' if d['dnssec'] else 'off'
     if d['kind'] == 'internal':
         out['certificates proved in'] = parent_of(conn, d['name']) or '(no external domain above it: self-signed only)'
         if d.get('lan'):
@@ -265,6 +265,43 @@ def _secondary(v) -> dict | None:
     return {'name': name, 'address': addr}
 
 
+def algorithm_text(number: int) -> str:
+    return f'{dnsproviders.DNSSEC_ALGORITHMS[number][1]}, algorithm {number}'
+
+
+def _algorithm(v) -> int:
+    """A DNSSEC algorithm by its number (13, or '13' as a form sends it), one the hidden primary is let sign with."""
+    n = int(v) if isinstance(v, str) and re.fullmatch(r'[0-9]{1,3}', v) else v
+    if type(n) is not int or n not in dnsproviders.DNSSEC_ALGORITHMS:
+        raise DnsError(f'the DNSSEC algorithm is one of {", ".join(f"{k} ({t})" for k, (_n, t) in dnsproviders.DNSSEC_ALGORITHMS.items())}: '
+                       'the older ones (RSA, SHA-1) are not offered')
+    return n
+
+
+def _dnssec_params(d: dict, kept: dict, p: dict) -> None:
+    """dnssec and dnssec_algorithm. The algorithm is chosen when signing is turned on and stays while the domain is signed: putting a
+    key of another in place of the old one, while the registrar still has the old DS, makes every resolver that checks DNSSEC refuse
+    the domain (RFC 6781, 4.1.4, is the rollover that avoids it, which this controller does not do)."""
+    was = d['dnssec']
+    if 'dnssec' in p:
+        d['dnssec'] = kept['dnssec'] = bool(p['dnssec'])
+    if p.get('dnssec_algorithm') is None:
+        want = d['dnssec_algorithm']
+    else:
+        want = _algorithm(p['dnssec_algorithm'])
+        if not d['dnssec']:
+            raise DnsError('the DNSSEC algorithm is chosen when DNSSEC is turned on: give dnssec too')
+    if want != d['dnssec_algorithm']:
+        if was or d.get('ds'):
+            raise DnsError(f'{d["name"]} is signed with {algorithm_text(d["dnssec_algorithm"])}'
+                           + ('' if was else ' until the hidden primary has dropped its key') + ': its algorithm is not changed while it is '
+                           'signed, as resolvers that check DNSSEC would refuse the domain. Take its DS records away at the registrar, wait '
+                           'until their TTL has passed, turn DNSSEC off, and then turn it on again with the new algorithm', 409)
+        d['dnssec_algorithm'] = want
+    if d['dnssec'] and not was:
+        kept['dnssec_algorithm'] = want           # in the plan and the audit log, the default too
+
+
 def _lan(ctl, v, zone: str) -> tuple[dict | None, dict | None]:
     """(kept, shown) for a LAN push: {kind, url, options, secret sealed}."""
     if not v:
@@ -313,7 +350,7 @@ def plan(ctl, conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str
             raise DnsError('an external domain is hosted by the exits, at a provider, or by hand (manual)')
         kept = {'name': name, 'kind': dkind, 'hosting': hosting}
         d = {'name': name, 'kind': dkind, 'hosting': hosting, 'provider': None, 'options': {}, 'secret': None, 'exits': [], 'secondary': None,
-             'dnssec': False, 'wildcard': bool(p.get('wildcard')), 'lan': None}
+             'dnssec': False, 'dnssec_algorithm': dnsproviders.DNSSEC_DEFAULT, 'wildcard': bool(p.get('wildcard')), 'lan': None}
         kept['wildcard'] = d['wildcard']
         _hosting_params(ctl, conn, network, d, kept, p, name)
         after = view(conn, d)
@@ -329,12 +366,15 @@ def plan(ctl, conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str
         kept = {'name': name}
         if 'wildcard' in p:
             d['wildcard'] = kept['wildcard'] = bool(p['wildcard'])
-        was = ns_hosts(d) if d['hosting'] == 'exits' else []
+        was, signed = ns_hosts(d) if d['hosting'] == 'exits' else [], d['dnssec']
         _hosting_params(ctl, conn, network, d, kept, p, name, change=True)
         if len(kept) == 1:
-            raise DnsError('nothing to change: give exits, secondary, dnssec, wildcard, options, secret or lan')
+            raise DnsError('nothing to change: give exits, secondary, dnssec, dnssec_algorithm, wildcard, options, secret or lan')
         after = view(conn, d)
         warn = warnings(d) + (glue_moves(network, was, ns_hosts(d)) if was else [])
+        if signed and not d['dnssec']:
+            warn.append(f'{name} is no longer signed: take its DS records away at the registrar first and wait until their TTL has passed, '
+                        'or resolvers that check DNSSEC refuse the domain')
         if warn:
             after['warnings'] = warn
         return kept, [_change(conn, f'domain:{name}', after)], f'change domain {name}'
@@ -421,14 +461,13 @@ def _hosting_params(ctl, conn, network, d: dict, kept: dict, p: dict, name: str,
             d['exits'] = kept['exits'] = _exits(conn, network, p.get('exits') or [], name)
         if 'secondary' in p:
             d['secondary'] = kept['secondary'] = _secondary(p.get('secondary'))
-        if 'dnssec' in p:
-            d['dnssec'] = kept['dnssec'] = bool(p['dnssec'])
+        _dnssec_params(d, kept, p)
         if not d['exits'] and not d['secondary']:
             raise DnsError('a domain the exits serve has at least one exit as its nameserver')
         if not d['exits']:
             raise DnsError('at least one exit is a nameserver: the external secondary transfers the zone from it')
-    elif any(p.get(k) for k in ('exits', 'secondary', 'dnssec')):
-        raise DnsError('exits, secondary and dnssec are for a domain the exits serve')
+    elif any(p.get(k) for k in ('exits', 'secondary', 'dnssec', 'dnssec_algorithm')):
+        raise DnsError('exits, secondary, dnssec and dnssec_algorithm are for a domain the exits serve')
     if d['kind'] == 'internal':
         if 'lan' in p:
             lan, _shown = _lan(ctl, p.get('lan'), name)
@@ -651,18 +690,19 @@ def do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     kind, p = plan['kind'], plan['params']
     if kind == 'domain-add':
         conn.execute('INSERT INTO edge_domains (name, kind, hosting, provider, options_json, secret_json, exits_json, secondary_json, dnssec, '
-                     'wildcard, lan_json, created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     'wildcard, lan_json, created_at, created_by, updated_at, dnssec_algorithm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                      (p['name'], p['kind'], p['hosting'], p.get('provider'), json.dumps(p.get('options') or {}, sort_keys=True),
                       json.dumps(p['secret_sealed']) if p.get('secret_sealed') else None, json.dumps(p.get('exits') or []),
                       json.dumps(p['secondary']) if p.get('secondary') else None, int(bool(p.get('dnssec'))), int(bool(p.get('wildcard'))),
-                      json.dumps(p['lan']) if p.get('lan') else None, now, actor, now))
+                      json.dumps(p['lan']) if p.get('lan') else None, now, actor, now, p.get('dnssec_algorithm') or dnsproviders.DNSSEC_DEFAULT))
         ctl.audit(conn, actor, 'domain-add', 'ok', p['name'], {**_audited(p), 'plan': plan['id']})
         return {}
     if kind == 'domain-change':
         sets, args = ['updated_at = ?'], [now]
         for k, col, conv in (('options', 'options_json', lambda v: json.dumps(v, sort_keys=True)), ('secret_sealed', 'secret_json', json.dumps),
                              ('exits', 'exits_json', json.dumps), ('secondary', 'secondary_json', lambda v: json.dumps(v) if v else None),
-                             ('dnssec', 'dnssec', int), ('wildcard', 'wildcard', int), ('lan', 'lan_json', lambda v: json.dumps(v) if v else None)):
+                             ('dnssec', 'dnssec', int), ('dnssec_algorithm', 'dnssec_algorithm', int), ('wildcard', 'wildcard', int),
+                             ('lan', 'lan_json', lambda v: json.dumps(v) if v else None)):
             if k in p:
                 sets.append(f'{col} = ?')
                 args.append(conv(p[k]))
@@ -989,8 +1029,13 @@ def _dnssec(host, d: dict) -> list[str] | None:
     keys = host.cryptokeys(d['name'])
     if d['dnssec']:
         if not keys:
-            host.add_cryptokey(d['name'])
+            host.add_cryptokey(d['name'], d['dnssec_algorithm'])
             keys = host.cryptokeys(d['name'])
+        want = dnsproviders.DNSSEC_ALGORITHMS[d['dnssec_algorithm']][0]
+        have = sorted({str(k.get('algorithm') or '').lower() for k in keys})
+        if want not in have:      # an older key not dropped yet: never replaced here, as its DS may be at the registrar
+            raise DnsError(f'the hidden primary signs {d["name"]} with {", ".join(have)}, not {want}: its key is left as it is. Take the DS '
+                           'records away at the registrar, wait until their TTL has passed, turn DNSSEC off, and then on again')
         return sorted({ds for k in keys for ds in (k.get('ds') or [])})
     for k in keys:
         host.delete_cryptokey(d['name'], k['id'])
@@ -1390,7 +1435,8 @@ def listing(conn) -> dict:
                     'tested': dnsproviders.TESTED.get(d['provider']) if d['provider'] else None,
                     'options': d['options'], 'secret': bool(d['secret']), 'exits': d['exits'], 'secondary': d['secondary'],
                     'nameservers': [n.rstrip('.') for n in nameservers(d)] if d['hosting'] == 'exits' else [], 'glue': glue if d['hosting'] == 'exits' else [],
-                    'dnssec': d['dnssec'], 'ds': d['ds'] or [], 'wildcard': d['wildcard'],
+                    'dnssec': d['dnssec'], 'dnssec_algorithm': d['dnssec_algorithm'], 'dnssec_text': algorithm_text(d['dnssec_algorithm']),
+                    'ds': d['ds'] or [], 'wildcard': d['wildcard'],
                     'lan': {k: v for k, v in (d['lan'] or {}).items() if k != 'secret'} or None,
                     'parent': parent_of(conn, d['name']) if d['kind'] == 'internal' else None,
                     'rrsets': len(recs), 'managed': sum(1 for r in recs if r['managed']), 'drift': d['drift'] or [],
@@ -1402,6 +1448,8 @@ def listing(conn) -> dict:
                                                          'options': list(dnsproviders.OPTIONS[k]), 'secrets': list(dnsproviders.SECRETS[k])}
                                                         for k in dnsproviders.KINDS],
             'types': list(dr.TYPES), 'lan_kinds': list(LAN_KINDS),
+            'dnssec_algorithms': [{'number': n, 'label': algorithm_text(n), 'default': n == dnsproviders.DNSSEC_DEFAULT}
+                                  for n in dnsproviders.DNSSEC_ALGORITHMS],
             'lan': [{'kind': k, 'label': lanpush.LABELS[k], 'options': list(lanpush.OPTIONS[k]), 'secrets': list(lanpush.SECRETS[k])}
                     for k in lanpush.KINDS]}
 

@@ -66,14 +66,42 @@ apply reaches the exits in seconds.
   writes it when it makes the zone, and the primary's own configuration gives the same (`default-soa-content`). A zone made
   before that, with PowerDNS's default primary name `a.misconfigured.dns.server.invalid`, is put right at the next write of the
   domain (any applied change, or the controller's settle every 15 minutes), its serial raised and the exits notified.
-- **DNSSEC** is optional per domain (ECDSA P-256, algorithm 13, signed by the hidden primary). The page shows the DS records to give
-  the registrar. The primary makes new signatures each Thursday (00:00 UTC), good for three weeks from the Thursday before, and the
+- **DNSSEC** is optional per domain, signed by the hidden primary with the [algorithm the domain chose](#the-dnssec-algorithm)
+  (ECDSA P-256, algorithm 13, unless you choose another). The page shows the DS records to give the registrar. The primary makes new signatures each Thursday (00:00 UTC), good for three weeks from the Thursday before, and the
   serial it serves goes up with them (PowerDNS's `SOA-EDIT` `INCEPTION-INCREMENT`), so the exits transfer the zone again within
   three hours, the SOA's refresh, while the old signatures still have a week left. The controller sets this on each zone the exits
   serve, also on one made before it did. Every 15 minutes it asks each exit, at its public address (TCP port 53, so the controller's
   host has to be let out to it), until when its signatures are good: less than 5 days raises the critical alert `dns-signatures`. An
   exit that does not answer raises none here. DNSSEC is classical, a recorded exception in the crypto inventory: there is no
   post-quantum algorithm a resolver validates.
+
+#### The DNSSEC algorithm
+
+Chosen per domain when DNSSEC is turned on (`dnssec_algorithm` in a `domain-add` or `domain-change` plan, or the list on the form):
+
+| Number | Algorithm | When |
+| :--- | :--- | :--- |
+| 13 | ECDSA P-256 | the default: every resolver that checks DNSSEC has to know it |
+| 14 | ECDSA P-384 | a larger curve; signatures are half as long again |
+| 15 | Ed25519 | small and fast; some older resolvers do not know it and treat the domain as unsigned |
+
+Ask first whether your registrar takes DS records of 14 or 15: not all do. RSA and the SHA-1 algorithms are not offered. A domain
+signed before there was a choice stays on 13, with the key and the DS it has.
+
+**The algorithm stays while the domain is signed.** A plan that changes it is refused: with the old DS still at the registrar and
+only a new key in the zone, every resolver that checks DNSSEC would refuse the domain. The rollover that keeps a domain signed
+throughout (both keys signing, the DS swapped, then the old key removed: RFC 6781, section 4.1.4) is not built. Until it is, change
+the algorithm by way of an unsigned domain. It stays reachable, but its answers are not protected by DNSSEC in between:
+
+1. At the registrar, take the domain's DS records away.
+2. Wait until the parent zone no longer gives them (`dig DS example.org`) and their TTL has passed since then (often a day).
+3. On the Domains page, **Change…** the domain and turn DNSSEC off. Wait until each exit serves it unsigned
+   (`dig DNSKEY example.org @<the exit's address>` gives no answer): three hours at most.
+4. **Change…** it again, turn DNSSEC on and give the new algorithm. Wait until each exit gives the new DNSKEY, then for the longest
+   TTL in the zone, so no resolver still holds an unsigned answer.
+5. Give the registrar the new DS records the page shows.
+
+Doing step 3 before step 2 is over makes the domain unreachable for everyone whose resolver checks DNSSEC.
 
 ### At a DNS provider
 
@@ -263,7 +291,7 @@ Hybrid where a standard allows it, a recorded exception in the crypto inventory 
 
 | Row | What | Status |
 | :--- | :--- | :--- |
-| `dns-dnssec` | DNSSEC signatures, ECDSA P-256 | classical exception, when a domain has it on |
+| `dns-dnssec` | DNSSEC signatures, ECDSA P-256, or P-384 or Ed25519 where a domain chose it | classical exception, when a domain has it on |
 | `dns-tsig` | zone transfers and NOTIFY between the hidden primary and the exits: TSIG HMAC-SHA256, inside WireGuard with a preshared key; each exit's key sealed to it with X25519 + ML-KEM-1024 | exception (DNS has nothing else; HMAC itself is symmetric) |
 | `dns-provider-tls` | the providers' APIs: TLS with X25519MLKEM768 offered first; the provider chooses. OVH's request signature is SHA-1 of its own scheme | classical exception, when a provider is in use |
 | `dns-primary-api` | the controller to the hidden primary's API: the link's TLS 1.3, hybrid groups first, the certificate pinned | hybrid |
@@ -283,6 +311,7 @@ database.
 | :--- | :--- |
 | Records, validation, zone files, AXFR import | unit tests (`test_edge_dnsrecords.py`) |
 | Plans, managed records, pins and overrides, drift, import and export, the hidden primary's zones, their SOA and its repair, its serial at each signing, the alert on signatures running out, one exit as `ns1` and `ns2`, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped API and its refusals, the LAN pushes, the wizard's domains | unit and route tests against stand-ins (`test_edge_dns.py`, `test_edge_dnsproviders.py`) |
+| Each DNSSEC algorithm offered signing a domain, its answers validated from the DS shown; a domain unsigned and signed again with another | the pinned PowerDNS image in Docker, dnspython as the validator (`test_edge_dns_live.Signing`) |
 | deSEC, Hetzner, Cloudflare, OVH, Gandi, Technitium, Pi-hole, AdGuard Home, OPNsense | **stand-ins of their APIs only**, written from their documentation: never the real services |
 | PowerDNS as the hidden primary and an exit's NSD transferring with its TSIG key, following a NOTIFY, refusing a transfer without a key | the pinned PowerDNS image and the exit's image in Docker (`test_edge_dns_live.HiddenPrimary`) |
 | acme.sh's own `dns_pdns` against the PowerDNS-compatible API, with Pebble validating the TXT at the hidden primary; a change outside a key's scope refused | the exit's image, the pinned PowerDNS and Pebble images in Docker (`test_edge_dns_live.AcmeDnsPdns`) |
