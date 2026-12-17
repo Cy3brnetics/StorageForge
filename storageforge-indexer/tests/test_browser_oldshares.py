@@ -205,7 +205,7 @@ class BrowserOldShares(unittest.TestCase):
 
     def test_the_wizard_waits_for_the_check_before_offering_it(self):
         held = []
-        self.page.route('**/api/shares/old?host=nas', held.append)          # held until the test has seen the button disabled
+        self.page.route('**/api/shares/old?host=nas', lambda route: held.append(route))          # held until the test has seen the button disabled
         self.page.evaluate("""() => { SM.old.delete('nas'); const d = T.docs.get('nas'); const i = d.bp.exports.findIndex((e) => e.path === '/tank/z');
                                        openShareWizard({ host: 'nas', index: i, share: d.bp.exports[i], takeover: true }); }""")
         b = self.page.locator('.swdlg button:has-text("Remove it from the host instead…")')

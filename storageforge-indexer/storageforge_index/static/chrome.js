@@ -207,6 +207,104 @@ function sfBrandSlot() {
     name ? sfNode('b', { title: name }, name) : null);
 }
 
+// On small screens the same controls move into a modal sheet. The browser handles
+// focus containment and Escape. Restore the sidebar before following an in-page link.
+function sfNavigationSheet(sidebar, toggle) {
+  const small = matchMedia('(max-width: 1000px)');
+  const sheet = sfNode('dialog', {class: 'sf-sheet', 'aria-label': t('chrome.menu')});
+  const marker = document.createComment('sidebar');
+  sidebar.before(marker);
+  const close = () => {
+    if (!sheet.open) return;
+    sheet.close();
+    marker.after(sidebar);
+    sheet.remove();
+    toggle.textContent = t('chrome.menu');
+    toggle.setAttribute('aria-expanded', 'false');
+    if (small.matches) toggle.focus({preventScroll: true});
+  };
+  toggle.addEventListener('click', () => {
+    if (sheet.open) { close(); return; }
+    toggle.textContent = t('setup.close');
+    toggle.setAttribute('aria-expanded', 'true');
+    document.body.append(sheet);
+    sheet.append(sidebar);
+    sheet.showModal();
+    toggle.focus();
+  });
+  small.addEventListener('change', close);
+  sheet.addEventListener('cancel', ev => { ev.preventDefault(); close(); });
+  sheet.addEventListener('click', ev => {
+    if (ev.target.closest('[data-tab]')) requestAnimationFrame(() => document.getElementById('panel')?.scrollIntoView({block:'nearest'}));
+    if (ev.target === sheet || ev.target.closest('a, [data-tab], [data-sec], [data-view], [data-sub], [data-wb], [data-v], #mg-tree button, .sf-status button, #prefs, #sf-find')) close();
+  }, {capture:true});
+  sheet.addEventListener('submit', ev => { if (ev.target.id === 'sform') close(); });
+}
+
+// Branches fold independently of permissions. A deep link reopens the branch
+// containing its destination. Each account keeps its own layout.
+function sfNavigationTree(sidebar, user) {
+  const key = 'sf.tree.' + user + '.' + sidebar.dataset.here;
+  const stored = sfRecall(key, [], user);
+  const folded = new Set(Array.isArray(stored) ? stored : []);
+  const current = '[aria-current="page"], [aria-selected="true"], [aria-pressed="true"], .on';
+  const groups = new WeakMap();
+  function branch(head, items, id) {
+    if (!items.length) return;
+    const set = (closed) => {
+      head.setAttribute('aria-expanded', String(!closed));
+      items.forEach(item => item.classList.toggle('sf-folded', closed));
+      if (closed !== folded.has(id)) {
+        if (closed) folded.add(id); else folded.delete(id);
+        sfStash(key, [...folded], user);
+      }
+      head.dispatchEvent(new CustomEvent('sf:branch', {bubbles:true}));
+    };
+    head.classList.add('sf-branch');
+    head.removeAttribute('aria-hidden');
+    head.setAttribute('role', 'button');
+    head.tabIndex = 0;
+    head.addEventListener('click', () => set(!folded.has(id)));
+    head.addEventListener('keydown', ev => {
+      if (!['Enter', ' ', 'ArrowRight', 'ArrowLeft'].includes(ev.key)) return;
+      ev.preventDefault();
+      if (ev.key === 'ArrowRight' && !folded.has(id)) {
+        items.find(item => item.getClientRects().length && !item.disabled)?.focus();
+        return;
+      }
+      set(ev.key === 'ArrowLeft' || (ev.key !== 'ArrowRight' && !folded.has(id)));
+    });
+    const update = () => { head.hidden = items.every(item => item.hidden); };
+    update();
+    set(folded.has(id) && !items.some(item => item.matches(current)));
+    for (const item of items) groups.set(item, {set, update});
+  }
+  function register() {
+    for (const head of sidebar.querySelectorAll('.sf-group, .rgroup, .sec-navlabel, .wb-nav-grp > .mg-tree-lbl')) {
+      if (head.classList.contains('sf-branch')) continue;
+      const items = [];
+      for (let el = head.nextElementSibling; el && el.matches('button, a'); el = el.nextElementSibling) items.push(el);
+      branch(head, items, head.dataset.group || head.dataset.i18n || head.textContent);
+    }
+  }
+  register();
+  // Network and Security rebuild their navigation when permissions arrive.
+  const navChanges = new MutationObserver(register);
+  for (const nav of sidebar.querySelectorAll('#wbnav, #sec-subnav')) {
+    navChanges.observe(nav, {childList:true});
+  }
+  const observer = new MutationObserver(records => {
+    for (const {target, attributeName} of records) {
+      const group = groups.get(target);
+      if (!group) continue;
+      if (attributeName === 'hidden') group.update();
+      if (target.classList.contains('sf-folded') && target.matches(current)) group.set(false);
+    }
+  });
+  observer.observe(sidebar.querySelector('.sf-context'), {subtree:true, attributes:true,
+    attributeFilter:['aria-selected', 'aria-pressed', 'aria-current', 'hidden']});
+}
+
 /* A single sidebar for all workspaces. Each page supplies its own middle section in the HTML. */
 async function sfMountSidebar(sidebar) {
   const here = sidebar.dataset.here;
@@ -214,12 +312,18 @@ async function sfMountSidebar(sidebar) {
   const pages = sfNode('nav', { id: 'sf-pages', 'aria-label': t('chrome.pages') });
   const toggle = sfNode('button', { id: 'hmore', type: 'button', class: 'sf-btn ghost sf-menu-toggle',
     'aria-expanded': 'false', 'aria-controls': 'sf-pages sf-account' }, t('chrome.menu'));
-  toggle.addEventListener('click', () => {
-    toggle.setAttribute('aria-expanded', String(sidebar.toggleAttribute('data-open')));
-  });
+  sfNavigationSheet(sidebar, toggle);
+  const context = sidebar.querySelector('.sf-context');
+  context.id = 'sf-context';
+  toggle.setAttribute('aria-controls', 'sf-pages sf-context sf-account');
+  const title = [...SF_PAGES, SF_SEARCH_PAGE].find(([key]) => key === here)?.[2];
+  const find = sfNode('button', {class:'sf-btn ghost', type:'button', id:'sf-find', onclick:sfPalette},
+    sfPageIcon('search'), t('main.commands'), sfNode('kbd', {}, 'Ctrl K'));
+  const heading = sfNode('div', {class:'sf-section-head'}, sfNode('strong', {}, title), find);
+  sidebar.insertBefore(heading, context);
   // White label: the operator's name and logo when an admin set them (branding.py writes them into the page), and no brand slot at all
   // when not, so the site chip, the page links and the page's own title take its place. The head row keeps the small-screen menu button.
-  const head = sfNode('div', { class: 'sf-head' }, sfBrandSlot(), toggle);
+  const head = sfNode('div', { class: 'sf-head' }, sfBrandSlot(), sfNode('strong', {class:'sf-mobile-title'}, title), toggle);
   const markBare = () => head.classList.toggle('bare', !head.querySelector('.sf-brand, .sf-site'));
   markBare();
   sidebar.prepend(sfNode('div', { class: 'sf-global sf-chrome' }, head, pages));
@@ -265,6 +369,33 @@ async function sfMountSidebar(sidebar) {
 
   let me;
   try { me = await sfMe(); } catch { return; }
+  sfNavigationTree(sidebar, me.username);
+  const mode = sfNode('div', {class:'sf-modes', role:'group', 'aria-label':t('prefs.tools')});
+  let lastMode;
+  const reflect = (prefs) => {
+    const advanced = prefs.tools === 'advanced';
+    if (lastMode === advanced) return;
+    lastMode = advanced;
+    for (const b of mode.children) b.setAttribute('aria-pressed', String(b.dataset.tools === (advanced ? 'advanced' : 'simple')));
+    for (const group of sidebar.querySelectorAll('details.sf-options')) {
+      const changed = [...group.querySelectorAll('input,select')].some(field => {
+        if (field.type === 'checkbox') return field.checked !== field.defaultChecked;
+        if (field.tagName === 'SELECT') return field.selectedIndex > 0;
+        return field.value !== field.defaultValue;
+      });
+      if (advanced || !changed) group.open = advanced;
+    }
+  };
+  for (const [tools, label] of [['simple', t('prefs.simple')], ['advanced', t('prefs.advanced')]]) {
+    mode.append(sfNode('button', {type:'button', 'data-tools':tools, onclick:() => {
+      const prefs = {...sfPrefsRead(me.username), tools};
+      sfPrefsApply(prefs);
+      sfPrefsSave(prefs, me.username);
+    }}, label));
+  }
+  account.before(mode);
+  reflect(sfPrefsRead(me.username));
+  document.addEventListener('sf:prefs', ev => reflect(ev.detail));
   const perms = new Set(me.permissions || []);
   const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter((link) => sfHasNeed(perms, link[3]) && sfLinkOn(link)).map((link) => link.slice(0, 4));
   if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
@@ -379,6 +510,7 @@ async function sfBrandingDialog() {
 /* Theme, density and reduced motion, kept in this browser for the account (kernel.js: sfPrefsRead, sfPrefsApply, sfPrefsSave), and applied as
    they are chosen. Nothing here goes to the server. Opened from the user menu, the main page's header and the command palette. */
 const SF_PREF_FIELDS = [
+  ['tools', t('prefs.tools'), [['simple', t('prefs.simple')], ['advanced', t('prefs.advanced')]]],
   ['theme', t('prefs.theme'), [['system', t('prefs.system')], ['light', t('prefs.theme.light')], ['dark', t('prefs.theme.dark')]]],
   ['density', t('prefs.density'), [['comfortable', t('prefs.density.comfortable')], ['compact', t('prefs.density.compact')]]],
   ['motion', t('prefs.motion'), [['system', t('prefs.system')], ['reduce', t('prefs.motion.reduce')]]],

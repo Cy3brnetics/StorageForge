@@ -733,15 +733,20 @@ function initCanvas() {
     },
   });
   const tool = (label, fn, title, id) => { const b = button(label, fn, 'btn ghost sm'); b.title = title; if (id) b.id = id; return b; };
+  const more = button(t('main.more_tools'), () => {
+    more.setAttribute('aria-expanded', String(more.getAttribute('aria-expanded') !== 'true'));
+  }, 'btn ghost sm sf-extra-toggle');
+  more.setAttribute('aria-expanded', 'false');
   topo.append(T.world, T.note, T.tableBox,
     el('div', { class: 'ttools', role: 'toolbar', 'aria-label': 'Canvas' },
       tool('−', () => zoomBy(1 / 1.2), 'Zoom out (−)'), T.zoomLbl, tool('+', () => zoomBy(1.2), 'Zoom in (+)'),
       tool('Fit', fitView, 'Fit everything on screen (F)'),
-      tool('Auto-layout', autoLayout, 'Forget the saved positions and lay the tables out again'),
-      tool('Collapse all', toggleAll, 'Collapse or expand every table', 'tcollapse'),
-      tblBtn, tierSel,
-      tool('Shares', () => openSharesManager(), 'See, edit and remove the shares (NFS, SMB and the driver protocols) on these hosts'),
-      tool('Partitions', () => { if (typeof openPartitionManager === 'function') openPartitionManager(S.host || null); }, 'Create, edit, format, wipe and delete partitions, drives and files'),
+      tblBtn, tierSel, more,
+      el('span', { class: 'sf-extra-actions' },
+        tool('Auto-layout', autoLayout, 'Forget the saved positions and lay the tables out again'),
+        tool('Collapse all', toggleAll, 'Collapse or expand every table', 'tcollapse'),
+        tool('Shares', () => openSharesManager(), 'See, edit and remove the shares (NFS, SMB and the driver protocols) on these hosts'),
+        tool('Partitions', () => { if (typeof openPartitionManager === 'function') openPartitionManager(S.host || null); }, 'Create, edit, format, wipe and delete partitions, drives and files')),
       el('span', { class: 'tsep' }), T.find, T.findN),
     el('details', { class: 'tlegend' }, el('summary', {}, 'Legend'),
       el('div', { class: 'tleg' },
