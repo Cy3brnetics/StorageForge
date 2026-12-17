@@ -17,6 +17,8 @@
     <label class="field"><span data-i18n="search.hosts">Hosts</span><select id="shost" multiple size="3" aria-label="Hosts" data-i18n-attr="aria-label:search.hosts"><option value="" data-i18n="search.all_hosts">All hosts</option></select></label>
     <label class="field"><span data-i18n="search.type">Type</span><select id="stype"><option value="" data-i18n="search.any">Any</option><option value="f" data-i18n="search.files">Files</option><option value="d" data-i18n="search.directories">Directories</option><option value="l" data-i18n="search.symlinks">Symlinks</option></select></label>
     <label class="field"><span data-i18n="search.extensions">Extensions</span><input id="sexts" type="text" placeholder="mkv,iso" aria-label="Extensions" data-i18n-attr="placeholder:search.mkv_iso;aria-label:search.extensions"></label>
+    <details class="sf-options">
+      <summary data-i18n="search.filters">More filters</summary>
     <label class="field"><span data-i18n="search.under_path">Under path</span><input id="sunder" type="text" placeholder="/srv/media" aria-label="Under path" data-i18n-attr="placeholder:search.srv_media;aria-label:search.under_path"></label>
     <label class="field"><span data-i18n="search.path_contains">Path contains</span><input id="spath" type="text" placeholder="invoices" aria-label="Path contains" data-i18n-attr="placeholder:search.invoices;aria-label:search.path_contains"></label>
     <label class="field"><span data-i18n="search.min_size">Min size</span><input id="sgt" type="text" placeholder="100M" size="7" aria-label="Min size" data-i18n-attr="aria-label:search.min_size"></label>
@@ -26,6 +28,7 @@
     <label class="field"><span data-i18n="search.sort">Sort</span><select id="ssort"><option value="path" data-i18n="search.path">Path</option><option value="name" data-i18n="search.name">Name</option><option value="size" data-i18n="search.size">Size</option><option value="mtime" data-i18n="search.modified">Modified</option><option value="host" data-i18n="search.host">Host</option></select></label>
     <label class="check"><input id="sdesc" type="checkbox"><span data-i18n="search.desc">Desc</span></label>
     <label class="field"><span data-i18n="search.limit">Limit</span><input id="slimit" type="number" min="1" max="500" value="200" size="5" aria-label="Limit" data-i18n-attr="aria-label:search.limit"></label>
+    </details>
     <button class="btn pri" type="submit" data-i18n="search.search">Search</button>
   </form>
     </div>
