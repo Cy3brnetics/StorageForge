@@ -380,6 +380,39 @@ class PublishAtStart(unittest.TestCase):
                 self.assertIn('new bundles for exit1', err)
                 self.assertLessEqual(self.e.audit().count(('system', 'net-publish', 'failed')) - failed, 1, 'not a line a minute in the audit log')
 
+    def test_a_later_try_says_each_error_once_and_short(self):
+        from storageforge_edge import edgenet
+        locked, long = sqlite3.OperationalError('database is locked'), edgenet.NetError('x' * 5000 + '\nsecond line')
+        tried, err = self.serve_with([locked] * 5 + [long] * 4 + [locked] * 3, minutes=14)
+        later = [line for line in err.splitlines() if 'tried every minute' in line]
+        self.assertEqual(tried, 13, 'a try a minute all the same')
+        self.assertEqual(len(later), 2, later)
+        self.assertTrue(later[0].endswith(': database is locked'))
+        self.assertTrue(later[1].endswith(': ' + 'x' * 300), 'the first line, cut at 300')
+        self.assertNotIn('second line', err.split('tried every minute', 1)[1])
+
+    def test_a_later_try_quotes_nothing_of_the_file_it_failed_on(self):
+        from storageforge_edge import cli
+        secret = 'bm90YXJlYWxoYXNo'
+        users = self.e.ctl.authelia_dir / 'users_database.yml'
+        users.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for body in (f'users:\n  ann:\n    password: "$argon2id$v=19${secret}\n', f'users:\n  ann:\n    password: $argon2id${secret}: x: y\n',
+                     f'users:\n  ann:\n    password: *{secret}\n', f'users:\n  ann:\n    password: !{secret} x\n'):
+            with self.subTest(body=body):
+                users.unlink(missing_ok=True)
+                keys.write_private(users, body.encode())
+                told = set()
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertFalse(cli._compile_at_start(self.e.ctl, told))
+                    self.assertFalse(cli._compile_at_start(self.e.ctl, told))
+                said = err.getvalue()
+                self.assertEqual(len(said.splitlines()), 1, said)
+                self.assertRegex(said, r'Error at line \d+ of the file it read \(authelia\.py:\d+\)')
+                for part in (secret, secret[:6], 'argon2', 'password'):
+                    self.assertNotIn(part, said)
+        for exc in (KeyError(secret), ValueError(f'invalid literal: {secret}'), RuntimeError(secret)):
+            self.assertEqual(cli._why(exc), type(exc).__name__)
+
     def test_a_start_that_published_is_not_run_again_by_the_upkeep(self):
         self.assertEqual(self.serve_with([], minutes=3)[0], 1)
 

@@ -90,13 +90,15 @@ import json
 import os
 import shlex
 import socket
+import sqlite3
 import ssl
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
-from . import access, admin, authelia, backup, bootstrap, brand, bundles, controller, edgedevices, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
+from . import access, admin, authelia, backup, bootstrap, brand, bundles, controller, edgedevices, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, seal, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -948,14 +950,37 @@ def _alerts(args, ctl: Controller) -> int:
 
 
 # ── serving ─────────────────────────────────────────────────────────
-def _compile_at_start(ctl: Controller, again: bool = False) -> bool:
+MAX_WHY = 300
+
+
+def _why(exc: Exception) -> str:
+    """An error in one short line that quotes no file. Only these errors' own words are used: a YAML error quotes the line it stopped
+    at (in the users file, a password's hash), and a KeyError or a plain ValueError what it was given. Of any other error: its type,
+    the line of the file for a YAML one, and where in this code it came up."""
+    if isinstance(exc, (edgenet.NetError, bundles.BundleError, seal.SealError, sqlite3.Error, OSError)):
+        text = (str(exc).splitlines() or [''])[0]
+        return ''.join(ch if ch.isprintable() else '?' for ch in text)[:MAX_WHY] or type(exc).__name__
+    mark = getattr(exc, 'problem_mark', None)
+    ours = [f for f in traceback.extract_tb(exc.__traceback__) if 'storageforge_' in os.path.dirname(f.filename)]
+    return (type(exc).__name__ + (f' at line {mark.line + 1} of the file it read' if mark else '')
+            + (f' ({os.path.basename(ours[-1].filename)}:{ours[-1].lineno})' if ours else ''))[:MAX_WHY]
+
+
+def _compile_at_start(ctl: Controller, told: set[str] | None = None) -> bool:
     """The nodes' files compiled again by this code, a bundle only where they changed (publish.at_start). False when that failed:
-    serving goes on, and the upkeep calls it again (again) until it has worked, so no node is left with what the old code wrote."""
+    serving goes on, and the upkeep calls it again every minute until it has worked, so no node is left with what the old code wrote.
+    told: the errors those later tries have said, each one said once (_why)."""
     from . import publish
     try:
         with ctl.connect() as conn:
-            done = publish.at_start(ctl, conn, again=again)
+            done = publish.at_start(ctl, conn, again=told is not None)
     except Exception as exc:        # noqa: BLE001 -- said, and tried again in a minute
+        if told is not None:
+            why = _why(exc)
+            if why not in told:
+                told.add(why)
+                print(f'storageforge-edge: the bundles are still not compiled again, tried every minute: {why}', file=sys.stderr)
+            return False
         print(f'storageforge-edge: the bundles were not compiled again at start: {exc}', file=sys.stderr)
         return False
     said = f'not published ({done["failed"]})' if done.get('failed') else \
@@ -1009,9 +1034,10 @@ def _serve(args, ctl: Controller) -> int:
         # the retention (14 days) and the alerts, every minute (monitor.tick); a failure is said and the next minute tries again.
         # The bundles too, while the compile at start has not worked
         nonlocal compiled
+        told = set()
         while True:
             time.sleep(monitor.TICK)
-            compiled = compiled or _compile_at_start(ctl, again=True)
+            compiled = compiled or _compile_at_start(ctl, told)
             try:
                 monitor.tick(ctl)
             except Exception as exc:        # noqa: BLE001
