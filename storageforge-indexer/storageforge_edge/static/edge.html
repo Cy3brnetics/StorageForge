@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nodes</title>
+<title>Overview</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/shell.css">
 <link rel="stylesheet" href="/edge.css">
@@ -13,38 +13,87 @@
 
 <main id="signin" class="center" hidden>
   <div class="card narrow">
-    <h1>Not signed in</h1>
+    <h1 id="signintitle">Not signed in</h1>
     <p id="signinmsg" class="muted">Open this page through its sign-in portal: reload it, and the portal asks you to sign in.</p>
     <button class="btn pri" type="button" id="reload">Reload</button>
   </div>
 </main>
 
-<div id="app" hidden>
+<div id="app" class="simple" hidden>
   <header class="top">
+    <button id="menubtn" class="btn ghost icon" type="button" aria-label="Menu" aria-controls="tabs" aria-expanded="false" data-icon="menu"></button>
     <div id="brand" class="brand" hidden><img id="brandlogo" alt="" hidden><b id="brandname"></b></div>
-    <nav id="tabs" aria-label="Sections">
-      <button data-tab="nodes" class="tab">Nodes</button>
-      <button data-tab="tokens" class="tab">Tokens</button>
-      <button data-tab="resources" class="tab">Resources</button>
-      <button data-tab="exits" class="tab">Exits <span id="exitbadge" class="badge" hidden></span></button>
-      <button data-tab="monitor" class="tab">Monitoring <span id="alertbadge" class="badge" hidden></span></button>
-      <button data-tab="visitors" class="tab">Visitors</button>
-      <button data-tab="lists" class="tab">Rule lists</button>
-      <button data-tab="devices" class="tab">Devices</button>
-      <button data-tab="workers" class="tab">Workers</button>
-      <button data-tab="sites" class="tab">Sites</button>
-      <button data-tab="domains" class="tab">Domains <span id="dnsbadge" class="badge" hidden></span></button>
-      <button data-tab="network" class="tab">Network</button>
-      <button data-tab="relays" class="tab">Relays</button>
-      <button data-tab="setup" class="tab" data-need="change">Set up hosts</button>
-      <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
-      <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
-      <button data-tab="settings" class="tab">Settings</button>
-      <button data-tab="crypto" class="tab">Crypto</button>
-    </nav>
-    <div class="who"><span id="whoami"></span> <a id="signout" class="btn ghost sm" href="/authelia/logout">Sign out</a></div>
+    <h1 id="pagetitle">Overview</h1>
+    <span class="spacer"></span>
+    <div id="chips" class="chips" aria-label="Status"></div>
+    <button id="traybtn" class="btn" type="button" data-icon="changes" aria-label="Changes waiting"><span class="label">Changes</span> <span id="traycount" class="badge accent" hidden></span></button>
+    <div class="menuwrap">
+      <button id="accountbtn" class="btn ghost account" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="accountmenu"><span id="avatar" class="avatar" aria-hidden="true"></span><span id="whoami"></span></button>
+      <div id="accountmenu" class="menu" hidden>
+        <div class="menutext"><b id="whoname"></b><span id="whorole" class="small"></span></div>
+        <hr>
+        <div class="menurow"><span>Theme</span>
+          <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-choice="system" aria-pressed="true">System</button><button type="button" data-theme-choice="light" aria-pressed="false">Light</button><button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button></div></div>
+        <div class="menurow"><span>Mode</span>
+          <div class="seg modeswitch" role="group" aria-label="Mode"><button type="button" data-mode="simple" aria-pressed="true">Simple</button><button type="button" data-mode="advanced" aria-pressed="false">Advanced</button></div></div>
+        <hr>
+        <a id="signout" class="danger" href="/authelia/logout" data-icon="signout">Sign out</a>
+      </div>
+    </div>
   </header>
-  <p id="banner" class="msg bad" hidden></p>
+
+  <nav id="tabs" aria-label="Sections">
+    <button id="navclose" class="btn ghost icon navclose" type="button" aria-label="Close the menu" data-icon="close"></button>
+    <button data-tab="nodes" class="tab" data-icon="overview">Overview</button>
+    <button data-tab="plans" class="tab" data-icon="changes">Changes <span id="planbadge" class="badge" hidden></span></button>
+    <div class="navgroup" data-group="publish">
+      <button class="navhead" type="button" aria-expanded="true">Publish</button>
+      <button data-tab="resources" class="tab" data-icon="globe">Services</button>
+      <button data-tab="domains" class="tab" data-icon="at">Domains <span id="dnsbadge" class="badge" hidden></span></button>
+      <button data-tab="workers" class="tab adv" data-icon="code">Edge functions</button>
+    </div>
+    <div class="navgroup" data-group="access">
+      <button class="navhead" type="button" aria-expanded="true">Access</button>
+      <button data-tab="devices" class="tab" data-icon="phone">Devices</button>
+      <button data-tab="lists" class="tab adv" data-icon="list">Access lists</button>
+    </div>
+    <div class="navgroup" data-group="hosts">
+      <button class="navhead" type="button" aria-expanded="true">Hosts</button>
+      <button data-tab="exits" class="tab" data-icon="exit">Exits <span id="exitbadge" class="badge bad" hidden></span></button>
+      <button data-tab="sites" class="tab" data-icon="site">Sites</button>
+      <button data-tab="setup" class="tab" data-need="change" data-icon="plus">Add a host</button>
+      <button data-tab="network" class="tab adv" data-icon="network">Edge network</button>
+      <button data-tab="relays" class="tab adv" data-icon="relay">Relays</button>
+      <button data-tab="tokens" class="tab adv" data-icon="key">Enrolment tokens</button>
+    </div>
+    <div class="navgroup" data-group="watch">
+      <button class="navhead" type="button" aria-expanded="true">Watch</button>
+      <button data-tab="monitor" class="tab" data-icon="activity">Alerts &amp; traffic <span id="alertbadge" class="badge bad" hidden></span></button>
+      <button data-tab="visitors" class="tab" data-icon="map">Visitors</button>
+    </div>
+    <div class="navgroup" data-group="admin">
+      <button class="navhead" type="button" aria-expanded="true">Admin</button>
+      <button data-tab="settings" class="tab" data-icon="gear">Settings</button>
+      <button data-tab="audit" class="tab adv" data-need="audit" data-icon="scroll">Audit log</button>
+      <button data-tab="crypto" class="tab adv" data-icon="shield">Crypto</button>
+    </div>
+    <div class="navfoot">
+      <div id="modeswitch" class="seg modeswitch" role="group" aria-label="Mode"><button type="button" data-mode="simple" aria-pressed="true">Simple</button><button type="button" data-mode="advanced" aria-pressed="false">Advanced</button></div>
+      <p class="help">Advanced shows expert pages and settings. Saved in this browser.</p>
+      <a href="/licences">Open-source licences</a>
+    </div>
+  </nav>
+  <div id="navscrim" class="scrim" hidden></div>
+
+  <div class="bannerbox"><p id="banner" class="msg bad" hidden></p><button id="bannerclose" class="btn ghost sm icon msgclose" type="button" aria-label="Dismiss" data-icon="close"></button></div>
+  <div class="notes">
+    <p id="modenote" class="callout" hidden><span class="grow">The page now opens in Simple mode. Switch to Advanced for everything.</span>
+      <button id="modenoteadv" class="btn sm" type="button">Switch to Advanced</button>
+      <button id="modenoteclose" class="btn ghost sm icon" type="button" aria-label="Dismiss" data-icon="close"></button></p>
+    <p id="advnote" class="callout" hidden><span class="grow">This is an advanced page.</span>
+      <button id="advshow" class="btn sm" type="button">Show advanced options</button></p>
+  </div>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
 
   <section id="tab-nodes" class="tab-body">
     <div class="cards" id="ovcards"></div>
@@ -667,6 +716,7 @@
     <table id="crypto"><thead><tr><th>Where</th><th>What</th><th>Uses</th><th>Status</th><th>Detail</th></tr></thead><tbody></tbody></table>
   </section>
 </div>
+<script src="/shell.js"></script>
 <script src="/edge.js"></script>
 </body>
 </html>

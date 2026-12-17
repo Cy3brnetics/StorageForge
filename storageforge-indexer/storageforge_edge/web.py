@@ -44,7 +44,7 @@ SECURITY_HEADERS = {
 }
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 FILES = {'/': ('edge.html', 'text/html'), '/edge.js': ('edge.js', 'text/javascript'), '/edge.css': ('edge.css', 'text/css'),
-         '/shell.css': ('shell.css', 'text/css'),
+         '/shell.css': ('shell.css', 'text/css'), '/shell.js': ('shell.js', 'text/javascript'),
          '/licences': ('licences.html', 'text/html'), '/worldmap.json': ('worldmap.json', 'application/json')}
 SIGN_OUT = '/authelia/logout'
 

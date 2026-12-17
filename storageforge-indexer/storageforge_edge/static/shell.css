@@ -100,8 +100,8 @@ svg { flex: none; }
 
 /* ── layout: header, sidebar, main column, dock ───────────────────── */
 #app:not([hidden]) { display: grid; min-height: 100vh; min-height: 100dvh;
-  grid-template-columns: var(--side-w) minmax(0, 1fr); grid-template-rows: var(--head-h) auto 1fr;
-  grid-template-areas: "head head" "side banner" "side main"; }
+  grid-template-columns: var(--side-w) minmax(0, 1fr); grid-template-rows: var(--head-h) auto auto 1fr;
+  grid-template-areas: "head head" "side banner" "side note" "side main"; }
 #app > header { grid-area: head; position: sticky; top: 0; z-index: 40; display: flex; align-items: center; gap: var(--s3);
   height: var(--head-h); padding: 0 var(--s4) 0 var(--s5); background: var(--surface); border-bottom: 1px solid var(--border); }
 #app > header .spacer, .grow { flex: 1; }
@@ -128,23 +128,24 @@ svg { flex: none; }
 .pagehead { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 .pagehead h1 { flex: 1; min-width: 0; }
 
-#banner { grid-area: banner; position: sticky; top: calc(var(--head-h) + var(--s2)); z-index: 30; margin: var(--s4) var(--s7) 0;
-  max-width: var(--main-w); box-shadow: var(--shadow-1); }
-
-/* Until the page's markup has its own header, nav#tabs sits inside header.top: lay its parts out on the same grid. */
-#app:has(> header.top > #tabs) > header.top { display: contents; }
-#app:has(> header.top > #tabs)::before { content: ""; grid-area: head; background: var(--surface); border-bottom: 1px solid var(--border); }
-#app:has(> header.top > #tabs) #brand { grid-area: head; align-self: center; justify-self: start; padding-left: var(--s5); z-index: 1; }
-#app:has(> header.top > #tabs) .who { grid-area: head; align-self: center; justify-self: end; padding-right: var(--s4); z-index: 1; }
-#app:has(> header.top > #tabs) #tabs { top: 0; height: 100vh; height: 100dvh; }
-#app:has(> header.top > #tabs) #banner { top: var(--s2); }
+.bannerbox { grid-area: banner; position: sticky; top: calc(var(--head-h) + var(--s2)); z-index: 30; margin: var(--s4) var(--s7) 0;
+  max-width: var(--main-w); }
+.bannerbox:has(> #banner[hidden]) { display: none; }
+#banner { box-shadow: var(--shadow-1); }
+.bannerbox .msgclose { color: inherit; }
+/* Notes about the page itself (an advanced page in simple mode, the one-time mode notice), above the page. */
+.notes { grid-area: note; width: 100%; max-width: calc(var(--main-w) + 2 * var(--s7)); margin: 0 auto; padding: var(--s4) var(--s7) 0;
+  display: flex; flex-direction: column; gap: var(--s2); }
+.notes:not(:has(> :not([hidden]))) { display: none; }
+.notes .callout { margin: 0; align-items: center; flex-wrap: wrap; }
+.notes .callout > .grow { flex: 1 1 260px; }
 
 /* The dock: a drawer or the tray, to the right of the main column; at 1100 px and wider it pushes the column aside. */
 .drawer:not([hidden]), .tray:not([hidden]) { position: fixed; top: var(--head-h); right: 0; bottom: 0; z-index: 45; width: var(--dock-w);
   display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); margin: 0;
   border-radius: 0; padding: 0; gap: 0; overflow: hidden; animation: shell-slide 200ms var(--ease); }
 .tray:not([hidden]) { z-index: 46; }
-#app.dock > .tab-body, #app.dock > main, #app.dock #banner { margin-right: var(--dock-w); }
+#app.dock > .tab-body, #app.dock > main, #app.dock > .bannerbox, #app.dock > .notes { margin-right: var(--dock-w); }
 @media (min-width: 1100px) { #app.dock > .tab-body, #app.dock > main { max-width: none; } }
 .dockhead { display: flex; align-items: center; gap: var(--s2); min-height: var(--head-h); padding: var(--s2) var(--s3) var(--s2) var(--s5);
   border-bottom: 1px solid var(--border); background: var(--surface); }
@@ -176,6 +177,14 @@ svg { flex: none; }
   margin-right: 4px; transition: transform 150ms var(--ease); }
 .navhead[aria-expanded=false]::after { transform: rotate(-45deg); }
 .navgroup.folded > :not(.navhead) { display: none; }
+#app.simple .navgroup:not(:has(> .tab:not(.adv))):not(:has(> .tab.showadv)) { display: none; }
+.navhead:focus-visible, .tab:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.navfoot .seg { display: flex; }
+.navfoot .help { margin: 0; }
+#navscrim { z-index: 55; }
+.navclose { display: none; }
+#app.navopen .navclose { display: inline-flex; align-self: flex-end; margin: calc(-1 * var(--s2)) 0 var(--s1); }
+@media (min-width: 1100px) { #navscrim { display: none; } }
 .navgroup > .tab { padding-left: 14px; }
 .navfoot { margin-top: auto; padding-top: var(--s3); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--s2);
   font-size: 12px; color: var(--text-3); }
@@ -185,6 +194,18 @@ svg { flex: none; }
 .brand { display: flex; align-items: center; gap: var(--s2); font: 600 15px/20px var(--sans); color: var(--text); min-width: 0; }
 .brand img { max-height: 28px; max-width: 160px; display: block; }
 .brand b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#app > header > .brand:not([hidden]) + #pagetitle { padding-left: var(--s3); border-left: 1px solid var(--border); }
+#app > header > .brand { flex: none; max-width: 40%; }
+#traybtn { gap: 6px; }
+.account { gap: var(--s2); padding: 0 8px 0 4px; max-width: 220px; }
+.account #whoami { overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--text); }
+.avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text);
+  font: 600 13px/1 var(--sans); flex: none; }
+.menu .menutext { display: flex; flex-direction: column; gap: 2px; }
+.menu .menutext b { color: var(--text); font-size: 14px; }
+#accountmenu { min-width: 300px; }
+.menurow { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: 4px 10px; font-size: 13px; color: var(--text-2); }
+.menu > a svg, .menu > button svg { width: 18px; height: 18px; }
 .who { display: flex; align-items: center; gap: var(--s3); font-size: 13px; color: var(--text-2); white-space: nowrap; }
 .chips { display: flex; align-items: center; gap: var(--s2); }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-pill);
@@ -471,16 +492,17 @@ body > .tab-body > h1 { margin-bottom: var(--s3); }
 @media (max-width: 1099.98px) {
   :root { --side-w: 220px; }
   .tab-body { padding: var(--s5) var(--s6) var(--s8); }
-  #banner { margin: var(--s3) var(--s6) 0; }
-  #app:has(#menubtn) { grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "banner" "main"; }
+  .bannerbox { margin: var(--s3) var(--s6) 0; }
+  .notes { padding: var(--s3) var(--s6) 0; }
+  #app:has(#menubtn) { grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "banner" "note" "main"; }
   #app:has(#menubtn) #menubtn { display: inline-flex; }
   #app:has(#menubtn)::after { content: none; }
   #app:has(#menubtn) #tabs { background: var(--surface); }
   #app:has(#menubtn) #tabs { position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(300px, 85vw); height: auto; top: 0;
     transform: translateX(-102%); visibility: hidden; transition: transform 200ms var(--ease), visibility 0s linear 200ms;
     box-shadow: var(--shadow-3); padding-top: var(--s4); }
-  #app.navopen #tabs { transform: none; visibility: visible; transition: transform 200ms var(--ease); }
-  #app.dock > .tab-body, #app.dock > main, #app.dock #banner { margin-right: 0; }
+  #app.navopen:has(#menubtn) #tabs { transform: none; visibility: visible; transition: transform 200ms var(--ease); }
+  #app.dock > .tab-body, #app.dock > main, #app.dock > .bannerbox, #app.dock > .notes { margin-right: 0; }
   .drawer:not([hidden]), .tray:not([hidden]) { top: 0; width: min(var(--dock-w), 100vw); box-shadow: var(--shadow-3); z-index: 55; }
   .tray:not([hidden]) { z-index: 56; }
 }
@@ -494,7 +516,8 @@ body > .tab-body > h1 { margin-bottom: var(--s3); }
   h1 { font-size: 20px; line-height: 26px; }
   h2 { font-size: 17px; line-height: 24px; margin-top: var(--s6); }
   .tab-body { padding: var(--s4) var(--s4) var(--s8); }
-  #banner { margin: var(--s3) var(--s4) 0; }
+  .bannerbox { margin: var(--s3) var(--s4) 0; }
+  .notes { padding: var(--s3) var(--s4) 0; }
   .card { padding: var(--s4); }
   .btn { font-size: 15px; }
   .btn.sm { height: 36px; padding: 0 12px; font-size: 14px; }
@@ -513,7 +536,12 @@ body > .tab-body > h1 { margin-bottom: var(--s3); }
   .split { grid-template-columns: minmax(0, 1fr); }
   .tab { min-height: 48px; font-size: 16px; }
   .chips { display: none; }
-  .who #whoami { display: none; }
+  .who #whoami, .account #whoami, #traybtn .label { display: none; }
+  #app > header { gap: var(--s2); padding: 0 var(--s2) 0 var(--s2); }
+  #app > header > .brand { max-width: 30%; }
+  #app > header > .brand:not([hidden]) + #pagetitle { padding-left: var(--s2); }
+  .account { padding: 0 4px; }
+  .menu { position: fixed; left: var(--s2); right: var(--s2); top: calc(var(--head-h) + 4px); max-width: none; }
   .drawer:not([hidden]), .tray:not([hidden]) { inset: 0; width: 100%; border-left: 0; animation-name: shell-fade; }
   .dockfoot { padding-bottom: max(var(--s3), env(safe-area-inset-bottom)); }
 
@@ -540,21 +568,6 @@ body > .tab-body > h1 { margin-bottom: var(--s3); }
   /* Any other table scrolls sideways inside its own box rather than widening the page. */
   :not(.tablewrap) > table:not(.cards) { display: block; overflow-x: auto; max-width: 100%; }
   :not(.tablewrap) > table:not(.cards) td { overflow-wrap: break-word; min-width: 5em; max-width: 70vw; }
-}
-
-/* Until the page has its menu button, a phone gets the sections as a strip that scrolls sideways under the header. */
-@media (max-width: 719.98px) {
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) { grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: var(--head-h) auto auto 1fr; grid-template-areas: "head" "side" "banner" "main"; }
-  #app:has(> header.top > #tabs):not(:has(#menubtn))::after { content: none; }
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) #tabs { position: sticky; top: 0; z-index: 35; height: auto; background: var(--surface); flex-direction: row; gap: var(--s1);
-    overflow-x: auto; overflow-y: hidden; padding: var(--s2) var(--s3); border-right: 0; border-bottom: 1px solid var(--border);
-    scrollbar-width: none; scroll-snap-type: x proximity; }
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) #tabs::-webkit-scrollbar { display: none; }
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) .tab { width: auto; flex: none; min-height: 36px; padding: 6px 12px; font-size: 14px;
-    white-space: nowrap; scroll-snap-align: start; border-radius: var(--r-pill); }
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) .tab::before { content: none; }
-  #app:has(> header.top > #tabs):not(:has(#menubtn)) #banner { top: 60px; }
 }
 
 @media print {

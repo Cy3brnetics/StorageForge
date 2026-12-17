@@ -1,15 +1,21 @@
-// The edge controller's page. No build step and nothing from another site: this file, edge.html and edge.css. Every value from
+// The edge controller's page. No build step and nothing from another site: this file, shell.js (the frame and its helpers:
+// $, el, say, fill, pill, icon, Shell), edge.html, shell.css and edge.css. Every value from
 // the server goes into the page as text (textContent), never as HTML. Who is signed in is the sign-in portal's business: the
 // proxy in front of this page asks it about every request. Every change is a plan: made here, reviewed as a diff, applied only
 // once the person confirms it is them again with their second factor (a code or a security key, checked by the portal's service).
 'use strict';
 
-const $ = (sel, root = document) => root.querySelector(sel);
 let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', exits: 'Exits', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', workers: 'Workers', sites: 'Sites', domains: 'Domains', network: 'Network', relays: 'Relays', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+// The page title of each section: the header and the browser tab show it.
+const TITLES = { nodes: 'Overview', plans: 'Changes', resources: 'Services', domains: 'Domains', workers: 'Edge functions', devices: 'Devices',
+  lists: 'Access lists', exits: 'Exits', sites: 'Sites', setup: 'Add a host', network: 'Edge network', relays: 'Relays', tokens: 'Enrolment tokens',
+  monitor: 'Alerts & traffic', visitors: 'Visitors', settings: 'Settings', audit: 'Audit log', crypto: 'Crypto' };
+// What each role may do, in words (the account menu).
+const ROLE_WORDS = { viewer: 'Viewer: can look but not change', operator: 'Operator: can view and make changes',
+  admin: 'Admin: can change everything, settings too' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -31,31 +37,8 @@ async function api(method, path, body) {
   return data;
 }
 
-function el(tag, attrs = {}, ...kids) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') node.className = v;
-    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
-    else node.setAttribute(k, v);
-  }
-  for (const kid of kids) node.append(kid === null || kid === undefined ? '' : kid instanceof Node ? kid : String(kid));
-  return node;
-}
-
 const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : 'never');
 const may = (perm) => !!me && me.permissions.includes(perm);
-
-function say(node, text, good = false) {
-  node.textContent = text;
-  node.className = `msg ${good ? 'good' : 'bad'}`;
-  node.hidden = !text;
-}
-
-function fill(table, rows) {
-  const tbody = $('tbody', table);
-  tbody.replaceChildren(...rows.map((cells) => el('tr', {}, ...cells.map((c) => el('td', {}, c)))));
-  if (!rows.length) tbody.append(el('tr', {}, el('td', { colspan: String($('thead tr', table).children.length), class: 'muted' }, 'nothing yet')));
-}
 
 // ── a security key, for the portal's service to check ──────────────
 const b64u = {
@@ -76,17 +59,22 @@ async function touchKey(options) {
 }
 
 // ── who is signed in, and the brand ─────────────────────────────────
-function showSignin() {
+function showSignin(why) {
   me = null;
   $('#app').hidden = true;
   $('#signin').hidden = false;
-  document.title = 'Not signed in';
+  if (why && why.status === 403) {          // signed in at the portal, but in no group that has a role here
+    $('#signintitle').textContent = 'No access';
+    $('#signinmsg').textContent = 'Your account has no role here. Ask an admin to add it to a group that has one, then reload.';
+    document.title = 'No access';
+  } else document.title = 'Not signed in';
 }
 $('#reload').addEventListener('click', () => location.reload());
 
 function title(tab) {
-  const page = TITLES[tab] || 'Nodes';
+  const page = TITLES[tab] || TITLES.nodes;
   document.title = brand.display_name ? `${page} · ${brand.display_name}` : page;
+  Shell.title(page);
 }
 
 async function loadBrand() {
@@ -103,25 +91,53 @@ async function signedIn(data) {
   me = data;
   $('#signin').hidden = true;
   $('#app').hidden = false;
-  $('#whoami').textContent = `${me.name || me.username} (${me.role})`;
+  const who = me.name || me.username;
+  $('#whoami').textContent = who;
+  $('#whoname').textContent = who;
+  $('#whorole').textContent = ROLE_WORDS[me.role] || me.role;
+  $('#avatar').textContent = (who || '?').slice(0, 1).toUpperCase();
   $('#signout').href = me.sign_out;
-  for (const node of document.querySelectorAll('[data-need]')) node.hidden = !may(node.dataset.need);
-  await show(location.hash.startsWith('#tab=') ? location.hash.slice(5) : 'nodes');
+  Shell.gate(may);
+  const r = Shell.route.parse(location.hash);
+  if (r.mode === 'advanced' || r.mode === 'simple') Shell.mode.set(r.mode);      // a one-shot &mode=… in a link, then kept
+  if (!Shell.mode.chosen()) $('#modenote').hidden = false;                   // once: the page now opens in simple mode
+  Shell.mode.apply();
+  await show(r.tab || 'nodes', { open: r.open, pane: r.pane });
 }
 
-// ── tabs ────────────────────────────────────────────────────────────
+// ── pages ───────────────────────────────────────────────────────────
 const loaders = {};
+let current = null;
 
-async function show(tab) {
-  if (!loaders[tab] || (tab === 'audit' && !may('audit'))) tab = 'nodes';
+// A page an account may not open goes to the overview: the audit log needs audit, adding a host needs change.
+function allowed(tab) {
+  return !!loaders[tab] && !(tab === 'audit' && !may('audit')) && !(tab === 'setup' && !may('change'));
+}
+
+async function show(tab, how = {}) {
+  if (!allowed(tab)) tab = 'nodes';
+  current = tab;
   title(tab);
-  for (const b of document.querySelectorAll('.tab')) b.classList.toggle('on', b.dataset.tab === tab);
+  Shell.nav.select(tab);
   for (const s of document.querySelectorAll('.tab-body')) s.hidden = s.id !== `tab-${tab}`;
-  history.replaceState(null, '', `#tab=${tab}`);
+  const nav = $(`#tabs .tab[data-tab="${tab}"]`);
+  $('#advnote').hidden = !(Shell.mode.get() === 'simple' && hasClass(nav, 'adv'));
+  if (Shell.drawer.current) Shell.drawer.close(Shell.drawer.current, { quiet: true });
+  Shell.route.set({ tab, open: how.open, pane: how.pane }, !!how.push);
   say($('#banner'), '');
+  if (how.push && typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, 0);
   try { await loaders[tab](); } catch (err) { if (err.status !== 401) say($('#banner'), err.message); }
 }
-for (const b of document.querySelectorAll('.tab')) b.addEventListener('click', () => show(b.dataset.tab));
+
+Shell.init({ mode: () => { $('#modenote').hidden = true; if (current) show(current); } });
+Shell.nav.init((tab) => show(tab, { push: true }));
+Shell.route.listen((r) => show(r.tab || 'nodes', { open: r.open, pane: r.pane }));
+Shell.menu($('#accountbtn'), $('#accountmenu'));
+$('#traybtn').addEventListener('click', () => show('plans', { push: true }));
+$('#advshow').addEventListener('click', () => { Shell.mode.set('advanced'); $('#advnote').hidden = true; $('#modenote').hidden = true; });
+$('#modenoteclose').addEventListener('click', () => { Shell.mode.set(Shell.mode.get()); $('#modenote').hidden = true; });
+$('#modenoteadv').addEventListener('click', () => { Shell.mode.set('advanced'); $('#modenote').hidden = true; if (current) show(current); });
+$('#bannerclose').addEventListener('click', () => say($('#banner'), ''));
 
 // ── plans: make one, review it, apply it ────────────────────────────
 async function plan(kind, params) {
@@ -270,9 +286,7 @@ $('#copyshown').addEventListener('click', () => navigator.clipboard && navigator
 async function loadPlans(hideReview = true) {
   const data = await api('GET', '/api/plans');
   if (hideReview && (!reviewing || reviewing.state !== 'planned')) $('#review').hidden = true;
-  const waiting = data.plans.filter((p) => p.state === 'planned').length;
-  $('#planbadge').hidden = !waiting;
-  $('#planbadge').textContent = String(waiting);
+  badge(data.plans.filter((p) => p.state === 'planned').length, '#planbadge', '#traycount');
   fill($('#plans'), data.plans.map((p) => [String(p.id), p.summary, p.state, when(p.created_at), p.created_by,
     p.decided_at ? `${when(p.decided_at)} by ${p.decided_by}` : '',
     el('button', { class: 'btn sm', onclick: () => review(p) }, p.state === 'planned' ? 'Review' : 'View')]));
@@ -295,6 +309,7 @@ loaders.nodes = async () => {
     card('Resources', String(o.resources)),
     card('Plans waiting', String(o.plans_waiting)),
     card('Audit chain', o.audit.ok ? `${o.audit.entries} entries verify` : `BROKEN at ${o.audit.first_bad}`, o.audit.ok ? '' : 'bad'));
+  badge(o.plans_waiting, '#planbadge', '#traycount');
   fill($('#nodes'), o.nodes.map((n) => [n.name, n.kind, n.state, `${n.applied_serial} / ${n.bundle_serial}`, when(n.last_pull),
     n.last_report ? n.last_report.reason.split('\n')[0] : '',
     may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('node-remove', { name: n.name }) }, 'Remove…') : '']));
@@ -1519,5 +1534,7 @@ loaders.crypto = async () => {
 // ── start ───────────────────────────────────────────────────────────
 (async () => {
   await loadBrand();
-  try { await signedIn(await api('GET', '/api/whoami')); } catch (_) { showSignin(); }
+  let who;
+  try { who = await api('GET', '/api/whoami'); } catch (err) { showSignin(err); return; }
+  try { await signedIn(who); } catch (_) { showSignin(); }
 })();
