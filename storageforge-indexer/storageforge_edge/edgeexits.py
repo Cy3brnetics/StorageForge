@@ -362,7 +362,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                        'audience': res['audience'], **({'private_name': cn.private_name(rname)} if res['audience'] != 'public' else {}),
                        **({'passed_on_to': res['relayed']} if via is not None else {}),
                        'waf': cn.waf_mode(res, now) if res['protocol'] in cn.HTTP_PROTOCOLS else 'none (not HTTP)', 'targets': len(res['targets']),
-                       'access': cn.access_summary(res['rules']),
+                       'access': cn.access_summary(res['rules'], res['login']),
                        **({'worker': {'name': res['worker']['worker'], 'version': res['worker']['version'], 'fail': res['worker']['fail']}}
                           if res.get('worker') else {})})
     # what other exits pass on through this one, for their remote devices

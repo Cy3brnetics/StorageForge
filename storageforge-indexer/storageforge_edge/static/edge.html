@@ -136,13 +136,21 @@
     <button class="btn pri simpleonly" data-icon="plus" data-add="resourceform" data-need="change">Add a service</button>
     <form id="resourceform" class="adv card row" data-need="change">
       <b>Add a service</b>
-      <p class="wide muted">After review, choose exits, add a target in Sites and set access rules. All traffic is denied until you allow it.</p>
+      <p class="wide muted">After review, choose exits and add a target in Sites. Without a profile, access stays blocked until you add rules.</p>
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
       <label class="field">Domain <input name="domain" placeholder="files.example.org (none when private)"></label>
       <label class="field">Who reaches it <select name="audience"><option value="public">the internet (public)</option>
         <option value="private">remote devices only (private)</option><option value="both">both</option></select></label>
       <label class="field">Protocol to its targets <select name="protocol"><option value="https">https: the target serves TLS</option>
         <option value="http">http: the target serves plain HTTP</option><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
+      <label class="field">HTTPS access profile <select name="profile">
+        <option value="">Deny by default</option>
+        <option value="authenticated">Public with auth · Authelia</option>
+        <option value="groups">Public with auth · selected groups</option>
+        <option value="public">Public · no sign-in</option>
+      </select></label>
+      <label class="field" hidden>Allowed groups <input name="profilegroups" placeholder="staff, family"></label>
+      <p class="wide muted small" id="webhint">Visitors use HTTPS on 443. Exits request certificates automatically from the configured authority (default Let’s Encrypt). Open Rules to set up certificates and a sign-in portal for each exit.</p>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
       <label class="field">Internal domain for devices <select name="zone"><option value="">none</option></select></label>
       <button class="btn pri">Review change</button>
@@ -168,9 +176,25 @@
 
     <div id="ruleeditor" class="card" hidden>
       <h2 id="ruletitle">Access rules</h2>
-      <p class="muted">Tried in order: the first rule that matches decides, and when none matches the answer is deny. There is no rule
-        that allows everyone unless you write one (from any), and it is marked public to everyone. Changes here are a draft until you
-        plan them.</p>
+      <div id="websetup" hidden>
+        <form id="webprofile" class="row" data-need="change">
+          <label class="field">HTTPS access profile <select name="profile">
+            <option value="">Choose a profile</option>
+            <option value="authenticated">Public with auth · Authelia</option>
+            <option value="groups">Public with auth · selected groups</option>
+            <option value="public">Public · no sign-in</option>
+          </select></label>
+          <label class="field" hidden>Allowed groups <input name="profilegroups" placeholder="staff, family"></label>
+          <button class="btn pri" disabled>Review profile</button>
+          <p class="wide muted small">Applying a profile replaces all saved rules and the login setting together. Unsaved custom rules are excluded. Authenticated profiles refuse access until each exit has a matching portal.</p>
+        </form>
+        <details class="guide" open>
+          <summary>HTTPS and sign-in setup</summary>
+          <div id="webstatus" class="stack"></div>
+        </details>
+      </div>
+      <h3>Custom rules</h3>
+      <p class="muted">The first matching rule decides. Unmatched requests are denied. Changes below stay in the draft until you plan them.</p>
       <p id="ruleaccess"></p>
       <ul id="rulefindings" class="findings"></ul>
       <table id="rules"><thead><tr><th>#</th><th>Then</th><th>From</th><th>When it matches</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>

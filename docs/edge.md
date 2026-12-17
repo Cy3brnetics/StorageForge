@@ -148,8 +148,19 @@ timers on Exits and API keys on Domains. Your account menu remembers mode and th
 your permissions unchanged.
 
 To publish a service, choose **Add a service**, enter its name and audience, and review the proposed change. After applying it,
-choose **Exits** on the service, add an allowed target under **Sites**, then use **Rules** to grant access. New services deny
-traffic until a rule allows it. **More** holds tuning, sign-in and removal actions.
+choose **Exits** on the service and add an allowed target under **Sites**. New services deny access by default.
+
+For a public HTTP or HTTPS service, choose an **HTTPS access profile** when adding it or open **Services → Rules**.
+**Public with auth** requires an Authelia sign-in. Choose **selected groups** to require membership in at least one
+listed group. **Public · no sign-in** allows anonymous access from any address. Applying a profile replaces the
+saved rules and login setting together. Use the custom rule editor to keep existing exceptions.
+
+Under **HTTPS and sign-in setup**, point public DNS at the active exits. Allow TCP 80 for HTTP-01 validation and TCP 443
+for HTTPS. The exit redirects ordinary HTTP requests and automatically obtains and renews certificates, even with
+an HTTP target. Let’s Encrypt is the default. An administrator can change the ACME account or authority for **all exits**.
+For sign-in, set a portal on each exit, including standbys, with a domain covering the service (for example,
+auth.example.org for files.example.org). Add resource users with `login user add`. An exit without a matching portal
+refuses authenticated requests. **More** holds tuning, sign-in and removal actions.
 
 The **Changes** button in the header lists pending plans. The sidebar’s **Changes** page includes recent decisions.
 Closing a review leaves the plan pending until someone applies or discards it. Applying requires a second factor.
