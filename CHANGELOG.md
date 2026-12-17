@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.7 — 2026-12-17
 
 ### Added
 - **Edge HTTPS profiles.** Publish a public web service with Authelia, selected groups or anonymous access. Set up exit portals and the shared Let’s Encrypt account from Rules.
