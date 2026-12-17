@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import gzip
+import http.client
 import json
 import os
 import shutil
@@ -361,37 +362,70 @@ class Upkeep(Workdirs):
                                  f'add {v4} {{ 198.51.100.9 }}', f'delete {v4} {{ 198.51.100.9 }}', f'add {v4} {{ 198.51.100.9 timeout 14390s }}',
                                  f'add {v6} {{ 2001:db8::9 }}', f'delete {v6} {{ 2001:db8::9 }}', f'add {v6} {{ 2001:db8::9 timeout 600s }}'])
 
-    def test_a_startup_answer_is_the_whole_list_and_its_ended_bans_are_left_out(self):
+    def test_the_whole_list_takes_the_place_of_what_the_sets_hold(self):
         answer = {'new': [ban('198.51.100.9', '1h'), ban('198.51.100.9', '4h'), ban('198.51.100.9', '2h'), ban('192.0.2.7')],
                   'deleted': [ban('203.0.113.5', '-5m')]}
-        self.assertEqual(ex.bouncer_lines(answer, ['192.0.2.0/24'], startup=True),
+        self.assertEqual(ex.bouncer_lines(answer, ['192.0.2.0/24'], whole=True),
                          [f'flush set inet {cn.TABLE} crowdsec_v4', f'flush set inet {cn.TABLE} crowdsec_v6',
                           f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 14400s }}'])
 
-    def test_after_a_failed_poll_the_whole_list_is_asked_for_again(self):
-        """The local API counts an answer as taken once it gave it: changes the firewall did not take are in no later one."""
+    def polls(self):
+        """(poll, seen, code): poll(answer, whole) asks once, seen is what each stream request said of startup, code[0] what nft returns."""
         key = self.tmp / 'key'
         key.write_text('k\n')
         seen, code = [], [0]
 
-        def poll(answer=b'{}'):
+        def poll(answer=b'{}', whole=b'null'):
             def fetch(url):
-                seen.append(url.rsplit('=', 1)[1])
-                if isinstance(answer, Exception):
-                    raise answer
-                return answer
+                if '/stream' in url:
+                    seen.append(url.rsplit('=', 1)[1])
+                got = answer if '/stream' in url else whole
+                if isinstance(got, Exception):
+                    raise got
+                return got
             return ex.crowdsec_once(fetch=fetch, state=self.state)
-        with mock.patch.dict(os.environ, {'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(key)}), \
-                mock.patch.object(ex, '_tool', lambda n: n), mock.patch.object(ex, '_call', lambda *a, **k: (code[0], 'refused')):
+        for m in (mock.patch.dict(os.environ, {'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(key)}), mock.patch.object(ex, '_tool', lambda n: n),
+                  mock.patch.object(ex, '_call', lambda *a, **k: (code[0], 'refused'))):
+            m.start()
+            self.addCleanup(m.stop)
+        return poll, seen, code
+
+    def test_after_a_failed_poll_the_whole_list_is_asked_for_again(self):
+        """CrowdSec gives each change once only: those the firewall did not take are in no later answer."""
+        poll, seen, code = self.polls()
+        poll()
+        code[0] = 1
+        self.assertIn('nft refused', poll(json.dumps({'new': [ban('198.51.100.9')]}).encode()))
+        code[0] = 0
+        poll()
+        for bad in (OSError('timed out'), b'', b'[]', b'{"new": [', http.client.IncompleteRead(b'x', 5)):
+            self.assertIn('not reachable', poll(bad))
             poll()
-            code[0] = 1
-            self.assertIn('nft refused', poll(json.dumps({'new': [ban('198.51.100.9')]}).encode()))
-            code[0] = 0
-            poll()
-            self.assertIn('not reachable', poll(OSError('timed out')))
-            poll()
-            poll()
-        self.assertEqual(seen, ['true', 'false', 'true', 'false', 'true', 'false'])
+        poll()
+        self.assertEqual(seen, ['true', 'false', 'true'] + ['false', 'true'] * 5 + ['false'])
+
+    def test_a_whole_list_that_is_not_confirmed_is_asked_for_again_and_takes_nothing_away(self):
+        poll, seen, _ = self.polls()
+        poll(b'{"new": []}', json.dumps([ban('198.51.100.9')]).encode())
+        held = (self.state / 'crowdsec-bans.json').read_text()
+        self.assertIn('198.51.100.9', held, 'the confirmed list counts, not the empty answer')
+        for bad in (OSError('HTTP Error 500'), b'', b'{}', b'[{'):
+            (ex.run_dir() / 'crowdsec.resync').touch()
+            self.assertIn('kept', poll(b'{"new": [], "deleted": []}', bad))
+            self.assertEqual((self.state / 'crowdsec-bans.json').read_text(), held)
+            self.assertEqual(list(ex.bans_now()), ['198.51.100.9'])
+        poll()
+        self.assertEqual((self.state / 'crowdsec-bans.json').read_text(), '{}')
+        poll()
+        self.assertEqual(seen, ['true'] * 6 + ['false'])
+
+    def test_a_firewall_loaded_during_a_poll_is_given_the_whole_list_next(self):
+        poll, seen, _ = self.polls()
+        poll()
+        with mock.patch.object(ex, '_call', lambda *a, **k: ((ex.run_dir() / 'crowdsec.resync').touch(), (0, ''))[1]):
+            poll(json.dumps({'new': [ban('198.51.100.9')]}).encode())
+        poll()
+        self.assertEqual(seen, ['true', 'false', 'true'])
 
     def test_bans_are_kept_for_the_next_start_with_the_time_they_have_left(self):
         def lines(now, never=(), key=True):
@@ -409,10 +443,7 @@ class Upkeep(Workdirs):
         ex.save_bans(self.state, {'new': [ban('203.0.113.5', '1h')], 'deleted': [ban('198.51.100.9')]}, False, now=1600)
         self.assertEqual(lines(1600), [f'add element inet {cn.TABLE} crowdsec_v4 {{ 203.0.113.5 timeout 3600s }}'])
         ex.save_bans(self.state, {'new': None}, True, now=1600)
-        self.assertEqual(lines(1600), [], 'a startup answer is the whole list')
-        for bad in ('{', '[]', '{"198.51.100.9 } ; flush ruleset": 9999, "198.51.100.8": "x", "198.51.100.9": 1660}'):
-            (self.state / 'crowdsec-bans.json').write_text(bad)
-            self.assertEqual(lines(1600), [f'add element inet {cn.TABLE} crowdsec_v4 {{ 198.51.100.9 timeout 60s }}'] if '1660' in bad else [])
+        self.assertEqual(lines(1600), [], 'the whole list')
 
     def test_crowdsec_is_asked_with_its_key_and_nothing_happens_without_one(self):
         self.assertIsNone(ex.crowdsec_once(fetch=lambda u: b'{}'))
@@ -420,9 +451,9 @@ class Upkeep(Workdirs):
         key.write_text('k\n')
         seen = []
         with mock.patch.dict(os.environ, {'STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE': str(key)}):
-            self.assertEqual(ex.crowdsec_once(fetch=lambda u: seen.append(u) or b'{"new": null}'), 'CrowdSec: 0 change(s)')
+            self.assertEqual(ex.crowdsec_once(fetch=lambda u: seen.append(u) or (b'{"new": null}' if 'stream' in u else b'null')), 'CrowdSec: 0 change(s)')
             ex.crowdsec_once(fetch=lambda u: seen.append(u) or b'{}')
-        self.assertTrue(seen[0].endswith('startup=true') and seen[1].endswith('startup=false'), seen)
+        self.assertEqual([u.rsplit('/', 1)[1] for u in seen], ['stream?startup=true', 'decisions', 'stream?startup=false'])
 
     def test_logs_are_kept_14_days(self):
         logs = Path(os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'])
@@ -496,7 +527,15 @@ from unittest import mock
 from storageforge_edge import exit as ex
 what, state, arg = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 if what == 'poll':
-    print(ex.crowdsec_once(fetch=lambda u: Path(arg).read_bytes()))
+    # {new, deleted} as the stream gives them; active: what /v1/decisions has, when not the same as new; down: it answers with an error
+    answer = json.loads(Path(arg).read_text())
+    def fetch(url):
+        if '/stream' in url:
+            return json.dumps(answer).encode()
+        if answer.get('down'):
+            raise OSError('HTTP Error 500: Internal Server Error')
+        return json.dumps(answer.get('active', answer.get('new'))).encode()
+    print(ex.crowdsec_once(fetch=fetch))
 elif what == 'boot':
     files = ex.sample_set()
     with mock.patch.object(ex, 'current_set', lambda *a: files), mock.patch.object(ex, 'put_live'), \\
@@ -504,9 +543,12 @@ elif what == 'boot':
             mock.patch.object(ex, 'nginx_reload', lambda: (True, '')), mock.patch.object(ex.exitworkers, 'sync', lambda f: ''):
         for ok, said in ([ex.lockdown()] if arg == 'first' else []) + [ex.reload(state)]:
             assert ok, said
+            print(said)
 elif what == 'bans':
-    out = json.loads(subprocess.check_output(['nft', '-j', 'list', 'set', 'inet', ex.cn.TABLE, 'crowdsec_v4']))
-    els = [e['elem'] for x in out['nftables'] if 'set' in x for e in x['set'].get('elem', [])]
+    els = []
+    for name in ('crowdsec_v4', 'crowdsec_v6'):
+        out = json.loads(subprocess.check_output(['nft', '-j', 'list', 'set', 'inet', ex.cn.TABLE, name]))
+        els += [e['elem'] for x in out['nftables'] if 'set' in x for e in x['set'].get('elem', [])]
     print(f'{arg}:', *sorted(f"{e['val']}={e['timeout']}" for e in els))
 """
 
@@ -546,6 +588,67 @@ elif what == 'bans':
         for when in ('reloaded', 'restarted'):
             self.assertRegex(out, when + r': 198\.51\.100\.10=14[34]\d\d 198\.51\.100\.9=14[34]\d\d\n')
         self.assertIn('synced: 198.51.100.10=14400\n', out)
+
+    def test_a_ban_of_many_years_is_added_as_long_as_nft_takes_and_stops_no_other(self):
+        years = ban('198.51.100.9', '87600h')
+        out = self.steps('boot; poll first; bans whole; boot; bans saved; poll none; poll change; bans delta; poll later; bans later',
+                         first={'new': [ban('198.51.100.1'), years]}, none={'new': []}, change={'new': [ban('198.51.100.2'), years]},
+                         later={'new': [ban('198.51.100.3')]})
+        self.assertNotIn('refused', out)
+        self.assertIn('whole: 198.51.100.1=14400 198.51.100.9=99999999\n', out)
+        self.assertRegex(out, r'saved: 198\.51\.100\.1=14[34]\d\d 198\.51\.100\.9=99999\d\d\d\n')
+        self.assertIn('delta: 198.51.100.2=14400 198.51.100.9=99999999\n', out)
+        self.assertIn('later: 198.51.100.2=14400 198.51.100.3=14400 198.51.100.9=99999999\n', out)
+
+    def test_an_answer_cut_short_by_crowdsecs_database_takes_no_ban_away(self):
+        """CrowdSec answers 200 and {"new": [], "deleted": []}, or the pages it had sent, when its query fails; /v1/decisions says it failed."""
+        out = self.steps('boot; poll first; reload; poll broken; bans held; boot; bans saved; poll partial; bans more; poll well; bans whole; poll none; bans empty',
+                         first={'new': [ban('198.51.100.1'), ban('198.51.100.2')]}, broken={'new': [], 'deleted': [], 'down': True},
+                         partial={'new': [ban('198.51.100.3')], 'deleted': [], 'down': True},
+                         well={'new': [], 'deleted': [], 'active': [ban('198.51.100.2'), ban('198.51.100.4')]},
+                         none={'new': [], 'deleted': [ban('198.51.100.2'), ban('198.51.100.4')]})
+        for when in ('held', 'saved'):
+            self.assertRegex(out, when + r': 198\.51\.100\.1=\d+ 198\.51\.100\.2=\d+\n')
+        self.assertRegex(out, r'more: 198\.51\.100\.1=\d+ 198\.51\.100\.2=\d+ 198\.51\.100\.3=14400\n')
+        self.assertIn('whole: 198.51.100.2=14400 198.51.100.4=14400\n', out)
+        self.assertIn('empty:\n', out)
+
+    def test_a_decision_nft_or_the_exit_cannot_read_is_left_out_alone(self):
+        odd = [ban('fe80::1%eth0'), ban('fe80::2%x }\nflush ruleset\n#'), ban('198.51.100.11', '1.2.3h'), ban('198.51.100.12', 'soon'), ban('198.51.100.13', '-5m')]
+        edge = [ban(a) for a in ('0.0.0.0', '255.255.255.255', '::ffff:192.0.2.1', '2001:db8::1')]
+        out = self.steps('boot; poll first; bans one; poll change; bans two', first={'new': [*odd, *edge]},
+                         change={'new': [*odd, ban('198.51.100.1')], 'deleted': [ban('fe80::1%eth0'), ban('0.0.0.0', 'soon')]})
+        self.assertNotIn('refused', out)
+        self.assertEqual(len(out.split('one:')[1].split('\n')[0].split()), 4, out)
+        self.assertIn('198.51.100.1=14400', out.split('two:')[1])
+        self.assertNotIn('0.0.0.0', out.split('two:')[1])
+
+    def test_a_damaged_saved_list_is_left_out_said_once_and_the_firewall_loads(self):
+        far = int(time.time()) + 3600
+        for name, text in {'cut': '{"198.51.100.9": 99', 'binary': b'\xff\xfe\x00', 'list': '[]', 'nested': '[' * 200000, 'number': '{"198.51.100.9": true}',
+                           'scope': json.dumps({'198.51.100.9': far, 'fe80::1%eth0': far}),
+                           'injected': json.dumps({'198.51.100.9 }; flush ruleset': far})}.items():
+            with self.subTest(name):
+                path = self.state / 'crowdsec-bans.json'
+                path.write_bytes(text if isinstance(text, bytes) else text.encode())
+                out = self.steps('boot; bans one; echo AGAIN; reload')
+                self.assertIn('one:\n', out)
+                first, again = out.split('AGAIN')
+                self.assertEqual(first.count('damaged'), 1, out)
+                self.assertNotIn('damaged', again)
+                self.assertNotIn('198.51', out)
+                self.assertLess(len(first), 400)
+        path.write_text(json.dumps({'198.51.100.9': 10 ** 30}))
+        self.assertIn('one: 198.51.100.9=99999999\n', self.steps('boot; bans one'))
+
+    def test_a_firewall_nft_refuses_with_the_saved_bans_is_loaded_without_them(self):
+        refusing = self.tmp / 'nft'
+        refusing.write_text('#!/bin/sh\n[ "$1" = -f ] && grep -q "add element" "$2" && { echo no; exit 1; }\nexec nft "$@"\n')
+        refusing.chmod(0o755)
+        (self.state / 'crowdsec-bans.json').write_text(json.dumps({'198.51.100.9': int(time.time()) + 3600}))
+        out = self.steps(f'export STORAGEFORGE_EDGE_EXIT_NFT={refusing}; boot; bans one')
+        self.assertIn('without', out)
+        self.assertIn('one:\n', out)
 
 
 if __name__ == '__main__':
