@@ -42,7 +42,7 @@ services:
     build:
       context: .
       target: edge
-    image: storageforge-edge:0.6.15.5
+    image: storageforge-edge:0.6.15.6
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -103,7 +103,7 @@ services:
     build:
       context: .
       target: edgeproxy
-    image: storageforge-edgeproxy:0.6.15.5
+    image: storageforge-edgeproxy:0.6.15.6
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -127,7 +127,7 @@ services:
     build:
       context: .
       target: edgesite
-    image: storageforge-edgesite:0.6.15.5
+    image: storageforge-edgesite:0.6.15.6
     command: ["link", "run"]
     restart: unless-stopped
     read_only: true

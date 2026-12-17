@@ -8,6 +8,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 - **Workspace navigation.** Use the sidebar to switch workspaces and fold sections. On smaller screens, open Menu to navigate. Simple mode groups less-used topology tools, search filters and planner options. Advanced keeps them open. The browser remembers these choices per account.
 - **Installer cleanup.** The installer prunes dangling Docker build cache after successful startup.
 
+### Fixed
+- **Edge exits.** Restart CrowdSec if the exit leaves it listening only on loopback.
+
 ## 0.6.15.5 — 2026-12-17
 
 ### Added
