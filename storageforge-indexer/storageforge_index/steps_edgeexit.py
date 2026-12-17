@@ -214,7 +214,7 @@ def _check_exit(conn, c, h, p, say):
         say('note', 'no edge controller URL: the token has to be one that enrols over the edge network (the controller calls the exit at the '
                     'public address given when the token was made). Only a controller whose link has not joined its network needs the URL')
     if not steps_edge.IMAGE.fullmatch(p['image'] or ''):
-        say('crit', 'the image is the exit\'s image, built from the Dockerfile\'s edgeexit target, such as registry.example.net/storageforge-edgeexit:0.6.15.4')
+        say('crit', 'the image is the exit\'s image, built from the Dockerfile\'s edgeexit target, such as registry.example.net/storageforge-edgeexit:0.6.15.5')
     try:
         port = int(p.get('wg_port') or 0)
     except (TypeError, ValueError):
@@ -352,7 +352,7 @@ def _ansible_dnat(t, conn=None):
 changes.register('edge-exit', {'group': 'Network', 'label': 'Run an edge exit (not lab-tested)', 'fields': [
     F('secret', 'name', 'Enrolment token (a vault secret)', required=True, placeholder='edge-exit-token'),
     F('url', 'text', 'Edge controller (only for a token that enrols at its URL)', placeholder='https://edge.example.net:8470'),
-    F('image', 'image', 'Image', required=True, placeholder='storageforge-edgeexit:0.6.15.4'),
+    F('image', 'image', 'Image', required=True, placeholder='storageforge-edgeexit:0.6.15.5'),
     F('wg_port', 'number', 'The edge network\'s WireGuard port', required=True, placeholder='53311'),
     F('devices_port', 'number', 'Remote devices\' WireGuard port (only with devices)', placeholder='51821'),
     F('dns', 'choice', 'Nameserver of a domain (publishes 53)', options=['no', 'yes'], default='no'),

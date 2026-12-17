@@ -2,9 +2,10 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.5 — 2026-12-17
 
 ### Added
+- **Edge admin opens in Simple mode.** The sidebar groups pages by task. Advanced restores the full set of tools. Review changes beside the current page and open pending plans from the header. [Using the edge admin page](docs/edge.md#using-the-edge-admin-page)
 - **The DNSSEC algorithm can be chosen per domain.** A domain the exits serve was always signed with ECDSA P-256 (algorithm 13). When DNSSEC is turned on, the plan (`dnssec_algorithm`) and the Domains page now also take ECDSA P-384 (14) and Ed25519 (15); RSA and the SHA-1 algorithms are refused. 13 stays the default, and a domain already signed keeps its key and its DS. The algorithm of a signed domain cannot be changed in place, which would make resolvers that check DNSSEC refuse it: the plan says so, and the docs have the steps to change it by way of an unsigned domain. A rollover that keeps the domain signed is not built. Turning DNSSEC off now warns to take the DS away at the registrar first. The crypto inventory names the algorithm of each signed domain. [DNS](docs/edge-dns.md#the-dnssec-algorithm)
 
 ### Fixed
