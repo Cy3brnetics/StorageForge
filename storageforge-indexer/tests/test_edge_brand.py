@@ -71,7 +71,7 @@ class NoProductName(unittest.TestCase):
             monitor.sync(e.ctl, conn, send=lambda *a: sent.append(a))
         self.assertTrue(sent)
         self.assertEqual(hits(json.dumps(sent)), [], 'an alert names no product')
-        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net', '/api/net/paths',
+        for path in ('/', '/edge.js', '/shell.js', '/edge.css', '/shell.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net', '/api/net/paths',
                      '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
                      '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json', '/api/domains',
                      '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org', '/api/exits'):
@@ -97,7 +97,7 @@ class TwoStates(unittest.TestCase):
         self.assertEqual(self.b.get('/brand.json').get_json(), {'display_name': '', 'logo': False, 'favicon': False})
         self.assertEqual(self.b.get('/brand/logo').status_code, 404)
         page = self.b.get('/').get_data(as_text=True)
-        self.assertIn('<title>Nodes</title>', page)
+        self.assertIn('<title>Overview</title>', page)
         self.assertRegex(page, r'<div id="brand" class="brand" hidden>')
         fav = self.b.get('/favicon.ico').data
         self.assertTrue(fav.startswith(brand.ICO_MAGIC))
@@ -151,7 +151,8 @@ globalThis.fetch = async (path) => {
 };
 require(process.argv[3]);
 setTimeout(() => console.log(JSON.stringify({ title: document.title, slot: els['#brand'].hidden, name: els['#brandname'].textContent,
-  nameHidden: els['#brandname'].hidden, logoHidden: els['#brandlogo'].hidden, logoSrc: els['#brandlogo'].src })), 50);
+  nameHidden: els['#brandname'].hidden, logoHidden: els['#brandlogo'].hidden, logoSrc: els['#brandlogo'].src,
+  bare: typeof window === 'undefined' && typeof localStorage === 'undefined' && typeof matchMedia === 'undefined' })), 50);
 '''
 
     def run_page(self, brand_json):
@@ -160,28 +161,36 @@ setTimeout(() => console.log(JSON.stringify({ title: document.title, slot: els['
                                      'resources': 0, 'plans_waiting': 0}}
         with tempfile.TemporaryDirectory() as tmp:
             js = Path(tmp) / 'page.js'
-            js.write_text((ROOT / 'storageforge_edge' / 'static' / 'edge.js').read_text())
+            static = ROOT / 'storageforge_edge' / 'static'
+            shell = static / 'shell.js'
+            js.write_text((shell.read_text() + '\n' if shell.exists() else '') + (static / 'edge.js').read_text())
             runner = Path(tmp) / 'run.js'
             runner.write_text(self.SCRIPT)
             out = subprocess.run(['node', str(runner), json.dumps(answers), str(js)], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout.strip().splitlines()[-1])
 
+    def test_the_page_boots_with_no_window_and_no_local_storage(self):
+        # shell.js and edge.js must guard every browser-only global: node has no window, localStorage or matchMedia.
+        seen = self.run_page({'display_name': '', 'logo': False, 'favicon': False})
+        self.assertTrue(seen['bare'])
+        self.assertEqual(seen['title'], 'Overview')
+
     def test_no_brand_no_slot_and_the_title_is_the_page_name(self):
         seen = self.run_page({'display_name': '', 'logo': False, 'favicon': False})
-        self.assertEqual(seen['title'], 'Nodes')
+        self.assertEqual(seen['title'], 'Overview')
         self.assertTrue(seen['slot'])
         self.assertTrue(seen['logoHidden'])
         self.assertEqual(seen['logoSrc'], '')
 
     def test_a_brand_fills_the_slot_and_the_title(self):
         seen = self.run_page({'display_name': 'Acme Gate', 'logo': True, 'favicon': False})
-        self.assertEqual(seen['title'], 'Nodes · Acme Gate')
+        self.assertEqual(seen['title'], 'Overview · Acme Gate')
         self.assertFalse(seen['slot'])
         self.assertEqual((seen['name'], seen['nameHidden'], seen['logoHidden']), ('Acme Gate', False, False))
         self.assertTrue(seen['logoSrc'].startswith('/brand/logo'))
         logo_only = self.run_page({'display_name': '', 'logo': True, 'favicon': False})
-        self.assertEqual((logo_only['title'], logo_only['slot'], logo_only['nameHidden']), ('Nodes', False, True))
+        self.assertEqual((logo_only['title'], logo_only['slot'], logo_only['nameHidden']), ('Overview', False, True))
 
 
 if __name__ == '__main__':

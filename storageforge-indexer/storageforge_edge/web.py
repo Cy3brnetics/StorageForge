@@ -44,6 +44,7 @@ SECURITY_HEADERS = {
 }
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 FILES = {'/': ('edge.html', 'text/html'), '/edge.js': ('edge.js', 'text/javascript'), '/edge.css': ('edge.css', 'text/css'),
+         '/shell.css': ('shell.css', 'text/css'), '/shell.js': ('shell.js', 'text/javascript'),
          '/licences': ('licences.html', 'text/html'), '/worldmap.json': ('worldmap.json', 'application/json')}
 SIGN_OUT = '/authelia/logout'
 
@@ -162,6 +163,18 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
             return tls.info(ctl.tls_dir)
         except (OSError, tls.TlsError):
             return None
+
+    @route('/api/status', 'view')
+    def api_status():
+        # Poll counts without loading manifests, verifying the audit chain or fetching plan diffs.
+        c = conn()
+        return jsonify(
+            waiting=c.execute("SELECT count(*) FROM edge_plans WHERE state = 'planned'").fetchone()[0],
+            alerts=c.execute("SELECT count(*) FROM edge_alerts WHERE cleared_at IS NULL").fetchone()[0],
+            dns=c.execute("SELECT count(*) FROM edge_domains WHERE coalesce(sync_error, '') <> '' "
+                          "OR coalesce(drift_json, '') NOT IN ('', '[]', 'null')").fetchone()[0],
+            exits=c.execute("SELECT count(DISTINCT h.exit) FROM edge_exit_health h JOIN edge_resource_exits r "
+                            "USING (exit, resource) WHERE h.state = 'down' AND r.role <> 'drain'").fetchone()[0])
 
     @route('/api/overview', 'view')
     def api_overview():
@@ -363,7 +376,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     # ── plans ────────────────────────────────────────────────────────
     @route('/api/plans', 'view')
     def api_plans():
-        return jsonify(plans=plans.listing(conn()), kinds={k: plans.PERMISSION[k] for k in plans.KINDS})
+        return jsonify(plans=plans.listing(conn(), pending=request.args.get('state') == 'planned'), kinds={k: plans.PERMISSION[k] for k in plans.KINDS})
 
     @route('/api/plans/<int:plan_id>', 'view')
     def api_plan(plan_id: int):

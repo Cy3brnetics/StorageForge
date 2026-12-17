@@ -912,7 +912,9 @@ def get(conn: sqlite3.Connection, plan_id: int) -> dict | None:
     return _row(row) if row else None
 
 
-def listing(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+def listing(conn: sqlite3.Connection, limit: int = 50, *, pending: bool = False) -> list[dict]:
+    if pending:
+        return [_row(r) for r in conn.execute(_SELECT + " WHERE state = 'planned' ORDER BY plan_id").fetchall()]
     return [_row(r) for r in conn.execute(_SELECT + ' ORDER BY plan_id DESC LIMIT ?', (limit,)).fetchall()]
 
 
