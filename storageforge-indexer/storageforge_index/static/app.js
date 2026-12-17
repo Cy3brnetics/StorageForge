@@ -769,6 +769,7 @@ function railHint() {
   railEl.dataset.more = before && after ? 'both' : before ? 'before' : after ? 'after' : '';
   railMore.hidden = h || !after;
 }
+railEl.addEventListener('sf:branch', railHint);
 railEl.addEventListener('scroll', railHint, { passive: true });
 new ResizeObserver(railHint).observe(railEl);
 railNarrow.addEventListener('change', railHint);

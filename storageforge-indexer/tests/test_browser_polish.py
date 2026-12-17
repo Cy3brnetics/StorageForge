@@ -60,7 +60,7 @@ class BrowserPolish(unittest.TestCase):
 
     def login(self, base, user):
         sign_in_page(self.page, base, user)
-        self.page.wait_for_selector('.tabs button')
+        self.page.wait_for_selector('.tabs button', state='attached')
         self.page.wait_for_load_state('load')
         self.page.wait_for_selector('#host option[value="nas"], #firstrun:not([hidden]), .tnote:not([hidden])', state='attached')
 
@@ -379,6 +379,46 @@ class BrowserPolish(unittest.TestCase):
           const out = [...bar.querySelectorAll('*')].filter((e) => e.getClientRects().length && e.getBoundingClientRect().right > iw + 0.5).map((e) => e.id || e.className || e.tagName);
           return { page: document.documentElement.scrollWidth - iw, bar: bar.scrollWidth - bar.clientWidth, out };
         }""", bar)
+
+    def test_sidebar_remembers_folds_and_reveals_deep_links(self):
+        page = self.open(self.full)
+        branch = page.locator('.tabs .sf-branch').nth(1)
+        branch.press('ArrowLeft')
+        self.assertTrue(page.is_hidden('#tabbtn-deploy'))
+        page.reload()
+        page.wait_for_selector('.tabs .sf-branch[aria-expanded=false]')
+        self.assertTrue(page.is_hidden('#tabbtn-deploy'))
+        page.goto(self.full + '/admin')
+        page.wait_for_selector('.sf-group.sf-branch')
+        page.goto(self.full + '/#tab=deploy')
+        page.wait_for_selector('#tabbtn-deploy[aria-selected=true]')
+        self.assertEqual(branch.get_attribute('aria-expanded'), 'true')
+        branch.press('ArrowRight')
+        self.assertTrue(page.evaluate("document.activeElement.matches('.tabs button')"))
+        self.assertEqual(self.errors, [])
+
+    def test_phone_menu_and_tool_modes(self):
+        page = self.open(self.full, size={'width': 390, 'height': 844})
+        page.wait_for_selector('#lock', state='attached')
+        self.assertTrue(page.is_hidden('.tabs'))
+        page.click('#hmore')
+        page.keyboard.press('Escape')
+        page.wait_for_selector('.sf-sheet', state='detached')
+        self.assertTrue(page.evaluate("document.activeElement.id === 'hmore'"))
+        page.click('#hmore')
+        page.click('.sf-modes [data-tools="advanced"]')
+        page.click('#tabbtn-deploy')
+        page.wait_for_selector('.sf-sheet', state='detached')
+        self.assertEqual(page.get_attribute('#tabbtn-deploy', 'aria-selected'), 'true')
+        page.reload()
+        page.wait_for_selector('.sf-extra-actions')
+        page.click('#hmore')
+        page.click('.sf-modes [data-tools="simple"]')
+        page.keyboard.press('Escape')
+        page.wait_for_selector('.sf-extra-toggle')
+        self.assertTrue(page.is_hidden('.sf-extra-actions'))
+        page.click('.sf-extra-toggle')
+        self.assertTrue(page.is_visible('.sf-extra-actions'))
 
     def test_the_header_does_not_overflow_on_a_tablet_in_any_view(self):
         for width in (700, 820, 1000):

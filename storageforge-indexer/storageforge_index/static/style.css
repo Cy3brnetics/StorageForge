@@ -36,7 +36,7 @@ select, input[type=search], input[type=text], input[type=password] { background:
 .btn.ghost { background: none; }
 .btn.locked { border-color: var(--local-only); color: var(--local-only); }
 
-body.sf-main-shell { display: grid; grid-template-columns: 256px minmax(0, 1fr); height: 100vh; overflow: hidden; }
+body.sf-main-shell { display: grid; grid-template-columns: var(--sf-sidebar-width) minmax(0, 1fr); height: 100vh; overflow: hidden; }
 .sf-workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100vh; }
 .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); }
 .stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
@@ -112,8 +112,11 @@ body.sf-main-shell { display: grid; grid-template-columns: 256px minmax(0, 1fr);
 .sf-sidebar .rgroup { text-align: left; padding: 5px 6px 2px; margin: 0; }
 .sf-sidebar .rgroup:not(:first-child) { margin-top: 3px; }
 .sf-sidebar .rail button { flex-direction: row; justify-content: flex-start; gap: 8px; padding: 3px 8px; border-radius: 6px; }
+@media (min-height: 800px) {
+  html:not([data-density=compact]) .sf-sidebar .rail button { padding-block: 6px; }
+}
 .sf-sidebar .rail button svg { width: 15px; height: 15px; flex: none; }
-.sf-sidebar .rail button .lbl { font-size: 12px; line-height: 1.25; }
+.sf-sidebar .rail button .lbl { font-size: 13px; line-height: 1.25; }
 .sf-sidebar .rail .cnt { position: static; margin-left: auto; }
 .sf-sidebar .rail button.on::before { left: 0; top: 4px; bottom: 4px; }
 .sf-sidebar .railmore { width: 100%; right: 0; bottom: 0; height: 26px; background: linear-gradient(to bottom, transparent, var(--panel) 80%); }
@@ -306,6 +309,15 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
 .tworld.chain-on .tedges .ln:not(.lit) { opacity: .2; }
 .tedges .ln.lit path { stroke: var(--accent); stroke-width: 2.4; opacity: 1; }
 .tedges .ln.lit circle { stroke: var(--accent); } .tedges .ln.lit circle.end { fill: var(--accent); }
+.sf-extra-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+html[data-tools=advanced] .sf-extra-toggle,
+html:not([data-tools=advanced]) .sf-extra-toggle[aria-expanded=false] + .sf-extra-actions { display: none; }
+@media (max-width: 1000px) {
+  .sf-shell #sform { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sf-shell #sform > :is(#sq, details, button) { grid-column: 1 / -1; }
+  .sf-shell #sform > .field:first-of-type { grid-row: span 2; }
+  #sform :is(.field, input, select) { min-width: 0; }
+}
 .ttools { position: absolute; z-index: 4; left: 12px; top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: calc(100% - 24px);
   background: var(--panel); border: 1px solid var(--line-2); border-radius: 8px; padding: 4px; box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
 .ttools .tzoom { min-width: 52px; text-align: center; font-variant-numeric: tabular-nums; }
@@ -641,9 +653,9 @@ body.tkdragging .tkdrop.over { height: 30px; background: color-mix(in srgb, var(
 
 /* ── sign-in page ─────────────────────────────────────────────────── */
 body.loginpage { min-height: 100vh; align-items: center; justify-content: center; padding: 16px; }
-.logincard { display: flex; flex-direction: column; gap: 12px; width: min(360px, 100%); background: var(--panel);
-             border: 1px solid var(--line-2); border-radius: 10px; padding: 22px; }
-.logincard h1 { margin: 0; font-size: 18px; }
+.logincard { display: flex; flex-direction: column; gap: 12px; width: min(392px, 100%); background: var(--panel);
+             border: 1px solid var(--line-2); border-radius: 14px; padding: clamp(18px, 5vw, 30px); box-shadow: 0 12px 40px rgb(9 35 44 / 10%); }
+.logincard h1 { margin: 0; font-size: 22px; letter-spacing: -.025em; }
 .logincard h2 { margin: 0; font-size: 15px; }                       /* a step of the invite page (invite.html) */
 .logincard ul { margin: 0; padding-left: 20px; }
 .logincard .otc { font: 600 24px/1.2 var(--mono); letter-spacing: 0.15em; user-select: all; }   /* the invite page's confirmation code */

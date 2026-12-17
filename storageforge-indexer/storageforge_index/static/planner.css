@@ -30,7 +30,7 @@ button,input,select{font:inherit;color:inherit}
 code,.mono{font-family:var(--f-mono);font-size:12.5px}
 h1,h2,h3{font-family:var(--f-display);font-weight:600;letter-spacing:.01em;margin:0;text-wrap:balance}
 .app{display:grid;grid-template-columns:216px minmax(0,1fr);height:100%}
-.app.sf-shell{grid-template-columns:256px minmax(0,1fr)}
+.app.sf-shell{grid-template-columns:var(--sf-sidebar-width) minmax(0,1fr)}
 .sf-context #hostline{font-family:var(--f-mono);font-size:11px;display:block}
 /* rail */
 .rail{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:18px;padding-block:18px;padding-left:max(14px,env(safe-area-inset-left,0px));padding-right:14px;overflow-y:auto}

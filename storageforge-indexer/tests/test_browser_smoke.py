@@ -96,6 +96,7 @@ class BrowserSmoke(unittest.TestCase):
         card.get_by_role('button', name='Expand links').click()
         link.wait_for()
         self.assertEqual(self.page.locator('.tedges g[data-b="link:0"]').count(), 1)
+        self.page.get_by_role('button', name='More tools', exact=True).click()
         self.page.get_by_role('button', name='Collapse all', exact=True).click()
         self.assertFalse(link.is_visible())
         self.assertTrue(export.is_visible())
