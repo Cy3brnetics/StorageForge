@@ -71,7 +71,7 @@ class NoProductName(unittest.TestCase):
             monitor.sync(e.ctl, conn, send=lambda *a: sent.append(a))
         self.assertTrue(sent)
         self.assertEqual(hits(json.dumps(sent)), [], 'an alert names no product')
-        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net', '/api/net/paths',
+        for path in ('/', '/edge.js', '/edge.css', '/shell.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net', '/api/net/paths',
                      '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
                      '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json', '/api/domains',
                      '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org', '/api/exits'):
@@ -151,7 +151,8 @@ globalThis.fetch = async (path) => {
 };
 require(process.argv[3]);
 setTimeout(() => console.log(JSON.stringify({ title: document.title, slot: els['#brand'].hidden, name: els['#brandname'].textContent,
-  nameHidden: els['#brandname'].hidden, logoHidden: els['#brandlogo'].hidden, logoSrc: els['#brandlogo'].src })), 50);
+  nameHidden: els['#brandname'].hidden, logoHidden: els['#brandlogo'].hidden, logoSrc: els['#brandlogo'].src,
+  bare: typeof window === 'undefined' && typeof localStorage === 'undefined' && typeof matchMedia === 'undefined' })), 50);
 '''
 
     def run_page(self, brand_json):
@@ -160,12 +161,20 @@ setTimeout(() => console.log(JSON.stringify({ title: document.title, slot: els['
                                      'resources': 0, 'plans_waiting': 0}}
         with tempfile.TemporaryDirectory() as tmp:
             js = Path(tmp) / 'page.js'
-            js.write_text((ROOT / 'storageforge_edge' / 'static' / 'edge.js').read_text())
+            static = ROOT / 'storageforge_edge' / 'static'
+            shell = static / 'shell.js'
+            js.write_text((shell.read_text() + '\n' if shell.exists() else '') + (static / 'edge.js').read_text())
             runner = Path(tmp) / 'run.js'
             runner.write_text(self.SCRIPT)
             out = subprocess.run(['node', str(runner), json.dumps(answers), str(js)], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_the_page_boots_with_no_window_and_no_local_storage(self):
+        # shell.js and edge.js must guard every browser-only global: node has no window, localStorage or matchMedia.
+        seen = self.run_page({'display_name': '', 'logo': False, 'favicon': False})
+        self.assertTrue(seen['bare'])
+        self.assertEqual(seen['title'], 'Nodes')
 
     def test_no_brand_no_slot_and_the_title_is_the_page_name(self):
         seen = self.run_page({'display_name': '', 'logo': False, 'favicon': False})

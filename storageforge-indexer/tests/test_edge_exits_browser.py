@@ -31,6 +31,8 @@ class ExitsPage(SiteCase):
         self.page, self.errors = browser.new_page(), []
         self.page.on('pageerror', lambda e: self.errors.append(e.stack or str(e)))
         self.page.on('dialog', lambda d: d.dismiss())
+        # The page opens in simple mode; these tests drive advanced controls, so the browser remembers advanced.
+        self.page.add_init_script("try{localStorage.setItem('ui.mode','advanced')}catch(e){}")
 
     def reviewed(self, expect: str) -> str:
         page = self.page

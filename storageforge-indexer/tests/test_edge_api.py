@@ -28,7 +28,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers['Cache-Control'], 'no-store')
         self.assertIn("script-src 'self'", page.headers['Content-Security-Policy'])
-        for asset in ('/edge.js', '/edge.css', '/favicon.ico', '/brand.json', '/licences'):
+        for asset in ('/edge.js', '/edge.css', '/shell.css', '/favicon.ico', '/brand.json', '/licences'):
             self.assertEqual(self.e.client.get(asset).status_code, 200, asset)
         # nothing from another site: every script and stylesheet the page names is its own
         import re
