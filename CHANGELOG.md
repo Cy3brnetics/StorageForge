@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.7 — 2026-12-17
 
 ### Security
 - **Image scan: three new glibc findings decided** (CVE-2026-136270, CVE-2026-146838, CVE-2026-146837). No glibc release or Wolfi build fixes them yet. None can be reached in the runtime image: it has no setuid program, no CP1255 conversion module, and its environment is set by whoever runs it. Each is listed in `.grype.yaml` with its reason and when it comes out.
