@@ -131,6 +131,11 @@ services:
     image: docker.io/crowdsecurity/crowdsec:v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42
     restart: unless-stopped
     network_mode: service:exit
+    # A restarted exit leaves us in its old namespace with only loopback.
+    # Stop CrowdSec so unless-stopped rejoins the exit's current namespace.
+    healthcheck:
+      test: ['CMD-SHELL', 'if [ "$$(ls /sys/class/net)" = lo ]; then kill -TERM 1; exit 1; fi']
+      interval: 5s
     depends_on: [exit]
     cap_drop: [ALL]
     security_opt:
