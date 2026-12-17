@@ -2,6 +2,10 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## 0.6.15.8 — 2026-12-17
+
+Changes to the edge only (the `proxy` and `mcp-proxy` branches). This branch changes nothing but its version.
+
 ## 0.6.15.7 — 2026-12-17
 
 ### Security
