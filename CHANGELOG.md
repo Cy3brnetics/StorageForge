@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.15.8 — 2026-12-17
 
 ### Added
 - **Edge PIN / password auth on resources.** Protect any HTTP or HTTPS resource with an arbitrary PIN code or password (4–128 characters, stored only as a salted `scrypt` hash; never persisted in plaintext in plans, audit logs or bundles), available as a **Public with PIN / password** profile or via **PIN / password…** on a resource. Exits serve a white-labelled prompt page at `/.sfe-pin` with CSRF protection, brute-force lockout and versioned `HttpOnly` signed cookies that invalidate immediately when the PIN is rotated or cleared.
