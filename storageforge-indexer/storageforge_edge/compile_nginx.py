@@ -1300,9 +1300,14 @@ def findings(res: dict, lists: dict) -> list[dict]:
         authelia_access_control([{**res, 'protocol': res.get('protocol') or 'https', 'domain': res.get('domain') or 'x.invalid'}], lists)
     except CompileError as exc:
         out.append({'level': 'warn', 'rule': None, 'code': 'signin-blind', 'text': str(exc).split(': ', 1)[-1]})
+    login = res.get('login') or 'none'
+    for finding in out:
+        i = finding['rule']
+        if finding['code'] == 'public' and verdict_of(rules[i - 1], login) == 'login':
+            finding['text'] = f'rule {i} accepts any source address but requires sign-in'
     for i, r in enumerate(rules, 1):
         m = r.get('match') or {}
-        if verdict_of(r, res.get('login') or 'none') == 'login' and not res.get('signin'):
+        if verdict_of(r, login) == 'login' and not res.get('signin'):
             out.append({'level': 'warn', 'rule': i, 'code': 'no-portal',
                         'text': f'rule {i} needs a sign-in, and the exit has no sign-in portal yet (Settings: sign-in portal): it '
                                 'refuses (403) until it has one'})
@@ -1315,12 +1320,14 @@ def findings(res: dict, lists: dict) -> list[dict]:
     return out
 
 
-def access_summary(rules: list[dict]) -> str:
+def access_summary(rules: list[dict], login: str = 'none') -> str:
     """The one line a resource's page and plan show about who it serves."""
     allows = [r for r in rules if r['action'] in accessrules.ALLOWS]
     if not allows:
         return 'deny by default: no rule allows anyone yet, so it serves nobody'
-    public = any('any' in ((r.get('match') or {}).get('source') or []) for r in allows)
+    if all(verdict_of(r, login) == 'login' for r in allows):
+        return f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, sign-in required, then deny'
+    public = any('any' in ((r.get('match') or {}).get('source') or []) and verdict_of(r, login) == 'allow' for r in allows)
     return (f'{len(rules)} rule{"" if len(rules) == 1 else "s"}, then deny' + (': public to everyone' if public else ''))
 
 

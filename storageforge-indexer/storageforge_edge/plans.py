@@ -6,7 +6,7 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     kind              what it changes                                   who may plan and apply it
     token-new         a one-time enrolment token for a node              operator, admin
     node-remove       a node, its bundles and its unused tokens           operator, admin
-    resource-add      a resource: domain, protocol; WAF block, no rule    operator, admin
+    resource-add      a resource: domain, protocol, optional web profile, WAF block    operator, admin
     resource-change   a resource's WAF mode (detect for up to 14 days), login, whether its targets are told who signed in, and
                       its protocol: http and https one for the other, tcp and udp one for the other, its exits, targets and
                       rules kept (between the two kinds: remove it and add it again)
@@ -152,7 +152,7 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             return None
         http = row[1] in ('http', 'https')
         out = {'domain': row[0], 'protocol': row[1], 'waf': row[2] if http else 'none (not HTTP)',
-               'login': row[4], 'state': row[5], 'access': compile_nginx.access_summary(edgeexits.rules_of(conn, name)),
+               'login': row[4], 'state': row[5], 'access': compile_nginx.access_summary(edgeexits.rules_of(conn, name), row[4]),
                'balance': row[6] or 'round_robin'}
         if (row[12] or 'public') != 'public':
             out['audience'] = _audience_text(row[12], name)
@@ -171,11 +171,12 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             out['identity to targets'] = 'Remote-User, Remote-Groups, Remote-Name and Remote-Email, from the sign-in'
         return out
     if what == 'rules':
-        if not conn.execute('SELECT 1 FROM edge_resources WHERE name = ?', (name,)).fetchone():
+        row = conn.execute('SELECT login FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        if not row:
             return None
         rules = edgeexits.rules_of(conn, name)
         return {'rules': [f'{i}. {edgeexits.rule_text(r)}' for i, r in enumerate(rules, 1)] or '(none)',
-                'then': 'deny', 'access': compile_nginx.access_summary(rules)}
+                'then': 'deny', 'access': compile_nginx.access_summary(rules, row[0])}
     if what == 'list':
         rec = edgeexits.lists_full(conn).get(name)
         return {'entries': rec['entries'] or '(empty)', 'comment': rec['comment'] or '', 'used by': edgeexits.used_by(conn, name) or '(nothing)'} if rec else None
@@ -454,6 +455,10 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
                 raise PlanError('an HTTP resource is served on 443 (and 80 for its certificate): it has no port of its own')
         else:
             kept['port'] = after['port'] = _stream_port(conn, protocol, p.get('port'), audience)
+        if 'profile' in p:
+            kept.update(_web_profile(p, protocol, audience))
+            after.update(profile=kept['profile'], login=kept['login'], access=compile_nginx.access_summary(kept['rules'], kept['login']),
+                         rules=[edgeexits.rule_text(r) for r in kept['rules']], HTTPS='443, automatic certificate on the exit')
         where = domain if http else f'{domain} port {kept["port"]}'
         return (kept, [_change(conn, f'resource:{name}', after)],
                 f'add {"private " if audience == "private" else ""}resource {name} ({where}; the exit speaks {protocol} to its targets)')
@@ -736,22 +741,56 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
     raise PlanError(f'no such kind of plan: {kind}')
 
 
+def _web_profile(p, protocol, audience):
+    profile = p['profile']
+    if 'rules' in p:
+        raise PlanError('choose a profile or supply custom rules')
+    if protocol not in compile_nginx.HTTP_PROTOCOLS or audience != 'public':
+        raise PlanError('web profiles require a public HTTP or HTTPS resource')
+    if profile not in ('public', 'authenticated', 'groups'):
+        raise PlanError('choose public, authenticated or groups')
+    rule = {'action': 'allow', 'match': {'source': ['any']}}
+    if profile == 'groups':
+        rule.update(action='require-group', groups=p.get('groups'))
+    try:
+        rules = accessrules.validate_rules([rule], 'http')
+    except accessrules.AccessError as exc:
+        raise PlanError(str(exc)) from None
+    return {'profile': profile, 'login': 'none' if profile == 'public' else 'authelia', 'rules': rules}
+
+
 def _plan_rules(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
     if kind == 'rules-set':
         name = _need(p.get('resource'), 'the resource name', RESOURCE_NAME)
         before = current(conn, f'rules:{name}')
         if before is None:
             raise PlanError(f'no resource {name}', 404)
-        rules = edgeexits.check_rules(conn, name, p.get('rules'))
-        after = {'rules': [f'{i}. {edgeexits.rule_text(r)}' for i, r in enumerate(rules, 1)] or '(none)', 'then': 'deny',
-                 'access': compile_nginx.access_summary(rules)}
-        if after == before and rules == edgeexits.rules_of(conn, name):
-            raise PlanError('that changes nothing')
         res = edgeexits.resource_row(conn, name)
-        found = compile_nginx.findings({**res, 'rules': rules}, edgeexits.lists_of(conn))
+        params = {'resource': name}
+        if 'profile' in p:
+            params.update(_web_profile(p, res['protocol'], res['audience']))
+        else:
+            params['rules'] = edgeexits.check_rules(conn, name, p.get('rules'))
+        rules = params['rules']
+        login = params.get('login', res['login'])
+        after = {'rules': [f'{i}. {edgeexits.rule_text(r)}' for i, r in enumerate(rules, 1)] or '(none)', 'then': 'deny',
+                 'access': compile_nginx.access_summary(rules, login)}
+        if login == res['login'] and rules == edgeexits.rules_of(conn, name):
+            raise PlanError('that changes nothing')
+        changes = [_change(conn, f'rules:{name}', after)]
+        if 'profile' in params:
+            resource = current(conn, f'resource:{name}')
+            changes.append(_change(conn, f'resource:{name}', {**resource, 'login': login, 'access': after['access']}))
+        portal = edgelogin.portal_of(conn, res['exit']) if res['exit'] else None
+        if portal and edgelogin.outside(portal, res['domain']):
+            portal = None
+        found = compile_nginx.findings({**res, 'login': login, 'rules': rules, 'signin': portal}, edgeexits.lists_of(conn))
         if found:
             after['findings'] = [f['text'] for f in found]
-        return {'resource': name, 'rules': rules}, [_change(conn, f'rules:{name}', after)], f'{len(rules)} access rule(s) for {name}, then deny'
+        summary = f'{len(rules)} access rule(s) for {name}, then deny'
+        if 'profile' in params:
+            summary = f'replace rules for {name} with the {params["profile"]} HTTPS profile'
+        return params, changes, summary
     if kind == 'list-set':
         rec = edgeexits.check_list(conn, p.get('name'), p.get('entries'), p.get('comment') or '')
         before = current(conn, f'list:{rec["name"]}')
@@ -1083,9 +1122,13 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         used = {r[0] for r in conn.execute('SELECT relay_port FROM edge_resources WHERE relay_port IS NOT NULL').fetchall()}
         relay = next((x for x in range(compile_nginx.RELAY_PORTS[0], compile_nginx.RELAY_PORTS[1] + 1) if x not in used), None)
         conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance, "
-                     "audience, zone, relay_port) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?, ?, ?)",
-                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience, p.get('zone'), relay))
+                     "audience, zone, relay_port) VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?, 'round_robin', ?, ?, ?)",
+                     (p['name'], p['domain'], p['protocol'], waf, p.get('login', 'none'), now, actor, p.get('port'), audience, p.get('zone'), relay))
+        if 'profile' in p:
+            edgeexits.set_rules(conn, p['name'], p['rules'])
+            edgevisitors.know_rules(conn, p['name'], p['rules'], now)
         ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id'],
+                                                                 **({'profile': p['profile']} if 'profile' in p else {}),
                                                                  **({'audience': audience} if audience != 'public' else {})})
         return {}
     if kind == 'resource-change':
@@ -1130,10 +1173,13 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                                                                   'public_key': d['wg_public'], 'plan': plan['id']})
         return {'address': d['address']}
     if kind == 'rules-set':
+        if 'profile' in p:
+            conn.execute('UPDATE edge_resources SET login = ?, updated_at = ?, updated_by = ? WHERE name = ?',
+                         (p['login'], now, actor, p['resource']))
         edgeexits.set_rules(conn, p['resource'], p['rules'])
         edgevisitors.know_rules(conn, p['resource'], p['rules'], now)
         ctl.audit(conn, actor, 'rules-set', 'ok', p['resource'], {'rules': len(p['rules']), 'plan': plan['id'],
-                                                                  'access': compile_nginx.access_summary(p['rules'])})
+                                                                  'access': current(conn, 'resource:' + p['resource'])['access']})
         return {}
     if kind == 'list-set':
         edgeexits.set_list(conn, p, actor, now)

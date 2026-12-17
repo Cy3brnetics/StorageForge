@@ -64,6 +64,33 @@ class ExitPlans(SiteCase):
         self.assertEqual(json.loads(files['firewall.json'])['gate'], [['192.0.2.0/24', '198.51.100.9/32'], []])
         self.assertIn(('authelia:alice', 'rules-set', 'ok'), self.e.audit())
 
+    def test_web_profile_login_and_rules_publish_together(self):
+        self.plan('rules-set', resource='files', profile='authenticated')
+        files, _ = self.exit_files()
+        self.assertIn('return 403; }   # no sign-in portal', files['http/files.conf'])
+        self.assertIn('return 301 https://', files['http/files.conf'])
+        self.plan('login-set', exit='exit1', portal='auth.example.org')
+        files, _ = self.exit_files()
+        self.assertIn('auth_request /.sfe-auth;', files['http/files.conf'])
+        self.assertEqual({d['domain'] for d in json.loads(files['certs.json'])['domains']}, {'files.example.org', 'auth.example.org'})
+        pending = self.make('rules-set', resource='files', profile='public')
+        self.assertEqual(pending['changes'][1]['after']['login'], 'none')
+        self.plan('resource-change', name='files', protocol='http')
+        with self.e.ctl.connect() as conn, self.assertRaisesRegex(plans.PlanError, 'stale'):
+            plans.apply(self.e.ctl, conn, pending['id'], 'authelia:alice', ALL)
+        self.plan('rules-set', resource='files', profile='public')
+        self.assertNotIn('auth_request', self.exit_files()[0]['http/files.conf'])
+
+    def test_web_profile_creation_and_validation(self):
+        self.plan('resource-add', name='wiki', domain='wiki.example.org', protocol='http', profile='groups', groups=['staff'])
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(edgeexits.resource_row(conn, 'wiki')['login'], 'authelia')
+            self.assertEqual(edgeexits.rules_of(conn, 'wiki')[0]['groups'], ['staff'])
+        self.refused('rules-set', 'groups', resource='files', profile='groups', groups=[])
+        self.refused('rules-set', 'custom rules', resource='files', profile='authenticated', rules=[])
+        self.refused('resource-add', 'public HTTP', name='private', audience='private', profile='public')
+        self.refused('resource-add', 'public HTTP', name='ssh', domain='ssh.example.org', protocol='tcp', port=2222, profile='public')
+
     def test_public_to_everyone_is_marked_in_the_plan(self):
         p = self.make('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['any']}}])
         after = p['changes'][0]['after']

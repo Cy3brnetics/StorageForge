@@ -222,7 +222,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
             return jsonify(error='no such resource'), 404
         rules = edgeexits.rules_of(c, name)
         return jsonify(resource=name, kind=edgeexits.kind_of(c, name), login=res['login'], rules=rules,
-                       text=[edgeexits.rule_text(r) for r in rules], access=compile_nginx.access_summary(rules),
+                       audience=res['audience'], domain=res['domain'], exits=resourceexits.names_of(c, name),
+                       text=[edgeexits.rule_text(r) for r in rules], access=compile_nginx.access_summary(rules, res['login']),
                        findings=edgeexits.findings(c, name), lists=sorted(edgeexits.lists_of(c)))
 
     # ── edge functions (edgeworkers.py): their code is shown to whoever may view, as rules are; never a secret in it ──

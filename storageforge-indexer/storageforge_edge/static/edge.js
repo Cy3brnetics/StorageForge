@@ -287,6 +287,14 @@ function closeReview() {
   if (reviewing.state === 'applied' || current === 'plans') {
     const preserve = (current === 'exits' && reviewing.kind !== 'failover-set') ||
       (current === 'monitor' && reviewing.kind !== 'alerts-set');
+    if (current === 'resources' && RULES.name) {
+      if (reviewing.changes.some(c => c.object === 'rules:' + RULES.name || c.object === 'resource:' + RULES.name)) {
+        $('#ruleeditor').hidden = true;
+        RULES.name = null;
+      } else if (['login-set', 'acme-set', 'resource-exit'].includes(reviewing.kind)) {
+        refreshWebSetup(RULES.name).catch(err => say($('#webstatus'), err.message));
+      }
+    }
     loaders[current](preserve).catch(err => say($('#banner'), err.message));
   }
 }
@@ -325,6 +333,10 @@ async function plan(kind, params) {
       return;
     }
     if (editor) closeEditor();
+    if (kind === 'resource-add') {
+      $('#resourceform').reset();
+      serviceFields();
+    }
     if (kind === 'domain-add') for (const secret of $$('#domainform input[type=password]')) secret.value = '';
     review(p);
   } catch (err) { say($(editor && $('#editor').open ? '#editerror' : '#banner'), err.message); }
@@ -568,9 +580,26 @@ loaders.resources = async () => {
       r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
   }));
 };
+function profileFields(form, enabled) {
+  const {profile, profilegroups} = form.elements;
+  profile.disabled = !enabled;
+  profile.closest('label').hidden = !enabled;
+  profilegroups.required = enabled && profile.value === 'groups';
+  profilegroups.closest('label').hidden = !profilegroups.required;
+}
+
+function profileParams(form) {
+  const {profile, profilegroups} = form.elements;
+  if (profile.disabled || !profile.value) return {};
+  return profile.value === 'groups' ? {profile: 'groups', groups: splitList(profilegroups.value)} : {profile: profile.value};
+}
+
 function serviceFields() {
   const f = $('#resourceform').elements;
   const stream = ['tcp', 'udp'].includes(f.protocol.value);
+  const web = !stream && f.audience.value === 'public';
+  profileFields($('#resourceform'), web);
+  $('#webhint').hidden = !web;
   f.port.closest('label').hidden = !stream;
   f.port.required = stream;
   f.domain.closest('label').hidden = f.audience.value === 'private';
@@ -588,7 +617,7 @@ $('#resourceform').addEventListener('submit', (ev) => {
   if (f.audience.value !== 'public') params.audience = f.audience.value;
   if (f.port.required) params.port = Number(f.port.value);
   if (f.audience.value !== 'public' && f.zone.value) params.zone = f.zone.value;
-  plan('resource-add', params);
+  plan('resource-add', {...params, ...profileParams(f)});
 });
 
 // ── a resource's exits: several, each active, standby or drain ─────
@@ -716,7 +745,7 @@ function drawRules() {
         el('button', { class: 'btn sm ghost danger', onclick: () => { RULES.draft.splice(i, 1); drawRules(); } }, 'Remove'));
     }
     const then = (ACTIONS[r.action] || r.action) + (r.close ? ' (close)' : '') + (r.groups ? `: ${r.groups.join(', ')}` : '');
-    const from = (m.source || []).includes('any') ? 'anyone (public to everyone)' : (m.source || []).join(', ') || (m.device || m.user ? 'remote devices' : '');
+    const from = (m.source || []).includes('any') ? 'any address' : (m.source || []).join(', ') || (m.device || m.user ? 'remote devices' : '');
     return [String(i + 1), then, from, ruleWhen(m), r.comment || '', acts];
   }));
   const tbody = $('#rules tbody');
@@ -760,9 +789,59 @@ $('#rulecancel').addEventListener('click', () => editRule(null));
 $('#ruleclose').addEventListener('click', () => { $('#ruleeditor').hidden = true; RULES.name = null; });
 $('#ruleplan').addEventListener('click', () => plan('rules-set', { resource: RULES.name, rules: RULES.draft }));
 
+$('#webprofile').addEventListener('change', ev => {
+  profileFields(ev.currentTarget, true);
+  $('button', ev.currentTarget).disabled = !ev.currentTarget.elements.profile.value;
+});
+$('#webprofile').addEventListener('submit', ev => {
+  ev.preventDefault();
+  plan('rules-set', {resource: RULES.name, ...profileParams(ev.currentTarget)});
+});
+
+async function refreshWebSetup(name) {
+  const data = await api('GET', '/api/rules/' + encodeURIComponent(name));
+  if (RULES.name === name && !$('#websetup').hidden) await webSetup(data);
+}
+
+async function webSetup(data) {
+  const form = $('#webprofile');
+  form.reset();
+  profileFields(form, true);
+  $('button', form).disabled = true;
+  const box = $('#webstatus');
+  box.textContent = 'Loading certificate settings…';
+  const settings = await api('GET', '/api/settings');
+  if (RULES.name !== data.resource) return;
+  const acme = settings.acme || {};
+  const authority = acme.directory || 'Let’s Encrypt';
+  box.replaceChildren(el('p', {}, 'https://' + data.domain + ' · ' + authority),
+    el('p', {class:'muted small'}, 'Point public DNS to your active exits. Allow inbound TCP 80 for HTTP-01 validation and 443 for HTTPS. Exits request and renew certificates automatically. The target protocol stays unchanged.'));
+  if (may('settings')) {
+    box.append(el('button', {class:'btn sm', onclick: () => fieldsEditor('Let’s Encrypt · all exits', [
+      ['email', 'ACME account email for all exits', acme.email || '', {type:'email', maxlength:200}],
+      ['directory', 'Certificate authority for all services', acme.directory || '', {choices: [
+        ...(acme.directory ? [[acme.directory, 'Keep ' + acme.directory]] : []), ['', 'Let’s Encrypt (default)']]}]
+    ], values => plan('acme-set', values))}, 'Set up Let’s Encrypt…'));
+  }
+  if (!data.exits.length) box.append(el('p', {}, 'Choose Exits on this service to enable publishing.'));
+  for (const exit of data.exits) {
+    const portal = settings.portals[exit] || {};
+    const covered = portal.cookie_domain && (data.domain === portal.cookie_domain || data.domain.endsWith('.' + portal.cookie_domain));
+    const row = el('div', {class:'row'}, el('span', {}, exit + ' · ' + (portal.portal || 'No sign-in portal') +
+      (portal.portal && !covered ? ' (outside this service’s domain)' : '')));
+    if (may('settings')) row.append(el('button', {class:'btn sm', onclick: () => fieldsEditor('Sign-in portal · ' + exit,
+      [['portal', 'Portal domain for this exit, e.g. auth.example.org', portal.portal || '', {required:true}]],
+      values => plan('login-set', {exit, portal:values.portal}))}, 'Set up portal…'));
+    box.append(row);
+  }
+  if (!settings.login_users) box.append(el('p', {class:'muted small'}, 'No resource users yet. Add them on the controller with login user add.'));
+}
+
 async function openRules(name) {
   const data = await api('GET', `/api/rules/${encodeURIComponent(name)}`);
   RULES.name = name;
+  $('#websetup').hidden = data.kind !== 'http' || data.audience !== 'public';
+  if (!$('#websetup').hidden) webSetup(data).catch(err => say($('#webstatus'), err.message));
   RULES.draft = data.rules.map((r) => JSON.parse(JSON.stringify(r)));
   $('#ruletitle').textContent = `Access rules of ${name} (${data.kind})`;
   $('#ruleaccess').textContent = `As planned now: ${data.access}. Lists: ${data.lists.map((l) => `@${l}`).join(', ') || 'none yet'}.`;

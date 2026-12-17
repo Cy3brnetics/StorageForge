@@ -4,6 +4,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ## Unreleased
 
+### Added
+- **Edge HTTPS profiles.** Publish a public web service with Authelia, selected groups or anonymous access. Set up exit portals and the shared Let’s Encrypt account from Rules.
+
 ### Security
 - **Image scan: three new glibc findings decided** (CVE-2026-136270, CVE-2026-146838, CVE-2026-146837). No glibc release or Wolfi build fixes them yet. None can be reached in the runtime image: it has no setuid program, no CP1255 conversion module, and its environment is set by whoever runs it. Each is listed in `.grype.yaml` with its reason and when it comes out.
 
