@@ -205,7 +205,10 @@ a list changes every resource that names it, in one plan. A list a rule names ca
 whose flags all match, with `default deny`. Countries and networks come from DB-IP Lite's free databases, which the exit fetches
 itself each month (no account; `STORAGEFORGE_EDGE_EXIT_GEOIP=off` turns it off). In front of nginx, the exit's nftables table lets
 443 (and each TCP or UDP resource's port) in only from the addresses some rule could allow, or from everyone when any rule allows
-`any`, a country or a network; CrowdSec's bans are dropped before anything else.
+`any`, a country or a network; CrowdSec's bans are dropped before anything else. The exit keeps those bans in its state volume and
+loads them with its firewall, so they hold after a restart before CrowdSec answers; CrowdSec's whole list then replaces them. When
+CrowdSec cannot give that list (its database fails), the bans held are kept, each until it ends. An exit that has never heard from
+CrowdSec, or whose saved list is damaged (it says so), serves without them until CrowdSec answers.
 
 From the controller's command line, as plans:
 

@@ -6,10 +6,11 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import dnsfakes
-from storageforge_edge import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgedns, edgenet, exitdns, lanpush, monitor, plans, seal, store
+from storageforge_edge import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgedns, edgenet, exitdns, inventory, lanpush, monitor, plans, seal, store
 
 from test_edge_sites import ALL, SiteCase
 
@@ -233,6 +234,93 @@ class Exits(DnsCase):
             edgedns.settle(self.e.ctl, conn, now=1_800_000_100)
         self.assertEqual(self.primary.notified, ['example.org'], 'once')
         self.assertEqual(self.primary.soa['example.org'], soa, 'the zone\'s own serial is PowerDNS\'s to raise')
+
+    def algorithms(self, zone='example.org'):
+        return [k['algorithm'] for k in self.primary.crypto.get(zone, [])]
+
+    def test_a_domain_is_signed_with_p256_unless_it_chose_another(self):
+        p = self.make('domain-add', name='example.org', hosting='exits', exits=['exit1'], dnssec=True)
+        self.assertEqual(p['changes'][0]['after']['DNSSEC'], 'on (ECDSA P-256, algorithm 13: give the registrar the DS records)')
+        self.apply(p)
+        self.assertEqual(self.algorithms(), ['ECDSAP256SHA256'])
+        for n, given, name in ((14, 14, 'ECDSAP384SHA384'), (15, '15', 'ED25519')):
+            with self.subTest(algorithm=n):
+                z = f'a{n}.example.com'
+                self.plan('domain-add', name=z, hosting='exits', exits=['exit1'], dnssec=True, dnssec_algorithm=given)
+                self.assertEqual(self.algorithms(z), [name])
+                d = self.dom(z)
+                self.assertEqual(d['dnssec_algorithm'], n)
+                self.assertTrue(d['ds'] and all(x.split()[1] == str(n) for x in d['ds']), d['ds'])
+        with self.e.ctl.connect() as conn:
+            got = edgedns.listing(conn)
+            self.assertEqual([(a['number'], a['default']) for a in got['dnssec_algorithms']], [(13, True), (14, False), (15, False)])
+            self.assertEqual({d['name']: d['dnssec_text'] for d in got['domains']}['a14.example.com'], 'ECDSA P-384, algorithm 14')
+            row = next(r for r in inventory.inventory(self.e.ctl, conn)['rows'] if r['id'] == 'dns-dnssec')
+        self.assertIn('a15.example.com (Ed25519, algorithm 15)', json.dumps(row))
+
+    def test_an_algorithm_not_offered_is_refused(self):
+        for bad in (1, 3, 5, 7, 8, 10, 12, 16, 0, -13, True, 13.0, 'rsasha1', '', [13]):
+            with self.subTest(algorithm=bad):
+                self.refused('domain-add', 'the DNSSEC algorithm is one of 13', name='example.org', hosting='exits', exits=['exit1'],
+                             dnssec=True, dnssec_algorithm=bad)
+        self.refused('domain-add', 'give dnssec too', name='example.org', hosting='exits', exits=['exit1'], dnssec_algorithm=14)
+        self.refused('domain-add', 'for a domain the exits serve', name='example.org', hosting='manual', dnssec_algorithm=14)
+
+    def test_the_algorithm_of_a_signed_domain_stays_until_it_is_unsigned(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'], dnssec=True)
+        ds = self.dom('example.org')['ds']
+        for params in ({'dnssec_algorithm': 14}, {'dnssec': True, 'dnssec_algorithm': 14}):
+            self.refused('domain-change', 'is signed with ECDSA P-256, algorithm 13: its algorithm is not changed', name='example.org', **params)
+        self.refused('domain-change', 'give dnssec too', name='example.org', dnssec=False, dnssec_algorithm=14)
+        self.refused('domain-change', 'nothing to change', name='example.org', dnssec_algorithm=13)
+        self.assertEqual((self.algorithms(), self.dom('example.org')['ds']), (['ECDSAP256SHA256'], ds))
+        p = self.make('domain-change', name='example.org', dnssec=False)
+        self.assertIn('take its DS records away at the registrar first', ' '.join(p['changes'][0]['after']['warnings']))
+        # the primary cannot be reached: its key and the DS are still there, so another algorithm waits
+        send = edgedns.SENDS['primary']
+        edgedns.SENDS['primary'] = lambda *a: (_ for _ in ()).throw(OSError('unreachable'))
+        self.apply(p)
+        self.refused('domain-change', 'until the hidden primary has dropped its key', name='example.org', dnssec=True, dnssec_algorithm=14)
+        edgedns.SENDS['primary'] = send
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn, now=1_800_000_000)
+        self.assertEqual((self.algorithms(), self.dom('example.org')['ds']), ([], None))
+        self.plan('domain-change', name='example.org', dnssec=True, dnssec_algorithm=14)
+        self.assertEqual(self.algorithms(), ['ECDSAP384SHA384'])
+        self.assertTrue(all(x.split()[1] == '14' for x in self.dom('example.org')['ds']))
+
+    def test_two_plans_that_choose_differently_do_not_both_apply(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        a = self.make('domain-change', name='example.org', dnssec=True, dnssec_algorithm=14)
+        self.apply(self.make('domain-change', name='example.org', dnssec=True))
+        with self.assertRaises(plans.PlanError):
+            self.apply(a)
+        self.assertEqual((self.algorithms(), self.dom('example.org')['dnssec_algorithm']), (['ECDSAP256SHA256'], 13))
+
+    def test_a_key_of_another_algorithm_on_the_primary_is_never_replaced(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'], dnssec=True)
+        self.primary.crypto['example.org'][0]['algorithm'] = 'ED25519'
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn, now=1_800_000_000)
+        self.assertIn('signs example.org with ed25519, not ecdsap256sha256', self.dom('example.org')['sync_error'])
+        self.assertEqual(self.algorithms(), ['ED25519'])
+
+    def test_a_domain_signed_before_the_choice_keeps_p256_and_its_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = store.connect(Path(tmp) / 'edge.db')
+            self.addCleanup(conn.close)
+            for number, sql in enumerate(store.MIGRATIONS[:14], start=1):
+                conn.executescript(f'BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {number};\nCOMMIT;')
+            conn.execute("INSERT INTO edge_domains (name, kind, hosting, exits_json, dnssec, ds_json, created_at, created_by) "
+                         "VALUES ('example.org', 'external', 'exits', '[\"exit1\"]', 1, '[\"1 13 2 ab\"]', 0, 'test')")
+            store.migrate(conn)
+            d = edgedns.domain(conn, 'example.org')
+        self.assertEqual((d['dnssec'], d['dnssec_algorithm'], d['ds']), (True, 13, ['1 13 2 ab']))
+        host = mock.Mock()
+        host.cryptokeys.return_value = [{'id': 1, 'algorithm': 'ECDSAP256SHA256', 'ds': ['1 13 2 ab']}]
+        self.assertEqual(edgedns._dnssec(host, d), ['1 13 2 ab'])
+        host.add_cryptokey.assert_not_called()
+        host.delete_cryptokey.assert_not_called()
 
     def test_signatures_an_exit_serves_that_run_out_are_an_alert(self):
         self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'], dnssec=True)

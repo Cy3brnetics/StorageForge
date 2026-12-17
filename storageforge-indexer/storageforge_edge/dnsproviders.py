@@ -53,6 +53,10 @@ SECRETS = {'pdns': ('api_key',), 'rfc2136': ('tsig_secret',), 'desec': ('token',
 OPTIONS = {'pdns': ('url', 'server_id', 'cafile'), 'rfc2136': ('server', 'port', 'tsig_name', 'tsig_algorithm'), 'desec': (),
            'hetzner': (), 'cloudflare': (), 'ovh': ('endpoint', 'application_key'), 'gandi': ()}
 TSIG_ALGORITHMS = ('hmac-sha256', 'hmac-sha384', 'hmac-sha512')
+# what the hidden primary may sign a domain with: DNSSEC's number -> (PowerDNS's name, what a person reads). Only what RFC 8624 still
+# recommends for signing or allows: never the SHA-1 ones (5, 7), and not RSA (8, 10), whose signatures are several times larger
+DNSSEC_ALGORITHMS = {13: ('ecdsap256sha256', 'ECDSA P-256'), 14: ('ecdsap384sha384', 'ECDSA P-384'), 15: ('ed25519', 'Ed25519')}
+DNSSEC_DEFAULT = 13
 TIMEOUT = 30
 OVH_ENDPOINTS = {'ovh-eu': 'https://eu.api.ovh.com/1.0', 'ovh-ca': 'https://ca.api.ovh.com/1.0', 'ovh-us': 'https://api.us.ovhcloud.com/1.0'}
 
@@ -249,10 +253,12 @@ class PowerDNS(Provider):
     def cryptokeys(self, zone: str) -> list[dict]:
         return self.req('GET', f'/zones/{self.zid(zone)}/cryptokeys') or []
 
-    def add_cryptokey(self, zone: str) -> dict:
-        # one combined key, ECDSA P-256 (algorithm 13): classical, as all of DNSSEC is (a recorded exception)
+    def add_cryptokey(self, zone: str, algorithm: int = DNSSEC_DEFAULT) -> dict:
+        # one combined key, of one of DNSSEC_ALGORITHMS: classical, as all of DNSSEC is (a recorded exception)
+        if algorithm not in DNSSEC_ALGORITHMS:
+            raise ProviderError(f'DNSSEC algorithm {algorithm} is not one this controller signs with')
         return self.req('POST', f'/zones/{self.zid(zone)}/cryptokeys', {'keytype': 'csk', 'active': True, 'published': True,
-                                                                         'algorithm': 'ecdsap256sha256'})
+                                                                         'algorithm': DNSSEC_ALGORITHMS[algorithm][0]})
 
     def delete_cryptokey(self, zone: str, key_id) -> None:
         self.req('DELETE', f'/zones/{self.zid(zone)}/cryptokeys/{int(key_id)}', ok=(200, 204, 404))

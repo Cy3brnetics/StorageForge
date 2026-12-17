@@ -929,7 +929,7 @@ function domainParams(f, adding) {
   if (!internal && f.hosting.value === 'exits') {
     p.exits = splitList(f.exits.value);
     if (f.sec_name.value.trim()) p.secondary = { name: f.sec_name.value.trim(), address: f.sec_address.value.trim() };
-    if (f.dnssec.checked) p.dnssec = true;
+    if (f.dnssec.checked) { p.dnssec = true; p.dnssec_algorithm = Number(f.dnssec_algorithm.value); }
   }
   if (internal && f.lan.value) p.lan = { kind: f.lan.value, ...collect('lan_'), secret: collect('lansec_') };
   return p;
@@ -960,6 +960,8 @@ loaders.domains = async () => {
   const f = $('#domainform').elements;
   if (!f.provider.options.length) {
     f.provider.replaceChildren(...domainData.providers.map((x) => el('option', { value: x.kind }, x.label + (x.tested === 'real' ? '' : ' (tested against a stand-in)'))));
+    f.dnssec_algorithm.replaceChildren(...domainData.dnssec_algorithms.map((x) => el('option', { value: String(x.number) }, x.label + (x.default ? ' (the default)' : ''))));
+    f.dnssec_algorithm.value = String(domainData.dnssec_algorithms.find((x) => x.default).number);
     f.lan.append(...domainData.lan.map((x) => el('option', { value: x.kind }, x.label)));
     $('#recordform').elements.type.replaceChildren(...domainData.types.map((t) => el('option', {}, t)));
   }
@@ -1004,8 +1006,13 @@ function changeDomain(d) {
     const [sn, sa] = splitList(sec);
     const had = d.secondary ? `${d.secondary.name} ${d.secondary.address}` : '';
     if (sec.trim() !== had) p.secondary = sn ? { name: sn, address: sa || '' } : null;
-    const signed = confirm(`Sign ${d.name} with DNSSEC (ECDSA P-256)? OK for yes, Cancel for no.`);
+    const signed = confirm(`Sign ${d.name} with DNSSEC${d.dnssec ? ` (it is: ${d.dnssec_text})` : ''}? OK for yes, Cancel for no.`);
     if (signed !== d.dnssec) p.dnssec = signed;
+    if (signed && !d.dnssec) {
+      const alg = prompt(`The DNSSEC algorithm, by its number: ${domainData.dnssec_algorithms.map((x) => x.label).join('; ')}. It stays while the domain is signed.`, String(d.dnssec_algorithm));
+      if (alg === null) return;
+      p.dnssec_algorithm = alg.trim();
+    }
   }
   if (d.hosting === 'provider' && confirm(`Give ${d.name} a new provider token? (the one kept is never shown)`)) {
     const prov = domainData.providers.find((x) => x.kind === d.provider);
@@ -1031,6 +1038,7 @@ async function openZone(name, scroll = true) {
     fact('Nameservers, at the registrar', d.nameservers.join(', '));
     for (const g of d.glue) fact(`Glue for ${g.name}`, g.address ? `${g.address} (exit ${g.exit})` : `exit ${g.exit} has no public address yet`);
     if (d.secondary) fact('External secondary', `${d.secondary.name} at ${d.secondary.address}: let it transfer the zone from the exits`);
+    if (d.dnssec) fact('DNSSEC', d.dnssec_text);
     if (d.dnssec) fact('DS records, at the registrar', d.ds.length ? d.ds.join('\n') : 'made with the first write');
   }
   if (d.hosting === 'manual') fact('Its DNS', 'export the zone file below and load it where the domain\'s DNS lives');

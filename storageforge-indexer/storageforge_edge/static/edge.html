@@ -434,7 +434,8 @@
       <label class="field" data-for="exits">Exits that are its nameservers, in order (ns1, ns2…) <input name="exits" placeholder="exit1, exit2"></label>
       <label class="field" data-for="exits">External secondary's host name (optional) <input name="sec_name" placeholder="ns.other-host.example"></label>
       <label class="field" data-for="exits">External secondary's address <input name="sec_address" placeholder="198.51.100.53"></label>
-      <label class="check" data-for="exits"><input type="checkbox" name="dnssec"> sign it with DNSSEC (ECDSA P-256: classical, a recorded exception)</label>
+      <label class="check" data-for="exits"><input type="checkbox" name="dnssec"> sign it with DNSSEC (classical, a recorded exception)</label>
+      <label class="field" data-for="exits">DNSSEC algorithm, when signed (it stays while the domain is signed) <select name="dnssec_algorithm"></select></label>
       <label class="check"><input type="checkbox" name="wildcard"> a wildcard certificate (*.domain, proved over DNS-01)</label>
       <label class="field" data-for="internal">Push its records to the LAN's DNS server (optional) <select name="lan"><option value="">no: the controller answers it</option></select></label>
       <div id="lanfields" class="stack" data-for="internal"></div>

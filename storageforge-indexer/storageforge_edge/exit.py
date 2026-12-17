@@ -43,6 +43,7 @@ import argparse
 import datetime as dt
 import gzip
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -727,7 +728,7 @@ def load_firewall(rules: str) -> tuple[bool, str]:
     _write(path, rules, 0o600)
     code, out = _call([nft, '-f', str(path)])
     if code == 0:
-        (run_dir() / 'crowdsec.resync').touch()                # the table was made anew: its ban sets are empty again
+        (run_dir() / 'crowdsec.resync').touch()                # the table was made anew, with the saved bans at most
     return (code == 0), (f'the firewall is loaded ({cn.TABLE})' if code == 0 else f'nft -f failed:\n{out}')
 
 
@@ -787,6 +788,7 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     try:
         files = current_set(state, root) or empty_set()
         rules = firewall(files, state)
+        bans, said4 = saved_bans_for(state, _json(files, 'firewall.json', {}).get('never_ban'))
     except (ExitError, cn.CompileError, OSError, ValueError) as exc:
         return False, str(exc)
     # the devices first: when their interface cannot be set, nothing else of the set is taken, and the node puts the old set back
@@ -797,7 +799,11 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
         put_live(files, state)
     except (ExitError, cn.CompileError, OSError, ValueError) as exc:
         return False, str(exc)
-    ok, said = load_firewall(rules)
+    # CrowdSec's bans in the same transaction: the new table is never without them, also before CrowdSec answers after a restart
+    ok, said = load_firewall(rules + bans)
+    if not ok and bans:
+        ok, said = load_firewall(rules)
+        said4 = 'nft refused the saved CrowdSec bans: the firewall is without them until CrowdSec answers'
     if not ok:
         return False, said
     ok2, said2 = nginx_reload()
@@ -805,7 +811,7 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
         said3 = exitworkers.sync(files)
     except (exitworkers.ExitWorkerError, OSError, ValueError) as exc:
         said3 = f'workers: {exc}'
-    return ok2, '; '.join(x for x in (said0, said, said2, said3) if x)
+    return ok2, '; '.join(x for x in (said0, said, said4, said2, said3) if x)
 
 
 def lockdown(boot: dict | None = None) -> tuple[bool, str]:
@@ -1126,24 +1132,26 @@ def geoip_once(state: Path, now: float | None = None, fetch=None) -> list[str]:
 
 
 # ── CrowdSec's decisions into the firewall ──────────────────────────
-def _seconds(duration: str) -> int:
-    """'3h59m12.5s' as whole seconds (CrowdSec's Go durations), at least 1."""
-    total, num = 0.0, ''
-    units = {'h': 3600, 'm': 60, 's': 1}
-    i = 0
-    while i < len(duration):
-        c = duration[i]
-        if c.isdigit() or c == '.':
-            num += c
-        elif duration[i:i + 2] == 'ms':
-            total += float(num or 0) / 1000
-            num = ''
-            i += 1
-        elif c in units:
-            total += float(num or 0) * units[c]
-            num = ''
-        i += 1
-    return max(1, int(total))
+MAX_TIMEOUT = 99_999_999            # seconds, about 3 years: nft refuses a longer timeout, and the whole file with it
+_DURATION = re.compile(r'(?:[0-9]+(?:\.[0-9]*)?(?:h|ms|m|s|us|µs|μs|ns))+')
+_UNITS = {'h': 3600, 'm': 60, 's': 1, 'ms': 1e-3}
+
+
+def _seconds(duration: str) -> int | None:
+    """'3h59m12.5s' as whole seconds (CrowdSec's Go durations), 1 to MAX_TIMEOUT. None for what is not one, or is negative."""
+    if not _DURATION.fullmatch(duration):
+        return None
+    total = sum(float(n) * _UNITS.get(unit, 0) for n, unit in re.findall(r'([0-9.]+)([a-zµμ]+)', duration))
+    return max(1, int(min(total, MAX_TIMEOUT)))
+
+
+def _address(value) -> str | None:
+    """One address as nft takes it in a set. None for anything else, such as an IPv6 address with a scope id (any text after its %)."""
+    try:
+        ip = ipaddress.ip_address(str(value))
+    except ValueError:
+        return None
+    return None if getattr(ip, 'scope_id', None) is not None else str(ip)
 
 
 def _never(never_ban) -> list:
@@ -1156,47 +1164,103 @@ def _never(never_ban) -> list:
     return out
 
 
-def bouncer_lines(answer: dict, never_ban=()) -> list[str]:
-    """nft commands for a decisions stream answer: bans of single addresses added with their time left, deleted ones taken out. An
-    address on the never-ban list (the controller's, a never-ban-set plan) is never added: the operator said so."""
-    out = []
-    never = _never(never_ban)
-    for verb, items in (('add', answer.get('new') or []), ('delete', answer.get('deleted') or [])):
-        for d in items:
-            if str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
-                continue
-            try:
-                ip = ipaddress.ip_address(str(d.get('value')))
-            except ValueError:
-                continue
-            if verb == 'add' and any(ip.version == n.version and ip in n for n in never):
-                continue
-            s = f'crowdsec_v{ip.version}'
-            if verb == 'add':
-                out.append(f'add element inet {cn.TABLE} {s} {{ {ip} timeout {_seconds(str(d.get("duration") or "4h"))}s }}')
-            else:
-                out.append(f'delete element inet {cn.TABLE} {s} {{ {ip} }}')
+def _ip_ban(d) -> str | None:
+    """The address a decision bans. None for anything but a ban of a single address."""
+    if not isinstance(d, dict) or str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
+        return None
+    return _address(d.get('value'))
+
+
+def _new_bans(items) -> dict[str, int]:
+    """{address: seconds} of the bans of single addresses among CrowdSec's decisions; of several for one address, the longest. One that
+    cannot be read is left out alone: the others must not wait for it."""
+    out: dict[str, int] = {}
+    for d in items or []:
+        ip = _ip_ban(d)
+        secs = _seconds(str(d.get('duration') or '4h')) if ip else None
+        if secs:
+            out[ip] = max(out.get(ip, 0), secs)
     return out
 
 
-def crowdsec_once(fetch=None) -> str | None:
-    """One poll of CrowdSec's local API (the crowdsec container shares this network namespace), the bans applied to the firewall's
-    sets. None when no bouncer key is given."""
+def _ended(items) -> set[str]:
+    return {ip for ip in map(_ip_ban, items or []) if ip}
+
+
+def _ban_element(ip: str) -> str:
+    return f'element inet {cn.TABLE} crowdsec_v{ipaddress.ip_address(ip).version}'
+
+
+def _add_lines(bans: dict[str, int], never_ban) -> list[str]:
+    never = _never(never_ban)
+    return [f'add {_ban_element(ip)} {{ {ip} timeout {secs}s }}' for ip, secs in bans.items()
+            if not any(ipaddress.ip_address(ip) in n for n in never)]
+
+
+def bouncer_lines(answer: dict, never_ban=(), whole: bool = False) -> list[str]:
+    """nft commands for a decisions stream answer: bans of single addresses added with their time left, deleted ones taken out. An
+    address on the never-ban list (the controller's, a never-ban-set plan) is never added: the operator said so.
+
+    nft takes the whole file or nothing of it, so no line may fail for what the sets hold: when new is every ban there is (whole), the
+    sets are emptied and the deleted ones are left out. Otherwise an element is added before it is deleted, as the sets may not hold it
+    (it timed out, or ended before a restart), and a ban is deleted before it is added with its time: older kernels keep the time an
+    element has."""
+    adds = _add_lines(_new_bans(answer.get('new')), never_ban)
+    if whole:
+        return [f'flush set inet {cn.TABLE} crowdsec_v{v}' for v in (4, 6)] + adds
+
+    def out(ip: str) -> list[str]:
+        return [f'{verb} {_ban_element(ip)} {{ {ip} }}' for verb in ('add', 'delete')]
+    lines = [line for ip in sorted(_ended(answer.get('deleted'))) for line in out(ip)]
+    for line in adds:
+        lines += [*out(line.split('{ ')[1].split()[0]), line]
+    return lines
+
+
+def _crowdsec_key() -> str | None:
+    """The bouncer's key; None when no bouncer key is given."""
     key_file = os.environ.get('STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE')
-    if not key_file or not Path(key_file).is_file():
+    return Path(key_file).read_text().strip() if key_file and Path(key_file).is_file() else None
+
+
+def crowdsec_once(fetch=None, state: Path | None = None) -> str | None:
+    """One poll of CrowdSec's local API (the crowdsec container shares this network namespace), the bans applied to the firewall's
+    sets and kept for the next start. None when no bouncer key is given.
+
+    The stream answers 200 and an empty or a short list when CrowdSec's database fails, so what a startup answer does not name is no
+    reason to lift a ban. /v1/decisions answers with an error then: only its list takes the place of the bans held. Without it, what the
+    stream gave is added to them, and the next poll asks for everything again."""
+    key = _crowdsec_key()
+    if key is None:
         return None
-    key = Path(key_file).read_text().strip()
-    flag = run_dir() / 'crowdsec.resync'
-    startup = flag.exists() or not (run_dir() / 'crowdsec.synced').exists()
-    url = f'{_env("STORAGEFORGE_EDGE_EXIT_CROWDSEC_LAPI", CROWDSEC_LAPI)}/v1/decisions/stream?startup={"true" if startup else "false"}'
+    state = state or state_path()
+    resync, synced = run_dir() / 'crowdsec.resync', run_dir() / 'crowdsec.synced'
+    startup = resync.exists() or not synced.exists()
+    # CrowdSec gives each change once only: until this answer is in the firewall, the next poll asks for everything. resync is cleared
+    # before, so that a firewall loaded meanwhile (its sets are made anew) sets it again
+    synced.unlink(missing_ok=True)
+    resync.unlink(missing_ok=True)
+    base = _env('STORAGEFORGE_EDGE_EXIT_CROWDSEC_LAPI', CROWDSEC_LAPI)
     fetch = fetch or (lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={'X-Api-Key': key, 'User-Agent': 'edge-exit'}), timeout=10).read())
+    kept = ''
     try:
-        answer = json.loads(fetch(url) or b'{}') or {}
-    except (OSError, ValueError) as exc:
+        answer = json.loads(fetch(f'{base}/v1/decisions/stream?startup={"true" if startup else "false"}'))
+        if not isinstance(answer, dict):
+            raise ValueError('its answer is not a list of changes')
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         return f'CrowdSec is not reachable: {exc}'
-    files = current_set(state_path()) or {}
-    lines = bouncer_lines(answer, _json(files, 'firewall.json', {}).get('never_ban') or [])
-    note_bans(answer, startup)
+    if startup:
+        try:
+            active = json.loads(fetch(f'{base}/v1/decisions'))
+            if active is not None and not isinstance(active, list):              # null: no decision at all
+                raise ValueError('its answer is not a list')
+            answer = {'new': active, 'deleted': None}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            kept = f'; CrowdSec did not give its whole list, so the bans held are kept: {exc}'
+    whole = startup and not kept
+    files = current_set(state) or {}
+    lines = bouncer_lines(answer, _json(files, 'firewall.json', {}).get('never_ban') or [], whole)
+    note_bans(answer, whole)
     nft = _tool('nft')
     if lines and nft:
         path = run_dir() / 'crowdsec.nft'
@@ -1204,9 +1268,69 @@ def crowdsec_once(fetch=None) -> str | None:
         code, out = _call([nft, '-f', str(path)])
         if code:
             return f'nft refused CrowdSec\'s decisions: {out[:200]}'
-    flag.unlink(missing_ok=True)
-    (run_dir() / 'crowdsec.synced').touch()
-    return f'CrowdSec: {len(lines)} change(s)'
+    save_bans(state, answer, whole)
+    if not kept:
+        synced.touch()
+    return f'CrowdSec: {len(_new_bans(answer.get("new"))) + len(_ended(answer.get("deleted")))} change(s){kept}'
+
+
+def _saved_file(state: Path) -> Path:
+    return state / 'crowdsec-bans.json'
+
+
+def _saved_bans(state: Path, now: float) -> dict[str, int]:
+    """{address: when it ends} of the bans kept in the state folder that have not ended. A ValueError when the file is damaged: one
+    entry that save_bans does not write, and none of it is believed."""
+    try:
+        saved = json.loads(_saved_file(state).read_text())
+    except FileNotFoundError:
+        return {}
+    except RecursionError:
+        raise ValueError('damaged') from None
+    if not isinstance(saved, dict) or any(type(v) is not int or _address(k) != k for k, v in saved.items()):
+        raise ValueError('damaged')
+    return {k: v for k, v in saved.items() if v > now}
+
+
+def save_bans(state: Path, answer: dict, whole: bool, now: float | None = None) -> None:
+    """Every ban in force kept in the state folder, which outlives the container (the run folder does not), for saved_bans_for.
+    Written only when a ban came or went."""
+    now = now if now is not None else time.time()
+    new, gone = _new_bans(answer.get('new')), _ended(answer.get('deleted'))
+    path = _saved_file(state)
+    if not new and not (whole and path.exists()) and not gone:
+        return
+    try:
+        bans = {} if whole else {k: v for k, v in _saved_bans(state, now).items() if k not in gone}
+    except ValueError:
+        bans = {}
+    bans.update({ip: int(now) + secs for ip, secs in new.items()})
+    _write(path, json.dumps(bans, sort_keys=True), 0o600)
+
+
+def saved_ban_lines(state: Path, never_ban=(), now: float | None = None) -> list[str]:
+    """nft commands that add the saved bans with the time they have left, for a table just made. CrowdSec's whole list replaces them
+    when it comes: a ban lifted in between ends then. None without a bouncer key: nothing would ever lift them."""
+    if _crowdsec_key() is None:
+        return []
+    now = now if now is not None else time.time()
+    return _add_lines({ip: max(1, min(int(until - now), MAX_TIMEOUT)) for ip, until in _saved_bans(state, now).items()}, never_ban)
+
+
+def saved_bans_for(state: Path, never_ban) -> tuple[str, str]:
+    """saved_ban_lines as text for the firewall's file, and what to say of them. A list that cannot be read must not keep the firewall
+    from loading: it is left out, and a damaged one is put aside, so that it is said once."""
+    try:
+        return ''.join(f'{line}\n' for line in saved_ban_lines(state, never_ban)), ''
+    except ValueError:
+        path = _saved_file(state)
+        try:
+            os.replace(path, path.with_name(f'{path.name}.damaged'))
+        except OSError:
+            pass
+        return '', 'the saved CrowdSec bans are damaged and left out until CrowdSec answers'
+    except OSError as exc:
+        return '', f'the saved CrowdSec bans could not be read ({exc.strerror}) and are left out until CrowdSec answers'
 
 
 MAX_BANS = 5000
@@ -1216,25 +1340,21 @@ def _bans_file() -> Path:
     return run_dir() / 'crowdsec.bans.json'
 
 
-def note_bans(answer: dict, startup: bool, now: float | None = None) -> dict:
+def note_bans(answer: dict, whole: bool, now: float | None = None) -> dict:
     """CrowdSec's bans as the exit last heard them, {address: {until, scenario, origin}}, for its status: at most MAX_BANS, those
-    ending last kept. A startup answer is the whole list."""
+    ending last kept. whole: the answer's new ones are every ban there is."""
     now = now if now is not None else time.time()
     try:
-        bans = {} if startup else json.loads(_bans_file().read_text())
+        bans = {} if whole else json.loads(_bans_file().read_text())
     except (OSError, ValueError):
         bans = {}
-    for d in answer.get('deleted') or []:
-        bans.pop(str(d.get('value')), None)
+    for ip in _ended(answer.get('deleted')):
+        bans.pop(ip, None)
+    longest = _new_bans(answer.get('new'))
     for d in answer.get('new') or []:
-        if str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
-            continue
-        try:
-            ip = str(ipaddress.ip_address(str(d.get('value'))))
-        except ValueError:
-            continue
-        bans[ip] = {'until': int(now) + _seconds(str(d.get('duration') or '4h')), 'scenario': str(d.get('scenario') or '')[:120],
-                    'origin': str(d.get('origin') or '')[:20]}
+        ip = _ip_ban(d)
+        if ip in longest and _seconds(str(d.get('duration') or '4h')) == longest[ip]:
+            bans[ip] = {'until': int(now) + longest[ip], 'scenario': str(d.get('scenario') or '')[:120], 'origin': str(d.get('origin') or '')[:20]}
     bans = {k: v for k, v in bans.items() if v.get('until', 0) > now}
     if len(bans) > MAX_BANS:
         bans = dict(sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:MAX_BANS])
@@ -1539,7 +1659,7 @@ class Upkeep:
         said = []
         try:
             if self.due('crowdsec', 10, now):
-                said.append(crowdsec_once())
+                said.append(crowdsec_once(state=self.state))
             if dt.date.today() != self.day:
                 self.day = dt.date.today()
                 said += rotate_logs(self.day, exitdoh.keep_days(current_set(self.state) or {}))

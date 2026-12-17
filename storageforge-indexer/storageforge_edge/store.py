@@ -573,6 +573,10 @@ MIGRATIONS: list[str] = [
     ALTER TABLE edge_dns_names ADD COLUMN kind TEXT NOT NULL DEFAULT 'exit';
     UPDATE edge_dns_names SET node = exit;
     """,
+    # 15: what the hidden primary signs a domain with (edgedns.py): 13, as every signed domain before this
+    """
+    ALTER TABLE edge_domains ADD COLUMN dnssec_algorithm INTEGER NOT NULL DEFAULT 13;
+    """,
 ]
 
 
