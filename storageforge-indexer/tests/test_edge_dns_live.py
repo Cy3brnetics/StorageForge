@@ -43,7 +43,9 @@ from storageforge_edge import exitdns, seal
 os.umask(0o077)                                     # as docker/edge-exit/entrypoint.sh
 state, run = pathlib.Path('/var/lib/storageforge-edge-exit'), pathlib.Path('/run/storageforge-edge-exit')
 s = exitdns.Secondary(state, run)
-print(s.sync({'dns.json': pathlib.Path('/keys/dns.json').read_text()}, seal.load('/keys/seal.key'), sys.argv[1]), flush=True)
+key = state / 'seal.key'
+key.write_bytes(pathlib.Path('/keys/seal.key').read_bytes())         # root's own and 0600, as on an exit: one others can read is refused
+print(s.sync({'dns.json': pathlib.Path('/keys/dns.json').read_text()}, seal.load(key), sys.argv[1]), flush=True)
 while s.proc and s.proc.poll() is None:
     time.sleep(1)
 print('nsd stopped', s.proc and s.proc.returncode, flush=True)
