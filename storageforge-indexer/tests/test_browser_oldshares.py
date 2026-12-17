@@ -129,7 +129,7 @@ class BrowserOldShares(unittest.TestCase):
         dlg.locator('button[type=submit]').click()
         self.page.locator('.smrow .pill', has_text=re.compile('^removing$')).nth(1).wait_for()
         self.assertEqual(sorted(r['name'] for r in self.removals()), ['/srv/old', 'Old'])
-        self.assertTrue(self.page.locator('.smdlg button:has-text("Deploy (report first)…")').count())    # something to deploy now
+        self.page.wait_for_selector('.smdlg button:has-text("Deploy (report first)…")')    # something to deploy now
         self.assertEqual(self.errors, [])
 
     def test_an_earlier_installs_share_in_the_controllers_own_file(self):

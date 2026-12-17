@@ -1149,6 +1149,10 @@ class EvidenceRecipe(unittest.TestCase):
         raw = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\x07' * 32
         wire = lambda blob: base64.b64encode(blob).decode()  # noqa: E731
         other = 'ssh-ed25519 ' + wire(raw)
+        # a valid-before before 1970 is refused up to OpenSSH 10.3 and never comes from 10.4 on: the ssh-keygen here says which
+        (self.tmp / 'before-1970').write_text(f'x valid-before="19690101" {other}\n')
+        before_1970 = 2 if subprocess.run(['ssh-keygen', '-Y', 'match-principals', '-I', 'x', '-f', str(self.tmp / 'before-1970')],
+                                          capture_output=True).returncode == 0 else None
         cases = (('the same line twice', real + '\n', None),
                  ('the same key again for another namespace', f'storageforge namespaces="storageforge-deploy" {pub}\n', None),
                  ('the same key again under another principal', f'auditor namespaces="storageforge-evidence" {pub}\n', None),
@@ -1163,7 +1167,7 @@ class EvidenceRecipe(unittest.TestCase):
                  ('another key whose list has a subpattern of 1023 characters', f'x namespaces="{"x" * 1100},storageforge-evidence" {other}\n', None),
                  ('another key behind an escaped quote', f'x namespaces="a\\"b,storageforge-evidence" {other}\n', 2),
                  ('another key behind an empty option', f'x ,namespaces="storageforge-evidence",,valid-after="20200101" {other}\n', 2),
-                 ('another key whose valid-before is before 1970 (it never expires)', f'x valid-before="19690101" {other}\n', 2),
+                 ('another key whose valid-before is before 1970', f'x valid-before="19690101" {other}\n', before_1970),
                  ('another key whose valid-after is before 1970 (it is never reached)', f'x valid-after="19690101" {other}\n', None),
                  # A key ssh-keygen does not read ('invalid key'): the blob holds the key type alone, or the key cut short, or
                  # bytes after it.
