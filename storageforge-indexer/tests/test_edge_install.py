@@ -104,12 +104,31 @@ class InstallEdge(unittest.TestCase):
     def install(self, users='', **settings):
         script = functions() + '\n'.join(f'{k}={v!r}'.replace("'", "'") for k, v in {
             'dir': str(self.root / 'repo'), 'target': 'proxy', 'start': '1', 'localhost': '0', 'bind': '', 'port': '', 'domain': '',
-            'DOCKER': str(self.docker), **settings}.items()) + '\ninstall_edge\n'
+            'DOCKER': str(self.docker), 'prune_cache': '1', **settings}.items()) + '\ninstall_edge\n'
         env = {**os.environ, 'LOG': str(self.log), 'USERS': users, 'ADD_FAILS': self.add_fails}
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=env, timeout=60)
 
     def env(self) -> dict:
         return dict(line.split('=', 1) for line in (self.app / '.env').read_text().splitlines())
+
+    def test_site_build_prunes_only_after_status_and_honours_opt_out(self):
+        script = REPO / 'storageforge-indexer/docker/edge-site/install.sh'
+        self.docker.write_text(FAKE_DOCKER.replace('case "$*" in', 'case "$*" in\n  *"site status") exit "$STATUS" ;;'))
+        sleep = self.root / 'sleep'
+        sleep.write_text('#!/bin/sh\nexit 0\n')
+        sleep.chmod(0o755)
+        for status, prune in [('0', '1'), ('0', '0'), ('1', '1')]:
+            with self.subTest(status=status, prune=prune):
+                self.log.write_text('')
+                env = {'PATH': f'{self.root}:/usr/bin:/bin', 'LOG': str(self.log), 'STATUS': status,
+                       'STORAGEFORGE_PRUNE_BUILD_CACHE': prune}
+                got = subprocess.run(['sh', str(script), '-f', 'compose.dns.yml'], env=env, capture_output=True, timeout=10)
+                self.assertEqual(got.returncode, int(status), got.stderr)
+                calls = self.log.read_text().splitlines()
+                prefix = 'compose -f compose.yml -f compose.dns.yml '
+                self.assertEqual(calls[0], prefix + 'up -d --build --wait')
+                self.assertEqual(calls[1], prefix + 'exec -T site storageforge-edge-site status')
+                self.assertEqual('builder prune -f' in calls, status == '0' and prune == '1')
 
     def test_it_writes_the_settings_starts_the_stack_and_says_how_to_make_the_first_admin(self):
         out = self.install(domain='edge.example.net', bind='192.0.2.10', port='9443')
@@ -126,7 +145,7 @@ class InstallEdge(unittest.TestCase):
         self.assertIn('built, not lab-tested', out.stdout)
         calls = self.log.read_text()
         self.assertIn('compose -f docker-compose.edge.yml up -d --build', calls)
-        self.assertIn('exec -T edge storageforge-edge healthcheck', calls)
+        self.assertLess(calls.index('exec -T edge storageforge-edge healthcheck'), calls.index('builder prune -f'))
 
     def test_a_rerun_keeps_the_settings_and_knows_there_is_a_user(self):
         self.assertEqual(self.install(domain='edge.example.net').returncode, 0)

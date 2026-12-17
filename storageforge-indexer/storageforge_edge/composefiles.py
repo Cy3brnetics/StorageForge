@@ -113,6 +113,8 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         '    volumes: ["worker-conf:/conf:ro", "worker-data:/data"]', '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
         '    deploy: {resources: {limits: {cpus: "1", memory: 768m, pids: 256}}}', log,
         '  crowdsec:', f'    image: {CROWDSEC_IMAGE}', '    restart: unless-stopped', '    network_mode: service:exit', '    depends_on: [exit]',
+        # Stop a stranded CrowdSec so Docker rejoins the exit's new network (docker/edge-exit/compose.yml).
+        '    healthcheck:', '      test: [\'CMD-SHELL\', \'if [ "$$(ls /sys/class/net)" = lo ]; then kill -TERM 1; exit 1; fi\']', '      interval: 5s',
         '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]', '    environment:',
         '      COLLECTIONS: crowdsecurity/nginx crowdsecurity/modsecurity crowdsecurity/http-cve',
         '      BOUNCER_KEY_edgeexit: "${STORAGEFORGE_EDGE_CROWDSEC_KEY:?the key file is missing}"', '      TZ: "${TZ:-UTC}"',

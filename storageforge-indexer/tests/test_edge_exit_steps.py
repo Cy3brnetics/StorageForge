@@ -94,6 +94,11 @@ class Compose(unittest.TestCase):
                         'networks', 'tmpfs'):
                 self.assertEqual(a.get(key), b.get(key), f'{svc}.{key}')
             if svc == 'crowdsec':
+                self.assertEqual(a['healthcheck'], b['healthcheck'])
+                self.assertEqual(a['restart'], 'unless-stopped')
+                self.assertEqual(b['restart'], a['restart'])
+                self.assertEqual(a['healthcheck']['test'][0], 'CMD-SHELL')
+                self.assertIn('kill -TERM 1', a['healthcheck']['test'][1])
                 self.assertEqual(a['image'], b['image'], f'{svc} is pinned to the same digest')
         e = mine['services']['exit']
         self.assertEqual(e['ports'], ['80:80/tcp', '443:443/tcp', '53311:53311/udp', '41000-41015:41000-41015/udp'])

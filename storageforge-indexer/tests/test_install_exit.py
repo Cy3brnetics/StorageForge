@@ -105,6 +105,7 @@ class OnThisMachine(Base):
         self.assertEqual(keyf.stat().st_mode & 0o777, 0o600)
         self.assertIn(f'secrets:\n  crowdsec-bouncer-key: !override\n    file: {keyf}\n', (ed / 'compose.secrets.yml').read_text())
         self.assertIn('compose -f compose.yml -f compose.secrets.yml -f compose.devices.yml --env-file .env up -d --build', self.calls())
+        self.assertEqual(self.calls()[-1], 'builder prune -f')
         self.assertIn('51820/udp, 51821/udp, 41000-41015/udp', got.stdout)
         self.assertNotIn('SecretPart', self.everything_said(got))
         # again, with no token: the one there is kept, the CrowdSec key too, and the ports come from .env

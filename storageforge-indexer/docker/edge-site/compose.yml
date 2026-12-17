@@ -4,13 +4,13 @@
 #      plan shows a one-time token once.
 #   2. Here, put the token in a file only you can read, then start it:
 #        install -m 0600 /dev/null ./edge-site.token && $EDITOR ./edge-site.token
-#        docker compose -f compose.yml up -d
+#        ./install.sh
 #      It enrols over the edge network, through the exit its token names: it is never given the controller's address. After it
 #      has joined, the token is used up and the file can go. (A controller whose link has not joined its edge network makes the
 #      older kind of token: then set STORAGEFORGE_EDGE_URL too.)
 # Needs WireGuard in the Docker host's kernel (any since 5.6) and nf_tables.
 # The LAN's DNS (53, 853 and DNS over HTTPS on this machine's LAN address) is the override file compose.dns.yml, read with this one
-# only when it is turned on: docker compose -f compose.yml -f compose.dns.yml up -d
+# only when it is turned on: ./install.sh -f compose.dns.yml
 #
 # Settings, in .env beside this file or the environment:
 #   STORAGEFORGE_EDGE_URL         the edge controller, https://address:port: only for a token that enrols at its URL
