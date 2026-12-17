@@ -11,7 +11,7 @@
 `python -m unittest discover -s tests` still runs everything in one process, as before.
 
 -j N runs N worker processes, each taking the next class off a queue: a class keeps its setUpClass and its order. Every test makes its own temporary
-folder, database and ports, so classes don't meet. Timing-bound tests are written with margins for a loaded CI runner, but if one fails under -j
+folder, database and ports, so classes don't meet; the browser's run before the others, which may start containers (in_turns). Timing-bound tests are written with margins for a loaded CI runner, but if one fails under -j
 and passes alone, that is a finding: say so rather than raising the margin.
 
 A light test that takes more than LIGHT_BUDGET seconds, or a medium one more than MEDIUM_BUDGET, is listed at the end: move its class in blocks.py.
@@ -112,6 +112,17 @@ def chosen(classes: dict, wanted: set[str]) -> dict:
     return {c: ids for c, ids in classes.items() if blocks.block_of(c) in wanted}
 
 
+def in_turns(todo: dict) -> list[list[tuple[str, list[str]]]]:
+    """The classes as -j runs them: the modules that drive a browser first, and the others once those are done. Chromium drops every
+    request under way when a network interface comes or goes (ERR_NETWORK_CHANGED), and each container or network a Docker test starts
+    is one: a page then misses some of its scripts and never says it is ready. In each turn the longest classes are first, by test
+    count, so one big class doesn't start last and hold the run open."""
+    browser = {p.stem for p in HERE.glob('test_*.py') if 'sync_playwright' in p.read_text(encoding='utf-8')}
+    order = sorted(todo.items(), key=lambda kv: (blocks.block_of(kv[0]) != 'heavy', -len(kv[1])))
+    turns = [[kv for kv in order if kv[0].split('.')[0] in browser], [kv for kv in order if kv[0].split('.')[0] not in browser]]
+    return [t for t in turns if t]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('blocks', nargs='*', default=['light'], choices=[*blocks.BLOCKS, 'all', 'deep'])
@@ -147,13 +158,12 @@ def main(argv=None) -> int:
             results.append(run_class(c, ids))
             print('F' if results[-1]['failures'] else '.', end='', flush=True)
     else:
-        # the longest classes first, by test count, so one big class doesn't start last and hold the run open
-        order = sorted(todo.items(), key=lambda kv: (blocks.block_of(kv[0]) != 'heavy', -len(kv[1])))
         with ProcessPoolExecutor(max_workers=a.jobs, mp_context=get_context('spawn')) as pool:
-            futures = [pool.submit(run_class, c, ids) for c, ids in order]
-            for f in as_completed(futures):
-                results.append(f.result())
-                print('F' if results[-1]['failures'] else '.', end='', flush=True)
+            for turn in in_turns(todo):
+                futures = [pool.submit(run_class, c, ids) for c, ids in turn]
+                for f in as_completed(futures):
+                    results.append(f.result())
+                    print('F' if results[-1]['failures'] else '.', end='', flush=True)
     wall = time.perf_counter() - started
     print()
 

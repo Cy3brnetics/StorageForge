@@ -28,8 +28,8 @@ bundle had them (a file put there with `storageforge-edge bundle new`, say):
 
 A node whose files would be the same as in its last bundle gets none. A pair's preshared key is made here when it has none (sealed
 to both ends at once), and each one made is in the audit log by its pair and generation, never the key. Publishing runs after every
-plan that changes the network or a site, after a node enrols, and when `serve` starts (at_start); `storageforge-edge net publish`
-runs it by hand.
+plan that changes the network or a site, after a node enrols, and when `serve` starts (at_start, tried again every minute until it
+has run once); `storageforge-edge net publish` runs it by hand.
 """
 from __future__ import annotations
 
@@ -160,13 +160,14 @@ def publish(ctl, conn, actor: str, now: int | None = None) -> dict:
     return {'made': made}
 
 
-def at_start(ctl, conn, now: int | None = None) -> dict:
+def at_start(ctl, conn, now: int | None = None, again: bool = False) -> dict:
     """What `serve` runs before it answers: every node's files compiled again by this controller's code, and a bundle for each node
     whose files differ from its last one. An upgrade that changes what the compilers write (a fix, with or without a new version
     number) reaches the nodes with no plan to set it off; a restart that changes nothing makes nothing. A failure is audited, not
-    raised (Controller.publish, quiet); what was made is audited once, with the version that made it."""
+    raised (Controller.publish, quiet); what was made is audited once, with the version that made it. again: a later try after one
+    that failed (serve's upkeep, every minute): its failure is raised, so the audit log has the first one and not a line a minute."""
     from storageforge_index import __version__
-    done = ctl.publish(conn, 'system', quiet=True, now=now)
+    done = ctl.publish(conn, 'system', quiet=not again, now=now)
     if done['made']:
         with store.tx(conn):
             ctl.audit(conn, 'system', 'net-publish', 'ok', None, {'at': 'start', 'version': __version__, 'nodes': sorted(done['made'])})

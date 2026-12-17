@@ -27,7 +27,7 @@ class DnsCase(SiteCase):
         self.primary = dnsfakes.FakePowerDNS(zone=None, key=dnsprimary.api_key(self.e.ctl.path))
         self.desec = dnsfakes.FakeDeSEC('example.net')
         edgedns.SENDS.clear()
-        edgedns.SENDS.update({'primary': self.primary, 'desec': self.desec})
+        edgedns.SENDS.update({'primary': self.primary, 'desec': self.desec, 'signatures': lambda zone, address: None})
         self.addCleanup(edgedns.SENDS.clear)
 
     def make(self, kind, **params):
@@ -218,6 +218,42 @@ class Exits(DnsCase):
         self.assertIn('error', next(z for z in got['zones'] if z['zone'] == 'example.org'))
         self.assertEqual(self.primary.soa['example.org'].split()[0], 'ns1.example.org.')
         self.assertEqual(self.primary.notified, ['example.org'], 'notified when the SOA was put right, not at the end only')
+
+    def test_a_zone_of_the_exits_raises_its_serial_when_it_is_signed_anew(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'], dnssec=True)
+        self.assertEqual(self.primary.soa_edit['example.org'], 'INCEPTION-INCREMENT', 'not INCEPTION-EPOCH: the serials are dates')
+        self.primary.soa_edit['example.org'] = ''            # as a zone made before the controller set it
+        self.primary.notified.clear()
+        soa = self.primary.soa['example.org']
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn, now=1_800_000_000)
+        self.assertEqual(self.primary.soa_edit['example.org'], 'INCEPTION-INCREMENT')
+        self.assertEqual(self.primary.notified, ['example.org'], 'the exits are told: its serial may have gone up')
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn, now=1_800_000_100)
+        self.assertEqual(self.primary.notified, ['example.org'], 'once')
+        self.assertEqual(self.primary.soa['example.org'], soa, 'the zone\'s own serial is PowerDNS\'s to raise')
+
+    def test_signatures_an_exit_serves_that_run_out_are_an_alert(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'], dnssec=True)
+        now, asked = 1_800_000_000, []
+        ends = {'203.0.113.7': now + 4 * 86400, '198.51.100.9': now + 14 * 86400}
+        edgedns.SENDS['signatures'] = lambda zone, address: asked.append((zone, address)) or ends.get(address)
+
+        def found():
+            with self.e.ctl.connect() as conn:
+                store.set_setting(conn, 'last_dns', '0')
+                monitor.tick(self.e.ctl, now, send=lambda *a, **k: None)
+                return [a for a in monitor.evaluate(conn, now) if a['kind'] == 'dns-signatures']
+        got = found()
+        self.assertEqual(sorted(asked), [('example.org', '198.51.100.9'), ('example.org', '203.0.113.7')], 'each exit, at its public address')
+        self.assertEqual([(a['subject'], a['level']) for a in got], [('example.org', 'crit')])
+        self.assertIn('exit1: 2027-01-19 08:00 UTC', got[0]['text'])
+        self.assertNotIn('exit2', got[0]['text'])
+        ends['203.0.113.7'] = now + 7 * 86400 - 3 * 3600     # the least there is when all is well
+        self.assertEqual(found(), [])
+        ends.clear()                                         # no answer: not this alert's to say
+        self.assertEqual(found(), [])
 
     def test_the_exits_own_files_have_the_tsig_sealed_to_the_exit(self):
         self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'])

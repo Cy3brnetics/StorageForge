@@ -43,7 +43,9 @@ from storageforge_edge import exitdns, seal
 os.umask(0o077)                                     # as docker/edge-exit/entrypoint.sh
 state, run = pathlib.Path('/var/lib/storageforge-edge-exit'), pathlib.Path('/run/storageforge-edge-exit')
 s = exitdns.Secondary(state, run)
-print(s.sync({'dns.json': pathlib.Path('/keys/dns.json').read_text()}, seal.load('/keys/seal.key'), sys.argv[1]), flush=True)
+key = state / 'seal.key'
+key.write_bytes(pathlib.Path('/keys/seal.key').read_bytes())         # root's own and 0600, as on an exit: one others can read is refused
+print(s.sync({'dns.json': pathlib.Path('/keys/dns.json').read_text()}, seal.load(key), sys.argv[1]), flush=True)
 while s.proc and s.proc.poll() is None:
     time.sleep(1)
 print('nsd stopped', s.proc and s.proc.returncode, flush=True)
@@ -199,6 +201,9 @@ class HiddenPrimary(LiveCase):
             self.assertEqual(self.ask(nsd, '127.0.0.1', f'{n}.example.org', 'A', exitdns.PORT)['values'], ['203.0.113.7'], 'glue: the exit\'s public address')
         soa = self.ask(nsd, '127.0.0.1', 'example.org', 'SOA', exitdns.PORT)['values']
         self.assertEqual([v.split()[:2] for v in soa], [['ns1.example.org.', 'hostmaster.example.org.']], 'not PowerDNS\'s default primary name')
+        with self.e.ctl.connect() as conn:
+            z = edgedns.target(self.e.ctl, conn, d).zone('example.org')
+        self.assertEqual(z['soa_edit'], dnsprimary.SOA_EDIT, 'taken by the real PowerDNS: the serial goes up when it signs anew')
         # a change reaches it by NOTIFY: the SOA refresh is hours, this is seconds
         self.plan('records-set', zone='example.org', set=[{'name': 'www', 'type': 'A', 'ttl': 300, 'values': ['192.0.2.11']}])
         start = time.time()

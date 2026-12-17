@@ -860,6 +860,10 @@ http {
         '"rule_key":"$sfe_rkey","user":"$sfe_user"}';
     # the same requests as CrowdSec's nginx parser reads them, still without the query string and with no referrer
     log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $sfe_path $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
+    # a request refused or dropped before nginx runs a server's set lines (a malformed one, plain http sent to 443, a visitor who leaves
+    # halfway) is logged with these variables empty, and no set can change that: no warning for each. A server that lacks its set
+    # lines is found by the tests instead (test_edge_compile.LogVariables)
+    uninitialized_variable_warn off;
     access_log @LOGS@/access.json sfe_json;
     access_log @LOGS@/access.log sfe_crowdsec;
 

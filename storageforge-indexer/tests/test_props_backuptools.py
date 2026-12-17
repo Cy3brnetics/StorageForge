@@ -104,7 +104,7 @@ class HostileInBash(unittest.TestCase):
         want = bt.words(j, 'backup', etc=str(etc), var=str(var), cache=str(var / 'cache'))[0]['argv']
         self.assertEqual(argv, want)
         if j['excludes'] and j['tool'] != 'kopia':
-            self.assertEqual((var / 'jobs' / 'p1-s1' / 'excludes').read_text(), ''.join(x + '\n' for x in j['excludes']))
+            self.assertEqual((var / 'jobs' / 'p1-s1' / 'excludes').read_bytes().decode(), ''.join(x + '\n' for x in j['excludes']))
 
 
 if __name__ == '__main__':

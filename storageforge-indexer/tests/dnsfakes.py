@@ -42,6 +42,7 @@ class FakePowerDNS(Fake):
         self.kinds = {zone: 'Native'} if zone else {}
         self.soa = {zone: f'ns1.{zone}. h.{zone}. 1 1 1 1 1'} if zone else {}   # zone -> the SOA's content, as PowerDNS keeps it
         self.default_soa = self.DEFAULT_SOA
+        self.soa_edit = {}                       # zone -> its SOA-EDIT
 
     def serial(self, zone):
         return int(self.soa[zone].split()[2])
@@ -67,6 +68,7 @@ class FakePowerDNS(Fake):
             self.kinds[z] = p.get('kind', 'Native')
             given = [r['content'] for rs in p.get('rrsets') or [] if rs['type'] == 'SOA' for r in rs['records']]
             self.soa[z] = given[0] if given else self.default_soa.replace('@', z)
+            self.soa_edit[z] = p.get('soa_edit', '')
             return _j(201, {'name': p['name']})
         if rest == '/tsigkeys':
             if method == 'GET':
@@ -91,7 +93,10 @@ class FakePowerDNS(Fake):
             rrsets = [{'name': self._fq(z, n), 'type': t, 'ttl': s['ttl'], 'records': [{'content': v, 'disabled': False} for v in s['values']],
                        'comments': []} for (n, t), s in sorted(self.zones[z].items())]
             rrsets.append({'name': z + '.', 'type': 'SOA', 'ttl': 3600, 'records': [{'content': self.soa.setdefault(z, f'ns1.{z}. h.{z}. 1 1 1 1 1'), 'disabled': False}]})
-            return _j(200, {'name': z + '.', 'id': z + '.', 'kind': self.kinds.get(z), 'rrsets': rrsets})
+            return _j(200, {'name': z + '.', 'id': z + '.', 'kind': self.kinds.get(z), 'soa_edit': self.soa_edit.get(z, ''), 'rrsets': rrsets})
+        if sub == '' and method == 'PUT':             # the zone's properties
+            self.soa_edit[z] = p.get('soa_edit', self.soa_edit.get(z, ''))
+            return _j(204)
         if sub == '' and method == 'PATCH':
             for rs in p['rrsets']:
                 name = rs['name'].rstrip('.')
