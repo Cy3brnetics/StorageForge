@@ -587,11 +587,12 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("document.querySelector('.rail').dataset.more"), 'after')
         self.assertTrue(self.page.is_visible('#railmore'))
         self.assertFalse(self.page.evaluate(self.IN_VIEW, 'copies'))
-        for _ in range(8):                                        # the chevron scrolls it, until there is no more
+        self.page.click('#railmore')
+        for _ in range(40):                                       # the chevron scrolls it, smoothly, until there is no more
+            self.page.evaluate("() => { const b = document.querySelector('#railmore'); if (!b.hidden) b.click(); }")
+            self.page.wait_for_timeout(500)
             if not self.page.is_visible('#railmore'):
                 break
-            self.page.click('#railmore')
-            self.page.wait_for_timeout(500)
         self.assertFalse(self.page.is_visible('#railmore'))
         self.assertEqual(self.page.evaluate("document.querySelector('.rail').dataset.more"), 'before')
         self.assertTrue(self.page.evaluate(self.IN_VIEW, 'copies'))

@@ -113,14 +113,17 @@ class DeviceApply(test_secretstore.Db):
 
     def device(self, platform):
         name = f'gw-{platform}'
-        netdevice.add(self.conn, {'name': name, 'platform': platform, 'address': '10.77.0.30'}, 'a')
+        netdevice.add(self.conn, {'name': name, 'platform': platform, 'address': '10.77.9.30'}, 'a')
         ref = f'wg-psk-{platform}'
         _, self.psk = secretstore.make(self.v, self.conn, ref, secretstore.WG_PSK, policy={'hosts': [vault.release_name(name)], 'steps': ['wg-peer']}, internal=True)
         return name, ref
 
     def log(self) -> list[dict]:
+        # only the devices of this class, which have a network of their own (10.77.9.0/24): a class that ran before in this process may
+        # have left a thread that still asks after its own device (netdevice._settle), and PATH gives it this ssh too
         f = self.bin / 'log'
-        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+        ran = [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+        return [r for r in ran if any('@10.77.9.' in x for x in r['argv'])]
 
     def assert_off_every_command_line(self, *held):
         self.assertTrue(self.started)
@@ -154,7 +157,7 @@ class DeviceApply(test_secretstore.Db):
         self.assertTrue(any('/system/scheduler/add' in x for x in lines), 'the rollback was planted the same way')
         for r in sent:
             self.assertEqual(r['modes'], [0o600, 0o700], 'only this account reads the file')
-            self.assertTrue(r['argv'][-1].endswith('@10.77.0.30'), 'nothing after the target: the command is the file\'s')
+            self.assertTrue(r['argv'][-1].endswith('@10.77.9.30'), 'nothing after the target: the command is the file\'s')
             self.assertIn('KexAlgorithms=mlkem768x25519-sha256', r['argv'], 'the key exchange options still go')
             self.assertFalse(os.path.exists(r['config_path']), 'and the file is gone once the command has run')
         rows = json.dumps([str(x) for x in self.conn.all('SELECT * FROM network_changes')])
@@ -186,7 +189,7 @@ class DeviceApply(test_secretstore.Db):
 
     def test_pfsense_sends_its_whole_config_on_stdin_too(self):
         # the merged config.xml holds the firewall's own secrets: it went as a printf word, on this command line and the firewall's
-        netdevice.add(self.conn, {'name': 'fw', 'platform': 'pfsense', 'address': '10.77.0.31'}, 'a')
+        netdevice.add(self.conn, {'name': 'fw', 'platform': 'pfsense', 'address': '10.77.9.31'}, 'a')
         compiled = netdevice.compile_for(self.conn, 'fw', '/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept')
         d = netdevice.get(self.conn, 'fw')
         with self.session(self.db, self.conn, d, 'deploy') as run:
@@ -202,7 +205,7 @@ class DeviceApply(test_secretstore.Db):
         # 43 characters and an '=' as a key, OpenWrt's uci batch only one of exactly 32 bytes, which this is not
         for platform, value in (('openwrt', 'X' * 43 + '='), ('routeros', 'not a key at all')):
             name = f'gw-{platform}'
-            netdevice.add(self.conn, {'name': name, 'platform': platform, 'address': '10.77.0.30'}, 'a')
+            netdevice.add(self.conn, {'name': name, 'platform': platform, 'address': '10.77.9.30'}, 'a')
             secretstore.put_given(self.v, self.conn, f'given-{platform}', value, {'hosts': [vault.release_name(name)], 'steps': ['wg-peer'], 'platforms': [], 'sensitive': False})
             text = (f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.3/32\n'
                     f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.2/32 preshared-key=vault:given-{platform}')
@@ -297,7 +300,7 @@ class OpenWrtUciBatch(test_secretstore.Db):
         self.bin.mkdir()
         (self.bin / 'uci').write_text(UCI.replace('@PY@', sys.executable))
         (self.bin / 'uci').chmod(0o755)
-        netdevice.add(self.conn, {'name': 'wrt', 'platform': 'openwrt', 'address': '10.77.0.31'}, 'a')
+        netdevice.add(self.conn, {'name': 'wrt', 'platform': 'openwrt', 'address': '10.77.9.31'}, 'a')
 
     def run_on_router(self, script: str) -> str:
         r = subprocess.run(['sh', '-s'], input='{\n' + script + '\n} </dev/null\n', capture_output=True, text=True, timeout=60, cwd=self.tmp,
@@ -425,7 +428,7 @@ class OneTransportTwoThreads(unittest.TestCase):
         (tmp / 'ssh').write_text(STUB.replace('@PY@', sys.executable))
         (tmp / 'ssh').chmod(0o755)
         with mock.patch.dict(os.environ, {'PATH': f'{tmp}{os.pathsep}{os.environ["PATH"]}'}):
-            t = nettransport.DirectTransport(host='10.77.0.30', user='admin', isolated=True, kex=['-o', 'KexAlgorithms=mlkem768x25519-sha256'])
+            t = nettransport.DirectTransport(host='10.77.9.30', user='admin', isolated=True, kex=['-o', 'KexAlgorithms=mlkem768x25519-sha256'])
             self.addCleanup(t.close)
             # both runs have written their files before either builds its command line: the order in which a race would mix them up
             both = threading.Barrier(2, timeout=10)
