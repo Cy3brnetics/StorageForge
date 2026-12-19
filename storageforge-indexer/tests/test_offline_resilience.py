@@ -61,6 +61,8 @@ from storageforge_index import (
     vault,
 )
 from storageforge_index.remote import known_hosts_name
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SECRET = b'offline-resilience-vault-secret-at-least-32-bytes'
 ADMIN_PW = 'a very strong offline test password'

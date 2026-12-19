@@ -16,6 +16,8 @@ from storageforge_index import alerts, changes, tasks
 from storageforge_index.cli import scans_here
 
 from test_tasks import Fleet
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 BTRFS = r"""#!/bin/bash
 echo "btrfs $*" >>"$STUB_LOG"

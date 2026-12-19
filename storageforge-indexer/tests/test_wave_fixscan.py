@@ -28,6 +28,8 @@ import dbfactory  # noqa: E402
 from storageforge_index import access, cryptoinventory, pqsign, scansign  # noqa: E402
 from storageforge_index.scansign import BadSignature, Signing  # noqa: E402
 from test_scansign import Here  # noqa: E402
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 ROOT = Path(__file__).resolve().parents[1]
 OPENSSL = shutil.which('openssl')

@@ -18,6 +18,8 @@ import dbfactory
 import test_agent
 import test_agent_receiver
 from storageforge_index import agentaction, agentguard, agentwatch, notifications, sfagent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 # A stand-in for docker that remembers how the container was made and describes it as Docker would. It starts the real agent where
 # Docker would start the container. Values are read from the arguments storageforge-agentctl gave; nothing here is a fixed answer.

@@ -24,6 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 from storageforge_index import agenttunnel as t, deploy, pqsign
 
 import test_agent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 RUST_VECTOR = {k: bytes.fromhex(v) for k, v in (line.split(' ') for line in (Path(__file__).resolve().parents[1] / 'wire/src/noise_ikhfs_vector.txt')
                                                  .read_text().splitlines() if line and not line.startswith('#'))}

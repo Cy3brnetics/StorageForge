@@ -16,6 +16,8 @@ import test_security as T
 from storageforge_index import agentplugins, clone, changes, secplus, security, server, sfagent, steps_osinstall, tasks, toolbox, users
 from storageforge_index.db import Database
 from storageforge_index.runtimes import docker
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = T.PW
 

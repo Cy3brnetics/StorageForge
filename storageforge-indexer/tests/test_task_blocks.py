@@ -12,6 +12,8 @@ from pathlib import Path
 from storageforge_index import tasks
 
 from test_tasks import Fleet
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 STUBS = {
     'mountpoint': 'echo "mountpoint $*" >>"$STUB_LOG"; p=${@: -1}; [[ ":$STUB_MOUNTED:" == *":$p:"* ]]',

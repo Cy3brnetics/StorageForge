@@ -10,6 +10,8 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import agentaction, agentplugins, agentreceiver, backup, cli, hostaction, reset, secplus, secscripts, security, server, sfagent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Base(unittest.TestCase):

@@ -19,6 +19,8 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
 from storageforge_index import changes, scriptkit, server, steps_kvm, tasks, users
 from storageforge_index.runtimes import guests
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = 'a long enough password'
 DOMAIN = """<domain type='kvm'><name>web</name><uuid>u-1</uuid><memory unit='KiB'>2097152</memory><vcpu>2</vcpu>

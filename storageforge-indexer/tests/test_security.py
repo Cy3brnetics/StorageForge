@@ -19,6 +19,8 @@ from unittest import mock
 from storageforge_index import alerts, backup, db as dbmod, deploy, permissions, retire, secplus, secscripts as sx, security, server, users
 from storageforge_index.db import Database
 from signin import sign_in
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = 'a very secure password for tests'
 DAY = 86400

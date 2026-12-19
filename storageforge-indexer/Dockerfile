@@ -42,9 +42,14 @@ COPY examples ./examples
 COPY docker ./docker
 # The suite runs the scripts StorageForge puts on target hosts, so it needs what a target host has: bash, GNU tools and
 # util-linux, not busybox (whose flock has no -w, for one).
+# Never as root (tests/rootguard.py, #32): as root the generated scripts ignore their test paths. This stage is a throwaway
+# container, so it opts in and the suite drops to Wolfi's nonroot user, who is given the checkout. The one test that needs
+# root, a real chroot, then runs alone as root: it writes only to its temporary folder.
 RUN apk add --no-cache openssh-client openssh-keygen util-linux flock rsync git tzdata \
                        bash coreutils findutils grep sed gawk diffutils gnutar gzip procps posix-libc-utils \
- && /opt/venv/bin/python -m unittest discover -s tests
+ && chown -R nonroot:nonroot /src \
+ && SF_TESTS_ALLOW_ROOT=1 SF_TESTS_USER=nonroot /opt/venv/bin/python -m unittest discover -s tests \
+ && /opt/venv/bin/python -m unittest discover -s tests -p test_platform.py -k test_job_keys_read_the_job_folder_and_nothing_else
 
 # ── openssh: the ssh client, built with no Kerberos, PKCS#11 or security key support, so those libraries are not in the image.
 # (Built from source since Debian 13 shipped 10.0, with CVE-2026-60002 (critical) and CVE-2026-106583 unpatched.)

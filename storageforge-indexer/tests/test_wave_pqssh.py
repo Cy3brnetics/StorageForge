@@ -37,6 +37,8 @@ from storageforge_index import (access, changes, cli, console, hostkeys, keyinst
                                 remote, remotes, secplus, security, steps_pqssh, users, vault, webauthn)
 from storageforge_index.remote import RemoteError
 from test_security import PW, Base
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / 'storageforge_index'

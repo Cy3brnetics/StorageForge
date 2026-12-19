@@ -21,6 +21,8 @@ import dbfactory
 import test_agent_trust as trust
 from storageforge_index import agentaction, agentguard, agentnetwork, agentplugins, agentwatch, cli, deploy, sfagent, traffic, users, vault
 from signin import sign_in
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
 

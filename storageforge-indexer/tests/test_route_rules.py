@@ -13,6 +13,8 @@ from flask_login import login_required
 from storageforge_index import deploy, server, users
 from storageforge_index.db import Database
 from signin import sign_in
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = 'a long enough password'
 

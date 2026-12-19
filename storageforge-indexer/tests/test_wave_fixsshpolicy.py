@@ -21,6 +21,8 @@ from storageforge_index import cryptoinventory, netdevice, pqpolicy, remote, ret
 from storageforge_index.scanner import ScanOptions, scan_host
 from test_security import PW, Base
 from test_wave_pqssh import OPENSSH_10, PREFER, REFUSAL, STRICT, Db, FakeServer, calls, free_port, kexinit_packet
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 CLASSICAL = ['curve25519-sha256', 'ecdh-sha2-nistp256']
 PQ = ['mlkem768x25519-sha256', 'curve25519-sha256']

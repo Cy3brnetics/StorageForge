@@ -29,6 +29,8 @@ import test_agent
 import test_agent_trust as trust
 import test_wave_agent
 from storageforge_index import agentguard, agentmonitor, agenttunnel, agentwatch, cli, cryptoinventory, deploy, permissions, pqsign, sfagent, vault
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 @contextlib.contextmanager
 def as_v0611():

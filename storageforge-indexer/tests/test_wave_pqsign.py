@@ -27,6 +27,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 
 import dbfactory
 from storageforge_index import deploy, pqsign, sfagent, vault
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent

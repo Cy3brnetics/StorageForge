@@ -15,6 +15,8 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
 from storageforge_index import fsmap, jobs, moves, scriptkit, shares, tasks
 from storageforge_index.db import Database, dir_id
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Fleet(unittest.TestCase):

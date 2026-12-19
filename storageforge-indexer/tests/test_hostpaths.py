@@ -26,6 +26,8 @@ import dbfactory
 from storageforge_index import hostpaths, remote, users, vault
 from storageforge_index.db import HostIdentityError
 from storageforge_index.remote import RemoteError
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SRC = Path(__file__).resolve().parent.parent / 'storageforge_index'
 SSHD = shutil.which('sshd') or '/usr/sbin/sshd'

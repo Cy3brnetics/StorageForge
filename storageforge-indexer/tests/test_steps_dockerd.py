@@ -17,6 +17,8 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests.test_tasks import Fleet
 from storageforge_index import changes, steps_dockerd
 from storageforge_index.runtimes import docker
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SETTINGS = {'storage_driver': 'overlay2', 'log_driver': 'json-file', 'cgroup_driver': 'systemd', 'live_restore': False, 'registry_mirrors': []}
 

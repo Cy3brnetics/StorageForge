@@ -22,6 +22,8 @@ import test_agent
 import test_agent_plugins
 import test_agent_trust
 from storageforge_index import agentfiles, agentplugins, agentwatch, alerts, sfagent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Base(test_agent_plugins.Base):

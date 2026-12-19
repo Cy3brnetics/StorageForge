@@ -14,6 +14,9 @@
 folder, database and ports, so classes don't meet; the browser's run before the others, which may start containers (in_turns). Timing-bound tests are written with margins for a loaded CI runner, but if one fails under -j
 and passes alone, that is a finding: say so rather than raising the margin.
 
+Never as root: it refuses, unless SF_TESTS_ALLOW_ROOT=1, and then drops to an unprivileged user first (tests/rootguard.py). At the end it checks
+that the run left /etc/sudoers.d, /etc/systemd/system, /usr/local/sbin and the nft tables as it found them.
+
 A light test that takes more than LIGHT_BUDGET seconds, or a medium one more than MEDIUM_BUDGET, is listed at the end: move its class in blocks.py.
 """
 import argparse
@@ -33,6 +36,7 @@ sys.path.insert(0, str(HERE))
 # tools the `test` extra installs (shellcheck) sit beside this interpreter, and a venv that was not activated is not on PATH
 os.environ['PATH'] = os.path.dirname(os.path.abspath(sys.executable)) + os.pathsep + os.environ.get('PATH', '')
 import blocks  # noqa: E402
+import rootguard  # noqa: E402
 
 LIGHT_BUDGET, MEDIUM_BUDGET = 1.5, 6.0
 
@@ -131,6 +135,10 @@ def main(argv=None) -> int:
     ap.add_argument('--list', action='store_true', help='list the classes and run nothing')
     ap.add_argument('--examples', type=int, help='with deep: examples per random test (default 2000)')
     a = ap.parse_args(argv)
+    # before anything is imported: as root the generated scripts write the real /etc and load nft tables (#32). tests/rootguard.py says why
+    rootguard.refuse_loudly(rootguard.guard)
+    os.environ[rootguard.CHECKED_BY] = 'run.py'
+    host = rootguard.snapshot()
     wanted = set(a.blocks)
     if 'deep' in wanted:
         os.environ['SF_PROPS'] = 'deep'
@@ -188,7 +196,10 @@ def main(argv=None) -> int:
             print(f'  {n:4}  {why}')
     ran = sum(r['ran'] for r in results)
     print(f'\n{label}: ran {ran} in {wall:.1f}s, {len(failures)} failed, {len(skipped)} skipped')
-    return 1 if failures else 0
+    changed = rootguard.check(host)
+    if changed:
+        print(rootguard.report(changed), flush=True)
+    return 1 if failures or changed else 0
 
 
 if __name__ == '__main__':

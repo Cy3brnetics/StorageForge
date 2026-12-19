@@ -14,6 +14,8 @@ try:
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_tasks import Fleet
 from storageforge_index import changes, security, steps_infra
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 NODE = 'Proxmox VE node'
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop'

@@ -19,6 +19,8 @@ from unittest import mock
 import dbfactory
 from storageforge_index import deploy, secretstore, server, users, vault
 from signin import sign_in
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 NODE = shutil.which('node')
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'

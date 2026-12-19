@@ -20,6 +20,8 @@ import dbfactory
 import test_agent
 import test_agent_receiver
 from storageforge_index import agentingest, agentwatch, hostlogs, logrules, sfagent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SEQ = '0123456789abcdef0123456789abcdef'
 REMOTE = '/usr/lib/systemd/systemd-journal-remote'

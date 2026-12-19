@@ -21,6 +21,8 @@ from storageforge_index.db import Database
 from storageforge_index.remote import known_host_keys
 from storageforge_index.runner import known_hosts_path
 from signin import sign_in_page
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Adopt(test_agent.Base):

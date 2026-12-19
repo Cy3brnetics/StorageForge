@@ -20,6 +20,8 @@ from pathlib import Path
 import test_agent
 import test_agent_plugins
 from storageforge_index import agentaction, agentplugins, secscripts, security
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 REMOTE = '/usr/lib/systemd/systemd-journal-remote'
 

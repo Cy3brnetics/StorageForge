@@ -24,6 +24,8 @@ import dbfactory
 from storageforge_index import agentreceiver as ar, agenttunnel as t, deploy, sfagent, vault
 
 import test_agent
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 MACHINE = '0123456789abcdef0123456789abcdef'
 

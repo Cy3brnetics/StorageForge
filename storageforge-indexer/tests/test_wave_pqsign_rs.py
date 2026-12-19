@@ -29,6 +29,8 @@ SIGCHECK = None
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_enclave  # noqa: E402  (the enclave harness: the program on a socket file, beside a vault the Python code made)
 from storageforge_index import deploy, vault  # noqa: E402
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 DOMAIN = b'STORAGEFORGE-MLDSA87-V1\x00'
 PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'

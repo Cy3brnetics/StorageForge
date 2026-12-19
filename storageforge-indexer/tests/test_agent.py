@@ -28,6 +28,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 import dbfactory
 from storageforge_index import deploy, pqsign, server, sfagent, users, vault
 from signin import sign_in
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / 'target' / 'agent-test'          # a build of its own: the release key compiled in is this folder's, not the repository's

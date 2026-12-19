@@ -18,6 +18,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from storageforge_index import changes, clamav, deploy, mapdesign, permissions, preflight, secplus, secscripts as sx, security, server, tasks, users, webauthn
 from storageforge_index.vault import Vault
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = T.PW
 

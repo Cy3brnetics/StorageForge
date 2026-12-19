@@ -22,6 +22,8 @@ except ImportError:
 
 from storageforge_index import changes, moves, scheduler, schedscript, tasks
 from storageforge_index.db import Database, dir_id
+import rootguard  # noqa: E402
+rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class SchedulerBaseTest(unittest.TestCase):
