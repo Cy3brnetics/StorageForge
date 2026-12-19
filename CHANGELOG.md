@@ -4,7 +4,20 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ## Unreleased
 
+### Fixed
+- **The file map no longer runs the folder analysis out of memory on a large PostgreSQL index, and stops retrying when it does** ([#19](https://git.oddlyfuntional.us/Gabe/StorageForge/issues/19)). On PostgreSQL, the analyses read `file_records` through psycopg's ordinary cursor. That cursor holds the whole result in the app's memory before the first batch is returned, so a 13 M-file index sent every row to the worker at once, and the kernel killed it at the container's 2 GB. Each new request started another worker, which was killed the same way. Now:
+  - **Large reads stream on PostgreSQL too.** The folder index, cold folders, the file map's exact copies and the copy checks read through a server-side cursor, 50,000 rows at a time. Reading 2 M rows went from 342 to 77 MiB.
+  - **The folder index is compact and built one mount at a time.** It is held in arrays, about 200 bytes a folder, where it took about a kilobyte, so it holds one mount's work at a time instead of the whole fleet's. Results are unchanged: at 2 M files and 1.6 M folders the index is identical to the one before, array for array. Peak memory at that size:
+
+    | | before | after |
+    |---|---|---|
+    | the folder index | 1,871 MiB | 344 MiB |
+    | the file map with twin folders | 1,871 MiB | 346 MiB |
+    | cold folders | 1,008 MiB | 656 MiB |
+  - **A worker that runs out of memory is not started on every request.** The analyses that need the folder index are refused for 10 minutes, then for twice as long each time it fails again, up to 4 hours. A restart clears this. A worker counts as out of memory when the container's cgroup counts an OOM kill while it ran, or when it dies twice in a row. The file map says the index is too large for the memory limit, gives the limit and names the setting that raises it. The server answers `507` with that message instead of `500`. Cold folders and the quick file map still load.
+
 ### Added
+- **`STORAGEFORGE_MEM_LIMIT` in `.env`** sets the app container's memory limit (`2g` unless set). Run `docker compose up -d` after changing it. [Database](docs/database.md)
 - **Pre-update snapshots** (#22). A snapshot of a host's whole root filesystem right before its packages change, on any root filesystem: a ZFS snapshot of the root dataset, a snapper pre/post pair or a read-only snapshot on btrfs, an LVM snapshot (thin, or classic with a warning), and on plain ext4 and xfs a file-level copy with hard links to a folder you choose, which is not atomic and says so (services can be stopped while it is taken). The scan picks the backend. It is taken before apt runs (the Proxmox web UI's upgrade too), before pacman, before **System updates** (dnf and zypper included), and before `storageforge-update apply` installs a release (`STORAGEFORGE_UPDATE_SNAPSHOT`: `try`, `required` or `off`). Retention keeps the newest few up to an age, a size guard skips and alerts when the pool is too full, and the update goes on without a snapshot unless the host is set to stop it. Each snapshot is recorded with the packages to be changed or the release it came before. **Verify newest** checks that a snapshot reads back as a root, and **Restore steps…** gives the commands to roll back per backend, with the boot side (kernels on an EFI partition). Nothing rolls back by itself. The System updates list shows each host's newest snapshot and whether the way back was verified or tested. Host menu, **Pre-update snapshots…**; it is set up by a deploy of kind `preupdate`, dry run first. Automatic rollback with boot counting is designed, not built. [Pre-update snapshots](docs/preupdate-snapshots.md)
 
 ## 0.6.15.8 — 2026-12-17

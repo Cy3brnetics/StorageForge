@@ -29,6 +29,7 @@ CHANGE_LOG_MAX_ADDS = 50_000
 CHANGE_DAYS = int(os.environ.get('STORAGEFORGE_CHANGE_DAYS', '90'))
 SCHEDULE_RUNS_KEPT = 200    # per schedule; each can hold 256 KiB of output
 CHANGE_MAX_ROWS = int(os.environ.get('STORAGEFORGE_CHANGE_MAX_ROWS', '2000000'))
+STREAM_BATCH = 50_000      # rows per fetch of Conn.stream
 
 
 class HostIdentityError(RuntimeError):
@@ -90,6 +91,34 @@ class Conn(Dialect):
         cur = self.raw.cursor()
         cur.execute(self._sql(sql), params or {})
         return cur
+
+    def stream(self, sql: str, params=None, size: int = STREAM_BATCH):
+        """The rows of a query that may be large, `size` at a time, without the whole result in this process's memory.
+
+        execute() + fetchmany() does not do that on PostgreSQL: psycopg's ordinary cursor is a client-side one, so the server has sent every
+        row before the first fetchmany() returns. On a 13 M-file index that was every file_records row in the folder analysis worker at once,
+        which the kernel killed at the container's 2 GB (issue #19). Here PostgreSQL reads through a named (server-side) cursor, in a
+        transaction of its own (a savepoint inside one already open) that ends when the rows do, or when the caller stops early. SQLite's
+        cursor already steps through the result as it is fetched.
+
+        On PostgreSQL, whatever else is asked of this connection before the stream is done runs inside the stream's transaction."""
+        if self.dialect == 'sqlite':
+            cur = self.raw.cursor()
+            try:
+                cur.execute(sql, params or {})
+                while rows := cur.fetchmany(size):
+                    yield rows
+            finally:
+                cur.close()
+            return
+        with self.raw.transaction(), self.raw.cursor(name=f'sf_stream_{secrets.token_hex(6)}') as cur:
+            # a cursor is planned for its first rows (cursor_tuple_fraction 0.1); this one is read to the end, so plan it as a plain query
+            # is, for this transaction only. A cursor's query still gets no parallel workers: keep joins out of the large ones
+            self.raw.execute('SET LOCAL cursor_tuple_fraction = 1')
+            cur.itersize = size
+            cur.execute(self._sql(sql), params or {})
+            while rows := cur.fetchmany(size):
+                yield rows
 
     def all(self, sql: str, params=None) -> list:
         return self.execute(sql, params).fetchall()

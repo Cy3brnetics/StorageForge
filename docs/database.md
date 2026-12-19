@@ -65,6 +65,8 @@ SELECT full_path, file_size_bytes FROM v_files WHERE hostname = 'nas-02' ORDER B
 
 The PostgreSQL DDL mirrors SQLite's; the test suite runs against both (`STORAGEFORGE_TEST_PG`, see operations). Backups of a PostgreSQL database are `pg_dump` archives, and a restore or a reset drops and remakes only StorageForge's own objects: the tables in `backup.ESSENTIAL` and `backup.REBUILDABLE` and what the migrations create (`backup.pg_objects`). A server holds an advisory lock on its database (`reset.SERVER_LOCK`) while it runs.
 
+**The folder analyses and memory.** The file map, twin folders and cold folders are built in a worker process of their own. It reads every file record once, in batches: through a server-side cursor on PostgreSQL, since psycopg's ordinary cursor holds a whole result in memory. It keeps a folder index of about 200 bytes a folder (2 M files and 1.6 M folders peaked at about 350 MiB in the stress database). The app container's limit is `2g`, set by `STORAGEFORGE_MEM_LIMIT` in `.env`. If the worker still runs out, the file map says so, gives the limit and names this setting. The analyses that need the folder index then wait 10 minutes, then longer each time they fail again, up to 4 hours, before they are tried again. Raise the setting and run `docker compose up -d`, which also restarts the worker.
+
 **PostgreSQL in a container needs more shared memory.** Docker gives a container 64 MiB of `/dev/shm`, and PostgreSQL's parallel queries
 pass their data through it. Searches across a large index (two million files in the stress runs) ran out of it when several ran at once:
 `could not resize shared memory segment ... No space left on device`. Give the container more: `--shm-size=256m` with `docker run`, or
