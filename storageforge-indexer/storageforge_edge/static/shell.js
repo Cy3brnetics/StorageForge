@@ -386,11 +386,76 @@ const Shell = {
     },
   },
 
-  // ── fn() every ms milliseconds while the page is in view; not at all under node, so its process can end ──
+  // ── input, and the sign-out after a spell without any ──
+  // Every request through the sign-in check counts as use there, a poll too, so an open page would never be signed out for
+  // inactivity. So: polls stop after POLL_PAUSE (or the sign-out time, if shorter) without input, and after start(minutes) the
+  // page warns WARN before the end and then calls hooks.out(). Input in another tab of the page counts (the session is shared),
+  // through localStorage, and so does a sign-out there. It goes by the clock, not by counting ticks, so a laptop that slept
+  // through the time is signed out the moment it wakes.
+  idle: {
+    KEY: 'shell.lastInput', OUT: 'shell.signedOut', POLL_PAUSE: 5 * 60000, WARN: 60000, EVENTS: ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll'],
+    now: () => Date.now(),
+    last: Date.now(), wrote: 0, ms: 0, started: 0, warning: false, timer: null, hooks: {}, listening: false,
+    lastInput() {
+      const other = Number(store.get(Shell.idle.KEY, 0)) || 0;
+      return Math.max(Shell.idle.last, other <= Shell.idle.now() ? other : 0);       // a time ahead of the clock is not believed
+    },
+    quiet() { return Shell.idle.now() - Shell.idle.lastInput(); },
+    mark() {
+      const t = Shell.idle.now();
+      Shell.idle.last = t;
+      if (t - Shell.idle.wrote >= 5000) { Shell.idle.wrote = t; store.set(Shell.idle.KEY, String(t)); }
+      if (Shell.idle.warning) Shell.idle.check();
+    },
+    pollPaused() { return Shell.idle.quiet() >= Math.min(Shell.idle.POLL_PAUSE, Shell.idle.ms || Infinity); },
+    listen() {
+      if (Shell.idle.listening || typeof document.addEventListener !== 'function') return;
+      Shell.idle.listening = true;
+      for (const type of Shell.idle.EVENTS) document.addEventListener(type, () => Shell.idle.mark(), { capture: true, passive: true });
+      document.addEventListener('visibilitychange', () => Shell.idle.check());
+    },
+    start(minutes, hooks = {}) {
+      Shell.idle.stop();
+      Shell.idle.ms = Math.max(1, Number(minutes) || 0) * 60000;
+      Shell.idle.hooks = hooks;
+      Shell.idle.started = Shell.idle.now();
+      Shell.idle.mark();
+      Shell.idle.listen();
+      if (typeof setInterval === 'function' && HAS_WINDOW) Shell.idle.timer = setInterval(() => Shell.idle.check(), 1000);
+    },
+    stop() {
+      if (Shell.idle.timer !== null && typeof clearInterval === 'function') clearInterval(Shell.idle.timer);
+      Shell.idle.timer = null;
+      Shell.idle.ms = 0;
+      if (Shell.idle.warning && Shell.idle.hooks.clear) Shell.idle.hooks.clear();
+      Shell.idle.warning = false;
+    },
+    // What the clock says now: nothing, the warning with the seconds left, its end, or the sign-out ('idle', or 'elsewhere' when
+    // another tab signed out after this one started).
+    check() {
+      const { ms, hooks } = Shell.idle;
+      if (!ms) return 'off';
+      if ((Number(store.get(Shell.idle.OUT, 0)) || 0) > Shell.idle.started) { Shell.idle.stop(); if (hooks.out) hooks.out('elsewhere'); return 'out'; }
+      const q = Shell.idle.quiet();
+      if (q >= ms) { Shell.idle.stop(); if (hooks.out) hooks.out('idle'); return 'out'; }
+      if (q >= ms - Shell.idle.WARN) {
+        Shell.idle.warning = true;
+        if (hooks.warn) hooks.warn(Math.max(1, Math.ceil((ms - q) / 1000)));
+        return 'warn';
+      }
+      if (Shell.idle.warning) { Shell.idle.warning = false; if (hooks.clear) hooks.clear(); }
+      return 'ok';
+    },
+    // Tell the other tabs of the page that this one signed out.
+    signedOut() { store.set(Shell.idle.OUT, String(Shell.idle.now())); },
+  },
+
+  // ── fn() every ms milliseconds while the page is in view and in use; not at all under node, so its process can end ──
   refreshEvery(fn, ms) {
     if (typeof setInterval !== 'function' || !HAS_WINDOW) return null;
     return setInterval(() => {
       if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return;
+      if (Shell.idle.pollPaused()) return;          // a poll counts as use at the sign-in service: none while nobody is there
       Promise.resolve().then(fn).catch(() => { /* the next round tries again */ });
     }, ms);
   },

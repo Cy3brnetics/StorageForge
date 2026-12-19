@@ -47,6 +47,7 @@ FILES = {'/': ('edge.html', 'text/html'), '/edge.js': ('edge.js', 'text/javascri
          '/shell.css': ('shell.css', 'text/css'), '/shell.js': ('shell.js', 'text/javascript'),
          '/licences': ('licences.html', 'text/html'), '/worldmap.json': ('worldmap.json', 'application/json')}
 SIGN_OUT = '/authelia/logout'
+SIGN_OUT_API = '/authelia/api/logout'          # Authelia's own: POST ends the session; the page calls it after the idle sign-out
 
 
 def install(app, ctl, limiter, trusted: access.Trusted) -> None:
@@ -155,7 +156,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_whoami():
         u = g.user
         return jsonify(username=u['username'], name=u['name'], email=u['email'], groups=u['groups'], role=u['role'],
-                       permissions=u['permissions'], sign_out=SIGN_OUT)
+                       permissions=u['permissions'], sign_out=SIGN_OUT, sign_out_api=SIGN_OUT_API,
+                       idle_minutes=authelia.idle_minutes(conn()))
 
     # ── what the controller holds ────────────────────────────────────
     def cert_info():
@@ -336,7 +338,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_settings():
         c = conn()
         return jsonify(url=ctl.public_url(c), domain=store.get_setting(c, 'domain'), role_groups=access.mapping(c),
-                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT, acme=edgeexits.acme(c),
+                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT, acme=edgeexits.acme(c), idle_minutes=authelia.idle_minutes(c),
                        portals={n: (edgelogin.portal_of(c, n) or {}) for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name")},
                        login_users=len(authelia.list_users(edgelogin.users_dir(ctl))) if (edgelogin.users_dir(ctl) / 'users_database.yml').exists() else 0)
 
