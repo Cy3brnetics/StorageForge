@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import unittest
 from pathlib import Path
@@ -22,6 +23,21 @@ from test_edge_sites import ALL, SiteCase
 
 NOW = 1_800_000_000
 PW = 'a long enough password'
+
+
+def portal_locations(text: str) -> dict[str, str]:
+    """{location's match: its body} of the portal's https server, in the order written."""
+    server = text.split('server {', 1)[1].split('\nserver {', 1)[0]
+    return dict(re.findall(r'\n    location (.+?) \{\n(.*?)\n    \}', server, re.S))
+
+
+def location_for(blocks: dict[str, str], path: str) -> str:
+    """The body of the location nginx picks for path: the first regular expression that matches, else the longest prefix."""
+    for match, body in blocks.items():
+        if match.startswith('~ ') and re.search(match[2:].strip('"'), path):
+            return body
+    prefix = max((m for m in blocks if not m.startswith('~') and path.startswith(m)), key=len)
+    return blocks[prefix]
 
 
 class Compile(unittest.TestCase):
@@ -66,6 +82,46 @@ class Compile(unittest.TestCase):
         self.assertIn('modsecurity_rules_file @CONF@/modsec/_signin.conf;', text)
         self.assertIn('include @CONF@/common/signin-proxy.conf;', text)
         self.assertIn('!ARGS:json.password', cn.portal_modsec_conf(self.PORTAL, NOW))
+
+    def test_opening_the_portal_gets_nobody_refused_or_banned(self):
+        """Issue #24: a page load of Authelia's portal fetches dozens of scripts at once. Each request is matched to the location
+        nginx would pick (regular expressions in order, then the longest prefix), and a whole page load must meet no WAF on a file
+        and no rate it can exceed: 0 x 403, 0 x 429, and nothing in the logs CrowdSec reads."""
+        text = cn.portal_conf(self.PORTAL, [res([{'action': 'require-group', 'match': {'source': ['any']}, 'groups': ['staff']}],
+                                               signin=self.PORTAL)], {})
+        blocks = portal_locations(text)
+        zones = {z: int(n) for z, n in re.findall(r'limit_req zone=(\w+) burst=(\d+) nodelay;', text)}
+        page = (['/', '/api/configuration', '/api/state', '/api/health', '/favicon.ico', '/manifest.json', '/logo.png',
+                 '/locales/en/portal.json', '/locales/en/settings.json', '/static/css/index.0a1b.css',
+                 '/static/media/Roboto.2c3d.woff2', '/static/js/hooks.PasswordVisibility.4e5f.js',
+                 '/static/js/components.PasswordVisibility.6a7b.js', '/static/js/views.ResetPassword.8c9d.js']
+                + [f'/static/js/chunk-{i}.{i:04x}.js' for i in range(60)])
+        hits: dict[str, int] = {}
+        for path in page:
+            body = location_for(blocks, path)
+            if '.' in path:
+                self.assertIn('modsecurity off;', body, f'{path}: the WAF stays off the portal\'s own files')
+            zone = re.search(r'limit_req zone=(\w+)', body)[1]
+            self.assertNotEqual(zone, 'sfp_signin', f'{path}: a page load is not a sign-in attempt')
+            hits[zone] = hits.get(zone, 0) + 1
+            if zone != 'sfp_signin':
+                self.assertIn('limit_req_log_level info;', body, f'{path}: a refusal here is not in the error log CrowdSec reads')
+        for zone, n in hits.items():
+            self.assertLessEqual(n, zones[zone], f'{zone}: a whole page load at once fits its burst (no 429)')
+        self.assertIn('access_log @LOGS@/access.json sfe_json;', location_for(blocks, '/static/js/a.js'),
+                      'the portal\'s files are not in CrowdSec\'s access log')
+        self.assertIn('limit_except GET { deny all; }', location_for(blocks, '/static/js/a.js'))
+
+        for path in ('/api/firstfactor', '/api/firstfactor/passkey', '/api/secondfactor/totp', '/api/secondfactor/webauthn',
+                     '/api/reset-password/identity/start', '/api/reset-password'):
+            body = location_for(blocks, path)
+            self.assertIn('limit_req zone=sfp_signin burst=20 nodelay;', body, f'{path}: a sign-in attempt has the strict rate')
+            self.assertIn('modsecurity on;', body, f'{path}: and the WAF')
+            self.assertNotIn('limit_req_log_level', body, f'{path}: its refusals are logged: CrowdSec bans whoever keeps guessing')
+        for path in ('/api/firstfactorx', '/api/state', '/api/firstfactor'):
+            self.assertEqual('zone=sfp_signin' in location_for(blocks, path), path == '/api/firstfactor', path)
+        for body in blocks.values():
+            self.assertIn('if ($sfp_signin_verdict != allow) { return 403; }', body, 'every location keeps the portal\'s rules')
 
     def test_a_sign_in_rule_the_sign_in_cannot_tell_from_a_later_one_is_refused(self):
         rules = [{'action': 'require-group', 'match': {'source': ['any'], 'country': ['DE']}, 'groups': ['de-staff']},

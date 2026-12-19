@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **Edge exits: opening the sign-in portal no longer gets the visitor banned** (issue #24). The portal's strict sign-in rate limit (`sfp_signin`) now covers only the sign-in endpoints (`/api/firstfactor`, `/api/secondfactor/…`, `/api/reset-password…`). Before, it covered every path, so most of the dozens of scripts a page load fetches got 429. The portal's own files (`/static/`, `/locales/` and a few files at the top) are served GET-only without the WAF: the CRS refused scripts with `PasswordVisibility` in their names with a 403. They get a loose rate limit and stay out of the logs CrowdSec reads. The page and its state API keep the WAF behind a page rate limit whose 429s CrowdSec does not see. CrowdSec then read the 429s and 403s as an attack and banned the visitor's address on every port of the exit for 4 hours, DNS on port 53 included. Sign-in floods are still limited and still reach CrowdSec. [The exit](docs/edge-exit.md#when-crowdsec-bans-you) now says what a ban cuts (DNS too) and how to lift one from the controller with the never-ban list.
+
 ## 0.6.15.8 — 2026-12-17
 
 ### Added
