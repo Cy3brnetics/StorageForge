@@ -41,6 +41,10 @@ async function openPreupdate(host) {
         { name: 'quiesce', label: 'Stop these services while a copy is taken (one per line)', multiline: true, value: (p.quiesce || []).join('\n'),
           placeholder: 'postgresql.service' },
         { name: 'block', label: 'Stop the update when no snapshot can be taken', type: 'checkbox', value: p.block },
+        { name: 'deadline_min', label: 'Give up on a snapshot after (minutes)', value: String(p.deadline_min), inputmode: 'numeric',
+          hint: 'The package manager waits while it is taken. When this runs out it is stopped, what it left is removed and stopped services start again.',
+          validate: (v) => (/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 600 ? '' : '1 to 600') },
+        { name: 'replace_hooks', label: 'Replace the other pre-update hooks on this host (they are disabled, and Remove puts them back)', type: 'checkbox', value: p.replace_hooks },
         { name: 'hook_apt', label: 'Before apt runs (and the Proxmox web UI\'s upgrade)', type: 'checkbox', value: (p.hooks || []).includes('apt') },
         { name: 'hook_pacman', label: 'Before pacman runs', type: 'checkbox', value: (p.hooks || []).includes('pacman') },
         { name: 'hook_updater', label: 'Before this app\'s own updater installs a release, when it runs on this host', type: 'checkbox', value: (p.hooks || []).includes('updater') },
@@ -51,7 +55,7 @@ async function openPreupdate(host) {
     const lines = (v) => v.split('\n').map((x) => x.trim()).filter(Boolean);
     await api(base, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
       enabled: f.enabled, backend: f.backend, keep_last: Number(f.keep_last), max_age_days: Number(f.max_age_days), min_free_pct: Number(f.min_free_pct),
-      copy_dest: f.copy_dest, excludes: lines(f.excludes), quiesce: lines(f.quiesce), block: f.block,
+      copy_dest: f.copy_dest, excludes: lines(f.excludes), quiesce: lines(f.quiesce), block: f.block, deadline_min: Number(f.deadline_min), replace_hooks: f.replace_hooks,
       hooks: ['apt', 'pacman', 'updater'].filter((h) => f[`hook_${h}`]), sudo_user: f.sudo_user }) });
     notify('Saved. Deploy it to put it on the host.', 'info');
   }
@@ -101,10 +105,11 @@ async function openPreupdate(host) {
       d.backend && !got.atomic ? sfNode('p', { class: 'sf-err' }, 'A file-level copy is not atomic: a file that changes while it is copied can be caught half way. Stop busy services for it (quiesce) where you can.') : null,
       (d.notes || []).map((n) => sfNode('p', { class: 'muted' }, n)),
       got.problems.map((t) => sfNode('p', { class: 'sf-err' }, t)),
+      (got.warnings || []).map((t) => sfNode('p', { class: 'sf-err' }, t)),
       got.blocked.map((t) => sfNode('p', { class: 'sf-err' }, t)),
       sfNode('p', { class: 'muted' }, `On the host: ${h.installed ? `installed, hooks: ${h.hooks.join(', ') || 'none seen'}` : 'not set up'}${got.policy.saved ? '' : ' · policy: the defaults'}. `
         + `Keeps the newest ${got.policy.keep_last}, none older than ${got.policy.max_age_days} days, skips when less than ${got.policy.min_free_pct}% would be free`
-        + `${got.policy.block ? ', and stops the update then' : ''}.`),
+        + `${got.policy.block ? ', and stops the update then' : ''}; gives up after ${got.policy.deadline_min} minutes.`),
       !got.ready ? sfNode('p', { class: 'muted' }, 'Set up deploy access to this host first.') : null,
       got.records.length ? sfNode('table', { class: 'sf-table' }, sfNode('thead', {}, sfNode('tr', {}, ['When', 'Before', 'State', 'What changed', 'Restore', ''].map((x) => sfNode('th', {}, x)))),
         sfNode('tbody', {}, rows)) : null,

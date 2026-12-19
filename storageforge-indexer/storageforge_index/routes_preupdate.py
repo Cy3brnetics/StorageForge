@@ -33,7 +33,7 @@ def register(web, ctx):
             c = conn()
             host = preupdate.host_report(c, name)['host']        # a host that was scanned, by its own name
             pol = preupdate.save_policy(c, host, json_body(), actor())
-            core.audit(c, actor(), 'preupdate.policy', 'ok', host, {k: pol[k] for k in ('enabled', 'backend', 'keep_last', 'max_age_days', 'min_free_pct', 'block', 'hooks')})
+            core.audit(c, actor(), 'preupdate.policy', 'ok', host, {k: pol[k] for k in ('enabled', 'backend', 'keep_last', 'max_age_days', 'min_free_pct', 'block', 'hooks', 'deadline_min', 'replace_hooks')})
             return jsonify(preupdate.host_report(c, host))
         return answer(go)
 

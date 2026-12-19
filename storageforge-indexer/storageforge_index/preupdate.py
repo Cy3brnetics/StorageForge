@@ -33,7 +33,7 @@ import time
 
 from . import deploy, preflight
 from .db import Conn, loads
-from .remote import REFUSE_APPLIANCE
+from .remote import OTHER_HOOKS_SH, REFUSE_APPLIANCE
 from .scriptkit import HELPERS, host_name
 from .snapjobs import HARD_LINKS
 
@@ -60,7 +60,11 @@ COPY_SKIP_DIRS = ('/proc', '/sys', '/dev', '/run', '/tmp', '/var/tmp', '/mnt', '
                   '/var/lib/lxc', '/var/cache/apt/archives', '/var/cache/pacman/pkg')
 COPY_SKIP_FILES = ('/swapfile', '/swap.img', '/lost+found')
 DEFAULTS = {'enabled': True, 'backend': 'auto', 'keep_last': 3, 'max_age_days': 30, 'min_free_pct': 15, 'copy_dest': '',
-            'excludes': [], 'quiesce': [], 'block': False, 'hooks': list(HOOKS), 'sudo_user': ''}
+            'excludes': [], 'quiesce': [], 'block': False, 'hooks': list(HOOKS), 'sudo_user': '', 'deadline_min': 30, 'replace_hooks': False}
+# a pre-update snapshot hook not made by StorageForge (a hand-made one, snap-pac, timeshift-autosnap): renamed to NAME.disabled, which
+# apt and pacman skip, or for one a package owns, masked by a link to /dev/null of the same name in /etc/pacman.d/hooks
+DISABLED = '.disabled'
+REPLACED = '/var/lib/storageforge/preupdate/replaced'
 _PATH = re.compile(r'/[A-Za-z0-9._/@+-]{0,250}')
 _UNIT = re.compile(r'[A-Za-z0-9@._:-]{1,100}\.service')
 _USER = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
@@ -72,6 +76,13 @@ _RELEASE = re.compile(r'v?[0-9A-Za-z][0-9A-Za-z._-]{0,40}')
 
 
 # ── which backend the root filesystem calls for ─────────────────────
+def _bytes(v) -> int | None:
+    """A size as lvs and vgs print it with --units b --nosuffix: 21474836480, or 21474836480.00 in some versions and locales. None
+    when it is not a size: an unreadable size is never taken as 0."""
+    m = re.fullmatch(r'\s*(\d+)(?:[.,]\d*)?B?\s*', str(v if v is not None else ''))
+    return int(m.group(1)) if m else None
+
+
 def _lv_of(source: str, lvs_text: str) -> dict | None:
     """The LV a root mount source names (/dev/mapper/vg-lv or /dev/vg/lv), with its segment type from the scan's lvs report."""
     vg = lv = None
@@ -90,7 +101,7 @@ def _lv_of(source: str, lvs_text: str) -> dict | None:
     for r in report:
         for row in r.get('lv') or []:
             if row.get('vg_name') == vg and row.get('lv_name') == lv:
-                return {'vg': vg, 'lv': lv, 'segtype': row.get('segtype') or '', 'size': int(row['lv_size']) if str(row.get('lv_size', '')).isdigit() else None}
+                return {'vg': vg, 'lv': lv, 'segtype': row.get('segtype') or '', 'size': _bytes(row.get('lv_size'))}
     return {'vg': vg, 'lv': lv, 'segtype': '', 'size': None}
 
 
@@ -148,12 +159,13 @@ def detect(inv: dict) -> dict:
 # ── policies ────────────────────────────────────────────────────────
 def _policy_row(conn: Conn, host: str) -> dict | None:
     rows = conn.all("""SELECT enabled, backend, keep_last, max_age_days, min_free_pct, copy_dest, excludes_json, quiesce_json, block, hooks_json,
-                              sudo_user, updated_at, updated_by FROM preupdate_policies WHERE host = :h""", {'h': host})
+                              sudo_user, deadline_min, replace_hooks, updated_at, updated_by FROM preupdate_policies WHERE host = :h""", {'h': host})
     if not rows:
         return None
-    e, b, k, a, f, d, ex, q, bl, hk, su, at, by = rows[0]
+    e, b, k, a, f, d, ex, q, bl, hk, su, dl, rh, at, by = rows[0]
     return {'enabled': bool(e), 'backend': b, 'keep_last': k, 'max_age_days': a, 'min_free_pct': f, 'copy_dest': d, 'excludes': loads(ex) or [],
-            'quiesce': loads(q) or [], 'block': bool(bl), 'hooks': loads(hk) or [], 'sudo_user': su, 'updated_at': at, 'updated_by': by}
+            'quiesce': loads(q) or [], 'block': bool(bl), 'hooks': loads(hk) or [], 'sudo_user': su, 'deadline_min': dl, 'replace_hooks': bool(rh),
+            'updated_at': at, 'updated_by': by}
 
 
 def policy(conn: Conn, host: str) -> dict:
@@ -204,7 +216,8 @@ def clean_policy(body: dict) -> dict:
             'keep_last': _int(body, 'keep_last', 1, 50), 'max_age_days': _int(body, 'max_age_days', 1, 3650),
             'min_free_pct': _int(body, 'min_free_pct', 0, 90), 'copy_dest': dest,
             'excludes': sorted({_path(e, 'an exclude') for e in excludes}), 'quiesce': list(dict.fromkeys(str(u) for u in quiesce)),
-            'block': bool(body.get('block')), 'hooks': [h for h in HOOKS if h in hooks], 'sudo_user': user}
+            'block': bool(body.get('block')), 'hooks': [h for h in HOOKS if h in hooks], 'sudo_user': user,
+            'deadline_min': _int(body, 'deadline_min', 1, 600), 'replace_hooks': bool(body.get('replace_hooks'))}
 
 
 def save_policy(conn: Conn, host: str, body: dict, actor: str) -> dict:
@@ -212,12 +225,12 @@ def save_policy(conn: Conn, host: str, body: dict, actor: str) -> dict:
     now = int(time.time())
     vals = {'h': host, 'e': int(p['enabled']), 'b': p['backend'], 'k': p['keep_last'], 'a': p['max_age_days'], 'f': p['min_free_pct'],
             'd': p['copy_dest'], 'ex': json.dumps(p['excludes']), 'q': json.dumps(p['quiesce']), 'bl': int(p['block']),
-            'hk': json.dumps(p['hooks']), 'su': p['sudo_user'], 't': now, 'by': actor}
+            'hk': json.dumps(p['hooks']), 'su': p['sudo_user'], 'dl': p['deadline_min'], 'rh': int(p['replace_hooks']), 't': now, 'by': actor}
     with conn.tx():
         conn.execute('DELETE FROM preupdate_policies WHERE host = :h', {'h': host})
         conn.execute("""INSERT INTO preupdate_policies (host, enabled, backend, keep_last, max_age_days, min_free_pct, copy_dest, excludes_json,
-                                                       quiesce_json, block, hooks_json, sudo_user, updated_at, updated_by)
-                        VALUES (:h, :e, :b, :k, :a, :f, :d, :ex, :q, :bl, :hk, :su, :t, :by)""", vals)
+                                                       quiesce_json, block, hooks_json, sudo_user, deadline_min, replace_hooks, updated_at, updated_by)
+                        VALUES (:h, :e, :b, :k, :a, :f, :d, :ex, :q, :bl, :hk, :su, :dl, :rh, :t, :by)""", vals)
     return policy(conn, host)
 
 
@@ -238,8 +251,20 @@ def plan(conn: Conn, host: str) -> dict:
     if backend == 'rsync' and not pol['copy_dest']:
         problems.append('a file-level copy needs a folder to go to (copy_dest), best on another disk than the root')
     hooks = [h for h in pol['hooks'] if h == 'updater' or (h == 'apt' and det.get('pm') == 'apt-get') or (h == 'pacman' and det.get('pm') == 'pacman')]
+    others, warnings = other_hooks(conn, host), []
+    for path in others:
+        warnings.append(f'{path} on this host also takes a snapshot before updates, and was not made by StorageForge: both would run, each '
+                        + ('taking its own snapshot. The next deploy disables it (renamed to ' + path + DISABLED + ', or masked when a package owns it), '
+                           'and Remove puts it back' if pol['replace_hooks'] else
+                           'taking its own snapshot. Turn on "Replace the other pre-update hooks" in the policy to have the deploy disable it'))
     return {'host': host, 'detected': det, 'policy': pol, 'backend': backend if det['backend'] else None,
-            'atomic': ATOMIC.get(backend or '', False), 'hooks': hooks, 'problems': problems}
+            'atomic': ATOMIC.get(backend or '', False), 'hooks': hooks, 'problems': problems, 'others': others, 'warnings': warnings}
+
+
+def other_hooks(conn: Conn, host: str) -> list[str]:
+    """Pre-update snapshot hooks on the host that StorageForge did not write, as the last scan found them (OTHER_HOOKS_SH)."""
+    from .alerts import get_setting
+    return [p for p in get_setting(conn, f'preupdate.others.{host.lower()}') or [] if isinstance(p, str) and _PATH.fullmatch(p)]
 
 
 def digest(conn: Conn, host: str) -> str:
@@ -253,30 +278,45 @@ def digest(conn: Conn, host: str) -> str:
 # ── what goes on the host ───────────────────────────────────────────
 TOOL = r"""#!/bin/bash
 # Written by StorageForge (preupdate.py): a snapshot of this host's root filesystem right before its packages change.
-#   sf-preupdate pre TRIGGER [--release R] [--require]   before an update; pacman's hook gives the package names on stdin
+#   sf-preupdate pre TRIGGER [--release R] [--require] [--deadline S]   before an update; pacman's hook gives the package names on stdin
 #   sf-preupdate post TRIGGER                            after it: snapper's post snapshot, and the time the update ended
 #   sf-preupdate verify [ID]                             check that the newest good snapshot (or ID) can be read back as a root
 #   sf-preupdate prune                                   apply the retention now
 #   sf-preupdate status                                  the configuration and the snapshots kept
 # Without SF_BLOCK=1 (or --require) it never stops an update: a snapshot it cannot take is recorded as skipped or failed, and the update
 # goes on. It only ever removes snapshots it made itself, each listed in its state folder. It never rolls anything back.
+# Every run has a deadline (SF_DEADLINE seconds, from the policy): the package manager waits on this hook, so a lock, a snapshot, a copy
+# or a service that hangs is stopped when it runs out, what it left is removed, stopped services are started again, and the run ends as
+# any failed snapshot does.
 set -uo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 umask 022
 CONF=@CONF@
 STATE=@STATE@
+ROOT=                    # the root filesystem as a path prefix: empty for /. Only the tests move it
+RUNDIR=/run/sf-preupdate
 REC=$STATE/records.jsonl
 SNAPS=$STATE/snaps
 SF_ENABLED=1 SF_BACKEND= SF_ROOT_FSTYPE= SF_ZFS_DATASET= SF_SNAPPER_CONFIG= SF_LVM_VG= SF_LVM_LV= SF_LVM_THIN=1 SF_LVM_COW_PCT=20
-SF_COPY_DEST= SF_KEEP=3 SF_MAX_AGE_DAYS=30 SF_MIN_FREE_PCT=15 SF_BLOCK=0 SF_DEDUPE_MIN=10
+SF_COPY_DEST= SF_KEEP=3 SF_MAX_AGE_DAYS=30 SF_MIN_FREE_PCT=15 SF_BLOCK=0 SF_DEDUPE_MIN=10 SF_DEADLINE=1800
 SF_EXCLUDES=() SF_QUIESCE=() SF_SKIP_DIRS=() SF_SKIP_FILES=()
 say() { printf 'sf-preupdate: %s\n' "$*" >&2; }
 [[ -r $CONF ]] || { say "no $CONF: nothing to do"; exit 0; }
 # the config is read as root: only a file root owns and nobody else can write
 if [[ $(stat -c %u -- "$CONF") != 0 ]] || (( (8#$(stat -c %a -- "$CONF")) & 8#022 )); then say "$CONF is not root's alone: not reading it"; exit 0; fi
 . "$CONF"
-install -d -m 0755 "$STATE" "$SNAPS" /run/sf-preupdate 2>/dev/null
+[[ $SF_DEADLINE =~ ^[0-9]+$ ]] && ((SF_DEADLINE > 0)) || SF_DEADLINE=1800
+install -d -m 0755 "$STATE" "$SNAPS" "$RUNDIR" 2>/dev/null
+DEADLINE=$(($(date +%s) + SF_DEADLINE))
+
+# ── the deadline ──
+left() { local n=$((DEADLINE - $(date +%s))); ((n > 0)) || n=0; printf '%s' "$n"; }
+late() { (($(left) == 0)); }
+t() { # a command given what is left of the deadline: one that hangs is killed (exit 124) instead of holding the package manager
+  local n; n=$(left); ((n > 0)) || return 124
+  timeout -k 10 "$n" "$@"
+}
 
 js() { # a JSON string, with control characters left out
   local s=${1//\\/\\\\}; s=${s//\"/\\\"}
@@ -289,6 +329,9 @@ record() { # id status reason [more JSON fields, each starting with a comma]
   if (($(wc -l <"$REC") > 2000)); then tail -n 1500 "$REC" >"$REC.tmp" && mv -f "$REC.tmp" "$REC"; fi
 }
 num() { [[ $1 =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 0; }
+bytes() { # a size as lvs and vgs print it (21474836480, or 21474836480.00): its whole bytes, or nothing when it is not a size
+  [[ ${1:-} =~ ^[[:space:]]*([0-9]+)([.,][0-9]*)?B?[[:space:]]*$ ]] && printf '%s' "${BASH_REMATCH[1]}"
+}
 
 # ── the update this run belongs to ──
 APT_PID= APT_CMD=
@@ -311,107 +354,182 @@ apt_packages() { # what this apt run changes, as near as can be told without the
       for w in $APT_CMD; do
         case $w in install|remove|purge|reinstall) seen=1 ;; -*) ;; *) ((seen)) && printf '%s\n' "$w" ;; esac
       done ;;
-    *) apt list --upgradable 2>/dev/null | sed -n 's|^\([^/ ]*\)/.*|\1|p' ;;
+    *) t apt list --upgradable 2>/dev/null | sed -n 's|^\([^/ ]*\)/.*|\1|p' ;;
   esac | head -n 500
 }
 
 # ── the root, and room for a snapshot ──
 WHY=
 check_root() {
-  local fs src
+  local fs src want got
   fs=$(findmnt -no FSTYPE / 2>/dev/null) src=$(findmnt -no SOURCE / 2>/dev/null)
   if [[ $fs != "$SF_ROOT_FSTYPE" ]]; then WHY="the root filesystem is ${fs:-unknown} now, not $SF_ROOT_FSTYPE as when this was set up: deploy the pre-update snapshots again"; return 1; fi
   case $SF_BACKEND in
     zfs) [[ $src == "$SF_ZFS_DATASET" ]] || { WHY="the root is $src now, not $SF_ZFS_DATASET: deploy the pre-update snapshots again"; return 1; } ;;
-    lvm) lvs "$SF_LVM_VG/$SF_LVM_LV" >/dev/null 2>&1 || { WHY="no LV $SF_LVM_VG/$SF_LVM_LV here: deploy the pre-update snapshots again"; return 1; } ;;
+    lvm) # the LV must be the device mounted at /, not only an LV of that name: the same major:minor
+         got=$(findmnt -no MAJ:MIN / 2>/dev/null | tr -d ' ')
+         want=$(t lvs --noheadings -o lv_kernel_major,lv_kernel_minor -- "$SF_LVM_VG/$SF_LVM_LV" 2>/dev/null | awk 'NF == 2 && $1 >= 0 {print $1 ":" $2}')
+         [[ -n $want ]] || { WHY="no active LV $SF_LVM_VG/$SF_LVM_LV here: deploy the pre-update snapshots again"; return 1; }
+         [[ $got == "$want" ]] || { WHY="the root mounted at / is device ${got:-unknown}, not $SF_LVM_VG/$SF_LVM_LV ($want): deploy the pre-update snapshots again"; return 1; } ;;
     snapper) command -v snapper >/dev/null || { WHY='snapper is not installed'; return 1; } ;;
     rsync) command -v rsync >/dev/null || { WHY='rsync is not installed'; return 1; }
            [[ -n $SF_COPY_DEST ]] || { WHY='no folder is set for the copy'; return 1; } ;;
   esac
   return 0
 }
-free_pct() { df -P -- "$1" 2>/dev/null | awk 'NR == 2 {sub(/%/, "", $5); print 100 - $5}'; }
-room() { # sets WHY and fails when the snapshot would leave less than SF_MIN_FREE_PCT free
-  local size free used pct pool data meta vgfree lvsize need dest
+free_pct() { t df -P -- "$1" 2>/dev/null | awk 'NR == 2 {sub(/%/, "", $5); print 100 - $5}'; }
+room() { # sets WHY and fails when the snapshot would leave less than SF_MIN_FREE_PCT free, or when a size cannot be read
+  local size free used pct pool data meta vgfree vgsize lvsize need dest
   case $SF_BACKEND in
-    zfs) pool=${SF_ZFS_DATASET%%/*}; read -r size free < <(zpool list -Hp -o size,free "$pool" 2>/dev/null)
-         size=$(num "$size") free=$(num "$free"); ((size)) || { WHY="zpool $pool did not answer"; return 1; }
+    zfs) pool=${SF_ZFS_DATASET%%/*}; read -r size free < <(t zpool list -Hp -o size,free "$pool" 2>/dev/null)
+         size=$(num "${size:-}") free=$(num "${free:-}"); ((size)) || { WHY="zpool $pool did not answer"; return 1; }
          pct=$((free * 100 / size)) ;;
-    snapper|btrfs) pct=$(free_pct /) ;;
+    snapper|btrfs) pct=$(free_pct "$ROOT/") ;;
     lvm) if ((SF_LVM_THIN)); then
-           pool=$(lvs --noheadings -o pool_lv "$SF_LVM_VG/$SF_LVM_LV" 2>/dev/null | tr -d ' ')
-           read -r data meta < <(lvs --noheadings -o data_percent,metadata_percent "$SF_LVM_VG/$pool" 2>/dev/null | tr ',' '.')
-           pct=$(awk -v d="${data:-100}" -v m="${meta:-100}" 'BEGIN {u = d > m ? d : m; printf "%d", 100 - u}')
+           pool=$(t lvs --noheadings -o pool_lv -- "$SF_LVM_VG/$SF_LVM_LV" 2>/dev/null | tr -d ' []')
+           [[ -n $pool ]] || { WHY="could not find the thin pool of $SF_LVM_VG/$SF_LVM_LV"; return 1; }
+           read -r data meta < <(t lvs --noheadings -o data_percent,metadata_percent -- "$SF_LVM_VG/$pool" 2>/dev/null | tr ',' '.')
+           [[ ${data:-} =~ ^[0-9]+(\.[0-9]*)?$ && ${meta:-} =~ ^[0-9]+(\.[0-9]*)?$ ]] || { WHY="could not read how full thin pool $SF_LVM_VG/$pool is"; return 1; }
+           pct=$(awk -v d="$data" -v m="$meta" 'BEGIN {u = d > m ? d : m; f = 100 - u; printf "%d", (f < 0 ? 0 : f)}')
          else
-           vgfree=$(num "$(vgs --noheadings --units b --nosuffix -o vg_free "$SF_LVM_VG" 2>/dev/null | tr -d ' ')")
-           lvsize=$(num "$(lvs --noheadings --units b --nosuffix -o lv_size "$SF_LVM_VG/$SF_LVM_LV" 2>/dev/null | tr -d ' ')")
-           need=$((lvsize * SF_LVM_COW_PCT / 100))
+           read -r vgfree vgsize < <(t vgs --noheadings --units b --nosuffix -o vg_free,vg_size -- "$SF_LVM_VG" 2>/dev/null)
+           lvsize=$(t lvs --noheadings --units b --nosuffix -o lv_size -- "$SF_LVM_VG/$SF_LVM_LV" 2>/dev/null)
+           vgfree=$(bytes "${vgfree:-}") vgsize=$(bytes "${vgsize:-}") lvsize=$(bytes "$lvsize")
+           if [[ -z $vgfree || -z $vgsize || -z $lvsize ]] || ((vgsize == 0 || lvsize == 0)); then
+             WHY="could not read the size of volume group $SF_LVM_VG or of $SF_LVM_LV: a snapshot is not sized from a guess"; return 1
+           fi
+           need=$(((lvsize * SF_LVM_COW_PCT + 99) / 100))
            ((vgfree >= need)) || { WHY="volume group $SF_LVM_VG has $vgfree bytes free, and a snapshot of $SF_LVM_LV takes $need"; return 1; }
-           pct=100
+           pct=$(((vgfree - need) * 100 / vgsize))      # what the volume group keeps free once the snapshot has its share
          fi ;;
     rsync) dest=$SF_COPY_DEST; [[ -d $dest ]] || dest=$(dirname -- "$dest")
            pct=$(free_pct "$dest")
-           if ! ls -d "$SF_COPY_DEST"/sf-preupdate-*[0-9] >/dev/null 2>&1; then     # the first copy is the whole root
-             used=$(df -P -B1 / | awk 'NR == 2 {print $3}') free=$(df -P -B1 -- "$dest" | awk 'NR == 2 {print $4}')
-             (($(num "$free") > $(num "$used"))) || { WHY="$dest has $free bytes free, and a first copy of / takes about $used"; return 1; }
+           if ! t ls -d "$SF_COPY_DEST"/sf-preupdate-*[0-9] >/dev/null 2>&1; then     # the first copy is the whole root
+             used=$(t df -P -B1 -- "$ROOT/" | awk 'NR == 2 {print $3}') free=$(t df -P -B1 -- "$dest" | awk 'NR == 2 {print $4}')
+             (($(num "$free") > $(num "$used"))) || { WHY="$dest has ${free:-no} bytes free, and a first copy of / takes about ${used:-an unknown amount}"; return 1; }
            fi ;;
   esac
-  pct=$(num "$pct")
-  ((pct >= SF_MIN_FREE_PCT)) || { WHY="only $pct% free where the snapshot goes, and the policy keeps $SF_MIN_FREE_PCT% free"; return 1; }
+  [[ ${pct:-} =~ ^[0-9]+$ ]] || { WHY="could not read the free space where the snapshot goes"; return 1; }
+  ((pct >= SF_MIN_FREE_PCT)) || { WHY="only $pct% would be free where the snapshot goes, and the policy keeps $SF_MIN_FREE_PCT% free"; return 1; }
   return 0
 }
 
 # ── taking one ──
-NAME= DETAIL= BYTES=null
-take_zfs() { zfs snapshot -- "$SF_ZFS_DATASET@$1" && NAME=$SF_ZFS_DATASET@$1; }
+NAME= DETAIL= BYTES=null LAYOUT=
+take_zfs() { t zfs snapshot -- "$SF_ZFS_DATASET@$1" && NAME=$SF_ZFS_DATASET@$1; }
 take_snapper() {
   local n
-  n=$(snapper -c "$SF_SNAPPER_CONFIG" create --type pre --print-number --description "storageforge pre-update ($2)" --userdata "storageforge=$1" 2>&1) || { printf '%s\n' "$n"; return 1; }
+  n=$(t snapper -c "$SF_SNAPPER_CONFIG" create --type pre --print-number --description "storageforge pre-update ($2)" --userdata "storageforge=$1" 2>&1) || { printf '%s\n' "$n"; return 1; }
   [[ $n =~ ^[0-9]+$ ]] || { printf 'snapper said: %s\n' "$n"; return 1; }
   NAME=$SF_SNAPPER_CONFIG#$n DETAIL=$n
 }
-take_btrfs() { install -d -m 0700 /.sf-preupdate && btrfs subvolume snapshot -r / "/.sf-preupdate/$1" && NAME=/.sf-preupdate/$1; }
+take_btrfs() { install -d -m 0700 "$ROOT/.sf-preupdate" && t btrfs subvolume snapshot -r "$ROOT/" "$ROOT/.sf-preupdate/$1" && NAME=/.sf-preupdate/$1; }
 take_lvm() {
   local size=()
   ((SF_LVM_THIN)) || size=(-l "${SF_LVM_COW_PCT}%ORIGIN")
-  lvcreate -q -s ${size[@]+"${size[@]}"} -n "$1" --addtag storageforge-preupdate "$SF_LVM_VG/$SF_LVM_LV" && NAME=$SF_LVM_VG/$1
+  t lvcreate -q -s ${size[@]+"${size[@]}"} -n "$1" --addtag storageforge-preupdate "$SF_LVM_VG/$SF_LVM_LV" && NAME=$SF_LVM_VG/$1
 }
 QUIESCED=()
-unquiesce() { local u; for u in ${QUIESCED[@]+"${QUIESCED[@]}"}; do systemctl start -- "$u" 2>&1 || say "could not start $u again"; done; QUIESCED=(); }
+unquiesce() { # start again what the copy stopped. Not bound to the deadline: a service is never left stopped because time ran out
+  local u
+  for u in ${QUIESCED[@]+"${QUIESCED[@]}"}; do
+    timeout 120 systemctl start -- "$u" 2>&1 || { say "could not start $u again within 2 minutes: left it queued in systemd"; systemctl --no-block start -- "$u" 2>&1; }
+  done
+  QUIESCED=()
+}
+pat() { # a path as an rsync pattern that matches only itself (the pattern has a wildcard after it, so backslashes escape)
+  local s=$1; s=${s//\\/\\\\}; s=${s//\*/\\*}; s=${s//\?/\\?}; s=${s//\[/\\[}; printf '%s' "$s"
+}
+mounts_under() { # dir: the mountpoints of other filesystems below dir, one a line
+  local d=$1 m
+  findmnt -rn -o TARGET 2>/dev/null | while IFS= read -r m; do
+    m=$(printf '%b' "$m")
+    [[ $m == /* && $m != "$d" ]] || continue
+    [[ $d == / || $m == "$d"/* ]] && printf '%s\n' "$m"
+  done | sort -u
+}
 take_rsync() {
-  local id=$1 dest=$SF_COPY_DEST prev= ex=() e u rc fs
+  local id=$1 dest=$SF_COPY_DEST prev= e u m rc fs skip boot=false dmount
+  local exc=() bexc=() subs=() ex=() bex=()
   install -d -m 0700 -- "$dest" || return 1
   fs=$(findmnt -no FSTYPE --target "$dest" 2>/dev/null)
   case $fs in @NOT_FOR_COPY@) printf '%s is on %s, which keeps no owners or hard links: a copy of the system cannot go there\n' "$dest" "$fs"; return 1 ;; esac
   prev=$(ls -1d "$dest"/sf-preupdate-*[0-9] 2>/dev/null | sort | tail -n 1)
-  for e in "${SF_SKIP_DIRS[@]}"; do ex+=(--exclude="$e/*"); done
-  for e in "${SF_SKIP_FILES[@]}" ${SF_EXCLUDES[@]+"${SF_EXCLUDES[@]}"} "$dest"; do ex+=(--exclude="$e"); done
+  # What the copy leaves out, each anchored at the root. It is recorded with the copy, and its restore leaves exactly these alone:
+  # a restore with --delete must never remove what the copy never had. Other filesystems below / count too (-x does not go into
+  # them), and so does the folder the copies are in.
+  for e in "${SF_SKIP_DIRS[@]}"; do exc+=("$e/*"); done
+  for e in "${SF_SKIP_FILES[@]}" ${SF_EXCLUDES[@]+"${SF_EXCLUDES[@]}"}; do exc+=("$e"); done
+  exc+=("${dest#"$ROOT"}")
+  while IFS= read -r m; do
+    skip=0; for e in "${SF_SKIP_DIRS[@]}"; do [[ $m == "$e" || $m == "$e"/* ]] && skip=1; done
+    ((skip)) || { exc+=("$(pat "$m")/*"); subs+=("$m"); }
+  done < <(mounts_under /)
+  if mountpoint -q "$ROOT/boot"; then        # a /boot of its own holds the kernels: copied beside the root, without what is mounted in it
+    boot=true
+    while IFS= read -r m; do bexc+=("$(pat "${m#/boot}")/*"); done < <(mounts_under /boot)
+  fi
+  for e in "${exc[@]}"; do ex+=(--exclude="$e"); done
+  for e in ${bexc[@]+"${bexc[@]}"}; do bex+=(--exclude="$e"); done
+  dmount=$(findmnt -no TARGET --target "$dest" 2>/dev/null); dmount=${dmount#"$ROOT"}; [[ $dmount == /* ]] || dmount=/
+  LAYOUT="{\"root_dev\":$(js "$(findmnt -no SOURCE / 2>/dev/null)"),\"root_uuid\":$(js "$(findmnt -no UUID / 2>/dev/null)"),\"root_fstype\":$(js "$SF_ROOT_FSTYPE")"
+  LAYOUT+=",\"dest\":$(js "${dest#"$ROOT"}"),\"dest_mount\":$(js "$dmount"),\"dest_dev\":$(js "$(findmnt -no SOURCE --target "$dest" 2>/dev/null)")"
+  LAYOUT+=",\"dest_uuid\":$(js "$(findmnt -no UUID --target "$dest" 2>/dev/null)"),\"dest_fstype\":$(js "$fs"),\"boot\":$boot"
+  if [[ $boot == true ]]; then
+    LAYOUT+=",\"boot_dev\":$(js "$(findmnt -no SOURCE /boot 2>/dev/null)"),\"boot_uuid\":$(js "$(findmnt -no UUID /boot 2>/dev/null)"),\"boot_fstype\":$(js "$(findmnt -no FSTYPE /boot 2>/dev/null)")"
+  fi
+  LAYOUT+=",\"excludes\":$(jarr "${exc[@]}"),\"boot_excludes\":$(jarr ${bexc[@]+"${bexc[@]}"}),\"submounts\":$(jarr ${subs[@]+"${subs[@]}"})}"
   for u in ${SF_QUIESCE[@]+"${SF_QUIESCE[@]}"}; do
-    systemctl is-active --quiet -- "$u" && systemctl stop -- "$u" && QUIESCED+=("$u")
+    t systemctl is-active --quiet -- "$u" || continue
+    QUIESCED+=("$u")                                  # started again after, whatever the stop did
+    t systemctl stop -- "$u" || { printf 'could not stop %s in time: no copy\n' "$u"; unquiesce; return 1; }
   done
   trap unquiesce EXIT
-  sync
-  rsync -aHAXx --numeric-ids --delete ${prev:+--link-dest="$prev"} "${ex[@]}" / "$dest/$id.part/"; rc=$?
-  if ((rc == 0 || rc == 24)) && mountpoint -q /boot; then      # a /boot of its own holds the kernels: copied beside the root
-    rsync -aHAXx --numeric-ids --delete ${prev:+--link-dest="$prev/boot"} /boot/ "$dest/$id.part/boot/"; rc=$?
+  t sync
+  t rsync -aHAXx --numeric-ids --delete ${prev:+--link-dest="$prev"} "${ex[@]}" "$ROOT/" "$dest/$id.part/"; rc=$?
+  if ((rc == 0 || rc == 24)) && [[ $boot == true ]]; then
+    t rsync -aHAXx --numeric-ids --delete ${prev:+--link-dest="$prev/boot"} ${bex[@]+"${bex[@]}"} "$ROOT/boot/" "$dest/$id.part/boot/"; rc=$?
   fi
   unquiesce; trap - EXIT
-  ((rc == 0 || rc == 24)) || { rm -rf --one-file-system -- "$dest/$id.part"; return 1; }     # 24: files vanished while copied
-  mv -- "$dest/$id.part" "$dest/$id" && NAME=$dest/$id
+  if ! ((rc == 0 || rc == 24)); then                  # 24: files vanished while copied. undo_partial takes the .part away
+    if ((rc == 124 || rc == 137)); then printf 'the copy was not finished within the deadline\n'; else printf 'rsync failed (exit %s)\n' "$rc"; fi
+    return 1
+  fi
+  mv -- "$dest/$id.part" "$dest/$id" && NAME=$dest/$id && printf '%s\n' "$LAYOUT" >"$dest/$id.layout.json"
+}
+undo_partial() { # id: what a snapshot that failed or ran out of time left. Each step has its own short limit: the deadline is spent
+  local id=$1
+  case $SF_BACKEND in
+    zfs) timeout 60 zfs list -H -o name -t snapshot -- "$SF_ZFS_DATASET@$id" >/dev/null 2>&1 && timeout 120 zfs destroy -- "$SF_ZFS_DATASET@$id" ;;
+    btrfs) [[ -d $ROOT/.sf-preupdate/$id ]] && timeout 120 btrfs subvolume delete -- "$ROOT/.sf-preupdate/$id" >/dev/null ;;
+    lvm) timeout 60 lvs -- "$SF_LVM_VG/$id" >/dev/null 2>&1 && timeout 120 lvremove -q -y -- "$SF_LVM_VG/$id" ;;
+    rsync) # renamed at once, removed in the background: a large tree must not hold the update any longer
+           if [[ -d $SF_COPY_DEST/$id.part ]] && mv -- "$SF_COPY_DEST/$id.part" "$SF_COPY_DEST/$id.cut"; then
+             setsid rm -rf --one-file-system -- "$SF_COPY_DEST/$id.cut" </dev/null >/dev/null 2>&1 &
+           fi ;;
+    snapper) say "snapper may have made a snapshot for $id: snapper -c $SF_SNAPPER_CONFIG list shows it with storageforge=$id" ;;
+  esac
+  return 0
 }
 
 cmd_pre() {
   local trigger=${1:-manual} release= require=$SF_BLOCK id out log pkgs=() cmd= kernel stamp= atomic=true
   shift || true
   while (($#)); do
-    case $1 in --release) release=${2:-}; shift 2 || shift ;; --require) require=1; shift ;; *) say "unknown argument $1"; exit 2 ;; esac
+    case $1 in
+      --release) release=${2:-}; shift 2 || shift ;;
+      --require) require=1; shift ;;
+      --deadline) [[ ${2:-} =~ ^[1-9][0-9]{0,5}$ ]] || { say 'bad deadline'; exit 2; }
+                  SF_DEADLINE=$2 DEADLINE=$(($(date +%s) + $2)); shift 2 ;;
+      *) say "unknown argument $1"; exit 2 ;;
+    esac
   done
   [[ $trigger =~ ^(@TRIGGERS@)$ ]] || { say "unknown trigger $trigger"; exit 2; }
   [[ -z $release || $release =~ ^@RELEASE@$ ]] || { say 'bad release name'; exit 2; }
   ((SF_ENABLED)) || exit 0
-  exec 8>/run/sf-preupdate/lock; flock -w 900 8 || { say 'another snapshot is being taken'; ((require)) && exit 1; exit 0; }
+  exec 8>"$RUNDIR/lock"; flock -w "$(left)" 8 || { say "another snapshot was still being taken when the deadline ($SF_DEADLINE s) ran out"; ((require)) && exit 1; exit 0; }
   if [[ $trigger == apt ]]; then         # apt calls this before each dpkg run: one snapshot per apt run
-    apt_run; stamp=/run/sf-preupdate/apt-$APT_PID-$(stat -c %Y "/proc/$APT_PID" 2>/dev/null)
+    apt_run; stamp=$RUNDIR/apt-$APT_PID-$(stat -c %Y "/proc/$APT_PID" 2>/dev/null)
     [[ -e $stamp ]] && exit 0
     cmd=$APT_CMD; mapfile -t pkgs < <(apt_packages)
   elif [[ $trigger == pacman && ! -t 0 ]]; then
@@ -430,21 +548,24 @@ cmd_pre() {
     record "$id" failed "$WHY" "$more"; say "no snapshot: $WHY"; ((require)) && exit 1; exit 0
   fi
   if ! room; then
+    late && WHY="timed out after $SF_DEADLINE s while checking for room ($WHY)"
     record "$id" skipped "$WHY" "$more"; say "no snapshot: $WHY"; ((require)) && exit 1; exit 0
   fi
   say "taking $id of / ($SF_BACKEND) before the update ($trigger)"
-  log=$(mktemp /run/sf-preupdate/take.XXXXXX) || exit 0
-  if ! take_"$SF_BACKEND" "$id" "$trigger" >"$log" 2>&1 || [[ -z $NAME ]]; then     # in this shell: it sets NAME and DETAIL
-    out=$(tail -n 3 "$log"); rm -f "$log"
+  log=$(mktemp "$RUNDIR/take.XXXXXX") || exit 0
+  if ! take_"$SF_BACKEND" "$id" "$trigger" >"$log" 2>&1 || [[ -z $NAME ]]; then     # in this shell: it sets NAME, DETAIL and LAYOUT
+    out=$(tail -n 3 "$log" | tr '\n' ' '); rm -f "$log"
+    late && out="timed out: the snapshot was not done $SF_DEADLINE s after the update asked for it, so it was stopped, what it left was removed and stopped services were started again. $out"
+    undo_partial "$id"
     record "$id" failed "${out:-the snapshot command failed}" "$more"; say "the snapshot failed: $out"
     ((require)) && exit 1; exit 0
   fi
   rm -f "$log"
   printf '%s\t%s\t%s\t%s\t\n' "$SF_BACKEND" "$NAME" "$(date +%s)" "$DETAIL" >"$SNAPS/$id"
-  record "$id" ok '' "$more,\"name\":$(js "$NAME"),\"bytes\":$BYTES,\"pre\":$(js "$DETAIL")"
+  record "$id" ok '' "$more,\"name\":$(js "$NAME"),\"bytes\":$BYTES,\"pre\":$(js "$DETAIL")${LAYOUT:+,\"layout\":$LAYOUT}"
   [[ -n $stamp ]] && : >"$stamp"
   say "took $NAME"
-  cmd_prune
+  if late; then say 'no time left for the retention: the next run applies it'; else cmd_prune; fi
   exit 0
 }
 
@@ -456,7 +577,7 @@ cmd_post() {
   [[ -z $post ]] || exit 0                               # this update already has its post side
   (( $(date +%s) - $(num "$at") < 6 * 3600 )) || exit 0   # a pre from hours ago belongs to another update
   if [[ $backend == snapper && -n $pre ]]; then
-    n=$(snapper -c "$SF_SNAPPER_CONFIG" create --type post --pre-number "$pre" --print-number --description "storageforge post-update ($trigger)" --userdata "storageforge=$id" 2>/dev/null) || n=
+    n=$(timeout 120 snapper -c "$SF_SNAPPER_CONFIG" create --type post --pre-number "$pre" --print-number --description "storageforge post-update ($trigger)" --userdata "storageforge=$id" 2>/dev/null) || n=
   fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$backend" "$name" "$at" "$pre" "${n:-done}" >"$f"
   record "$id" post '' ",\"trigger\":$(js "$trigger"),\"post\":$(js "${n:-}")"
@@ -467,11 +588,11 @@ remove_one() { # id: take one snapshot this tool made off the host
   local id=$1 f=$SNAPS/$1 backend name at pre post
   IFS=$'\t' read -r backend name at pre post <"$f" || return 1
   case $backend in
-    zfs) [[ $name == *@"$id" ]] && zfs destroy -- "$name" ;;
-    snapper) [[ $pre =~ ^[0-9]+$ ]] && snapper -c "${name%%#*}" delete "$pre" ${post:+$([[ $post =~ ^[0-9]+$ ]] && echo "$post")} ;;
-    btrfs) [[ $name == /.sf-preupdate/"$id" ]] && btrfs subvolume delete -- "$name" >/dev/null ;;
-    lvm) [[ $name == */"$id" ]] && lvremove -q -y -- "$name" ;;
-    rsync) [[ $name == */"$id" && -d $name ]] && rm -rf --one-file-system -- "$name" ;;
+    zfs) [[ $name == *@"$id" ]] && t zfs destroy -- "$name" ;;
+    snapper) [[ $pre =~ ^[0-9]+$ ]] && t snapper -c "${name%%#*}" delete "$pre" ${post:+$([[ $post =~ ^[0-9]+$ ]] && echo "$post")} ;;
+    btrfs) [[ $name == /.sf-preupdate/"$id" ]] && t btrfs subvolume delete -- "$ROOT$name" >/dev/null ;;
+    lvm) [[ $name == */"$id" ]] && t lvremove -q -y -- "$name" ;;
+    rsync) [[ $name == */"$id" && -d $name ]] && t rm -rf --one-file-system -- "$name" && rm -f -- "$name.layout.json" ;;
     *) false ;;
   esac || { say "could not remove $name"; return 1; }
   rm -f -- "$f"
@@ -483,6 +604,7 @@ cmd_prune() { # keep the newest SF_KEEP, and none older than SF_MAX_AGE_DAYS but
     i=$((i + 1)); ((i == 1)) && continue
     at=$(cut -f3 "$SNAPS/$id"); at=$(num "$at")
     if ((i > SF_KEEP || now - at > SF_MAX_AGE_DAYS * 86400)); then
+      late && { say 'the deadline ran out: the next run removes the rest'; break; }
       remove_one "$id" && record "$id" removed "retention: keep $SF_KEEP, at most $SF_MAX_AGE_DAYS days" && say "removed $id (retention)"
     fi
   done
@@ -496,9 +618,9 @@ check_tree() { # root at: a root filesystem that could boot, and files not chang
   ls -d "$r"/lib/modules/*/ "$r"/usr/lib/modules/*/ >/dev/null 2>&1 || miss+=('kernel modules')
   ((${#miss[@]} == 0)) || { WHY="missing in the snapshot: ${miss[*]}"; return 1; }
   while IFS= read -r f; do
-    [[ -f /$f && $(stat -c %Y -- "/$f") -le $at ]] || continue
+    [[ -f $ROOT/$f && $(stat -c %Y -- "$ROOT/$f") -le $at ]] || continue
     n=$((n + 1))
-    [[ $(sha256sum <"/$f") == "$(sha256sum <"$r/$f")" ]] || bad=$((bad + 1))
+    [[ $(sha256sum <"$ROOT/$f") == "$(sha256sum <"$r/$f")" ]] || bad=$((bad + 1))
     ((n >= 60)) && break
   done < <(cd "$r" && find etc usr/bin -xdev -type f -size -4M 2>/dev/null | shuf -n 400 2>/dev/null)
   ((bad == 0)) || { WHY="$bad of $n unchanged files read back differently"; return 1; }
@@ -511,27 +633,27 @@ cmd_verify() {
   [[ -n $id ]] || id=$(ls -1 "$SNAPS" 2>/dev/null | grep -E '^sf-preupdate-[0-9]{8}-[0-9]{6}$' | sort | tail -n 1)
   f=$SNAPS/$id; [[ -n $id && -r $f ]] || { say 'no snapshot to verify'; exit 1; }
   IFS=$'\t' read -r backend name at pre post <"$f"
-  mnt=$(mktemp -d /run/sf-preupdate/verify.XXXXXX)
+  mnt=$(mktemp -d "$RUNDIR/verify.XXXXXX")
   case $backend in
-    zfs) mount -t zfs -o ro -- "$name" "$mnt" 2>/dev/null && r=$mnt ;;
+    zfs) t mount -t zfs -o ro -- "$name" "$mnt" 2>/dev/null && r=$mnt ;;
     snapper) sub=$(sed -n 's/^SUBVOLUME="\(.*\)"$/\1/p' "/etc/snapper/configs/${name%%#*}" 2>/dev/null)
-             r=${sub%/}/.snapshots/$pre/snapshot; [[ -d $r ]] || r= ;;
-    btrfs) [[ -d $name ]] && r=$name ;;
-    lvm) lvchange -q -ay -K -- "$name" 2>/dev/null
-         case $SF_ROOT_FSTYPE in xfs) mount -o ro,nouuid,norecovery -- "/dev/$name" "$mnt" ;; *) mount -o ro,noload -- "/dev/$name" "$mnt" ;; esac 2>/dev/null && r=$mnt ;;
+             r=$ROOT${sub%/}/.snapshots/$pre/snapshot; [[ -d $r ]] || r= ;;
+    btrfs) [[ -d $ROOT$name ]] && r=$ROOT$name ;;
+    lvm) t lvchange -q -ay -K -- "$name" 2>/dev/null
+         case $SF_ROOT_FSTYPE in xfs) t mount -o ro,nouuid,norecovery -- "/dev/$name" "$mnt" ;; *) t mount -o ro,noload -- "/dev/$name" "$mnt" ;; esac 2>/dev/null && r=$mnt ;;
     rsync) [[ -d $name ]] && r=$name ;;
   esac
   if [[ -z $r ]]; then WHY="could not open $name read-only"; rc=1
   elif ! check_tree "$r" "$(num "$at")"; then rc=1; fi
-  mountpoint -q "$mnt" && umount -- "$mnt"
-  [[ $backend == lvm ]] && ((SF_LVM_THIN)) && lvchange -q -an -- "$name" 2>/dev/null
+  mountpoint -q "$mnt" && timeout 120 umount -- "$mnt"
+  [[ $backend == lvm ]] && ((SF_LVM_THIN)) && timeout 120 lvchange -q -an -- "$name" 2>/dev/null
   rmdir -- "$mnt" 2>/dev/null
-  if ((rc)); then record "$id" verify-failed "$WHY"; say "verify of $id FAILED: $WHY"; exit 1; fi
+  if ((rc)); then late && WHY="timed out after $SF_DEADLINE s ($WHY)"; record "$id" verify-failed "$WHY"; say "verify of $id FAILED: $WHY"; exit 1; fi
   record "$id" verified "$WHY"; say "verified $id: $WHY"; exit 0
 }
 
 cmd_status() {
-  printf 'backend %s\nroot %s %s\nkeep %s for %s days, %s%% free kept\n' "$SF_BACKEND" "$SF_ROOT_FSTYPE" "$(findmnt -no SOURCE /)" "$SF_KEEP" "$SF_MAX_AGE_DAYS" "$SF_MIN_FREE_PCT"
+  printf 'backend %s\nroot %s %s\nkeep %s for %s days, %s%% free kept, %s s at most before an update\n' "$SF_BACKEND" "$SF_ROOT_FSTYPE" "$(findmnt -no SOURCE /)" "$SF_KEEP" "$SF_MAX_AGE_DAYS" "$SF_MIN_FREE_PCT" "$SF_DEADLINE"
   local f; for f in "$SNAPS"/sf-preupdate-*; do [[ -r $f ]] && printf 'snapshot %s\t%s\n' "${f##*/}" "$(cut -f2 "$f")"; done
   room && echo "room ok" || echo "room no: $WHY"
 }
@@ -568,7 +690,7 @@ def conf_text(p: dict) -> str:
     lines = ['# Written by StorageForge (preupdate.py). Change it on the host\'s Pre-update snapshots, not here: a deploy writes it again.',
              f'SF_ENABLED={int(pol["enabled"])}', f'SF_BACKEND={q(p["backend"])}', f'SF_ROOT_FSTYPE={q(det["fstype"])}',
              f'SF_KEEP={int(pol["keep_last"])}', f'SF_MAX_AGE_DAYS={int(pol["max_age_days"])}', f'SF_MIN_FREE_PCT={int(pol["min_free_pct"])}',
-             f'SF_BLOCK={int(pol["block"])}']
+             f'SF_BLOCK={int(pol["block"])}', f'SF_DEADLINE={int(pol.get("deadline_min") or DEFAULTS["deadline_min"]) * 60}']
     if p['backend'] == 'zfs':
         if not _DATASET.fullmatch(det['dataset']):
             raise ValueError(f'odd root dataset name {det["dataset"][:80]!r}')
@@ -607,15 +729,49 @@ gone() { # path: take a file this wrote off
   [[ -e $1 ]] || return 0
   if ((APPLY)); then rm -f -- "$1" && doing "removed $1"; else missing "would remove $1"; fi
 }
+disable_hook() { # path: a pre-update snapshot hook StorageForge did not write. Noted in REPLACED, so that Remove puts it back
+  local f=$1 to
+  case $f in
+    /usr/share/libalpm/hooks/*) to=/etc/pacman.d/hooks/${f##*/}           # a package owns it: masked by a link to /dev/null, as pacman allows
+                                install -d -m 0755 /etc/pacman.d/hooks && ln -s /dev/null "$to" || { conflict "could not mask $f"; return 1; } ;;
+    *) to=$f.disabled; mv -- "$f" "$to" || { conflict "could not disable $f"; return 1; } ;;
+  esac
+  install -d -m 0755 "${REPLACED%/*}" && printf '%s\t%s\n' "$f" "$to" >>"$REPLACED"
+  doing "disabled $f (now $to): StorageForge's hook takes the snapshot instead"
+}
+other_hooks() { # what OTHER_HOOKS_SH finds here: one more pre-update snapshot hook would run beside StorageForge's
+  local f
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    if ((REPLACE)); then
+      if ((APPLY)); then disable_hook "$f"; else missing "would disable $f, another pre-update snapshot hook (both would run)"; fi
+    else
+      skip "$f also takes a snapshot before updates, and StorageForge did not write it: both will run. The policy's Replace option disables it"
+    fi
+  done < <(@OTHER_HOOKS@ | sed -n 's/^OTHER //p')
+}
+restore_hooks() { # on Remove: put back what disable_hook took away
+  [[ -r $REPLACED ]] || return 0
+  local f to
+  while IFS=$'\t' read -r f to; do
+    case $to in
+      /etc/pacman.d/hooks/*) [[ -L $to && $(readlink -- "$to") == /dev/null ]] || continue
+                             if ((APPLY)); then rm -f -- "$to" && doing "unmasked $f"; else missing "would unmask $f"; fi ;;
+      *.disabled) [[ -e $to && ! -e $f ]] || continue
+                  if ((APPLY)); then mv -- "$to" "$f" && doing "put back $f"; else missing "would put back $f"; fi ;;
+    esac
+  done <"$REPLACED"
+  if ((APPLY)); then rm -f -- "$REPLACED"; fi
+}
 section "Pre-update snapshots on $(uname -n)"
 info "root: $(findmnt -no FSTYPE,SOURCE / 2>/dev/null | tr -s ' ')"
-"""
+""".replace('@OTHER_HOOKS@', '{ ' + OTHER_HOOKS_SH + '; }')
 
 
 def script(p: dict, *, remove: bool = False) -> str:
     """The deploy script for one host: report says what it would write, --apply writes it; --run then takes a snapshot, --verify checks the newest."""
     q = shlex.quote
-    out = [REFUSE_APPLIANCE, HELPERS, BODY]
+    out = [REFUSE_APPLIANCE, HELPERS, f'REPLACE={int(bool(p["policy"].get("replace_hooks")))} REPLACED={q(REPLACED)}\n', BODY]
     files = [(TOOL_PATH, '0755', TOOL), (CONF_PATH, '0644', conf_text(p))] if not remove else []
     hooks = p['hooks'] if not remove else []
     if 'apt' in hooks:
@@ -627,11 +783,12 @@ def script(p: dict, *, remove: bool = False) -> str:
         out.append('info "the snapshots taken so far stay, and so does their record: remove them by hand when they are no longer needed"\n')
         for path in (APT_HOOK, PACMAN_PRE, PACMAN_POST, SUDOERS, CONF_PATH, TOOL_PATH, MANAGED):
             out.append(f'gone {q(path)}\n')
-        out.append('finished\n')
+        out.append('restore_hooks\nfinished\n')
         return ''.join(out)
     if p['problems']:
         out.append(''.join(f'conflict {q(t)}\n' for t in p['problems']) + 'exit 1\n')
         return ''.join(out)
+    out.append('other_hooks\n')
     for path, mode, text in files:
         out.append(f'put {q(path)} {mode} {q(_b64(text))}\n')
     for path, want in ((APT_HOOK, 'apt'), (PACMAN_PRE, 'pacman'), (PACMAN_POST, 'pacman')):
@@ -653,7 +810,7 @@ if [[ -x {TOOL_PATH} ]]; then {TOOL_PATH} status 2>&1 | while IFS= read -r l; do
         out.append('skip "a file-level copy is not atomic: files that change while it is copied can be caught half way"\n')
     for note in p['detected'].get('notes') or []:
         out.append(f'info {q(note)}\n')
-    out.append(f"""if ((APPLY && RUN)); then {TOOL_PATH} pre manual --require && ok 'took a snapshot now' || conflict 'the snapshot failed: see above'; fi
+    out.append(f"""if ((APPLY && RUN)); then {TOOL_PATH} pre manual --require --deadline {TIMEOUT - 300} && ok 'took a snapshot now' || conflict 'the snapshot failed: see above'; fi
 if ((APPLY && VERIFY)); then {TOOL_PATH} verify && ok 'the newest snapshot reads back as a root' || conflict 'the verify failed: see above'; fi
 finished
 """)
@@ -690,10 +847,12 @@ SCANNED = (TOOL_PATH, CONF_PATH, APT_HOOK, PACMAN_PRE, SUDOERS)
 
 
 def parse_scan(text: str) -> dict:
-    """The @@preupdate section: {records: [dict], have: [path]}."""
+    """The @@preupdate section: {records: [dict], have: [path], others: [path]} (others: pre-update hooks StorageForge did not write)."""
     from .confirm import jsonl_dicts
-    have = [l[5:].strip() for l in (text or '').splitlines() if l.startswith('HAVE /')]
-    return {'records': list(jsonl_dicts('\n'.join(l for l in (text or '').splitlines() if l.startswith('{')))), 'have': have}
+    lines = (text or '').splitlines()
+    have = [l[5:].strip() for l in lines if l.startswith('HAVE /')]
+    others = [l[6:].strip() for l in lines if l.startswith('OTHER /') and _PATH.fullmatch(l[6:].strip())][:20]
+    return {'records': list(jsonl_dicts('\n'.join(l for l in lines if l.startswith('{')))), 'have': have, 'others': others}
 
 
 def _txt(v, limit=500) -> str:
@@ -708,6 +867,21 @@ def _num(v) -> int | None:
     return n if 0 <= n < 1 << 62 else None
 
 
+def _layout(v) -> dict:
+    """What a file-level copy recorded about itself (take_rsync): the exact exclusions it was taken with and where every part of it lives.
+    The restore is made from this, so a restore leaves alone exactly what the copy left out. {} when there is none."""
+    if not isinstance(v, dict):
+        return {}
+    out = {k: _txt(v.get(k), 300) for k in ('root_dev', 'root_uuid', 'root_fstype', 'dest', 'dest_mount', 'dest_dev', 'dest_uuid', 'dest_fstype',
+                                             'boot_dev', 'boot_uuid', 'boot_fstype')}
+    out['boot'] = v.get('boot') is True
+    for k in ('excludes', 'boot_excludes', 'submounts'):
+        out[k] = [_txt(x, 300) for x in v.get(k) or [] if isinstance(x, str) and x.startswith('/')][:400] if isinstance(v.get(k), list) else []
+    if not (out['dest'].startswith('/') and out['dest_mount'].startswith('/') and out['excludes']):
+        return {}
+    return {'layout': out}
+
+
 def ingest(conn: Conn, host: str, text: str) -> int:
     """Records a scan read from the host, into preupdate_snapshots. Each record is one event of one snapshot (taken, skipped, post,
     verified, removed); the row keeps them all. Returns how many events changed a row."""
@@ -716,6 +890,8 @@ def ingest(conn: Conn, host: str, text: str) -> int:
     have = [h for h in got['have'] if h in SCANNED]
     if have != (get_setting(conn, f'preupdate.have.{host.lower()}') or []):
         set_setting(conn, f'preupdate.have.{host.lower()}', have, 'scan')
+    if got['others'] != (get_setting(conn, f'preupdate.others.{host.lower()}') or []):
+        set_setting(conn, f'preupdate.others.{host.lower()}', got['others'], 'scan')
     n, now = 0, int(time.time())
     for r in got['records']:
         sid, status, at = str(r.get('id') or ''), str(r.get('status') or ''), _num(r.get('at'))
@@ -732,7 +908,7 @@ def ingest(conn: Conn, host: str, text: str) -> int:
                          {'h': host, 's': sid, 'b': _txt(r.get('backend'), 20), 'n': _txt(r.get('name'), 300), 'tr': _txt(r.get('trigger'), 20), 'at': at,
                           'st': status, 're': _txt(r.get('reason')), 'pk': json.dumps(pk), 'c': _txt(r.get('command'), 300),
                           'rel': _txt(r.get('release'), 60), 'k': _txt(r.get('kernel'), 100), 'sz': _num(r.get('bytes')),
-                          'a': 0 if r.get('atomic') is False else 1, 'd': json.dumps({'pre': _txt(r.get('pre'), 20)}), 'now': now})
+                          'a': 0 if r.get('atomic') is False else 1, 'd': json.dumps({'pre': _txt(r.get('pre'), 20), **_layout(r.get('layout'))}), 'now': now})
             n += 1
         elif not row:
             continue
@@ -823,8 +999,74 @@ def problems(conn: Conn) -> dict:
 
 
 # ── the way back ────────────────────────────────────────────────────
-def restore_steps(conn: Conn, host: str, sid: str) -> dict:
-    """What a person does to roll this host back to the snapshot, per backend, with the boot side. Nothing here runs anything."""
+def _under(path: str, mount: str) -> str:
+    """path as seen from the root of the filesystem mounted at mount: /srv/backup/sys under /srv/backup is /sys."""
+    if mount == '/':
+        return path
+    return path[len(mount):] or '/' if path == mount or path.startswith(mount.rstrip('/') + '/') else path
+
+
+def _dev(uuid: str, dev: str, what: str) -> str:
+    return f'/dev/disk/by-uuid/{uuid}' if uuid else (dev or f'<{what}>')
+
+
+def rsync_restore(rec: dict, det: dict, *, target: str = '/mnt', copy_mount: str = '/copy') -> list[tuple[str, str, list[str]]]:
+    """The steps that put a file-level copy back, made from what the copy recorded about itself (its layout): the exact exclusions it was
+    taken with, so --delete never removes what the copy left out (the policy's excludes, guest storage, other filesystems below /, and the
+    folder the copies are in), and where the copy lives, so the rescue system reads it from where it mounted it, not from the path it had
+    on the running host. A copy without a layout gets no --delete at all."""
+    q, sid, lay = shlex.quote, rec['id'], (rec.get('detail') or {}).get('layout')
+    target = target.rstrip('/') or '/mnt'
+    out = [('Boot a rescue system', 'A file-level copy can only be put back while the root is not running: the provider\'s rescue system, a live USB, '
+            'or the installer\'s shell. This is the weakest way back: it is slow, and the copy was not atomic.', [])]
+    if not lay:
+        out.append(('Put the copy back, adding only', 'This copy recorded no layout, so it is not known what it left out: it is put back '
+                    'without --delete, which restores every changed file but leaves the files the update added. Mount the root at '
+                    f'{target} and the copy where you can read it first.',
+                    [f'mount <root device> {q(target)}', f'rsync -aHAX --numeric-ids <the copy>/{sid}/ {q(target)}/']))
+        return out
+    dest, dmount = lay['dest'], lay['dest_mount'] or '/'
+    same = dmount == '/'
+    root_dev = _dev(lay.get('root_uuid', ''), lay.get('root_dev', ''), 'root device')
+    mounts = [f'mount {q(root_dev)} {q(target)}']
+    if same:
+        src = f'{target}{dest}/{sid}/'
+        where = f'The copy is on the root filesystem itself, in {dest}: once the root is mounted at {target} it is at {target}{dest}.'
+    else:
+        copy_dev = _dev(lay.get('dest_uuid', ''), lay.get('dest_dev', ''), 'the disk the copy is on')
+        rel = _under(dest, dmount)
+        src = f'{copy_mount.rstrip("/")}{"" if rel == "/" else rel}/{sid}/'
+        where = (f'The copy is on another filesystem ({lay.get("dest_dev") or "?"}, mounted at {dmount} on the running host): mount it read-only '
+                 f'at {copy_mount}, where the copy is at {src.rstrip("/")}.')
+        mounts += [f'mkdir -p {q(copy_mount)}', f'mount -o ro {q(copy_dev)} {q(copy_mount)}']
+    if lay.get('root_dev', '').startswith('/dev/md'):
+        mounts.insert(0, 'mdadm --assemble --scan   # the root is software RAID')
+    # exactly what the copy left out, and always the folder the copies are in: excluded paths are neither copied nor deleted
+    protect = list(dict.fromkeys(lay['excludes'] + ([dest] if same else [])))
+    ex = ' '.join(f'--exclude={q(e)}' for e in protect)
+    flags = f'-aHAX --numeric-ids --delete {ex} {q(src)} {q(target + "/")}'
+    out.append(('Mount the root and the copy', where + f' Device names can differ in a rescue system: the commands use the UUIDs recorded with the copy'
+                f' (the root was {lay.get("root_dev") or "?"}). Mount only the root at {target}, not its other filesystems.', mounts))
+    out.append(('See what it would delete, then put the copy back',
+                '--delete takes off what the update added. It leaves alone exactly what the copy left out, as recorded with it: '
+                + ', '.join(protect[:12]) + (f' and {len(protect) - 12} more' if len(protect) > 12 else '') + '. Read the dry run first.',
+                [f'rsync --dry-run --itemize-changes {flags} | grep "^\\*deleting" | less', f'rsync {flags}']))
+    if lay.get('boot'):
+        bex = ' '.join(f'--exclude={q(e)}' for e in lay.get('boot_excludes') or [])
+        boot_dev = _dev(lay.get('boot_uuid', ''), lay.get('boot_dev', ''), 'boot device')
+        bflags = f'-aHAX --numeric-ids --delete {bex + " " if bex else ""}{q(src + "boot/")} {q(target + "/boot/")}'
+        out.append(('Put /boot back', 'The kernels are on a /boot of its own, copied beside the root. What is mounted inside it (an EFI partition) is left alone.',
+                    [f'mount {q(boot_dev)} {q(target + "/boot")}', f'rsync --dry-run --itemize-changes {bflags} | grep "^\\*deleting" | less',
+                     f'rsync {bflags}']))
+    out.append(('Make it bootable', 'Reinstall the boot loader entries from inside the restored system.',
+                [f'for d in dev proc sys run; do mount --rbind /$d {q(target)}/$d; done',
+                 f'chroot {q(target)} sh -c "proxmox-boot-tool refresh 2>/dev/null || update-grub 2>/dev/null || grub-mkconfig -o /boot/grub/grub.cfg"', 'reboot']))
+    return out
+
+
+def restore_steps(conn: Conn, host: str, sid: str, *, target: str = '/mnt', copy_mount: str = '/copy') -> dict:
+    """What a person does to roll this host back to the snapshot, per backend, with the boot side. Nothing here runs anything. target is
+    where a rescue system mounts the host's root, copy_mount where it mounts the disk a file-level copy is on (the tests move both)."""
     rec = get_record(conn, host, sid)
     if rec['status'] != 'ok' or rec['removed_at']:
         raise ValueError('only a snapshot that was taken and is still kept can be restored')
@@ -869,29 +1111,18 @@ def restore_steps(conn: Conn, host: str, sid: str) -> dict:
              'snapper makes a writable copy of the snapshot and makes it the default subvolume, so the next boot uses it. The current root stays as a snapshot to look at.',
              f'snapper -c {q(conf)} --ambit classic rollback {pre}', 'reboot')
     elif b == 'btrfs':
-        sub = det.get('subvol') or '/@'
+        sub, mnt = det.get('subvol') or '/@', q(target.rstrip('/') or '/mnt')
         dev = det.get('device') or '<the root device>'
         step('Swap the root subvolume (from a rescue system, or a live system with btrfs)',
              'The broken root is kept under a new name to look at.',
-             f'mount -o subvolid=5 {q(dev)} /mnt', f'mv /mnt{sub} /mnt{sub}.broken-{sid[-15:-7]}',
-             f'btrfs subvolume snapshot /mnt{sub}.broken-{sid[-15:-7]}/.sf-preupdate/{sid} /mnt{sub}', 'umount /mnt', 'reboot')
+             f'mount -o subvolid=5 {q(dev)} {mnt}', f'mv {mnt}{sub} {mnt}{sub}.broken-{sid[-15:-7]}',
+             f'btrfs subvolume snapshot {mnt}{sub}.broken-{sid[-15:-7]}/.sf-preupdate/{sid} {mnt}{sub}', f'umount {mnt}', 'reboot')
     elif b == 'lvm':
         step('Merge the snapshot back into the root LV', 'A merge into the running root starts at the next activation, so it happens on the reboot. '
              'The snapshot is used up by the merge; the broken state is not kept.', f'lvs {q(name)}', f'lvconvert --merge {q(name)}', 'reboot')
     elif b == 'rsync':
-        excludes = ' '.join(f'--exclude={q(d + "/*")}' for d in COPY_SKIP_DIRS)
-        step('Boot a rescue system', 'A file-level copy can only be put back while the root is not running: the provider\'s rescue system, a live USB, '
-             'or the installer\'s shell. This is the weakest way back: it is slow, and the copy was not atomic.')
-        step('Put the copy back', 'Mount the root (and /boot, if it is its own) and the disk the copy is on. --delete takes off what the update '
-             'added; what the copy left out (guest storage, caches) is left alone.',
-             'mount <root device> /mnt', 'mount <copy disk> /copy   # if it is not on the root disk',
-             f'rsync -aHAX --numeric-ids --delete {excludes} {q(name + "/")} /mnt/')
-        if det.get('boot_separate'):
-            step('Put /boot back', 'The kernels are on a /boot of its own, copied beside the root.', 'mount <boot device> /mnt/boot',
-                 f'rsync -aHAX --numeric-ids --delete {q(name + "/boot/")} /mnt/boot/')
-        step('Make it bootable', 'Reinstall the boot loader entries from inside the restored system.',
-             'for d in dev proc sys run; do mount --rbind /$d /mnt/$d; done',
-             'chroot /mnt sh -c "proxmox-boot-tool refresh 2>/dev/null || update-grub 2>/dev/null || grub-mkconfig -o /boot/grub/grub.cfg"', 'reboot')
+        for t, text, cmds in rsync_restore(rec, det, target=target, copy_mount=copy_mount):
+            step(t, text, *cmds)
     if det.get('esp') and b != 'zfs':
         step('The boot side', f'This host keeps kernels on an EFI partition ({det["esp"]}), which no root snapshot holds. If the rolled back root '
              f'has no modules for the kernel on it, boot the kernel the snapshot ran ({kernel}), or reinstall that kernel package from the restored root.')

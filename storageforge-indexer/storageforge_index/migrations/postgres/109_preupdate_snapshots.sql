@@ -3,7 +3,9 @@
 -- System updates deploy), or by hand.
 -- preupdate_policies: one row per host, what an operator chose: on or off, the backend (auto: the one the scan's root filesystem
 -- calls for), retention (keep_last, max_age_days), the size guard (min_free_pct), where a file-level copy goes (copy_dest), whether a
--- snapshot that cannot be taken stops the update (block), which hooks to install and the account storageforge-update runs as. Typed by people.
+-- snapshot that cannot be taken stops the update (block), which hooks to install and the account storageforge-update runs as,
+-- how long a hook may hold the package manager (deadline_min), and whether a deploy disables a pre-update snapshot hook not made by
+-- StorageForge (replace_hooks). Typed by people.
 -- preupdate_snapshots: one row per snapshot, as the host's record file says (/var/lib/storageforge/preupdate/records.jsonl, read by
 -- scans): host, when, backend, what started it, the packages to be changed or the release it came before, the outcome, the size,
 -- and whether its restore path was verified (a run of sf-preupdate verify) or tested by a person (restore_tested_*). removed_at: retention
@@ -21,6 +23,8 @@ CREATE TABLE preupdate_policies (
     block           INTEGER NOT NULL DEFAULT 0,
     hooks_json      TEXT    NOT NULL DEFAULT '["apt","pacman","updater"]',
     sudo_user       TEXT    NOT NULL DEFAULT '',
+    deadline_min    INTEGER NOT NULL DEFAULT 30,
+    replace_hooks   INTEGER NOT NULL DEFAULT 0,
     updated_at      BIGINT  NOT NULL,
     updated_by      TEXT    NOT NULL DEFAULT ''
 );

@@ -37,6 +37,14 @@ Nothing is offered where it cannot work: inside a container (its root is a volum
 
 A snapshot taken in the last ten minutes covers the next trigger too, so System updates followed by its apt run make one snapshot, not two.
 
+### The deadline
+
+The package manager waits while the hook runs, so every run has a deadline: the policy's *give up after* (30 minutes unless set, 1 to 600). Waiting for another run's lock, the size checks, stopping the *quiesce* services, the snapshot or the copy, and the retention after it all count against it, and each command is stopped when it runs out. Then what the snapshot left is removed (a ZFS snapshot, an LV, a btrfs subvolume, or the unfinished copy, which is renamed at once and deleted in the background), the stopped services are started again, and the run is recorded as failed (*timed out*). Without *stop the update* the update goes on; with it, the update stops. **Snapshot now** is not held to it: it has the deploy run's six hours, which is the way to take the first copy of a large root.
+
+### A pre-update hook that is already there
+
+A host may already have one: a hand-made `DPkg::Pre-Invoke` in `/etc/apt/apt.conf.d/` that takes a ZFS snapshot, snap-pac or timeshift-autosnap on Arch. Both would run, and each would take its own snapshot. The scan finds them (an apt.conf file with `Pre-Invoke`, or a pacman `PreTransaction` hook, that names a snapshot tool) and the dialog and the dry run warn about each. With the policy's **Replace the other pre-update hooks** on, the deploy disables them: a file is renamed to `NAME.disabled`, which apt and pacman skip, and a hook a package owns (in `/usr/share/libalpm/hooks/`) is masked by a link to `/dev/null` of the same name in `/etc/pacman.d/hooks/`. What was done is noted in `/var/lib/storageforge/preupdate/replaced`, and **Remove…** puts them back.
+
 ### StorageForge's own updates
 
 `storageforge-update apply` runs `sf-preupdate pre storageforge --release <tag>` before it installs a release, through `sudo -n` when it does not run as root. The policy's *account* (`sudo_user`, such as `storageforge`) gets one sudoers line in `/etc/sudoers.d/storageforge-preupdate` that allows only that command. `STORAGEFORGE_UPDATE_SNAPSHOT` in the service decides what happens when no snapshot can be taken:
@@ -52,9 +60,11 @@ A snapshot taken in the last ten minutes covers the next trigger too, so System 
 | Backend | auto | The one the scan picked, or one you name |
 | Keep the newest | 3 | Retention after each new snapshot |
 | And none older than | 30 days | The newest is always kept |
-| Size guard | 15% | Skip, record and alert when less would be free: the pool's free space for ZFS, the thin pool's data and metadata for LVM, the volume group's free space for a classic LV, the filesystem's for btrfs and for the copy. A first copy also needs room for all of `/` |
+| Size guard | 15% | Skip, record and alert when less would be free: the pool's free space for ZFS, the thin pool's data and metadata for LVM, the volume group's free space left once a classic LV's snapshot has its share, the filesystem's for btrfs and for the copy. A first copy also needs room for all of `/`. A size that cannot be read is a skip, never a zero |
 | Stop the update when no snapshot can be taken | off | On: the APT hook fails, the pacman hook aborts, System updates and `storageforge-update` stop. Off: the update goes on, and an alert says why there was no snapshot |
 | Hooks | apt, pacman, updater | Only the ones the host's package manager uses are installed. *updater* is the sudoers line for `storageforge-update` |
+| Give up after | 30 minutes | [The deadline](#the-deadline) of a hook run |
+| Replace the other pre-update hooks | off | Disable [a hook that is already there](#a-pre-update-hook-that-is-already-there) |
 
 Saving the policy changes nothing on the host. **Deploy (dry run first)…** shows what would be written, and its apply writes it, as every deploy does: the dry run's digest must still match. Retention removes snapshots by itself, so the apply takes the `deploy.destructive` permission, as a backup job with retention does. **Remove…** takes the tool, the config and the hooks off. The snapshots already taken stay, and so does their record.
 
@@ -76,8 +86,17 @@ Nothing rolls a host back by itself. **Restore steps…** gives the exact comman
 - **ZFS:** clone the snapshot to a new root and boot it (`zfs clone`, `zpool set bootfs`, and on Proxmox `root=ZFS=` in `/etc/kernel/cmdline`, `proxmox-boot-tool kernel pin` of the kernel the snapshot ran, `proxmox-boot-tool refresh`). The broken root stays to look at. `zfs rollback -r` from a rescue system is the other way.
 - **snapper:** `snapper undochange pre..post` while the system still runs, or `snapper --ambit classic rollback` and a reboot when it does not.
 - **btrfs:** from a rescue system, keep the broken subvolume under a new name and snapshot the saved one into its place.
-- **LVM:** `lvconvert --merge` and a reboot.
-- **File-level copy:** from a rescue system, `rsync --delete` the copy back with the same exclusions (so guest storage is left alone), then refresh the boot loader from a chroot. This is the weakest way back: slow, and the copy was not atomic.
+- **LVM:** `lvconvert --merge` and a reboot. Before each snapshot the tool checks that the LV is the device mounted at `/` (the same major:minor), not only an LV of that name.
+- **File-level copy:** from a rescue system, `rsync --delete` the copy back, then refresh the boot loader from a chroot. This is the weakest way back: slow, and the copy was not atomic. See below.
+
+### Putting a file-level copy back
+
+Each copy records its layout, in its record and beside it (`<copy>.layout.json`): the exact exclusions it was taken with (the fixed list, the policy's *excludes*, the folder the copies are in, and every other filesystem mounted below `/`, such as `/home` or an EFI partition in `/boot`), and the devices and UUIDs of the root, of `/boot` when it is its own, and of the filesystem the copy is on. The restore steps are made from it:
+
+- The restore excludes exactly what the copy left out, so `--delete` takes off only what the update added. Guest storage, the paths the policy left out, the copies themselves and other filesystems are never touched. A dry run that lists what would be deleted comes first.
+- The rescue system mounts the root at `/mnt` by its UUID. A copy on the root's own filesystem is read from `/mnt/<folder>`; a copy on another filesystem is mounted read-only at `/copy` by its UUID and read from there, at its path within that filesystem.
+- A `/boot` of its own is put back by a second rsync, leaving the EFI partition mounted in it alone.
+- A copy that recorded no layout (taken by an earlier version) is put back without `--delete`.
 
 **The boot side.** Kernels on an EFI partition (systemd-boot, `proxmox-boot-tool`, many Arch-based systems) are in no root snapshot. The steps say which kernel the snapshot ran, and how to boot it or reinstall it, so the rolled back root does not start a kernel whose modules it lacks.
 
@@ -87,7 +106,7 @@ Nothing rolls a host back by itself. **Restore steps…** gives the exact comman
 | :--- | :--- |
 | `/usr/local/sbin/sf-preupdate` | `pre TRIGGER`, `post TRIGGER`, `verify [ID]`, `prune`, `status`. It only ever removes snapshots listed in its state folder |
 | `/etc/storageforge/preupdate.conf` | Written by the deploy. Read only when root owns it and nobody else can write it |
-| `/var/lib/storageforge/preupdate/` | `records.jsonl` (the scan reads it) and `snaps/` (one line per snapshot kept) |
+| `/var/lib/storageforge/preupdate/` | `records.jsonl` (the scan reads it), `snaps/` (one line per snapshot kept) and `replaced` (the other hooks a deploy disabled) |
 | `/var/lib/storageforge/managed/preupdate.sha256` | Drift: a file changed by hand is reported |
 
 ## Part 2: automatic rollback (design, not built)

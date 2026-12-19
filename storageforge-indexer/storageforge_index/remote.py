@@ -539,6 +539,14 @@ case "$platform" in truenas*|xcp-ng*|xenserver*) echo "${platform%% *} manages t
 """
 
 # True on a Proxmox host with its paid repository on, as every new install has. Without a subscription apt-get update gets a 401.
+# pre-update snapshot hooks StorageForge did not write (preupdate.py): a hand-made apt Pre-Invoke, snap-pac, timeshift-autosnap. One
+# "OTHER path" line each. A hook a package owns in /usr/share/libalpm/hooks counts only while no file of its name in /etc/pacman.d/hooks
+# overrides it. Files ending in .disabled are skipped, as apt and pacman skip them.
+OTHER_HOOKS_SH = r"""for f in /etc/apt/apt.conf.d/* /etc/pacman.d/hooks/*.hook /usr/share/libalpm/hooks/*.hook; do
+  case $f in */80storageforge-preupdate|*/00-storageforge-preupdate.hook|*/99-storageforge-preupdate-post.hook|*.disabled) continue ;; esac
+  case $f in /usr/share/libalpm/hooks/*) [ -e "/etc/pacman.d/hooks/${f##*/}" ] && continue ;; esac
+  [ -f "$f" ] && grep -qsE 'Pre-Invoke|PreTransaction' "$f" && grep -qsiE 'snapshot|snapper|snap-pac|timeshift|lvcreate|zfs +snap|btrfs +sub' "$f" && echo "OTHER $f"
+done"""
 PVE_ENTERPRISE = r"""{ for f in /etc/apt/sources.list.d/*.sources; do [ -r "$f" ] && grep -qs '^URIs:.*enterprise\.proxmox\.com/debian/pve' "$f" && ! grep -qsi '^Enabled: *no' "$f" && break; f=; done; [ -n "$f" ]; }"""
 
 INVENTORY_SCRIPT = r"""
@@ -571,6 +579,7 @@ echo '@@schedules'; for f in /var/lib/storageforge/scheduler/*/runs.jsonl; do [ 
 echo '@@runs'; [ -r /var/lib/storageforge/run/runs.jsonl ] && tail -n 100 /var/lib/storageforge/run/runs.jsonl
 echo '@@preupdate'; [ -r /var/lib/storageforge/preupdate/records.jsonl ] && tail -n 400 /var/lib/storageforge/preupdate/records.jsonl
 for f in /usr/local/sbin/sf-preupdate /etc/storageforge/preupdate.conf /etc/apt/apt.conf.d/80storageforge-preupdate /etc/pacman.d/hooks/00-storageforge-preupdate.hook /etc/sudoers.d/storageforge-preupdate; do [ -e "$f" ] && echo "HAVE $f"; done
+@@OTHER_HOOKS@@
 echo '@@moves'; for f in /var/lib/storageforge/moves/*/*; do [ -r "$f" ] && printf '%s\t%s\n' "${f#/var/lib/storageforge/moves/}" "$(head -c 200 "$f" | head -n 1)"; done
 echo '@@health'; cat /var/lib/storageforge/health/report 2>/dev/null
 echo '@@snapshots'; command -v zfs >/dev/null 2>&1 && zfs list -H -p -t snapshot -o name,creation 2>/dev/null | awk -F'[@\t]' '{c[$1]++; if ($3 > m[$1]) m[$1] = $3} END {for (d in c) print "zfs\t" d "\t" c[d] "\t" m[d]}'
@@ -653,7 +662,7 @@ echo '@@snapjobs'
 echo '@@backupjobs'
 @@BACKFIND@@
 echo '@@end'
-""".replace('@@SNAPFIND@@', SNAPFIND).replace('@@BACKFIND@@', BACKFIND).replace('@@PLATFORM@@', PLATFORM).replace('@@PVE_ENTERPRISE@@', PVE_ENTERPRISE)
+""".replace('@@SNAPFIND@@', SNAPFIND).replace('@@BACKFIND@@', BACKFIND).replace('@@PLATFORM@@', PLATFORM).replace('@@PVE_ENTERPRISE@@', PVE_ENTERPRISE).replace('@@OTHER_HOOKS@@', OTHER_HOOKS_SH)
 
 
 @dataclass
