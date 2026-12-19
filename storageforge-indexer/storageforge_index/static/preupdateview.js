@@ -42,7 +42,8 @@ async function openPreupdate(host) {
           placeholder: 'postgresql.service' },
         { name: 'block', label: 'Stop the update when no snapshot can be taken', type: 'checkbox', value: p.block },
         { name: 'deadline_min', label: 'Give up on a snapshot after (minutes)', value: String(p.deadline_min), inputmode: 'numeric',
-          hint: 'The package manager waits while it is taken. When this runs out it is stopped, what it left is removed and stopped services start again.',
+          hint: 'The package manager waits while it is taken. When this runs out it is stopped, what it left is removed and stopped services start again. '
+            + 'That cleanup comes after it, so the wait can run up to about 3 minutes longer, and 2 more for each stopped service.',
           validate: (v) => (/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 600 ? '' : '1 to 600') },
         { name: 'replace_hooks', label: 'Replace the other pre-update hooks on this host (they are disabled, and Remove puts them back)', type: 'checkbox', value: p.replace_hooks },
         { name: 'hook_apt', label: 'Before apt runs (and the Proxmox web UI\'s upgrade)', type: 'checkbox', value: (p.hooks || []).includes('apt') },
@@ -109,7 +110,7 @@ async function openPreupdate(host) {
       got.blocked.map((t) => sfNode('p', { class: 'sf-err' }, t)),
       sfNode('p', { class: 'muted' }, `On the host: ${h.installed ? `installed, hooks: ${h.hooks.join(', ') || 'none seen'}` : 'not set up'}${got.policy.saved ? '' : ' · policy: the defaults'}. `
         + `Keeps the newest ${got.policy.keep_last}, none older than ${got.policy.max_age_days} days, skips when less than ${got.policy.min_free_pct}% would be free`
-        + `${got.policy.block ? ', and stops the update then' : ''}; gives up after ${got.policy.deadline_min} minutes.`),
+        + `${got.policy.block ? ', and stops the update then' : ''}; gives up after ${got.policy.deadline_min} minutes, then cleans up (a few minutes more at most).`),
       !got.ready ? sfNode('p', { class: 'muted' }, 'Set up deploy access to this host first.') : null,
       got.records.length ? sfNode('table', { class: 'sf-table' }, sfNode('thead', {}, sfNode('tr', {}, ['When', 'Before', 'State', 'What changed', 'Restore', ''].map((x) => sfNode('th', {}, x)))),
         sfNode('tbody', {}, rows)) : null,

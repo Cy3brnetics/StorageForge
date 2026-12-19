@@ -254,7 +254,7 @@ def plan(conn: Conn, host: str) -> dict:
     others, warnings = other_hooks(conn, host), []
     for path in others:
         warnings.append(f'{path} on this host also takes a snapshot before updates, and was not made by StorageForge: both would run, each '
-                        + ('taking its own snapshot. The next deploy disables it (renamed to ' + path + DISABLED + ', or masked when a package owns it), '
+                        + ('taking its own snapshot. The next deploy disables it (renamed to ' + path + DISABLED + ' unless that exists already, or masked when a package owns it), '
                            'and Remove puts it back' if pol['replace_hooks'] else
                            'taking its own snapshot. Turn on "Replace the other pre-update hooks" in the policy to have the deploy disable it'))
     return {'host': host, 'detected': det, 'policy': pol, 'backend': backend if det['backend'] else None,
@@ -729,14 +729,21 @@ gone() { # path: take a file this wrote off
   [[ -e $1 ]] || return 0
   if ((APPLY)); then rm -f -- "$1" && doing "removed $1"; else missing "would remove $1"; fi
 }
-disable_hook() { # path: a pre-update snapshot hook StorageForge did not write. Noted in REPLACED, so that Remove puts it back
-  local f=$1 to
+disable_hook() { # path: a pre-update snapshot hook StorageForge did not write. Noted in REPLACED as op<TAB>path<TAB>where, so Remove puts it back
+  local f=$1 to op
   case $f in
-    /usr/share/libalpm/hooks/*) to=/etc/pacman.d/hooks/${f##*/}           # a package owns it: masked by a link to /dev/null, as pacman allows
-                                install -d -m 0755 /etc/pacman.d/hooks && ln -s /dev/null "$to" || { conflict "could not mask $f"; return 1; } ;;
-    *) to=$f.disabled; mv -- "$f" "$to" || { conflict "could not disable $f"; return 1; } ;;
+    /usr/share/libalpm/hooks/*) op=mask; to=/etc/pacman.d/hooks/${f##*/} ;;  # a package owns it: masked by a link to /dev/null, as pacman allows
+    *) op=rename; to=$f.disabled ;;                                       # a local file (apt.conf.d, /etc/pacman.d/hooks): renamed, apt and pacman skip it
   esac
-  install -d -m 0755 "${REPLACED%/*}" && printf '%s\t%s\n' "$f" "$to" >>"$REPLACED"
+  if [[ -e $to || -L $to ]]; then conflict "$f was not disabled: $to already exists, and StorageForge does not overwrite it. Move one of them by hand"; return 1; fi
+  if [[ $op == mask ]]; then
+    install -d -m 0755 "${to%/*}" && ln -s /dev/null "$to" || { conflict "could not mask $f"; return 1; }
+  else
+    mv -n -- "$f" "$to" 2>/dev/null; [[ -e $to && ! -e $f && ! -L $f ]] || { conflict "could not disable $f (renaming it to $to failed)"; return 1; }
+  fi
+  if ! { install -d -m 0755 "${REPLACED%/*}" && printf '%s\t%s\t%s\n' "$op" "$f" "$to" >>"$REPLACED"; }; then
+    conflict "disabled $f (now $to), but could not note it in $REPLACED: Remove will not put it back, undo it by hand"; return 1
+  fi
   doing "disabled $f (now $to): StorageForge's hook takes the snapshot instead"
 }
 other_hooks() { # what OTHER_HOOKS_SH finds here: one more pre-update snapshot hook would run beside StorageForge's
@@ -750,18 +757,43 @@ other_hooks() { # what OTHER_HOOKS_SH finds here: one more pre-update snapshot h
     fi
   done < <(@OTHER_HOOKS@ | sed -n 's/^OTHER //p')
 }
-restore_hooks() { # on Remove: put back what disable_hook took away
+restore_hooks() { # on Remove: put back what disable_hook took away, by the operation noted. A line that can't be undone stays in REPLACED
   [[ -r $REPLACED ]] || return 0
-  local f to
-  while IFS=$'\t' read -r f to; do
-    case $to in
-      /etc/pacman.d/hooks/*) [[ -L $to && $(readlink -- "$to") == /dev/null ]] || continue
-                             if ((APPLY)); then rm -f -- "$to" && doing "unmasked $f"; else missing "would unmask $f"; fi ;;
-      *.disabled) [[ -e $to && ! -e $f ]] || continue
-                  if ((APPLY)); then mv -- "$to" "$f" && doing "put back $f"; else missing "would put back $f"; fi ;;
+  local line op f to keep=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line ]] || continue
+    IFS=$'\t' read -r op f to <<<"$line"
+    if [[ -z $to ]]; then  # a line without the operation, as the first version wrote it: path<TAB>where
+      to=$f; f=$op
+      if [[ $to == "$f.disabled" ]]; then op=rename; else op=mask; fi
+    fi
+    case $op in
+      mask)
+        if [[ -L $to && $(readlink -- "$to") == /dev/null ]]; then
+          if ((!APPLY)); then missing "would unmask $f"
+          elif rm -f -- "$to"; then doing "unmasked $f"; continue
+          else conflict "could not unmask $f: remove the link $to by hand"; fi
+        elif [[ ! -e $to && ! -L $to ]]; then ok "$f is not masked any more"; continue
+        else conflict "$f stays masked: $to is no longer StorageForge's link to /dev/null. Check it by hand"; fi ;;
+      rename)
+        if [[ -e $to && ! -e $f && ! -L $f ]]; then
+          if ((!APPLY)); then missing "would put back $f"
+          elif mv -n -- "$to" "$f" 2>/dev/null && [[ -e $f && ! -e $to ]]; then doing "put back $f"; continue
+          else conflict "could not put back $f from $to"; fi
+        elif [[ -e $f && ! -e $to ]]; then ok "$f is back already"; continue
+        elif [[ -e $f ]]; then conflict "$f was not put back: both $f and $to exist. Keep one by hand"
+        else conflict "$f was not put back: $to is gone"; fi ;;
+      *) conflict "a line of $REPLACED StorageForge can't read was kept: $line" ;;
     esac
+    keep+=("$line")
   done <"$REPLACED"
-  if ((APPLY)); then rm -f -- "$REPLACED"; fi
+  ((APPLY)) || return 0
+  if ((${#keep[@]})); then
+    printf '%s\n' "${keep[@]}" >"$REPLACED.new" && mv -f -- "$REPLACED.new" "$REPLACED"
+    info "${#keep[@]} hook(s) not put back are still listed in $REPLACED: fix them by hand, then run Remove again or delete the file"
+  else
+    rm -f -- "$REPLACED"
+  fi
 }
 section "Pre-update snapshots on $(uname -n)"
 info "root: $(findmnt -no FSTYPE,SOURCE / 2>/dev/null | tr -s ' ')"

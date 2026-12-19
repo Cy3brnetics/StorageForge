@@ -268,6 +268,61 @@ class OtherHooks(unittest.TestCase):
         self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink())
         self.assertFalse((self.tmp / 'replaced').exists())
 
+    def journal(self):
+        return [l.split('\t') for l in (self.tmp / 'replaced').read_text().splitlines()]
+
+    def test_a_local_pacman_hook_and_an_apt_hook_are_renamed_and_put_back(self):
+        # review of 07f71697: a hook of the owner's own in /etc/pacman.d/hooks is renamed, not masked, and Remove has to rename it back
+        local = self.pac / '10-my-snapshot.hook'
+        local.write_text('[Trigger]\nOperation = Upgrade\n[Action]\nWhen = PreTransaction\nExec = /usr/bin/zfs snapshot rpool/ROOT@pac\n')
+        self.run_body('--apply')
+        self.assertEqual(sorted(self.journal()), sorted([
+            ['rename', f'{self.apt}/05pre-update-snapshot', f'{self.apt}/05pre-update-snapshot.disabled'],
+            ['rename', str(local), f'{local}.disabled'],
+            ['mask', f'{self.lib}/05-snap-pac-pre.hook', f'{self.pac}/05-snap-pac-pre.hook']]))
+        self.assertFalse(local.exists())
+        out = self.run_body('--apply', call='restore_hooks')
+        self.assertNotIn('conflict', out)
+        self.assertIn('[Action]', local.read_text())
+        self.assertFalse(Path(f'{local}.disabled').exists())
+        self.assertTrue((self.apt / '05pre-update-snapshot').exists())
+        self.assertFalse((self.apt / '05pre-update-snapshot.disabled').exists())
+        self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink())
+        self.assertFalse((self.tmp / 'replaced').exists())
+
+    def test_an_existing_disabled_file_is_not_overwritten(self):
+        older = self.apt / '05pre-update-snapshot.disabled'
+        older.write_text('an older copy the owner kept\n')
+        out = self.run_body('--apply')
+        self.assertRegex(out, rf'conflict\s+{re.escape(str(self.apt))}/05pre-update-snapshot was not disabled: {re.escape(str(older))} already exists')
+        self.assertEqual(older.read_text(), 'an older copy the owner kept\n')
+        self.assertIn('zfs snapshot', (self.apt / '05pre-update-snapshot').read_text(), 'the hook stays as it was')
+        self.assertEqual([l[1] for l in self.journal()], [f'{self.lib}/05-snap-pac-pre.hook'], 'only what was done is noted')
+
+    def test_what_remove_cannot_undo_stays_in_the_journal(self):
+        self.run_body('--apply')
+        (self.apt / '05pre-update-snapshot').write_text('a new hook written since\n')
+        out = self.run_body('--apply', call='restore_hooks')
+        self.assertIn('both', out)
+        self.assertIn('conflict', out)
+        self.assertEqual(self.journal(), [['rename', f'{self.apt}/05pre-update-snapshot', f'{self.apt}/05pre-update-snapshot.disabled']])
+        self.assertTrue((self.apt / '05pre-update-snapshot.disabled').exists(), 'neither file is touched')
+        self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink(), 'the rest is put back')
+
+    def test_a_journal_of_the_first_format_is_read(self):
+        local = self.pac / '10-my-snapshot.hook'
+        Path(f'{local}.disabled').write_text('[Action]\nWhen = PreTransaction\n')
+        (self.pac / '05-snap-pac-pre.hook').symlink_to('/dev/null')
+        (self.tmp / 'replaced').write_text(f'{local}\t{local}.disabled\n{self.lib}/05-snap-pac-pre.hook\t{self.pac}/05-snap-pac-pre.hook\n')
+        out = self.run_body('--report', call='restore_hooks')
+        self.assertIn('would put back', out)
+        self.assertIn('would unmask', out)
+        self.assertFalse(local.exists(), 'a dry run changes nothing')
+        self.run_body('--apply', call='restore_hooks')
+        self.assertTrue(local.exists())
+        self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink())
+        self.assertFalse((self.tmp / 'replaced').exists())
+
 
 def rec(sid, status, at, **more):
     return json.dumps({'v': 1, 'id': sid, 'at': at, 'backend': 'zfs', 'status': status, 'reason': more.pop('reason', ''), **more})
@@ -713,6 +768,9 @@ class ToolRsync(Stand):
 
     def setUp(self):
         if not shutil.which('rsync'):
+            # CI installs rsync (.forgejo and .github workflows, "Tools the tests call"): there a missing one fails instead of hiding these
+            if os.environ.get('CI'):
+                self.fail('rsync is missing: CI has to install it, or the restore tests on throwaway trees do not run')
             self.skipTest('needs rsync')
         super().setUp()
         self.answer('findmnt -no FSTYPE /', 'ext4\n')
