@@ -5,10 +5,16 @@
                         and given back once, as a CSV, to whoever asked. No password is kept: not in the database, the script,
                         the run output or the audit log.
 
-On a host, StorageForge removes only an account it made itself: /var/lib/storageforge/hostusers/NAME marks one, and lists the groups
-and Samba entry it added. An account that was there before is looked after (groups, shell, password, lock) but never deleted, and a
-system account (UID under 1000) or a reserved name is never touched. A UID is kept the same on every host, so files on shared folders
-belong to the same person everywhere; a host where that UID is taken says so and skips that account.
+On a host, StorageForge removes only an account it made itself: /var/lib/storageforge/hostusers/NAME lists what it did there, and
+`created UID` in it, written only when its useradd made the account, is what lets it delete one (and only while the UID is still that).
+The groups, Samba entry and lock it added are listed too; a Samba entry only when its smbpasswd -a made it. An account that was there
+before is looked after (groups, shell, password, lock) but never deleted, and a system account (UID under 1000) or a reserved name is
+never touched. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
+UID is taken, or where the account has another UID, says so and skips that account.
+
+Privilege is judged on the host, not from the list: unless the last person to change a row (or set its password) also had
+hosts.command, an account that is already on a host is changed there only when the host shows it unprivileged: UID 1000 or more, in no
+privileged group, and named by no sudo or doas rule (directly or through a group). Otherwise the host reports a conflict and skips it.
 """
 from __future__ import annotations
 
@@ -53,6 +59,7 @@ def _row(r: dict) -> dict:
     return {'username': r['username'], 'uid': r['uid'], 'full_name': r['full_name'], 'shell': r['shell'],
             'groups': json.loads(r['groups_json'] or '[]'), 'hosts': json.loads(r['hosts_json'] or '[]'),
             'samba': bool(r['samba']), 'locked': bool(r['locked']), 'remove_home': bool(r['remove_home']),
+            'host_command': bool(r['host_command']),
             'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_by': r['updated_by'], 'updated_at': r['updated_at'],
             'password_changed_at': r['password_changed_at'], 'removed_at': r['removed_at']}
 
@@ -165,7 +172,9 @@ def _uid_clash(conn: Conn, uid: int | None, name: str):
         raise HostUserError(f'UID {uid} is already {other}\'s')
 
 
-def create(conn: Conn, body: dict, by: str) -> dict:
+def create(conn: Conn, body: dict, by: str, host_command: bool = False) -> dict:
+    """host_command: whoever adds it also has hosts.command, so an account of that name already on a host is taken over there even if
+    the host shows it privileged. Without it such an account is left alone, with a conflict, unless the host shows it unprivileged."""
     f = _check(conn, body, None)
     name = f['username']
     old = conn.one('SELECT removed_at FROM host_users WHERE username = :u', {'u': name})
@@ -176,28 +185,30 @@ def create(conn: Conn, body: dict, by: str) -> dict:
     now = int(time.time())
     params = {'u': name, 'i': uid, 'fn': f.get('full_name', ''), 'sh': f.get('shell', '/bin/bash'),
               'g': json.dumps(f.get('groups', [])), 'h': json.dumps(f.get('hosts', [])), 'sm': int(f.get('samba', False)),
-              'lk': int(f.get('locked', False)), 'by': by, 't': now}
+              'lk': int(f.get('locked', False)), 'hc': int(bool(host_command)), 'by': by, 't': now}
     if old:      # made again after it was removed: the row comes back as new
         conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                        locked = :lk, remove_home = 0, created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
+                        locked = :lk, remove_home = 0, host_command = :hc, created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
                         password_changed_at = NULL, removed_at = NULL WHERE username = :u""", params)
     else:
-        conn.execute("""INSERT INTO host_users (username, uid, full_name, shell, groups_json, hosts_json, samba, locked, created_by,
-                                                created_at, updated_by, updated_at)
-                        VALUES (:u, :i, :fn, :sh, :g, :h, :sm, :lk, :by, :t, :by, :t)""", params)
+        conn.execute("""INSERT INTO host_users (username, uid, full_name, shell, groups_json, hosts_json, samba, locked, host_command,
+                                                created_by, created_at, updated_by, updated_at)
+                        VALUES (:u, :i, :fn, :sh, :g, :h, :sm, :lk, :hc, :by, :t, :by, :t)""", params)
     return get(conn, name)
 
 
-def update(conn: Conn, name: str, body: dict, by: str) -> dict:
+def update(conn: Conn, name: str, body: dict, by: str, host_command: bool = False) -> dict:
+    """Any change is judged anew: without host_command the account is changed only on hosts that show it unprivileged."""
     cur = get(conn, name)
     f = _check(conn, body, cur)
     if 'uid' in f:
         _uid_clash(conn, f['uid'], name)
     merged = {**cur, **f}
     conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                    locked = :lk, updated_by = :by, updated_at = :t WHERE username = :u""",
+                    locked = :lk, host_command = :hc, updated_by = :by, updated_at = :t WHERE username = :u""",
                  {'u': name, 'i': merged['uid'], 'fn': merged['full_name'], 'sh': merged['shell'], 'g': json.dumps(merged['groups']),
-                  'h': json.dumps(merged['hosts']), 'sm': int(merged['samba']), 'lk': int(merged['locked']), 'by': by,
+                  'h': json.dumps(merged['hosts']), 'sm': int(merged['samba']), 'lk': int(merged['locked']),
+                  'hc': int(bool(host_command)), 'by': by,
                   't': int(time.time())})
     return get(conn, name)
 
@@ -220,6 +231,13 @@ def mark_passwords(conn: Conn, names: list[str]) -> None:
     now = int(time.time())
     for n in names:
         conn.execute('UPDATE host_users SET password_changed_at = :t WHERE username = :u', {'u': n, 't': now})
+
+
+def judge(conn: Conn, names: list[str], host_command: bool) -> None:
+    """Before a password is sent: setting one is a change like any other, so without host_command it is set (and the account touched)
+    only on hosts that show the account unprivileged. Called before the script is made, which carries the flag."""
+    for n in names:
+        conn.execute('UPDATE host_users SET host_command = :hc WHERE username = :u', {'u': n, 'hc': int(bool(host_command))})
 
 
 # ── passwords ────────────────────────────────────────────────────────
@@ -276,8 +294,11 @@ SYNC_BODY = r'''
 APPLY=0
 for a in "$@"; do [[ $a == --apply ]] && APPLY=1; done
 MODE=$( ((APPLY)) && echo apply || echo report )
-MARKS=/var/lib/storageforge/hostusers
-((EUID != 0)) && MARKS=${SF_HOSTUSERS_MARKS:-$MARKS}     # tests run it unprivileged; the signed runner runs it as root
+# The signed runner runs this under sudo, which resets the environment, so on a host these are always the defaults. Tests point them
+# at stand-ins whatever user runs them (root too), so a test never reads or writes this machine's own.
+MARKS=${SF_HOSTUSERS_MARKS:-/var/lib/storageforge/hostusers}
+SUDOERS=${SF_HOSTUSERS_SUDOERS:-/etc/sudoers /etc/sudoers.d /etc/doas.conf /etc/doas.d}
+TODAY=$(( $(date +%s) / 86400 ))
 PROBLEMS=0
 ok() { printf '  ok        %s\n' "$*"; }
 missing() { printf '  missing   %s\n' "$*"; }
@@ -285,6 +306,7 @@ doing() { printf '  ->        %s\n' "$*"; }
 info() { printf '  info      %s\n' "$*"; }
 conflict() { printf '  conflict  %s\n' "$*"; PROBLEMS=$((PROBLEMS + 1)); }
 section() { printf '\n== %s ==\n' "$*"; }
+joined() { local IFS=';'; printf '%s' "$*" | sed 's/;/, /g'; }
 
 declare -A PW=()
 if ((APPLY)) && [[ ! -t 0 ]] && IFS= read -r -t 10 line && [[ $line == "SF-HOSTUSERS 1" ]]; then
@@ -298,16 +320,64 @@ line= b64=
 
 HAS_SMB=0; command -v smbpasswd >/dev/null 2>&1 && command -v pdbedit >/dev/null 2>&1 && HAS_SMB=1
 smb_known() { ((HAS_SMB)) && pdbedit -L 2>/dev/null | cut -d: -f1 | grep -qx "$1"; }
+smb_disabled() { pdbedit -L -v -u "$1" 2>/dev/null | sed -n 's/^Account Flags:[[:space:]]*\[\(.*\)\].*/\1/p' | grep -q D; }
 mark_has() { [[ -f $MARKS/$1 ]] && grep -qx "$2" "$MARKS/$1"; }
 mark_add() { ((APPLY)) || return 0; (umask 077; mkdir -p "$MARKS"); mark_has "$1" "$2" || printf '%s\n' "$2" >>"$MARKS/$1"; }
 mark_del() { [[ -f $MARKS/$1 ]] || return 0; ((APPLY)) || return 0; grep -vx "$2" "$MARKS/$1" >"$MARKS/$1.new"; mv -f "$MARKS/$1.new" "$MARKS/$1"; }
+mark_drop() { ((APPLY)) || return 0; rm -f -- "${MARKS:?}/${1:?}"; }
+made_here() { mark_has "$1" "created $2"; }      # StorageForge's useradd made it, with this UID: the only account it may delete
+pw_locked() { local st; st=$(passwd -S "$1" 2>/dev/null | awk '{print $2}'); [[ $st == L || $st == LK ]]; }
+expired() { local e; e=$(getent shadow "$1" 2>/dev/null | cut -d: -f8); [[ $e =~ ^[0-9]+$ ]] && ((e <= TODAY)); }
+
+# Prints why u is privileged on this host, and is true; it is false only when the host shows u is not: UID 1000 or more, in no
+# privileged group, and named by no sudo or doas rule, by name, UID or one of its groups. A rule file that cannot be read, or an include
+# of one that is not checked here, counts as privileged: what cannot be checked is not taken as safe.
+RE_INCLUDE='^[[:space:]]*[#@]include(dir)?[[:space:]]+([^[:space:]]+)' RE_COMMENT='^[[:space:]]*#' RE_UIDSPEC='^[[:space:]]*#[0-9]'
+privileged_here() {
+  local u=$1 g f x line t myuid mygroups toks=() files=()
+  myuid=$(id -u "$u") || { echo "its UID cannot be read"; return 0; }
+  ((myuid < 1000)) && { echo "UID $myuid"; return 0; }
+  mygroups=$(id -nG "$u" 2>/dev/null) || { echo "its groups cannot be read"; return 0; }
+  for g in $mygroups; do [[ " $PRIV_GROUPS " == *" $g "* ]] && { echo "in group $g"; return 0; }; done
+  for f in $SUDOERS; do
+    if [[ -d $f ]]; then for x in "$f"/*; do [[ -f $x ]] && files+=("$x"); done
+    elif [[ -e $f ]]; then files+=("$f"); fi
+  done
+  toks=("$u" "#$myuid")
+  for g in $mygroups; do toks+=("%$g" "%:$g" ":$g" "%#$(getent group "$g" | cut -d: -f3)"); done
+  for f in "${files[@]}"; do
+    [[ -r $f ]] || { echo "$f cannot be read"; return 0; }
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ $RE_INCLUDE ]]; then
+        t=${BASH_REMATCH[2]}
+        [[ " $SUDOERS " == *" ${t%/} "* ]] || { echo "$f includes $t, which is not checked here"; return 0; }
+        continue
+      fi
+      [[ $line =~ $RE_COMMENT && ! $line =~ $RE_UIDSPEC ]] && continue      # a comment; #1000 is a UID
+      line=${line%%[[:space:]]#[!0-9]*}
+      [[ $line =~ ^[[:space:]]*ALL[[:space:]] ]] && { echo "$f gives everyone a rule"; return 0; }
+      for t in $(tr -s ' \t,=():!' '\n' <<<"$line"); do
+        for x in "${toks[@]}"; do [[ $t == "$x" ]] && { echo "$f names $x"; return 0; }; done
+      done
+    done <"$f"
+  done
+  if command -v sudo >/dev/null 2>&1; then     # rules from LDAP or sssd too
+    x=$(sudo -n -l -U "$u" 2>&1)
+    [[ $x == *"is not allowed to run sudo"* ]] || { echo "sudo -l lists rules for it"; return 0; }
+  fi
+  return 1
+}
+
 set_pw() {      # the value goes from the array through printf (a builtin) into a pipe: it is on no command line and nothing prints it
-  local u=$1 pw
+  local u=$1 pw had=0
   pw=$(printf '%s' "${PW[$u]}" | base64 -d) || { conflict "$u: could not read its new password"; return 1; }
   if printf '%s:%s\n' "$u" "$pw" | chpasswd; then ok "$u: password set"; else conflict "$u: chpasswd failed"; pw=; return 1; fi
   if [[ $2 == 1 ]]; then
     if ((HAS_SMB)); then
-      if printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a "$u" >/dev/null; then ok "$u: Samba password set"; mark_add "$u" samba
+      smb_known "$u" && had=1       # smbpasswd -a also changes an entry that is there: only one it makes is StorageForge's to remove
+      if printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a "$u" >/dev/null; then
+        if ((had)); then ok "$u: Samba password set (its Samba account was there before: never removed from here)"
+        else ok "$u: Samba account made"; mark_add "$u" samba; fi
       else conflict "$u: smbpasswd failed"; fi
     else info "$u: Samba is not installed here, so there is no Samba password to set"; fi
   fi
@@ -318,21 +388,27 @@ echo "host users · $MODE on $(uname -n)"
 nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin
 for i in "${!U_NAME[@]}"; do
   u=${U_NAME[$i]} uid=${U_UID[$i]} gecos=${U_GECOS[$i]} sh=${U_SHELL[$i]} groups=${U_GROUPS[$i]} smb=${U_SAMBA[$i]}
-  lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]}
+  lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]} hostcmd=${U_HOSTCMD[$i]}
   section "$u ($want)"
   [[ $sh == /usr/sbin/nologin ]] && sh=$nologin
   if id "$u" >/dev/null 2>&1; then cur_uid=$(id -u "$u"); else cur_uid=; fi
   if [[ -n $cur_uid ]] && ((cur_uid < 1000)); then conflict "$u is a system account here (UID $cur_uid): not touched"; continue; fi
 
   if [[ $want == absent ]]; then
-    [[ -z $cur_uid ]] && { ok "$u is not here"; [[ -f $MARKS/$u ]] && ((APPLY)) && rm -f -- "$MARKS/$u"; continue; }
-    if [[ ! -f $MARKS/$u ]]; then info "$u was here before StorageForge managed it: kept (remove it by hand if it should go)"; continue; fi
+    [[ -z $cur_uid ]] && { ok "$u is not here"; [[ -f $MARKS/$u ]] && mark_drop "$u"; continue; }
+    if ! made_here "$u" "$cur_uid"; then
+      if [[ -f $MARKS/$u ]] && grep -q '^created ' "$MARKS/$u"; then
+        info "$u has UID $cur_uid here, not the UID StorageForge made it with: kept (remove it by hand if it should go)"
+      else info "$u was here before StorageForge managed it: kept (remove it by hand if it should go)"; fi
+      continue
+    fi
+    if [[ -n $uid && $cur_uid != "$uid" ]]; then info "$u has UID $cur_uid here, not $uid: kept (remove it by hand if it should go)"; continue; fi
     if ((APPLY)); then
       if mark_has "$u" samba && smb_known "$u"; then doing "smbpasswd -x $u"; smbpasswd -x "$u" >/dev/null || conflict "$u: smbpasswd -x failed"; fi
       pkill -KILL -u "$u" 2>/dev/null || true
       if [[ $rmhome == 1 ]]; then doing "userdel -r $u"; userdel -r "$u" 2>/dev/null     # 12: the account went, its home did not all
       else doing "userdel $u (home kept)"; userdel "$u"; fi
-      if id "$u" >/dev/null 2>&1; then conflict "$u: userdel failed"; else rm -f -- "$MARKS/$u"; ok "$u removed"; fi
+      if id "$u" >/dev/null 2>&1; then conflict "$u: userdel failed"; else mark_drop "$u"; ok "$u removed"; fi
     else
       missing "$u is still here (apply removes it$( [[ $rmhome == 1 ]] && echo ' and its home folder'))"
     fi
@@ -347,15 +423,23 @@ for i in "${!U_NAME[@]}"; do
       doing "useradd $u${uid:+ (UID $uid)}"
       if getent group "$u" >/dev/null 2>&1; then grp=(-g "$u"); else grp=(-U); fi
       if useradd -m ${uid:+-u "$uid"} "${grp[@]}" -s "$sh" -c "$gecos" "$u"; then
-        (umask 077; mkdir -p "$MARKS"; : >"$MARKS/$u"); ok "$u made (UID $(id -u "$u"))"
+        # a fresh mark: whatever an earlier one listed was about an account of that name that is gone
+        (umask 077; mkdir -p "$MARKS"; printf 'created %s\n' "$(id -u "$u")" >"$MARKS/$u"); ok "$u made (UID $(id -u "$u"))"
         [[ -n ${PW[$u]+x} ]] || { passwd -l "$u" >/dev/null 2>&1; info "$u has no password yet: it cannot sign in with one until a password is set"; }
       else conflict "$u: useradd failed"; continue; fi
     else
       missing "$u is not here${uid:+ (would be UID $uid)}"
     fi
   else
+    if [[ -n $uid && $cur_uid != "$uid" ]]; then
+      conflict "$u has UID $cur_uid here, not $uid: not changed (files on shared folders would look like someone else's; renumber it by hand, or give the list its UID)"
+      continue
+    fi
+    if [[ $hostcmd != 1 ]] && why=$(privileged_here "$u"); then
+      conflict "$u is privileged here ($why): not changed (that takes the hosts.command permission: someone with it saves the account again)"
+      continue
+    fi
     ok "$u is here (UID $cur_uid)"
-    [[ -n $uid && $cur_uid != "$uid" ]] && info "$u has UID $cur_uid here, not $uid: files on shared folders may look like someone else's (not renumbered: that would orphan its files)"
     cur_sh=$(getent passwd "$u" | cut -d: -f7)
     if [[ $cur_sh != "$sh" ]]; then
       if ((APPLY)); then doing "usermod -s $sh $u"; usermod -s "$sh" "$u" || conflict "$u: could not change its shell"; else missing "$u: shell $cur_sh, wants $sh"; fi
@@ -402,14 +486,24 @@ for i in "${!U_NAME[@]}"; do
     else missing "$u still has the Samba account StorageForge made"; fi
   fi
 
-  # locked: no password sign-in and an expired account, so its SSH keys stop too (a password set above is locked again here)
-  st=$(passwd -S "$u" 2>/dev/null | awk '{print $2}')
+  # locked: no password sign-in, an expired account (so its SSH keys stop too) and a disabled Samba entry. All three are checked on
+  # every run, and whichever drifted is put back (a password set above is locked again here).
   if [[ $lock == 1 ]]; then
-    if mark_has "$u" locked && [[ $st == L || $st == LK ]] && [[ -z ${PW[$u]+x} ]]; then ok "$u is locked"
+    drift=()
+    pw_locked "$u" || drift+=("password sign-in is open")
+    expired "$u" || drift+=("the account has not expired")
+    [[ -n ${PW[$u]+x} ]] && drift+=("a password was just set")
+    smb_on=0; smb_known "$u" && ! smb_disabled "$u" && smb_on=1
+    ((smb_on)) && drift+=("its Samba account is enabled")
+    if ((${#drift[@]} == 0)); then ok "$u is locked"
     elif ((APPLY)); then
-      doing "usermod -L -e 1 $u"
-      if usermod -L -e 1 "$u"; then mark_add "$u" locked; smb_known "$u" && smbpasswd -d "$u" >/dev/null; else conflict "$u: could not lock it"; fi
-    else missing "$u is not locked"; fi
+      doing "lock $u: $(joined "${drift[@]}")"
+      if usermod -L -e 1 "$u"; then
+        mark_add "$u" locked
+        if ((smb_on)); then smbpasswd -d "$u" >/dev/null || conflict "$u: could not disable its Samba account"; fi
+        { pw_locked "$u" && expired "$u"; } || conflict "$u: still not locked after usermod -L -e 1"
+      else conflict "$u: could not lock it"; fi
+    else missing "$u is not locked: $(joined "${drift[@]}")"; fi
   elif mark_has "$u" locked; then
     if ((APPLY)); then
       doing "usermod -U -e '' $u"
@@ -431,16 +525,18 @@ def sync_script(conn: Conn, host: str, rows: list[dict] | None = None) -> str:
     rows = listing(conn, removed=True) if rows is None else rows
     where = targets(conn, rows)
     q = shlex.quote
-    cols = {k: [] for k in ('NAME', 'UID', 'GECOS', 'SHELL', 'GROUPS', 'SAMBA', 'LOCKED', 'STATE', 'RMHOME')}
+    cols = {k: [] for k in ('NAME', 'UID', 'GECOS', 'SHELL', 'GROUPS', 'SAMBA', 'LOCKED', 'STATE', 'RMHOME', 'HOSTCMD')}
     for r in rows:
         present = r['removed_at'] is None and host in where.get(r['username'], [])
         for k, v in (('NAME', r['username']), ('UID', r['uid'] or ''), ('GECOS', r['full_name']), ('SHELL', r['shell']),
                      ('GROUPS', ','.join(r['groups'])), ('SAMBA', int(r['samba'])), ('LOCKED', int(r['locked'])),
-                     ('STATE', 'present' if present else 'absent'), ('RMHOME', int(r['remove_home']))):
+                     ('STATE', 'present' if present else 'absent'), ('RMHOME', int(r['remove_home'])),
+                     ('HOSTCMD', int(r['host_command']))):
             cols[k].append(q(str(v)))
     header = ('#!/usr/bin/env bash\n'
               '# Written by StorageForge: the host accounts list (hostusers.py). Passwords come on stdin, never in this script.\n'
               'set -u\nexport LC_ALL=C\n'
+              f'PRIV_GROUPS={q(" ".join(sorted(PRIVILEGED_GROUPS)))}\n'
               + ''.join(f'U_{k}=({" ".join(v)})\n' for k, v in cols.items()))
     return header + SYNC_BODY
 

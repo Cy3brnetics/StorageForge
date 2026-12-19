@@ -19,7 +19,9 @@ from storageforge_index import deploy, hostusers, server, users
 
 PW = 'a long enough password'
 FAKE = Path(__file__).with_name('fixtures') / 'fake_accounts.py'
-TOOLS = ('id', 'getent', 'useradd', 'usermod', 'userdel', 'groupadd', 'gpasswd', 'chpasswd', 'passwd', 'smbpasswd', 'pdbedit', 'pkill')
+TOOLS = ('id', 'getent', 'useradd', 'usermod', 'userdel', 'groupadd', 'gpasswd', 'chpasswd', 'passwd', 'smbpasswd', 'pdbedit', 'pkill',
+         'sudo')
+NOBODY = 65534
 
 
 def enroll(conn, db, *hosts):
@@ -212,6 +214,23 @@ class Routes(Base):
         self.assertEqual(c.post('/api/hostusers/passwords', json={'users': ['alice']}).status_code, 200)
         self.assertEqual(c.put('/api/hostusers/alice', json={'shell': '/usr/bin/zsh'}).status_code, 200)
 
+    def test_who_saved_an_account_decides_whether_a_host_may_change_it_when_privileged_there(self):
+        admin = self.client()
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        self.assertEqual(c.post('/api/hostusers', json={'username': 'ops'}).status_code, 200)      # adopting a name: allowed, judged on the host
+        self.assertFalse(hostusers.get(self.conn, 'ops')['host_command'])
+        self.assertIn('U_HOSTCMD=(0)', self.started[-1][0][0]['script'])
+        self.assertEqual(admin.put('/api/hostusers/ops', json={'full_name': 'Ops'}).status_code, 200)
+        self.assertTrue(hostusers.get(self.conn, 'ops')['host_command'])
+        self.assertIn('U_HOSTCMD=(1)', self.started[-1][0][0]['script'])
+        self.started.clear()
+        self.assertEqual(c.post('/api/hostusers/passwords', json={'users': ['ops']}).status_code, 200)
+        self.assertFalse(hostusers.get(self.conn, 'ops')['host_command'], 'a password set without hosts.command is judged on the host')
+        self.assertIn('U_HOSTCMD=(0)', self.started[-1][0][0]['script'], 'the script that carries the password says so too')
+        self.assertEqual(c.put('/api/hostusers/ops', json={'shell': '/usr/bin/zsh'}).status_code, 200)
+        self.assertFalse(hostusers.get(self.conn, 'ops')['host_command'])
+
     def test_an_operator_may_not_manage_host_accounts(self):
         c = self.client('op', 'operator')
         self.assertEqual(c.get('/api/hostusers').status_code, 403)
@@ -237,6 +256,10 @@ class Script(Base):
             (self.bin / t).symlink_to(FAKE)
         self.state = Path(self.tmp) / 'accounts.json'
         self.marks = Path(self.tmp) / 'marks'
+        self.sudoers = Path(self.tmp) / 'sudoers'
+        self.sudoers_d = Path(self.tmp) / 'sudoers.d'
+        self.sudoers_d.mkdir()
+        self.sudoers.write_text('Defaults env_reset\n# archie ALL=(ALL) ALL is only a comment\n@includedir %s\n' % self.sudoers_d)
         self.write({'users': {'archie': {'uid': 1000, 'group': 'archie', 'shell': '/bin/bash', 'gecos': '', 'status': 'P', 'expired': False},
                               'daemon': {'uid': 1, 'group': 'daemon', 'shell': '/usr/sbin/nologin', 'gecos': '', 'status': 'L', 'expired': False}},
                     'groups': {'archie': {'gid': 1000, 'members': []}, 'daemon': {'gid': 1, 'members': []}, 'media': {'gid': 1500, 'members': []}},
@@ -249,13 +272,160 @@ class Script(Base):
         return json.loads(self.state.read_text())
 
     def run_sync(self, mode='apply', passwords=None):
+        """Always unprivileged: run as root (a dev box, a container), the script is run as nobody, so a tool the stand-ins lack fails
+        instead of changing this machine's accounts, and the marks and sudoers it reads are the test's own."""
         items = {it['host']: it for it in hostusers.deploy_items(self.conn, mode, passwords)}
         it = items['nas']
         env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_ACCOUNTS': str(self.state),
-               'SF_HOSTUSERS_MARKS': str(self.marks)}
-        r = subprocess.run(['bash', '-c', it['script'], 'sync', *it['args']], input=it.get('data', b''), env=env, capture_output=True,
-                           timeout=60)
+               'SF_HOSTUSERS_MARKS': str(self.marks), 'SF_HOSTUSERS_SUDOERS': f'{self.sudoers} {self.sudoers_d}'}
+        argv = ['bash', '-c', it['script'], 'sync', *it['args']]
+        if os.geteuid() == 0:
+            setpriv = shutil.which('setpriv')
+            if not setpriv:
+                self.skipTest('run as root without setpriv: the sync script is only run unprivileged')
+            for p in [Path(self.tmp), *Path(self.tmp).rglob('*')]:
+                os.lchown(p, NOBODY, NOBODY)
+            argv = [setpriv, f'--reuid={NOBODY}', f'--regid={NOBODY}', '--clear-groups', *argv]
+        r = subprocess.run(argv, input=it.get('data', b''), env=env, capture_output=True, timeout=60)
         return r.returncode, r.stdout.decode() + r.stderr.decode()
+
+    def section(self, out, name):
+        """What the run said about one account."""
+        return out.split(f'== {name} (')[1].split('\n== ')[0]
+
+    def test_the_marks_and_sudoers_stand_ins_hold_whoever_runs_it(self):
+        self.assertNotIn('EUID', hostusers.SYNC_BODY, 'the test override must not depend on the uid')
+        self.assertIn('MARKS=${SF_HOSTUSERS_MARKS:-/var/lib/storageforge/hostusers}', hostusers.SYNC_BODY)
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.marks / 'alice').read_text(), 'created 3000\n')
+
+    # finding 1: an account StorageForge did not make is never deleted
+    def test_an_account_that_was_there_is_kept_even_after_storageforge_added_a_group_and_locked_it(self):
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['media'], 'locked': True}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('archie', self.read()['groups']['media']['members'])
+        self.assertEqual(sorted((self.marks / 'archie').read_text().split('\n')), ['', 'group media', 'locked'])
+        hostusers.remove(self.conn, 'archie', True, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('archie', self.read()['users'])
+        self.assertIn('archie was here before StorageForge managed it: kept', out)
+        self.assertNotIn('userdel', Path(str(self.state) + '.log').read_text())
+
+    def test_an_account_storageforge_made_is_kept_once_its_uid_is_another(self):
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        self.run_sync('apply')
+        st = self.read()
+        st['users']['alice']['uid'] = 4100      # deleted and made again by hand, under the same name
+        self.write(st)
+        hostusers.remove(self.conn, 'alice', False, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('alice', self.read()['users'])
+        self.assertIn('not the UID StorageForge made it with: kept', out)
+
+    # finding 2: privilege is judged on the host
+    def privileged_archie(self, how):
+        st = self.read()
+        if how == 'group':
+            st['groups']['sudo'] = {'gid': 27, 'members': ['archie']}
+        elif how == 'sudo -l':
+            st['sudo'] = {'archie': '(ALL) ALL'}
+        self.write(st)
+        if how == 'sudoers':
+            (self.sudoers_d / 'archie').write_text('archie ALL=(ALL:ALL) NOPASSWD: ALL\n')
+        elif how == 'sudoers group':
+            (self.sudoers_d / 'archie').write_text('%archie   ALL=(ALL) ALL   # the archie group\n')
+        elif how == 'unreadable include':
+            self.sudoers.write_text('#include /etc/sudoers.local\n')
+
+    def test_an_account_privileged_on_the_host_is_not_changed_without_hosts_command(self):
+        for how in ('group', 'sudoers', 'sudoers group', 'sudo -l', 'unreadable include'):
+            with self.subTest(how=how):
+                self.setUp()
+                self.privileged_archie(how)
+                hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')     # adopts it, no groups
+                rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
+                self.assertEqual(rc, 1, out)
+                self.assertIn('archie is privileged here', self.section(out, 'archie'))
+                st = self.read()['users']['archie']
+                self.assertEqual((st['status'], st['shell']), ('P', '/bin/bash'))
+                self.assertFalse(Path(str(self.state) + '.stdin').exists(), 'no password was set')
+                self.assertNotIn('usermod', Path(str(self.state) + '.log').read_text())
+
+    def test_someone_with_hosts_command_may_change_it_and_an_unprivileged_account_is_changed_either_way(self):
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')
+        rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read()['users']['archie']['shell'], '/usr/bin/zsh')
+        self.privileged_archie('group')
+        hostusers.update(self.conn, 'archie', {'shell': '/bin/bash'}, 't', host_command=True)
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read()['users']['archie']['shell'], '/bin/bash')
+
+    # finding 3: a Samba entry that was there is never claimed
+    def test_a_samba_account_that_was_there_is_kept_when_samba_is_turned_off(self):
+        st = self.read()
+        st['smb']['archie'] = 'enabled'
+        self.write(st)
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'samba': True}, 't')
+        rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('its Samba account was there before', out)
+        self.assertFalse((self.marks / 'archie').exists() and 'samba' in (self.marks / 'archie').read_text())
+        hostusers.update(self.conn, 'archie', {'samba': False}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read()['smb'], {'archie': 'enabled'})
+        self.assertNotIn('smbpasswd -x', Path(str(self.state) + '.log').read_text())
+
+    def test_a_samba_account_storageforge_made_is_removed_when_samba_is_turned_off(self):
+        hostusers.create(self.conn, {'username': 'alice', 'samba': True}, 't')
+        self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertIn('samba', (self.marks / 'alice').read_text().split('\n'))
+        hostusers.update(self.conn, 'alice', {'samba': False}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read()['smb'], {})
+
+    # finding 4: every part of a lock is checked, and put back when it drifted
+    def test_lock_drift_in_expiry_or_samba_is_found_and_repaired(self):
+        hostusers.create(self.conn, {'username': 'alice', 'samba': True, 'locked': True}, 't')
+        rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 0, out)
+        st = self.read()
+        self.assertEqual((st['users']['alice']['status'], st['users']['alice']['expired'], st['smb']['alice']), ('L', True, 'disabled'))
+        for drift, says in ((lambda s: s['users']['alice'].update(expired=False), 'the account has not expired'),
+                            (lambda s: s['smb'].update(alice='enabled'), 'its Samba account is enabled'),
+                            (lambda s: s['users']['alice'].update(status='P'), 'password sign-in is open')):
+            with self.subTest(says):
+                st = self.read()
+                drift(st)
+                self.write(st)
+                rc, out = self.run_sync('report')
+                self.assertIn(f'missing   alice is not locked: {says}', out)
+                rc, out = self.run_sync('apply')
+                self.assertEqual(rc, 0, out)
+                st = self.read()
+                self.assertEqual((st['users']['alice']['status'], st['users']['alice']['expired'], st['smb']['alice']), ('L', True, 'disabled'))
+                rc, out = self.run_sync('report')
+                self.assertIn('ok        alice is locked', out)
+
+    # finding 5: a UID that differs is a conflict, and nothing of the account is changed
+    def test_an_account_with_another_uid_here_is_a_conflict_and_left_alone(self):
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 4000, 'shell': '/usr/bin/zsh', 'groups': ['media'], 'locked': True}, 't')
+        rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 1, out)
+        self.assertIn('archie has UID 1000 here, not 4000: not changed', out)
+        st = self.read()
+        self.assertEqual((st['users']['archie']['shell'], st['users']['archie']['status'], st['users']['archie']['expired']),
+                         ('/bin/bash', 'P', False))
+        self.assertNotIn('archie', st['groups']['media']['members'])
+        self.assertFalse(Path(str(self.state) + '.stdin').exists())
 
     def test_a_dry_run_changes_nothing(self):
         hostusers.create(self.conn, {'username': 'alice', 'groups': ['media']}, 't')
@@ -298,7 +468,7 @@ class Script(Base):
 
     def test_removal_takes_only_what_storageforge_made(self):
         hostusers.create(self.conn, {'username': 'alice'}, 't')
-        hostusers.create(self.conn, {'username': 'archie'}, 't')         # there before: looked after, never deleted
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000}, 't')      # there before: looked after, never deleted
         self.run_sync('apply')
         hostusers.remove(self.conn, 'alice', False, 't')
         hostusers.remove(self.conn, 'archie', False, 't')

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A host's account tools, faked for test_hostusers: id, getent, useradd, usermod, userdel, groupadd, gpasswd, chpasswd, passwd,
-smbpasswd, pdbedit and pkill, by the name this file is called under. State is a JSON file ($FAKE_ACCOUNTS); every call is logged
+smbpasswd, pdbedit, sudo (-l -U only) and pkill, by the name this file is called under. State is a JSON file ($FAKE_ACCOUNTS); every call is logged
 to $FAKE_ACCOUNTS.log, and what chpasswd and smbpasswd read on stdin to $FAKE_ACCOUNTS.stdin, so a test can see where a password went."""
 import json
 import os
@@ -11,6 +11,7 @@ cmd, args = os.path.basename(sys.argv[0]), sys.argv[1:]
 with open(STATE) as f:
     st = json.load(f)
 users, groups, smb = st['users'], st['groups'], st['smb']
+sudo_rules = st.get('sudo', {})        # username -> a rule `sudo -l -U` lists, as an LDAP or sssd rule would be
 with open(STATE + '.log', 'a') as f:
     f.write(' '.join([cmd, *args]) + '\n')
 
@@ -51,7 +52,12 @@ if cmd == 'id':
     print(users[u]['uid'] if '-u' in args else ' '.join(member_of(u)) if '-nG' in args else f'uid={users[u]["uid"]}({u})')
 elif cmd == 'getent':
     db, key = args
-    if db == 'passwd':
+    if db == 'shadow':
+        if key not in users:
+            sys.exit(2)
+        v = users[key]
+        print(f'{key}:{"!" if v["status"] == "L" else ""}$6$x:20000:0:99999:7::{1 if v["expired"] else ""}:')
+    elif db == 'passwd':
         for n, v in users.items():
             if key in (n, str(v['uid'])):
                 print(f'{n}:x:{v["uid"]}:{gid(v["group"])}:{v["gecos"]}:/home/{n}:{v["shell"]}')
@@ -125,8 +131,22 @@ elif cmd == 'smbpasswd':
         smb[u] = 'enabled'
     save()
 elif cmd == 'pdbedit':
-    for u in smb:
-        print(f'{u}:{users.get(u, {}).get("uid", 0)}:')
+    if '-v' in args:
+        u = opt('-u')
+        if u not in smb:
+            sys.exit(255)
+        print(f'Unix username:        {u}\nAccount Flags:        [{"D" if smb[u] == "disabled" else ""}U          ]')
+    else:
+        for u in smb:
+            print(f'{u}:{users.get(u, {}).get("uid", 0)}:')
+elif cmd == 'sudo':
+    if args[:2] != ['-n', '-l'] or '-U' not in args:
+        sys.exit(f'fake_accounts: sudo is faked for -n -l -U only, not {args}')
+    u = opt('-U')
+    if u in sudo_rules:
+        print(f'User {u} may run the following commands on fake:\n    {sudo_rules[u]}')
+    else:
+        print(f'User {u} is not allowed to run sudo on fake.')
 elif cmd == 'pkill':
     pass
 else:

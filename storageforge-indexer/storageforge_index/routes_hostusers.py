@@ -1,13 +1,15 @@
 """Web routes: host accounts in bulk (hostusers.py). Every route takes hostusers.manage (permissions.py); one that runs on hosts also
-takes deploy.report or deploy.apply, a privileged group (adding one, or changing or setting the password of an account in one)
-takes hosts.command, and deleting a home folder takes deploy.destructive.
+takes deploy.report or deploy.apply, a privileged group in the list (adding one, or changing or setting the password of an account in
+one) takes hosts.command, and deleting a home folder takes deploy.destructive.
+Privilege is also judged on each host: a row saved (or given a password) by someone without hosts.command carries host_command 0, and
+the sync script then changes an account already on a host only where the host shows it unprivileged (hostusers.privileged_here).
 A password is in one answer only, the one that set it, as a CSV; it is in no audit row, run output or stored script."""
 from __future__ import annotations
 
 import time
 
 from flask import jsonify, request
-from flask_login import login_required
+from flask_login import current_user, login_required
 
 from . import deploy, hostusers
 
@@ -18,6 +20,9 @@ def register(web, ctx):
     def need_groups(groups):
         if hostusers.privileged(groups):
             need('hosts.command')      # sudo, wheel, docker and the like are root by another name
+
+    def has_host_command() -> bool:
+        return 'hosts.command' in current_user.permissions
 
     def start(c, mode: str, title: str, passwords: dict | None = None) -> str | None:
         need('deploy.apply' if mode == 'apply' else 'deploy.report')
@@ -56,7 +61,7 @@ def register(web, ctx):
         given = str(body.get('password') or '')
         password = hostusers.check_password(given) if given else hostusers.generate_password()
         need('deploy.apply')                   # the check before anything is saved: a create is always applied
-        u = hostusers.create(c, body, actor())
+        u = hostusers.create(c, body, actor(), has_host_command())
         gid = start(c, 'apply', f'host users: add {u["username"]}', {u['username']: password})
         if gid:
             hostusers.mark_passwords(c, [u['username']])
@@ -84,7 +89,7 @@ def register(web, ctx):
         cur = hostusers.get(c, name)
         # any change to an account in a privileged group (unlocking it, putting it on more hosts) is as good as root: hosts.command
         need_groups(cur['groups'] + (hostusers._groups(body['groups']) if 'groups' in body else []))
-        u = hostusers.update(c, name, body, actor())
+        u = hostusers.update(c, name, body, actor(), has_host_command())
         gid = start(c, 'apply', f'host users: change {name}')
         core.audit(c, actor(), 'hostusers.update', 'ok', None, {'username': name, 'group': gid,
                    **{k: u[k] for k in ('uid', 'full_name', 'shell', 'groups', 'hosts', 'samba', 'locked') if k in body}})
@@ -139,6 +144,7 @@ def register(web, ctx):
         if given and len(names) != 1:
             raise ValueError('a password you type is for one account; leave it empty to make a new one for each')
         passwords = {n: hostusers.check_password(given) if given else hostusers.generate_password() for n in names}
+        hostusers.judge(c, names, has_host_command())     # before the script is made: it carries who may change a privileged account
         gid = start(c, 'apply', f'host users: new passwords for {names[0] if len(names) == 1 else f"{len(names)} accounts"}', passwords)
         hostusers.mark_passwords(c, names)
         core.audit(c, actor(), 'hostusers.passwords', 'ok', None, {'users': names, 'skipped': skipped, 'group': gid,

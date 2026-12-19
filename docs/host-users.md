@@ -14,7 +14,7 @@ Each change is a signed deploy, the same as any other (**Admin → Connections �
 | Hosts | The hosts it belongs on. Blank means every host set up for deploys, including ones set up later, from the next sync. |
 | Shell | `/bin/bash`, `/bin/sh`, `/usr/bin/zsh`, `/usr/bin/fish` or `/usr/sbin/nologin`. |
 | Samba | Also an SMB account (`smbpasswd`) with the same password, where Samba is installed. |
-| Locked | No sign-in by password or SSH key (`usermod -L -e 1`). Its Samba account is disabled too. |
+| Locked | No sign-in by password or SSH key (`usermod -L -e 1`). Its Samba account is disabled too. Each sync checks all three (the password lock, the account's expiry and the Samba *disabled* flag) and puts back whichever has drifted. |
 
 ## Passwords
 
@@ -28,9 +28,11 @@ A host that fails keeps its old passwords while the others change. The run shows
 
 ## What StorageForge will and will not touch
 
-- It **removes only accounts it made.** It marks each one in `/var/lib/storageforge/hostusers/NAME`, together with the groups and the Samba entry it added. An account that already existed on a host is looked after (groups, shell, full name, password, lock) but never deleted. Removing it from the list leaves it on that host, and the run says so.
-- It never touches a **system account** (UID under 1000). A host where the UID is **already taken** by someone else reports a conflict and skips that account. A host where the account exists with a **different UID** keeps it, and the run notes it, because renumbering would orphan the account's files.
-- Taking a group out of the list removes the account from that group only if StorageForge put it there.
+- It **removes only accounts it made.** It keeps a file per account in `/var/lib/storageforge/hostusers/NAME` listing what it did there. Only its own `useradd` writes the `created UID` line, and an account is deleted only when that line is there *and* the account still has that UID. Adding a group to an account, locking it or setting its password never makes the account StorageForge's to delete. An account that already existed on a host is looked after (groups, shell, full name, password, lock) but never deleted. Removing it from the list leaves it on that host, and the run says so. So does an account of that name that was deleted and made again by hand with another UID.
+- It never touches a **system account** (UID under 1000). A host where the UID is **already taken** by someone else reports a conflict and skips that account. A host where the account exists with a **different UID** also reports a conflict and changes nothing of it (shell, groups, password, lock), because files on shared folders would look like someone else's, and renumbering would orphan its files. Give the list that UID, or renumber the account by hand.
+- **Privilege is judged on the host.** An account already on a host (made there by hand or by StorageForge) is changed only if whoever last saved it, or set its password, had `hosts.command`, or if the host shows it is unprivileged: UID 1000 or more, in no privileged group, and named by no rule in `/etc/sudoers`, `/etc/sudoers.d`, `/etc/doas.conf` or `/etc/doas.d` (by name, UID or one of its groups), with `sudo -l` listing nothing for it. A rule file it cannot read, or an include of a file it does not check, counts as privileged. Otherwise that host reports a conflict and skips the account: nothing of it is changed and no password is set. Someone with `hosts.command` saving the account again lets the next sync change it.
+- **Samba.** `smbpasswd -a` also changes a Samba account that is already there. Only an entry StorageForge's `smbpasswd -a` made is recorded as its own, so turning Samba off removes only that, never a Samba account that was there before.
+- Taking a group out of the list removes the account from that group only if StorageForge put it there. Unlocking undoes only a lock StorageForge made.
 - **Remove** takes the account off the hosts it is on, and deletes its home folder only if you tick that. Ticking it needs `deploy.destructive`. A removed account stays under *Removed*, and every sync still takes it off hosts, for example one that was down, until you press **Forget**.
 
 ## Permissions
@@ -40,7 +42,8 @@ A host that fails keeps its old passwords while the others change. The run shows
 | See the list, use the page | `hostusers.manage` (high risk: admins have it, operators do not) |
 | Add, change, remove, set passwords, **Sync to hosts** | also `deploy.apply` |
 | **Dry run** | also `deploy.report` |
-| A privileged group (`sudo`, `wheel`, `docker`, `lxd`, `libvirt`, `disk`, `adm` …): putting an account in one, or changing, unlocking or setting the password of an account already in one | also `hosts.command`, because it is root by another name |
+| A privileged group (`sudo`, `wheel`, `docker`, `lxd`, `libvirt`, `disk`, `adm` …) in the list: putting an account in one, or changing, unlocking or setting the password of an account already in one | also `hosts.command`, because it is root by another name |
+| Changing an account that is privileged **on a host** (taking over an existing name, any change, a new password) | also `hosts.command`. Without it, the host reports a conflict and skips that account (see above). |
 | Delete a home folder | also `deploy.destructive` |
 
 Every change asks for your password if you haven't typed it in the last five minutes, and is written to the audit log as `hostusers.add`, `.update`, `.remove`, `.forget`, `.sync` or `.passwords`.
@@ -51,4 +54,4 @@ Every change asks for your password if you haven't typed it in the last five min
 
 ## Not lab-tested
 
-The sync script is tested in bash against stand-in `useradd`, `usermod`, `chpasswd`, `smbpasswd` and the rest (`tests/test_hostusers.py`). It has not yet run on a real Debian, RHEL or Alpine host in the KVM lab. Two things to check there: how `passwd -S` reports a lock on each distribution, and `userdel -r` on a home folder that is a mount point.
+The sync script is tested in bash against stand-in `useradd`, `usermod`, `chpasswd`, `smbpasswd`, `sudo -l` and the rest (`tests/test_hostusers.py`), always unprivileged: run as root, the tests run it as `nobody`, and its marks and sudoers files are the test's own. It has not yet run on a real Debian, RHEL or Alpine host in the KVM lab. Things to check there: how `passwd -S` reports a lock on each distribution, `getent shadow` and `pdbedit -L -v` output, the sudoers and doas check (including `sudo -l -U` as root), and `userdel -r` on a home folder that is a mount point.
