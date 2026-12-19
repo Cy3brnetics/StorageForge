@@ -1,6 +1,11 @@
 """The read side of workloads (wlread.py, wlcapture.py): Podman Quadlet units read and tied to their containers, adopting a workload by
 capturing it as compose, a Quadlet unit, libvirt XML or Incus YAML, and drift against the capture. The compose capture is checked by the
 real docker compose, and the libvirt one by the real virt-xml-validate; a container started by the real Docker is scanned and captured."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

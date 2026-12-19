@@ -1,6 +1,11 @@
 """The planner's Versions panel in a real browser (roadmap 3g, UX-38): save the design on screen as a version, see a comparison in plain
 words, restore with the current design kept first, delete, and text from the server shown as text. Needs Playwright and its Chromium,
 which CI installs; without them this skips and says so. Its own server and database, set up as test_browser_smoke.py does."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import threading

@@ -1,5 +1,10 @@
 """Bug hunt, rest E: scheduler, tasks, snapshot jobs, deploy output, search, folders, exports and small fixes.
 Run with: python3 -m unittest test_bughunt_rest_e -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import collections
 import json
 import shlex

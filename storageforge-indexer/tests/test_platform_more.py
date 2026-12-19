@@ -1,5 +1,10 @@
 """Firewall writer, path queries, what-if, designs, and the operator's security policy. The writer runs for real against real nft and
 iptables in a throwaway network namespace, a token's signatures are made with a real key, and evidence is checked with ssh-keygen."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json
@@ -21,8 +26,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from storageforge_index import alerts, changes, clamav, deploy, exposure, firewall, infragraph, inframeasure, jobs, mapdesign, mapexport, moves, netfacts, pqsign, reach, secplus, security, steps_infra, webauthn, whatif
 from test_security import PW, Base
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 NS = ['unshare', '--user', '--map-root-user', '--net']
 HAS_NS = bool(shutil.which('unshare') and subprocess.run(NS + ['true'], capture_output=True).returncode == 0)

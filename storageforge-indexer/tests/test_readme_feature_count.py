@@ -3,6 +3,11 @@
 A feature is a leaf of the capabilities tree. Built features are the leaves outside the `planned` and `lab/testing` branches, planned ones the
 leaves under `planned`. When this fails, change the numbers in README.md and its four translations to the ones in the message.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import pathlib
 import re
 import unittest

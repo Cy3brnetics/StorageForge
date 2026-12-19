@@ -1,5 +1,10 @@
 """Workloads something else manages (wlmanaged.py): told by labels, units, Proxmox, libvirt metadata and a panel with the engine socket,
 and the warning a plan check gives before a step changes one."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil

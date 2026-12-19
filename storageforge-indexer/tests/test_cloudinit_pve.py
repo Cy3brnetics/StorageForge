@@ -8,6 +8,11 @@ DNS, upgrading packages) and the check lists every field left out; cloudinit_str
 chooses the storage. A template that names a vault secret is refused. A step without a template keeps its run line and its qm
 commands (the goldens). Runs on PostgreSQL too (dbfactory).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import os

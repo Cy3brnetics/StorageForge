@@ -1,4 +1,9 @@
 """Proxmox detection and the node read: storages, ISOs and templates, and which runtimes a host can run."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 import unittest

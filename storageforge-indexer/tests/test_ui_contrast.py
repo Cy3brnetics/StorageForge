@@ -4,6 +4,11 @@ The colours live in one file, tokens.css, in both themes, and every page's style
 place to WCAG AA for small text, 4.5 to 1, for every text colour against the surfaces it sits on. The rail's group labels are 10 px and not
 faded, because 8.5 px at 70% opacity read as 3.1 to 1. A colour that only marks something (a dot, a bar) needs 3 to 1 and is not in this
 table. The stylesheets are read as text: no browser needed."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import unittest
 from pathlib import Path

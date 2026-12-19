@@ -10,6 +10,11 @@ midclt, zfs and the image writers, in the medium block.
 
 Where the shapes come from: TrueNAS 25.10's middleware (vm.query with its devices and status.state, vm.device.create with
 attributes.dtype CDROM or RAW, sharing.smb.query and sharing.nfs.query with path). CT-13 proves them against sf-truenas."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import json

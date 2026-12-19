@@ -6,6 +6,11 @@
 - A worker killed for memory is not started again on every request: the analyses that need it are refused for a while, with a message
   that names the memory limit and the setting that raises it, and the server answers 507 with it.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import random
 import shutil

@@ -1,5 +1,10 @@
 """The unit-state plan step (steps_services.py): one systemd service started, restarted or stopped. Its Bash runs for real against a
 stand-in systemctl that keeps each unit's state in a file, so what it does and what it says are both checked."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import stat

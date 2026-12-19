@@ -1,6 +1,11 @@
 """Anomalies in host logs (loganomaly.py, roadmap 3 phase 3): the kind of a line, volume against the same hour of the weeks before, new kinds
 of line, and silence of a host and of a unit. The counts are real: lines are stored through hostlogs.store, a pickup at a time, over weeks of
 fake time, and what the notification center makes of them is read through alerts.evaluate()."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import tempfile

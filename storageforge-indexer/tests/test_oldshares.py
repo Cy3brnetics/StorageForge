@@ -3,6 +3,11 @@ write, which a scan found. The owner asked for it on 2026-12-12: "also delete sh
 
 The removal script runs here against copies of an exports file and an smb.conf in a temporary folder (SF_CONF_ROOT), with
 stand-ins for exportfs, systemctl and testparm on PATH: it never reads or writes this machine's own config."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

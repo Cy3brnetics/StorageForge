@@ -7,6 +7,11 @@ mldsa_public field at all (agent/src/bin/agentctl.rs:471 at v0.6.11). UpgradeFro
 this tree and a stand-in for the old program's answer (the field taken out); RealV0611 runs the real v0.6.11 storageforge-agentctl and
 agent, built from `git archive v0.6.11` with this run's release key, where STORAGEFORGE_TEST_V0611_AGENT names the folder they are in.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import hashlib
@@ -29,8 +34,6 @@ import test_agent
 import test_agent_trust as trust
 import test_wave_agent
 from storageforge_index import agentguard, agentmonitor, agenttunnel, agentwatch, cli, cryptoinventory, deploy, permissions, pqsign, sfagent, vault
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 @contextlib.contextmanager
 def as_v0611():

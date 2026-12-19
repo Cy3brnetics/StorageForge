@@ -8,6 +8,11 @@ too is a crit in the check (from the scan's fstab) and a conflict in the script 
 already an account of the host is a warning. A step without a template writes the seed bytes of the goldens. vm clone takes
 --template NAME as the short form of --set cloudinit=NAME. Runs on PostgreSQL too (dbfactory), apart from the CLI's.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

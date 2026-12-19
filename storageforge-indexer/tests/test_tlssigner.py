@@ -1,5 +1,10 @@
 """tlssigner.py: the signer service that alone holds the web authority's key and the web certificate's, the deploy-time init that
 makes them, the requests the app leaves for it, and what the app reads back (state.json, the authority's certificate)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import datetime
 import json
 import os

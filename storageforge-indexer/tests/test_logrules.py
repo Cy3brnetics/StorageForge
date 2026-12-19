@@ -1,5 +1,10 @@
 """Log rules (logrules.py, roadmap 3 phase 1): which lines a rule means, how they are counted as they arrive, when a rule is an alert and
 when it stops being one, the built-in rules against the lines real kernels and services write, and the web routes."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import tempfile

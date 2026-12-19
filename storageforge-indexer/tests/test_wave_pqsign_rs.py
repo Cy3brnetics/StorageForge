@@ -8,6 +8,11 @@ as tests/test_enclave.py runs it; OpenSSL's command line checking what the encla
 The vectors in tests/vectors/pqsign-rs/ were written by `write_vectors` below and are checked on every run, so another verifier
 (pqsign-py's) can be run against the same files: each case is a folder of signers, namespace, message, signature and expected
 (`accept` or `refuse`)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import os
@@ -29,8 +34,6 @@ SIGCHECK = None
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_enclave  # noqa: E402  (the enclave harness: the program on a socket file, beside a vault the Python code made)
 from storageforge_index import deploy, vault  # noqa: E402
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 DOMAIN = b'STORAGEFORGE-MLDSA87-V1\x00'
 PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'

@@ -1,6 +1,11 @@
 """Copies on other hosts as possible backups (the owner's request of 2026-11-19): what a plan's trash tasks would leave of each
 content, duplicates across hosts as a class of their own, keeping a pair in sync, and the suggestions.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import random
 import shutil
 import tempfile

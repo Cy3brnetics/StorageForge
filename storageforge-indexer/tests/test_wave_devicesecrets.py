@@ -1,5 +1,10 @@
 """The devicesecrets package of the post-quantum work: a device's WireGuard keys never reach a command line (RouterOS, OpenWrt,
 pfSense), and the wireguard-psk kind is made only with its peer or pair."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import json

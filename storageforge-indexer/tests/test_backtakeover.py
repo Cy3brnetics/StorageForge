@@ -4,6 +4,11 @@ CONFIG.sf-takeover-<time>, comments out its cron line as #sf-taken-over <line> o
 from the vault, or stays in the host's own root-only password file, named by path and never read by the controller (the owner's answer
 to question 10). Removing the new job from its plan does not bring the old one back; Give back does.
 Run with: python3 -m unittest tests.test_backtakeover"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

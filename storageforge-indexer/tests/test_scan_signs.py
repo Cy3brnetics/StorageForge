@@ -2,6 +2,11 @@
 put after the name. Found on 2026-11-08: the rename check joined every added file of a scan with every deleted one, and
 one scan that moved a big folder (21 thousand added, 287 thousand deleted) held every web thread of a live server for
 hours, as the security posture asked again each minute. It is a set lookup now, worked out once per scan."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import tempfile
 import threading

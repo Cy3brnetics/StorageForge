@@ -1,6 +1,11 @@
 """The one install command of the generated scripts (scriptkit.PKG_ADD), run as Bash against a stand-in apt-get: it waits for the dpkg
 lock, refreshes stale package lists once, and is what rc_install, fw_need_nft, rt_install and install_pkg install with. Each library
 that uses it carries its text whole, so a script never needs a file another one installed."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import subprocess
 import tempfile

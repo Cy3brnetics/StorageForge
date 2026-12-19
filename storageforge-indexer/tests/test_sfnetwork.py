@@ -2,6 +2,11 @@
 real against stand-ins. What must hold: a host's private key is made on the host and never shown; a key is taken from a reading
 once and never replaced by another; an interface StorageForge did not make is never touched; and every plan is one the change
 engine takes."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 from unittest import mock

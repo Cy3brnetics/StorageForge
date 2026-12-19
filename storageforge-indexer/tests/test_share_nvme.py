@@ -1,5 +1,10 @@
 """NVMe over TCP shares through the share wizard's code (netshares.py, share_nvme.py): saved and checked like the other drivers, exactly
 one client mount, the script carries no secret, and runs as a report on the server and on the client."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

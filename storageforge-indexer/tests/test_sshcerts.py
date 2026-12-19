@@ -2,6 +2,11 @@
 CA is a vault key that logs in nowhere; a login certificate is for one user on one host and for minutes; a host that was not opted
 in gets none; a revoked certificate is refused once the list is on the host; and the trust step never takes away a login that
 worked before it. The steps run against a real sshd, with the real ssh and ssh-keygen."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import getpass
 import os

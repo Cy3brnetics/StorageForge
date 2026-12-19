@@ -1,6 +1,11 @@
 """The key enclave image's signature (roadmap section 14, "The image"): enclave/image/sign.sh signs SHA256SUMS with an SSH key, as release
 tags are signed, and the server starts only an image whose signature checks out when it is told whose to expect. The real ssh-keygen
 and the real script, on a folder that stands for the image: what is signed is the list of hashes, so what the files hold does not matter here."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import os
 import shutil

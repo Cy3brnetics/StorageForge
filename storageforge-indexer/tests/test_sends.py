@@ -2,6 +2,11 @@
 stand-ins for btrfs, zfs, ssh and sudo, in a folder for each host. The stand-in ssh acts as sshd does: it finds the key's line in the receiver's
 authorized_keys and runs that line's forced command, with the real storageforge-job. What real tools do with real streams is the KVM lab's part
 (tests/lab/tiers_sends.py)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import fcntl
 import getpass
 import json
@@ -26,8 +31,6 @@ from storageforge_index.jobscript import JOB_SCRIPT
 from storageforge_index.remote import child_env
 
 from test_tasks import Fleet
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 BTRFS = r"""#!/bin/bash
 echo "btrfs $*" >>"$STUB_LOG"

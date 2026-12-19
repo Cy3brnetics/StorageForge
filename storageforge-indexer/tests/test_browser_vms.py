@@ -2,6 +2,11 @@
 stage a plan step with its fields filled in, the networks and pools under it, and the copy form. Values from the host reach
 the page as text. The server is real, with a database holding a reading of two libvirt hosts. Needs Playwright and its
 Chromium, which CI installs; without them this skips and says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import time

@@ -2,6 +2,11 @@
 it over, a server that takes the secret out of its own environment, and a person typing it on the Keys page. The real enclave
 program on a socket file, as test_enclave.py runs it. What must hold: after any of the three the web app works with no secret of its
 own, a starter never lifts a lock-down, and a container told the secret is kept apart refuses to start with one."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

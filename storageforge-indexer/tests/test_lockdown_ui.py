@@ -13,6 +13,11 @@ The guard: proven paths count the allocations in place for a locked host's pair 
 relay's allocations are not taken away below two of them, by a person (set_relay, set_measure) or by a plan at deploy time
 (sfnet-relay absent); and the network plan keeps an allocation a locked host rests on rather than dropping it.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import signal

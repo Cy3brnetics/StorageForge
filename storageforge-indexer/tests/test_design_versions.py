@@ -1,6 +1,11 @@
 """Saved versions of a planner design (design_versions.py, roadmap 3g): saving, listing, comparing in words, restoring with the
 current design kept first, deleting, the limits, who may do what, and what a backup holds. Runs on PostgreSQL too when
 STORAGEFORGE_TEST_PG is set (dbfactory)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import copy
 import json
 import tempfile

@@ -15,7 +15,8 @@ folder, database and ports, so classes don't meet; the browser's run before the 
 and passes alone, that is a finding: say so rather than raising the margin.
 
 Never as root: it refuses, unless SF_TESTS_ALLOW_ROOT=1, and then drops to an unprivileged user first (tests/rootguard.py). At the end it checks
-that the run left /etc/sudoers.d, /etc/systemd/system, /usr/local/sbin and the nft tables as it found them.
+that the run left /etc/sudoers.d, /etc/systemd/system, /usr/local/sbin, /usr/local/bin, /etc/group, /var/cache/storageforge,
+root's ~/.local/share/storageforge and the nft tables as it found them.
 
 A light test that takes more than LIGHT_BUDGET seconds, or a medium one more than MEDIUM_BUDGET, is listed at the end: move its class in blocks.py.
 """

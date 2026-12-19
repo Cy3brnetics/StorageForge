@@ -1,4 +1,9 @@
 """Regression tests for the security, agent and vault bug hunt (agent plugins, receiver, backup, CLI, secplus, secscripts, security, server, sfagent)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import argparse
 import json
 import subprocess
@@ -10,8 +15,6 @@ from unittest import mock
 
 import dbfactory
 from storageforge_index import agentaction, agentplugins, agentreceiver, backup, cli, hostaction, reset, secplus, secscripts, security, server, sfagent
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Base(unittest.TestCase):

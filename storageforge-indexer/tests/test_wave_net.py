@@ -2,6 +2,11 @@
 against the real nft and iptables in a network namespace of this user's own, which lives across runs as a host's firewall does,
 and can be thrown away to stand for a reboot; the network language staged as plan steps (routes_network.tasks_of and
 /api/dsl/stage); the parsers' rule counters; and winbox.js driven in node with a stand-in for the DOM."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

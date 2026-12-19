@@ -1,5 +1,10 @@
 """The CI files under .forgejo/ and .github/ parse, and hold nothing a reviewer cannot see. A malformed workflow only shows up when the first
 push fails, and a bidirectional control character in one can make the file read differently from what runs. Skipped when neither folder exists."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import unittest
 from pathlib import Path

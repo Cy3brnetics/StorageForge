@@ -1,6 +1,11 @@
 """The key enclave in a real browser (roadmap section 14): the Keys page and the security view say whether the extra layer is there, a
 locked enclave is unlocked by typing the vault secret, and once someone has enrolled the page asks for the password that the enclave
 itself checks before a key is made. The real enclave program on a socket file. Needs playwright with its chromium, and cargo."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess
