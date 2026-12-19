@@ -238,7 +238,10 @@ own Authelia (inside the exit's container, on 127.0.0.1 over TLS, as its own use
    front of resources, or `plan new login-set --set exit=exit1 --set portal=auth.example.net`). The session cookie is for the portal's
    domain minus its first label (`example.net` here), so `files.example.net` can share it and `files.example.org` cannot (a finding
    says so). The exit gets a certificate for the portal like any resource's, and the portal has the WAF in front of it (with the
-   password field left out of its targets).
+   password field left out of its targets). When an external domain on the Domains page holds the portal's name, the controller
+   writes its `A` or `AAAA` record to the exit's public address (labelled `portal:<exit>`) and moves or removes it with the portal;
+   the plan shows it. When the domain's DNS is not kept here, or is kept by hand, the plan says so and the record is listed under
+   *DNS records to add by hand* on the Domains page (and in the wizard's Finish setup list): add it where the DNS lives.
 2. Add the people who sign in, on the controller (they are not the controller's admins):
 
         storageforge-edge login user add alice --group staff --email alice@example.net    # asks for the password
@@ -257,6 +260,38 @@ one-time code Authelia sends by mail; there is no mail server on the exit, so it
 **Identity to targets.** `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a visitor are always removed. A resource
 can opt in (Resources: Identity, or `plan new resource-change --set name=files --set forward_identity=true`) to pass the signed-in person's to its targets;
 otherwise they get none. The access log names the user.
+
+**Opening the portal gets nobody banned.** A page load of Authelia's portal fetches dozens of scripts at once, so the exit serves the
+portal in three parts, each behind the portal's own rules:
+
+| Paths | WAF | Rate limit per address | Refusals seen by CrowdSec |
+| :--- | :--- | :--- | :--- |
+| the sign-in endpoints: `/api/firstfactor`, `/api/secondfactor/…`, `/api/reset-password…` | on | 10 a second, burst 20 (`sfp_signin`) | yes: a visitor who keeps guessing is banned |
+| the portal's own files: `/static/`, `/locales/`, `/favicon.ico`, `/logo.png`, `/manifest.json`, `/robots.txt` (GET and HEAD only, no body) | off | 100 a second, burst 200 (`sfp_assets`) | no: not in the error log, and not in CrowdSec's `access.log` (only in `access.json`) |
+| the rest: the page and the API it reads its state with | on | 20 a second, burst 40 (`sfp_portal`) | no 429: those are not in the error log |
+
+Until the fix for issue #24, the strict sign-in rate covered every path, so most of a page load got 429s. The CRS also refused two
+scripts with `PasswordVisibility` in their names (403). CrowdSec read those as an attack (`crowdsecurity/nginx-req-limit-exceeded`)
+and banned the visitor for 4 hours.
+
+### When CrowdSec bans you
+
+A CrowdSec ban is dropped in the exit's firewall, before nginx, **on every port of the exit**: the resources, the portal and,
+when the exit is a nameserver, **DNS on port 53** (`--exit-nameserver`). Everyone behind that address
+then gets no answer from the exit for the domains it hosts. If the exit is the only nameserver that answers them, those domains stop
+resolving for that address until the ban ends (4 hours by default).
+
+Put the addresses you administer from on the **never-ban** list before the first lock-out. Use Visitors → Never ban, or
+`storageforge-edge plan new never-ban-set --set 'entries=[{"address":"203.0.113.7","comment":"office"}]'` (admins only). The exits
+never put CrowdSec's bans of those addresses or networks into their firewall, and an operator's ban cannot name them. The same plan
+**lifts a ban already in place**: with its next set, the exit loads its firewall again without the bans on the never-ban list. If
+you want the address to be bannable again later, take it off the list afterwards. CrowdSec keeps its own record of the decision
+until it ends, but the exit does not apply it.
+
+With a shell on the exit, the ban can also be deleted in CrowdSec itself. The exit drops it from the firewall within 10 seconds:
+
+    docker compose -f compose.yml exec crowdsec cscli decisions list
+    docker compose -f compose.yml exec crowdsec cscli decisions delete --ip 203.0.113.7
 
 The portal shows the display name and logo set under Settings, and no product name. Authelia's own small "Powered by Authelia" line
 may still be shown.

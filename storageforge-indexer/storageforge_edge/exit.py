@@ -478,7 +478,8 @@ def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', 'iterations': 3, 'memory': 65536,
                                                                    'parallelism': 4, 'key_length': 32, 'salt_length': 16}}}},
         'access_control': access,
-        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h',
+        # remember_me off: a remembered session lasts a month and is never ended for inactivity, which would undo both limits here
+        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h', 'remember_me': -1,
                     'cookies': [{'domain': cn._domain(login['cookie_domain']), 'authelia_url': f'https://{portal}/'}]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': {'local': {'path': f'{keep}/db.sqlite3'}},

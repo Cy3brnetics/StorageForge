@@ -6,6 +6,7 @@
 'use strict';
 
 let me = null;
+let signedOut = false;          // after the idle sign-out: nothing more is asked of the controller until a reload
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
@@ -19,6 +20,7 @@ const ROLE_WORDS = { viewer: 'Viewer: can look but not change', operator: 'Opera
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
+  if (signedOut) throw Object.assign(new Error('signed out'), { status: 401 });
   const opts = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin', redirect: 'manual' };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
@@ -61,6 +63,7 @@ async function touchKey(options) {
 // ── who is signed in, and the brand ─────────────────────────────────
 function showSignin(why) {
   me = null;
+  Shell.idle.stop();
   for (const dialog of $$('dialog[open]')) dialog.close();
   clearShown();
   $('#app').hidden = true;
@@ -72,6 +75,48 @@ function showSignin(why) {
   } else document.title = 'Not signed in';
 }
 $('#reload').addEventListener('click', () => location.reload());
+
+// ── the sign-out after a spell without input (Shell.idle) ───────────
+// The warning is a popover where the browser has them, so it shows above an open dialog too.
+const popover = (node, open) => {
+  try {
+    if (open && typeof node.showPopover === 'function' && !node.matches(':popover-open')) node.showPopover();
+    if (!open && typeof node.hidePopover === 'function' && node.matches(':popover-open')) node.hidePopover();
+  } catch (_) { /* no popovers: the hidden attribute alone */ }
+};
+function idleWarn(seconds) {
+  $('#idletext').textContent = `No input for a while: signing out in ${seconds} s.`;
+  $('#idlewarn').hidden = false;
+  popover($('#idlewarn'), true);
+}
+function idleClear() {
+  $('#idlewarn').hidden = true;
+  popover($('#idlewarn'), false);
+}
+$('#idlestay').addEventListener('click', () => Shell.idle.mark());
+
+// End the session at the sign-in service (unless another tab already did, and maybe signed in again since), then drop what the
+// page holds: its dialogs, its pages and their data, its route. Only a reload, through the sign-in, brings it back.
+async function idleSignOut(reason) {
+  if (signedOut) return;
+  const minutes = Math.round(Shell.idle.ms / 60000) || (me && me.idle_minutes);
+  const url = (me && me.sign_out_api) || '/authelia/api/logout';
+  signedOut = true;
+  if (reason !== 'elsewhere') {
+    Shell.idle.signedOut();
+    try {
+      await fetch(url, { method: 'POST', credentials: 'same-origin', redirect: 'manual',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' });
+    } catch (_) { /* the sign-in service ends it anyway after its own inactivity limit: no poll keeps it alive now */ }
+  }
+  showSignin();
+  $('#app').replaceChildren();
+  if (typeof history !== 'undefined' && typeof history.replaceState === 'function') history.replaceState(null, '', location.pathname || '/');
+  $('#signintitle').textContent = 'Signed out';
+  $('#signinmsg').textContent = reason === 'elsewhere' ? 'You signed out in another tab. Reload to sign in again.'
+    : `Signed out after ${minutes || 'some'} minutes without input. Reload to sign in again.`;
+  document.title = 'Signed out';
+}
 
 function title(tab) {
   const page = TITLES[tab] || TITLES.nodes;
@@ -99,6 +144,7 @@ async function signedIn(data) {
   $('#whorole').textContent = ROLE_WORDS[me.role] || me.role;
   $('#avatar').textContent = (who || '?').slice(0, 1).toUpperCase();
   $('#signout').href = me.sign_out;
+  $('#signout').onclick = () => Shell.idle.signedOut();       // the other tabs drop what they show too
   Shell.gate(may);
   const r = Shell.route.parse(location.hash);
   if (r.mode === 'advanced' || r.mode === 'simple') Shell.mode.set(r.mode);      // a one-shot &mode=… in a link, then kept
@@ -108,6 +154,7 @@ async function signedIn(data) {
     metric('Services', '–', 'resources', 'globe', 'services'), metric('Open alerts', '–', 'monitor', 'activity', 'openalerts'),
     metric('Pending changes', '–', 'plans', 'changes', 'waiting'));
   if (HAS_WINDOW) {
+    Shell.idle.start(me.idle_minutes || 15, { warn: idleWarn, clear: idleClear, out: idleSignOut });
     refreshStatus();
     Shell.refreshEvery(() => {
       if (!me) return;
@@ -1530,6 +1577,9 @@ loaders.domains = async () => {
     return [d.name, d.kind, where, d.nameservers.join(', ') || (d.hosting === 'provider' ? 'the provider\'s' : ''),
       certText(d), d.resources.join(', ') || 'none', stateText(d), acts];
   }));
+  const hand = domainData.by_hand || [];
+  $('#dnsbyhand').hidden = !hand.length;
+  fill($('#dnsbyhandlist'), hand.map((r) => [r.name, r.type, r.value, r.of]));
   const zsel = $('#dnskeyform').elements.zone;
   const was = zsel.value;
   zsel.replaceChildren(...domainData.domains.map((d) => el('option', { value: d.name }, d.name)));

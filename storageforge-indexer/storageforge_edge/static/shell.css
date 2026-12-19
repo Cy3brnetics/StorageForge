@@ -437,6 +437,12 @@ tr.hl > td { animation: shell-hl 1.6s var(--ease); }
   display: flex; align-items: center; gap: var(--s3); padding: 10px 16px; border-radius: var(--r-card); background: var(--text); color: var(--bg);
   font: 500 14px/20px var(--sans); box-shadow: var(--shadow-3); animation: shell-rise 200ms var(--ease); }
 
+/* The idle sign-out's warning: at the top, above an open dialog (a popover where the browser has them). */
+#idlewarn { position: fixed; inset: var(--s4) auto auto 50%; margin: 0; z-index: 90; transform: translateX(-50%); max-width: min(520px, calc(100vw - 32px));
+  display: flex; align-items: center; gap: var(--s3); padding: 10px 16px; border: 1px solid var(--border-strong); border-radius: var(--r-card);
+  background: var(--surface); color: var(--text); font: 500 14px/20px var(--sans); box-shadow: var(--shadow-3); }
+#idlewarn[hidden] { display: none; }
+
 .empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s2); padding: var(--s7) var(--s5); }
 .empty .icon { display: grid; place-items: center; width: 56px; height: 56px; margin-bottom: var(--s2); border-radius: 14px;
   background: var(--accent-soft); color: var(--accent-text); }

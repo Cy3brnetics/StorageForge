@@ -8,6 +8,7 @@
                                                 the sign-in service's users file (argon2id): break-glass, no sign-in needed
     storageforge-edge authelia codes            the one-time codes it wrote (registering a second factor needs one)
     storageforge-edge authelia config           its configuration, made again from the settings
+    storageforge-edge authelia idle [--minutes N]   the minutes without input after which the open page signs out (5 to 30, 15)
     storageforge-edge brand set [--display-name N] [--logo F | --no-logo] [--favicon F | --no-favicon]
     storageforge-edge token new --kind exit|site --name N [--endpoint A[:P]] [--controller-endpoint A[:P]] [--via EXIT]
                                                               a one-time enrolment token, shown once, good for 24 hours. Once the
@@ -205,6 +206,16 @@ def _authelia(args, ctl: Controller) -> int:
     where = ctl.authelia_dir
     if args.sub == 'codes':
         print(authelia.codes(where) or 'no one-time code has been written yet')
+        return 0
+    if args.sub == 'idle':
+        with ctl.connect() as conn:
+            if args.minutes is not None:
+                with store.tx(conn):
+                    before = authelia.idle_minutes(conn)
+                    authelia.set_idle_minutes(conn, args.minutes)
+                    ctl.audit(conn, _actor(), 'idle-signout-change', 'ok', 'settings:idle_signout', {'from': before, 'to': args.minutes})
+            print(f'the open page signs out after {authelia.idle_minutes(conn)} minutes without input'
+                  + ('' if args.minutes is None else ' (pages already open take it when they are reloaded)'))
         return 0
     if args.sub == 'config':
         with ctl.connect() as conn:
@@ -1137,6 +1148,8 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument('name')
     up.add_argument('--password-stdin', action='store_true')
     au.add_parser('codes', help='the one-time codes it wrote, which registering a second factor asks for')
+    ai = au.add_parser('idle', help='the minutes without input after which the open page signs out')
+    ai.add_argument('--minutes', type=int, help=f'set them: {authelia.IDLE_RANGE[0]} to {authelia.IDLE_RANGE[1]} (default {authelia.IDLE_MINUTES})')
     lg = sub.add_parser('login', help='the people who sign in to published resources (each exit\'s portal)').add_subparsers(dest='sub', required=True)
     lu = lg.add_parser('user', help='add, list, remove them or set a password; each change is sent to the exits at once').add_subparsers(dest='usub', required=True)
     la = lu.add_parser('add', help='add one (asks for the password)')

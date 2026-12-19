@@ -243,3 +243,16 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 | [CHANGELOG.md](CHANGELOG.md) | What changed |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Working on it |
 | `notebook/` | Audit findings and the roadmap, as an Obsidian vault |
+
+## Support this project
+
+StorageForge is free and built in spare time. If it helps you, you can chip in on [Ko-fi](https://ko-fi.com/gabemurk).
+
+Donations pay for:
+
+- test hardware: used disks, an HBA and a spare machine the tests can wipe
+- hosting: throwaway VMs for testing on several distros
+- AI tokens and credits for reviewing the scripts that change storage
+- time to work on it
+
+Have spare disks, an HBA or other hardware to give? Open an issue to offer it. Free help counts too: run `scan` on an unusual layout and report anything it gets wrong.
