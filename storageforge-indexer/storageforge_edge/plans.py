@@ -238,7 +238,7 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             return None
         p = edgelogin.portal_of(conn, name)
         return {'sign-in portal': p['portal'] if p else '(none: rules that need a sign-in refuse)',
-                **({'session cookie for': p['cookie_domain']} if p else {})}
+                **({'session cookie for': p['cookie_domain'], 'DNS record': _portal_dns(conn, name, p['portal'])} if p else {})}
     if what == 'settings' and name == 'alerts':
         n = monitor.notify_settings(conn)
         e = n['email']
@@ -373,6 +373,11 @@ def _stream_switch(conn, name: str, protocol: str, audience: str | None = None) 
         accessrules.validate_rules(edgeexits.rules_of(conn, name), accessrules.kind_of(f'edge:{name}', protocol), edgeexits.lists_of(conn))
     except accessrules.AccessError as exc:
         raise edgeexits.ExitConfError(f'its rules do not hold for {protocol}: {exc}') from None
+
+
+def _portal_dns(conn, exit_: str, portal: str) -> str:
+    """The record an exit's sign-in portal gets (edgedns.portal_record), as login-set's diff shows it."""
+    return edgedns.portal_text(edgedns.portal_record(conn, edgenet.load(conn), exit_, portal))
 
 
 def _change(conn, obj: str, after) -> dict:
@@ -716,6 +721,7 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         after = {'sign-in portal': portal or '(none: rules that need a sign-in refuse)'}
         if portal:
             after['session cookie for'] = edgelogin.cookie_domain(portal)
+            after['DNS record'] = _portal_dns(conn, exit_, portal)
             on = set(resourceexits.resources_on(conn, exit_))
             outside = [r[0] for r in conn.execute("SELECT name, domain FROM edge_resources WHERE protocol IN ('http', 'https') ORDER BY name").fetchall()
                        if r[0] in on and edgelogin.outside({'cookie_domain': after['session cookie for']}, r[1])]

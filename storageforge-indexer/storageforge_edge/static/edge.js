@@ -1530,6 +1530,9 @@ loaders.domains = async () => {
     return [d.name, d.kind, where, d.nameservers.join(', ') || (d.hosting === 'provider' ? 'the provider\'s' : ''),
       certText(d), d.resources.join(', ') || 'none', stateText(d), acts];
   }));
+  const hand = domainData.by_hand || [];
+  $('#dnsbyhand').hidden = !hand.length;
+  fill($('#dnsbyhandlist'), hand.map((r) => [r.name, r.type, r.value, r.of]));
   const zsel = $('#dnskeyform').elements.zone;
   const was = zsel.value;
   zsel.replaceChildren(...domainData.domains.map((d) => el('option', { value: d.name }, d.name)));

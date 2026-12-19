@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_edge import authelia, cli, compile_nginx as cn, edgelogin, plans
+from storageforge_edge import authelia, cli, compile_nginx as cn, edgedns, edgelogin, plans
 from storageforge_edge import exit as ex
 
 from test_edge_compile import res
@@ -150,6 +150,95 @@ class Plans(SiteCase):
         self.plan('resource-change', name='files', forward_identity=True)
         files, _ = self.exit_files()
         self.assertIn('identity-on.conf', files['http/files.conf'])
+
+
+class PortalDns(SiteCase):
+    """An exit's sign-in portal gets its DNS record (issue #23): managed in a domain kept here, listed to add by hand otherwise."""
+
+    def domain(self, name, hosting='exits', kind='external'):
+        with self.e.ctl.connect() as conn:
+            conn.execute('INSERT INTO edge_domains (name, kind, hosting, created_at, created_by) VALUES (?, ?, ?, 0, ?)', (name, kind, hosting, 't'))
+            conn.commit()
+
+    def records(self, zone):
+        with self.e.ctl.connect() as conn:
+            return {(r['name'], r['type']): r for r in edgedns.records(conn, zone)}
+
+    def by_hand(self):
+        with self.e.ctl.connect() as conn:
+            return edgedns.by_hand(conn)
+
+    def dns_shown(self, done):
+        return next(c for c in done['plan']['changes'] if c['object'] == 'portal:exit1')['after'].get('DNS record')
+
+    def test_a_portal_in_a_domain_the_exits_host_gets_a_managed_record_and_loses_it_with_the_portal(self):
+        self.domain('example.org')
+        done = self.plan('login-set', exit='exit1', portal='auth.example.org')
+        self.assertIn('auth.example.org A 203.0.113.7: written in example.org and pushed (labelled portal:exit1)', self.dns_shown(done))
+        rec = self.records('example.org')[('auth', 'A')]
+        self.assertEqual((rec['values'], rec['managed'], rec['ttl']), (['203.0.113.7'], 'portal:exit1', edgedns.MANAGED_TTL))
+        self.assertEqual(self.by_hand(), [])
+        self.refused('login-set', 'changes nothing', exit='exit1', portal='auth.example.org')
+        # another exit's portal, at its own address (its endpoint's port is not part of it)
+        self.plan('login-set', exit='exit2', portal='login.example.org')
+        self.assertEqual(self.records('example.org')[('login', 'A')]['values'], ['198.51.100.9'])
+        # moved, then gone: the record follows
+        self.plan('login-set', exit='exit1', portal='sso.example.org')
+        self.assertNotIn(('auth', 'A'), self.records('example.org'))
+        self.assertEqual(self.records('example.org')[('sso', 'A')]['managed'], 'portal:exit1')
+        done = self.plan('login-set', exit='exit1')
+        self.assertNotIn(('sso', 'A'), self.records('example.org'))
+        before = next(c for c in done['plan']['changes'] if c['object'] == 'portal:exit1')['before']
+        self.assertIn('sso.example.org A 203.0.113.7', before['DNS record'], 'the removal shows the record that goes')
+
+    def test_a_domain_set_up_after_the_portal_takes_its_record(self):
+        self.plan('login-set', exit='exit1', portal='auth.example.org')
+        self.assertEqual([r['name'] for r in self.by_hand()], ['auth.example.org'])
+        self.domain('example.org', 'provider')
+        with self.e.ctl.connect() as conn:
+            edgedns.settle(self.e.ctl, conn)
+        self.assertEqual(self.records('example.org')[('auth', 'A')]['managed'], 'portal:exit1')
+        self.assertEqual(self.by_hand(), [])
+
+    def test_a_portal_on_a_domain_not_kept_here_is_listed_to_add_by_hand(self):
+        done = self.plan('login-set', exit='exit1', portal='auth.example.net')
+        self.assertIn('auth.example.net A 203.0.113.7: to add by hand', self.dns_shown(done))
+        self.assertEqual(self.by_hand(), [{'name': 'auth.example.net', 'type': 'A', 'value': '203.0.113.7',
+                                           'of': 'exit exit1\'s sign-in portal', 'exit': 'exit1'}])
+        with self.e.ctl.connect() as conn:
+            from storageforge_edge import admin
+            self.assertEqual(admin.status(self.e.ctl, conn)['dns_by_hand'], self.by_hand())
+            self.assertEqual(edgedns.listing(conn)['by_hand'], self.by_hand())
+
+    def test_a_domain_kept_by_hand_has_it_in_its_zone_and_listed(self):
+        self.domain('example.org', 'manual')
+        done = self.plan('login-set', exit='exit1', portal='auth.example.org')
+        self.assertIn('kept by hand: add it where its DNS is kept', self.dns_shown(done))
+        self.assertEqual(self.records('example.org')[('auth', 'A')]['managed'], 'portal:exit1')
+        self.assertEqual([r['name'] for r in self.by_hand()], ['auth.example.org'])
+        with self.e.ctl.connect() as conn:
+            self.assertIn('auth', edgedns.export(conn, 'example.org'))
+
+    def test_an_internal_domain_does_not_hold_it_the_external_one_above_does(self):
+        self.domain('example.org')
+        self.domain('home.example.org', 'exits', 'internal')
+        self.plan('login-set', exit='exit1', portal='auth.home.example.org')
+        self.assertEqual(self.records('example.org')[('auth.home', 'A')]['values'], ['203.0.113.7'])
+        self.assertNotIn(('auth', 'A'), self.records('home.example.org'))
+
+    def test_a_persons_record_at_the_name_wins(self):
+        self.domain('example.org')
+        self.plan('records-set', zone='example.org', set=[{'name': 'auth', 'type': 'A', 'values': ['192.0.2.40']}])
+        self.plan('login-set', exit='exit1', portal='auth.example.org')
+        rec = self.records('example.org')[('auth', 'A')]
+        self.assertEqual((rec['values'], rec['managed']), (['192.0.2.40'], None))
+        self.plan('login-set', exit='exit1')
+        self.assertEqual(self.records('example.org')[('auth', 'A')]['values'], ['192.0.2.40'], 'a person\'s record is never taken away')
+
+    def test_an_exit_with_no_public_address_yet_says_so(self):
+        x = {'exit': 'exit3', 'name': 'auth.example.org', 'type': None, 'address': None, 'zone': 'example.org', 'hosting': 'exits',
+             'by_hand': False}
+        self.assertIn('exit exit3 has no public address', edgedns.portal_text(x))
 
 
 @unittest.skipUnless(os.environ.get('STORAGEFORGE_TEST_AUTHELIA_BIN') or shutil.which('authelia'),

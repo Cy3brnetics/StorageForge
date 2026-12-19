@@ -285,12 +285,13 @@ def status(ctl, conn, now: int | None = None) -> dict:
         last_backup = json.loads(store.get_setting(conn, 'last_backup') or '{}') or None
     except ValueError:
         last_backup = None
-    from . import edgenet
+    from . import edgedns, edgenet
     network = edgenet.load(conn)
     return {'version': __version__, 'fingerprint': ctl.fingerprint, 'network': {'range': network['range'], 'port': network['port']} if network else None, 'tls_sha256': _tls_sha(ctl), 'url': ctl.public_url(conn),
             'now': now, 'nodes': [{k: n.get(k) for k in keep} for n in nodes], 'alerts': alerts, 'resources': resources,
             'sites': [{k: s.get(k) for k in ('name', 'host', 'state', 'allowed', 'exits')} for s in edgesites.listing(conn, now)],
-            'devices': devices[0], 'crypto': inventory.inventory(ctl, conn), 'last_backup': last_backup}
+            'devices': devices[0], 'crypto': inventory.inventory(ctl, conn), 'last_backup': last_backup,
+            'dns_by_hand': edgedns.by_hand(conn, network)}
 
 
 def make_backup(ctl, who: str, args: dict) -> dict:
