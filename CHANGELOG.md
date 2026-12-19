@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+- **Host users: Linux and Samba accounts kept the same across every host** (Admin → Host Users). Add, change and remove an account (UID kept the same everywhere, groups, shell, the hosts it belongs on, Samba, lock), each applied as a signed deploy, with a dry run and a sync for hosts that missed one. **New passwords for everyone → CSV** gives every account a new random password on each of its hosts, Samba too, and downloads them once as a CSV; one account can be given a new password the same way. Passwords go to hosts on the signed runner's standard input and are kept nowhere: not in the database, the script, the run output or the audit log. StorageForge removes only accounts it made, never touches system accounts, and neither puts anyone in a privileged group nor changes, unlocks or sets the password of an account in one without `hosts.command`. New permission `hostusers.manage` (high risk); new table `host_users` (migration 110). **Unit-tested only**: the script has run against stand-in account tools, not yet on a lab host. [Host users](docs/host-users.md)
+
 ## 0.6.15.8 — 2026-12-17
 
 Changes to the edge only (the `proxy` and `mcp-proxy` branches). This branch changes nothing but its version.

@@ -1,0 +1,461 @@
+"""Host accounts in bulk: one list of Linux accounts (and their Samba passwords) kept the same on every enrolled host it names.
+
+    host_users rows ──► one signed sync script per host (the list, as bash arrays: signed, never stored, only its hash)
+                    ──► passwords, when some are being set, on the runner's stdin (SF-HOSTUSERS 1 · PW name base64 · END)
+                        and given back once, as a CSV, to whoever asked. No password is kept: not in the database, the script,
+                        the run output or the audit log.
+
+On a host, StorageForge removes only an account it made itself: /var/lib/storageforge/hostusers/NAME marks one, and lists the groups
+and Samba entry it added. An account that was there before is looked after (groups, shell, password, lock) but never deleted, and a
+system account (UID under 1000) or a reserved name is never touched. A UID is kept the same on every host, so files on shared folders
+belong to the same person everywhere; a host where that UID is taken says so and skips that account.
+"""
+from __future__ import annotations
+
+import base64
+import csv
+import io
+import json
+import re
+import secrets
+import shlex
+import string
+import time
+
+from .db import Conn
+
+KIND = 'hostusers'
+USERNAME = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
+GROUP = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
+FULL_NAME = re.compile(r"[A-Za-z0-9 .'_-]{0,64}")
+SHELLS = ('/bin/bash', '/bin/sh', '/usr/bin/zsh', '/usr/bin/fish', '/usr/sbin/nologin')
+FIRST_UID, LAST_UID = 3000, 59999
+MIN_PASSWORD = 12
+PASSWORD_LENGTH = 20
+# letters and digits, without the ones people misread: a CSV handed to someone is typed in by hand as often as pasted
+ALPHABET = ''.join(c for c in string.ascii_letters + string.digits if c not in 'Il1O0o')
+# names that are the system's own, or StorageForge's: never made, changed or removed from here
+RESERVED = frozenset({'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy', 'www-data',
+                      'backup', 'list', 'irc', 'gnats', 'nobody', 'nfsnobody', 'systemd-network', 'systemd-resolve', 'messagebus',
+                      'sshd', 'polkitd', 'adm', 'halt', 'shutdown', 'operator', 'ftp', 'storageforge', 'storageforge-deploy',
+                      'storageforge-agent', 'storageforge-agentctl', 'sfshare'})
+# groups that make an account root, or close to it: putting someone in one takes hosts.command, as raw commands do
+PRIVILEGED_GROUPS = frozenset({'root', 'sudo', 'wheel', 'admin', 'adm', 'docker', 'lxd', 'incus-admin', 'libvirt', 'kvm', 'disk',
+                               'shadow', 'systemd-journal', 'staff', 'storageforge', 'storageforge-deploy'})
+
+
+class HostUserError(ValueError):
+    pass
+
+
+# ── the list ─────────────────────────────────────────────────────────
+def _row(r: dict) -> dict:
+    return {'username': r['username'], 'uid': r['uid'], 'full_name': r['full_name'], 'shell': r['shell'],
+            'groups': json.loads(r['groups_json'] or '[]'), 'hosts': json.loads(r['hosts_json'] or '[]'),
+            'samba': bool(r['samba']), 'locked': bool(r['locked']), 'remove_home': bool(r['remove_home']),
+            'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_by': r['updated_by'], 'updated_at': r['updated_at'],
+            'password_changed_at': r['password_changed_at'], 'removed_at': r['removed_at']}
+
+
+def listing(conn: Conn, removed: bool = False) -> list[dict]:
+    rows = conn.dicts('SELECT * FROM host_users ORDER BY username')
+    return [_row(r) for r in rows if removed or r['removed_at'] is None]
+
+
+def get(conn: Conn, username: str) -> dict:
+    r = conn.one('SELECT * FROM host_users WHERE username = :u', {'u': username})
+    if not r or r['removed_at'] is not None:
+        raise LookupError(f'no host user {username}')
+    return _row(r)
+
+
+def enrolled_hosts(conn: Conn) -> list[str]:
+    """Hosts a signed sync can reach: set up for deploys, and not monitoring-only (agentmonitor)."""
+    from . import deploy
+    from .agentmonitor import refusal
+    return [a['host'] for a in deploy.access(conn) if a['state'] == 'ready' and not refusal(conn, a['host'], 'host users')]
+
+
+def _groups(value) -> list[str]:
+    raw = value if isinstance(value, list) else re.split(r'[\s,]+', str(value or ''))
+    out = []
+    for g in raw:
+        g = str(g).strip()
+        if not g:
+            continue
+        if not GROUP.fullmatch(g):
+            raise HostUserError(f'{g!r} is not a group name (lower case letters, digits, _ and -, up to 32)')
+        if g not in out:
+            out.append(g)
+    if len(out) > 32:
+        raise HostUserError('at most 32 groups')
+    return out
+
+
+def _hosts(conn: Conn, value) -> list[str]:
+    raw = value if isinstance(value, list) else re.split(r'[\s,]+', str(value or ''))
+    want = [str(h).strip() for h in raw if str(h).strip()]
+    known = set(enrolled_hosts(conn))
+    out = []
+    for h in want:
+        if h not in known:
+            raise HostUserError(f'{h} is not a host set up for deploys')
+        if h not in out:
+            out.append(h)
+    return out
+
+
+def privileged(groups) -> list[str]:
+    return sorted(set(groups) & PRIVILEGED_GROUPS)
+
+
+def _check(conn: Conn, body: dict, current: dict | None) -> dict:
+    """The fields of a create (current None) or an edit, checked; an edit keeps what the body leaves out."""
+    cur = current or {}
+    out = {}
+    if current is None:
+        name = str(body.get('username') or '').strip()
+        if not USERNAME.fullmatch(name):
+            raise HostUserError('a username is lower case letters, digits, _ and -, starts with a letter or _, up to 32')
+        if name in RESERVED:
+            raise HostUserError(f'{name} is a system or StorageForge account, and is not managed here')
+        out['username'] = name
+    if 'uid' in body or current is None:
+        uid = body.get('uid')
+        if uid in (None, ''):
+            uid = cur.get('uid') if current else None
+        else:
+            try:
+                uid = int(uid)
+            except (TypeError, ValueError):
+                raise HostUserError('the UID is a number') from None
+            if not 1000 <= uid <= LAST_UID:
+                raise HostUserError(f'the UID is between 1000 and {LAST_UID}')
+        out['uid'] = uid
+    if 'full_name' in body:
+        fn = str(body.get('full_name') or '').strip()
+        if not FULL_NAME.fullmatch(fn):
+            raise HostUserError("a full name is letters, digits, spaces and . ' _ -, up to 64")
+        out['full_name'] = fn
+    if 'shell' in body:
+        sh = str(body.get('shell') or '/bin/bash')
+        if sh not in SHELLS:
+            raise HostUserError(f'the shell is one of {", ".join(SHELLS)}')
+        out['shell'] = sh
+    if 'groups' in body:
+        out['groups'] = _groups(body['groups'])
+    if 'hosts' in body:
+        out['hosts'] = _hosts(conn, body['hosts'])
+    for k in ('samba', 'locked', 'remove_home'):
+        if k in body:
+            out[k] = bool(body[k])
+    return out
+
+
+def _free_uid(conn: Conn) -> int:
+    taken = {r[0] for r in conn.all('SELECT uid FROM host_users WHERE uid IS NOT NULL')}
+    return next(u for u in range(FIRST_UID, LAST_UID + 1) if u not in taken)
+
+
+def _uid_clash(conn: Conn, uid: int | None, name: str):
+    if uid is None:
+        return
+    other = conn.scalar('SELECT username FROM host_users WHERE uid = :i AND username <> :u', {'i': uid, 'u': name})
+    if other:
+        raise HostUserError(f'UID {uid} is already {other}\'s')
+
+
+def create(conn: Conn, body: dict, by: str) -> dict:
+    f = _check(conn, body, None)
+    name = f['username']
+    old = conn.one('SELECT removed_at FROM host_users WHERE username = :u', {'u': name})
+    if old and old['removed_at'] is None:
+        raise HostUserError(f'{name} is already in the list')
+    uid = f['uid'] if f.get('uid') is not None else _free_uid(conn)
+    _uid_clash(conn, uid, name)
+    now = int(time.time())
+    params = {'u': name, 'i': uid, 'fn': f.get('full_name', ''), 'sh': f.get('shell', '/bin/bash'),
+              'g': json.dumps(f.get('groups', [])), 'h': json.dumps(f.get('hosts', [])), 'sm': int(f.get('samba', False)),
+              'lk': int(f.get('locked', False)), 'by': by, 't': now}
+    if old:      # made again after it was removed: the row comes back as new
+        conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
+                        locked = :lk, remove_home = 0, created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
+                        password_changed_at = NULL, removed_at = NULL WHERE username = :u""", params)
+    else:
+        conn.execute("""INSERT INTO host_users (username, uid, full_name, shell, groups_json, hosts_json, samba, locked, created_by,
+                                                created_at, updated_by, updated_at)
+                        VALUES (:u, :i, :fn, :sh, :g, :h, :sm, :lk, :by, :t, :by, :t)""", params)
+    return get(conn, name)
+
+
+def update(conn: Conn, name: str, body: dict, by: str) -> dict:
+    cur = get(conn, name)
+    f = _check(conn, body, cur)
+    if 'uid' in f:
+        _uid_clash(conn, f['uid'], name)
+    merged = {**cur, **f}
+    conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
+                    locked = :lk, updated_by = :by, updated_at = :t WHERE username = :u""",
+                 {'u': name, 'i': merged['uid'], 'fn': merged['full_name'], 'sh': merged['shell'], 'g': json.dumps(merged['groups']),
+                  'h': json.dumps(merged['hosts']), 'sm': int(merged['samba']), 'lk': int(merged['locked']), 'by': by,
+                  't': int(time.time())})
+    return get(conn, name)
+
+
+def remove(conn: Conn, name: str, remove_home: bool, by: str) -> None:
+    get(conn, name)
+    now = int(time.time())
+    conn.execute('UPDATE host_users SET removed_at = :t, remove_home = :rh, updated_by = :by, updated_at = :t WHERE username = :u',
+                 {'u': name, 'rh': int(remove_home), 'by': by, 't': now})
+
+
+def forget(conn: Conn, name: str) -> None:
+    """A removed account leaves the list for good: later syncs no longer take it off hosts."""
+    if not conn.one('SELECT 1 AS x FROM host_users WHERE username = :u AND removed_at IS NOT NULL', {'u': name}):
+        raise LookupError(f'{name} is not a removed host user')
+    conn.execute('DELETE FROM host_users WHERE username = :u', {'u': name})
+
+
+def mark_passwords(conn: Conn, names: list[str]) -> None:
+    now = int(time.time())
+    for n in names:
+        conn.execute('UPDATE host_users SET password_changed_at = :t WHERE username = :u', {'u': n, 't': now})
+
+
+# ── passwords ────────────────────────────────────────────────────────
+def generate_password(length: int = PASSWORD_LENGTH) -> str:
+    """Letters and digits (~110 bits at 20), with at least one of each kind, so a host's password rules take it."""
+    while True:
+        pw = ''.join(secrets.choice(ALPHABET) for _ in range(length))
+        if any(c.islower() for c in pw) and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+def check_password(pw: str) -> str:
+    if len(pw) < MIN_PASSWORD:
+        raise HostUserError(f'a password is at least {MIN_PASSWORD} characters')
+    if len(pw) > 256 or any(c in pw for c in '\n\r\0'):
+        raise HostUserError('a password is one line of at most 256 characters')
+    return pw
+
+
+def payload(passwords: dict[str, str]) -> bytes:
+    """What the sync script reads on stdin in an apply: the mark, PW NAME BASE64 per account, END."""
+    lines = ['SF-HOSTUSERS 1'] + [f'PW {n} ' + base64.b64encode(p.encode()).decode() for n, p in passwords.items()]
+    return ('\n'.join(lines) + '\nEND\n').encode()
+
+
+def _cell(v: str) -> str:
+    """A spreadsheet runs a cell that starts with = + - @ as a formula: such a value is written as text."""
+    v = str(v)
+    return "'" + v if v[:1] in ('=', '+', '-', '@', '\t', '\r') else v
+
+
+def csv_text(rows: list[dict], passwords: dict[str, str], hosts_of: dict[str, list[str]], at: int | None = None) -> str:
+    at = int(time.time()) if at is None else at
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator='\r\n')
+    w.writerow(['username', 'password', 'full_name', 'uid', 'samba', 'hosts', 'changed_at'])
+    for r in rows:
+        if r['username'] in passwords:
+            w.writerow([_cell(r['username']), _cell(passwords[r['username']]), _cell(r['full_name']), r['uid'] or '',
+                        'yes' if r['samba'] else 'no', _cell(' '.join(hosts_of.get(r['username'], []))), stamp])
+    return buf.getvalue()
+
+
+# ── on the hosts ─────────────────────────────────────────────────────
+def targets(conn: Conn, rows: list[dict] | None = None) -> dict[str, list[str]]:
+    """username -> the enrolled hosts it belongs on (an empty hosts list: all of them). Removed accounts belong nowhere."""
+    every = enrolled_hosts(conn)
+    rows = listing(conn) if rows is None else rows
+    return {r['username']: [h for h in every if not r['hosts'] or h in r['hosts']] for r in rows if r['removed_at'] is None}
+
+
+SYNC_BODY = r'''
+APPLY=0
+for a in "$@"; do [[ $a == --apply ]] && APPLY=1; done
+MODE=$( ((APPLY)) && echo apply || echo report )
+MARKS=/var/lib/storageforge/hostusers
+((EUID != 0)) && MARKS=${SF_HOSTUSERS_MARKS:-$MARKS}     # tests run it unprivileged; the signed runner runs it as root
+PROBLEMS=0
+ok() { printf '  ok        %s\n' "$*"; }
+missing() { printf '  missing   %s\n' "$*"; }
+doing() { printf '  ->        %s\n' "$*"; }
+info() { printf '  info      %s\n' "$*"; }
+conflict() { printf '  conflict  %s\n' "$*"; PROBLEMS=$((PROBLEMS + 1)); }
+section() { printf '\n== %s ==\n' "$*"; }
+
+declare -A PW=()
+if ((APPLY)) && [[ ! -t 0 ]] && IFS= read -r -t 10 line && [[ $line == "SF-HOSTUSERS 1" ]]; then
+  while IFS=" " read -r -t 10 tag name b64; do
+    [[ $tag == END ]] && break
+    [[ $tag == PW && $name =~ ^[a-z_][a-z0-9_-]{0,31}$ && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { conflict "a password on stdin was not in the expected form: skipped"; continue; }
+    PW[$name]=$b64
+  done
+fi
+line= b64=
+
+HAS_SMB=0; command -v smbpasswd >/dev/null 2>&1 && command -v pdbedit >/dev/null 2>&1 && HAS_SMB=1
+smb_known() { ((HAS_SMB)) && pdbedit -L 2>/dev/null | cut -d: -f1 | grep -qx "$1"; }
+mark_has() { [[ -f $MARKS/$1 ]] && grep -qx "$2" "$MARKS/$1"; }
+mark_add() { ((APPLY)) || return 0; (umask 077; mkdir -p "$MARKS"); mark_has "$1" "$2" || printf '%s\n' "$2" >>"$MARKS/$1"; }
+mark_del() { [[ -f $MARKS/$1 ]] || return 0; ((APPLY)) || return 0; grep -vx "$2" "$MARKS/$1" >"$MARKS/$1.new"; mv -f "$MARKS/$1.new" "$MARKS/$1"; }
+set_pw() {      # the value goes from the array through printf (a builtin) into a pipe: it is on no command line and nothing prints it
+  local u=$1 pw
+  pw=$(printf '%s' "${PW[$u]}" | base64 -d) || { conflict "$u: could not read its new password"; return 1; }
+  if printf '%s:%s\n' "$u" "$pw" | chpasswd; then ok "$u: password set"; else conflict "$u: chpasswd failed"; pw=; return 1; fi
+  if [[ $2 == 1 ]]; then
+    if ((HAS_SMB)); then
+      if printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a "$u" >/dev/null; then ok "$u: Samba password set"; mark_add "$u" samba
+      else conflict "$u: smbpasswd failed"; fi
+    else info "$u: Samba is not installed here, so there is no Samba password to set"; fi
+  fi
+  pw=
+}
+
+echo "host users · $MODE on $(uname -n)"
+nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin
+for i in "${!U_NAME[@]}"; do
+  u=${U_NAME[$i]} uid=${U_UID[$i]} gecos=${U_GECOS[$i]} sh=${U_SHELL[$i]} groups=${U_GROUPS[$i]} smb=${U_SAMBA[$i]}
+  lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]}
+  section "$u ($want)"
+  [[ $sh == /usr/sbin/nologin ]] && sh=$nologin
+  if id "$u" >/dev/null 2>&1; then cur_uid=$(id -u "$u"); else cur_uid=; fi
+  if [[ -n $cur_uid ]] && ((cur_uid < 1000)); then conflict "$u is a system account here (UID $cur_uid): not touched"; continue; fi
+
+  if [[ $want == absent ]]; then
+    [[ -z $cur_uid ]] && { ok "$u is not here"; [[ -f $MARKS/$u ]] && ((APPLY)) && rm -f -- "$MARKS/$u"; continue; }
+    if [[ ! -f $MARKS/$u ]]; then info "$u was here before StorageForge managed it: kept (remove it by hand if it should go)"; continue; fi
+    if ((APPLY)); then
+      if mark_has "$u" samba && smb_known "$u"; then doing "smbpasswd -x $u"; smbpasswd -x "$u" >/dev/null || conflict "$u: smbpasswd -x failed"; fi
+      pkill -KILL -u "$u" 2>/dev/null || true
+      if [[ $rmhome == 1 ]]; then doing "userdel -r $u"; userdel -r "$u" 2>/dev/null     # 12: the account went, its home did not all
+      else doing "userdel $u (home kept)"; userdel "$u"; fi
+      if id "$u" >/dev/null 2>&1; then conflict "$u: userdel failed"; else rm -f -- "$MARKS/$u"; ok "$u removed"; fi
+    else
+      missing "$u is still here (apply removes it$( [[ $rmhome == 1 ]] && echo ' and its home folder'))"
+    fi
+    continue
+  fi
+
+  if [[ -z $cur_uid ]]; then
+    if [[ -n $uid ]] && getent passwd "$uid" >/dev/null 2>&1; then
+      conflict "UID $uid is already $(getent passwd "$uid" | cut -d: -f1) here: $u not made (give it another UID)"; continue
+    fi
+    if ((APPLY)); then
+      doing "useradd $u${uid:+ (UID $uid)}"
+      if getent group "$u" >/dev/null 2>&1; then grp=(-g "$u"); else grp=(-U); fi
+      if useradd -m ${uid:+-u "$uid"} "${grp[@]}" -s "$sh" -c "$gecos" "$u"; then
+        (umask 077; mkdir -p "$MARKS"; : >"$MARKS/$u"); ok "$u made (UID $(id -u "$u"))"
+        [[ -n ${PW[$u]+x} ]] || { passwd -l "$u" >/dev/null 2>&1; info "$u has no password yet: it cannot sign in with one until a password is set"; }
+      else conflict "$u: useradd failed"; continue; fi
+    else
+      missing "$u is not here${uid:+ (would be UID $uid)}"
+    fi
+  else
+    ok "$u is here (UID $cur_uid)"
+    [[ -n $uid && $cur_uid != "$uid" ]] && info "$u has UID $cur_uid here, not $uid: files on shared folders may look like someone else's (not renumbered: that would orphan its files)"
+    cur_sh=$(getent passwd "$u" | cut -d: -f7)
+    if [[ $cur_sh != "$sh" ]]; then
+      if ((APPLY)); then doing "usermod -s $sh $u"; usermod -s "$sh" "$u" || conflict "$u: could not change its shell"; else missing "$u: shell $cur_sh, wants $sh"; fi
+    fi
+    cur_gecos=$(getent passwd "$u" | cut -d: -f5)
+    if [[ $cur_gecos != "$gecos" ]]; then
+      if ((APPLY)); then usermod -c "$gecos" "$u" && ok "$u: full name set" || conflict "$u: could not set its full name"; else missing "$u: full name differs"; fi
+    fi
+  fi
+  ((APPLY)) || id "$u" >/dev/null 2>&1 || { [[ -n $groups ]] && info "$u would join: ${groups//,/ }"; continue; }
+  id "$u" >/dev/null 2>&1 || continue
+
+  IFS=, read -r -a want_groups <<<"$groups"
+  member=" $(id -nG "$u" 2>/dev/null) "
+  for g in "${want_groups[@]}"; do
+    [[ -z $g ]] && continue
+    if ! getent group "$g" >/dev/null 2>&1; then
+      if ((APPLY)); then
+        if [[ $g == sfshare ]] && ! getent group 2900 >/dev/null 2>&1; then doing "groupadd -g 2900 sfshare"; groupadd -g 2900 sfshare
+        else doing "groupadd $g"; groupadd "$g"; fi || { conflict "could not make group $g"; continue; }
+      else missing "group $g (apply makes it)"; continue; fi
+    fi
+    if [[ $member == *" $g "* ]]; then ok "$u is in $g"
+    elif ((APPLY)); then doing "usermod -aG $g $u"; usermod -aG "$g" "$u" && mark_add "$u" "group $g" || conflict "$u: could not join $g"
+    else missing "$u is not in $g"; fi
+  done
+  if [[ -f $MARKS/$u ]]; then      # groups StorageForge added before and the list no longer has
+    while read -r tag g; do
+      [[ $tag == group && -n $g && ",$groups," != *",$g,"* ]] || continue
+      if [[ $member == *" $g "* ]]; then
+        if ((APPLY)); then doing "gpasswd -d $u $g"; gpasswd -d "$u" "$g" >/dev/null && mark_del "$u" "group $g" || conflict "$u: could not leave $g"
+        else missing "$u is still in $g (StorageForge added it; the list no longer has it)"; fi
+      else mark_del "$u" "group $g"; fi
+    done < <(cat -- "$MARKS/$u")
+  fi
+
+  [[ -n ${PW[$u]+x} ]] && set_pw "$u" "$smb"
+  if [[ $smb == 1 ]]; then
+    if ! ((HAS_SMB)); then info "$u: Samba is not installed here"
+    elif smb_known "$u"; then ok "$u has a Samba account"
+    elif [[ -z ${PW[$u]+x} ]]; then missing "$u has no Samba account yet: set its password (or rotate) to make one"; fi
+  elif mark_has "$u" samba && smb_known "$u"; then
+    if ((APPLY)); then doing "smbpasswd -x $u"; smbpasswd -x "$u" >/dev/null && mark_del "$u" samba || conflict "$u: smbpasswd -x failed"
+    else missing "$u still has the Samba account StorageForge made"; fi
+  fi
+
+  # locked: no password sign-in and an expired account, so its SSH keys stop too (a password set above is locked again here)
+  st=$(passwd -S "$u" 2>/dev/null | awk '{print $2}')
+  if [[ $lock == 1 ]]; then
+    if mark_has "$u" locked && [[ $st == L || $st == LK ]] && [[ -z ${PW[$u]+x} ]]; then ok "$u is locked"
+    elif ((APPLY)); then
+      doing "usermod -L -e 1 $u"
+      if usermod -L -e 1 "$u"; then mark_add "$u" locked; smb_known "$u" && smbpasswd -d "$u" >/dev/null; else conflict "$u: could not lock it"; fi
+    else missing "$u is not locked"; fi
+  elif mark_has "$u" locked; then
+    if ((APPLY)); then
+      doing "usermod -U -e '' $u"
+      usermod -e '' "$u" || conflict "$u: could not take its expiry off"
+      usermod -U "$u" >/dev/null 2>&1 || info "$u has no password to unlock: set one"
+      smb_known "$u" && smbpasswd -e "$u" >/dev/null
+      mark_del "$u" locked
+    else missing "$u is locked (StorageForge locked it; the list no longer does)"; fi
+  fi
+done
+PW=()
+echo
+if ((PROBLEMS)); then echo "$PROBLEMS problem(s)"; exit 1; fi
+'''
+
+
+def sync_script(conn: Conn, host: str, rows: list[dict] | None = None) -> str:
+    """The bash script that makes host's accounts match the list: present where the account belongs on host, absent elsewhere."""
+    rows = listing(conn, removed=True) if rows is None else rows
+    where = targets(conn, rows)
+    q = shlex.quote
+    cols = {k: [] for k in ('NAME', 'UID', 'GECOS', 'SHELL', 'GROUPS', 'SAMBA', 'LOCKED', 'STATE', 'RMHOME')}
+    for r in rows:
+        present = r['removed_at'] is None and host in where.get(r['username'], [])
+        for k, v in (('NAME', r['username']), ('UID', r['uid'] or ''), ('GECOS', r['full_name']), ('SHELL', r['shell']),
+                     ('GROUPS', ','.join(r['groups'])), ('SAMBA', int(r['samba'])), ('LOCKED', int(r['locked'])),
+                     ('STATE', 'present' if present else 'absent'), ('RMHOME', int(r['remove_home']))):
+            cols[k].append(q(str(v)))
+    header = ('#!/usr/bin/env bash\n'
+              '# Written by StorageForge: the host accounts list (hostusers.py). Passwords come on stdin, never in this script.\n'
+              'set -u\nexport LC_ALL=C\n'
+              + ''.join(f'U_{k}=({" ".join(v)})\n' for k, v in cols.items()))
+    return header + SYNC_BODY
+
+
+def deploy_items(conn: Conn, mode: str, passwords: dict[str, str] | None = None) -> list[dict]:
+    """One signed run per enrolled host. passwords go to each host the account belongs on, on stdin, in an apply only."""
+    rows = listing(conn, removed=True)
+    where = targets(conn, rows)
+    args = ['--apply'] if mode == 'apply' else []
+    items = []
+    for h in enrolled_hosts(conn):
+        it = {'host': h, 'script': sync_script(conn, h, rows), 'args': args, 'kind': KIND, 'ref': 'all', 'mode': mode, 'phase': 0,
+              'timeout': 600}
+        mine = {n: p for n, p in (passwords or {}).items() if h in where.get(n, [])}
+        if mode == 'apply' and mine:
+            it['data'] = payload(mine)
+        items.append(it)
+    return items
