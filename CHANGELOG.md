@@ -2,6 +2,12 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Security
+- **The edge controller's page signs out when left open** (Forgejo #21). Its status poll went through the sign-in check every 30 seconds, which counted as use, so the 30-minute inactivity limit never ran out. Now the page stops polling after 5 minutes without input, warns "signing out in 60 s" after 15 minutes without input, then ends the session at the sign-in service and empties itself. Input in another tab of the page keeps you signed in, and signing out in one tab empties the others. Set the time with `storageforge-edge authelia idle --minutes N` (5 to 30).
+- **"Remember me" is off** on the edge controller's sign-in and on the exit portals. A remembered session lasted a month and skipped the inactivity limit, which overrode the 8-hour limit. The portals no longer offer the option.
+
 ## 0.6.15.8 — 2026-12-17
 
 ### Added
