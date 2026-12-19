@@ -560,7 +560,7 @@ class EdgeRoles(unittest.TestCase):
              'docker/edge-site/compose.yml': 'services: {site: {}}\n',
              'docker/edge-site/compose.dns.yml': 'services: {site: {}}\n'}
 
-    run_it, here, on = Installer.run_it, Installer.here, Installer.on
+    here, on = Installer.here, Installer.on
 
     def setUp(self):
         Installer.setUp(self)
@@ -568,23 +568,47 @@ class EdgeRoles(unittest.TestCase):
             (self.upstream / name).parent.mkdir(parents=True, exist_ok=True)
             (self.upstream / name).write_text(text)
         self.on('v0.5.4-proxy')
-        # The stand-in docker reads the compose files it was given (-f) aside, and answers `release --controller` from ./controller
+        # The stand-in docker reads the compose files it was given (-f) aside, answers `release --controller` from ./controller (as
+        # the node does: asked each time, nothing kept), and `ready` as ./notready says for the release running (ready_left: ready
+        # that many more times, then not). A build may change the controller's answer (./controller_after_build) or the clock
+        # (./clock_after_build) while it runs.
         (self.bin / 'docker').write_text(f'''#!/bin/sh
 version=$(sed -n "s/^__version__ = '\\(.*\\)'$/\\1/p" storageforge_index/__init__.py 2>/dev/null)
 echo "$version: $*" >> {self.tmp}/calls
 args=$(echo "$*" | sed 's/ -f [^ ]*//g')
 case "$args" in
   "compose exec -T "*" release --controller") echo "$*" >> {self.tmp}/asked; [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
-  "compose build"*) ! grep -qx "$version" {self.tmp}/unbuildable 2>/dev/null ;;
+  "compose exec -T "*" ready"*)
+    echo "$*" >> {self.tmp}/ready_asked
+    if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/notready 2>/dev/null; then echo "nginx: not ready: nothing answers on port 80"; exit 1; fi
+    if [ -f {self.tmp}/ready_left ]; then
+      left=$(cat {self.tmp}/ready_left)
+      [ "$left" -gt 0 ] || {{ echo "bundle: not ready: its loop has not finished a round lately"; exit 1; }}
+      echo $((left - 1)) > {self.tmp}/ready_left
+    fi
+    echo "bundle: ready" ;;
+  "compose build"*)
+    [ ! -e {self.tmp}/controller_after_build ] || mv {self.tmp}/controller_after_build {self.tmp}/controller
+    [ ! -e {self.tmp}/clock_after_build ] || mv {self.tmp}/clock_after_build {self.tmp}/clock
+    ! grep -qx "$version" {self.tmp}/unbuildable 2>/dev/null ;;
   "compose up"*) echo "$version" > {self.tmp}/running ;;
-  "compose ps -q") echo c1 ;;
+  "compose ps -q"|"compose ps -q edge") echo c1 ;;
   "builder prune -f") ;;
+  inspect*"else}}}}none{{{{end}}}}"*) if [ -e {self.tmp}/nohealthcheck ]; then echo "running none"; else echo "running healthy"; fi ;;
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
+        # The host's clock, as ./clock says it (HHMM) once a test sets one
+        (self.bin / 'date').write_text(f'''#!/bin/sh
+if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else exec /usr/bin/date "$@"; fi
+''')
+        (self.bin / 'date').chmod(0o755)
+
+    def run_it(self, mode, **env):
+        return Installer.run_it(self, mode, **{'STORAGEFORGE_UPDATE_SETTLE': '0', **env})
 
     def calls(self):
-        return [c for c in Installer.calls(self) if 'release --controller' not in c]
+        return [c for c in Installer.calls(self) if 'release --controller' not in c and ' ready' not in c]
 
     def proxy(self, version, **kw):
         release(self.upstream, version, tag=f'v{version}-proxy', **kw)
@@ -634,7 +658,7 @@ esac
         for mode in ('check', 'apply'):
             got = self.run_it(mode, STORAGEFORGE_UPDATE_ROLE='exit')
             self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
-            self.assertIn('has not said which release it runs', got.stdout)
+            self.assertIn('could not say now, signed and fresh, which release it runs', got.stdout)
         self.controller('latest; rm -rf /')
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
         self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), 'not a release: nothing taken')
@@ -667,6 +691,95 @@ esac
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
         self.assertEqual(self.calls()[-1], '0.5.4: compose -f docker/edge-exit/compose.yml up -d --remove-orphans --no-build')
         self.assertNotIn('builder prune', ' '.join(self.calls()), 'nothing is pruned when it did not go through')
+
+    def exit_ready_for(self, version):
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy(version)
+        self.controller(version)
+
+    def test_an_exit_that_runs_but_is_not_ready_goes_back(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')                    # running and healthy to Docker, but nginx does not answer
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('0.5.5-proxy did not become ready within 1 seconds and stay ready for 0 seconds (nginx: not ready: nothing '
+                      'answers on port 80): going back to 0.5.4', got.stderr)
+        self.assertIn('0.5.4 is running again', got.stderr)
+        self.assertEqual(self.calls()[-1], '0.5.4: compose -f docker/edge-exit/compose.yml up -d --remove-orphans --no-build')
+        self.assertIn('exec -T exit storageforge-edge-exit ready', (self.tmp / 'ready_asked').read_text())
+
+    def test_an_exit_that_stops_being_ready_while_it_settles_goes_back(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'ready_left').write_text('2\n')                       # ready twice, then its loop hangs
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has not finished a round lately', got.stderr)
+        (self.tmp / 'ready_left').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertGreater(len((self.tmp / 'ready_asked').read_text().splitlines()), 3, 'asked again and again while it settles')
+
+    def test_a_nameserver_exit_is_asked_about_its_nameserver(self):
+        self.exit_ready_for('0.5.5')
+        (self.clone / 'docker/edge-exit/compose.nameserver.yml').write_text('services: {exit: {}}\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn('exec -T exit storageforge-edge-exit ready --nameserver', (self.tmp / 'ready_asked').read_text())
+
+    def test_a_site_that_runs_but_is_not_ready_goes_back(self):
+        (self.clone / 'docker/edge-site/.env').write_text('')
+        self.proxy('0.5.5')
+        self.controller('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='site', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('exec -T site storageforge-edge-site ready', (self.tmp / 'ready_asked').read_text())
+
+    def test_a_controller_without_a_passing_health_check_goes_back(self):
+        (self.clone / '.env').write_text('STORAGEFORGE_EDGE_DOMAIN=edge.example.net\n')
+        self.proxy('0.5.5')
+        (self.tmp / 'nohealthcheck').touch()                              # running, and no health check says it is healthy
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the controller does not pass its health check', got.stderr)
+        (self.tmp / 'nohealthcheck').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_a_controller_rolled_back_during_the_build_holds_the_restart(self):
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy('0.5.5')
+        self.proxy('0.5.6')
+        self.controller('0.5.6')
+        (self.tmp / 'controller_after_build').write_text('0.5.5\n')         # the controller went back while this one built
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the controller runs 0.5.5 now, older than 0.5.6-proxy: 0.5.6-proxy is built but not started, 0.5.4 keeps running', got.stdout)
+        self.assertEqual([c for c in self.calls() if ' up ' in c], [], 'nothing was restarted')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')         # the next run asks again, and takes what it runs now
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn('0.5.6-proxy is released, newer than 0.5.5, which the controller runs', got.stdout)
+
+    def test_a_controller_that_cannot_be_reached_before_the_restart_holds_it(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'controller_after_build').write_text('')                 # disconnected: the node gives no release
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the controller could not say now, signed and fresh, which release it runs: 0.5.5-proxy is built but not started',
+                      got.stdout)
+        self.assertEqual([c for c in self.calls() if ' up ' in c], [])
+
+    def test_a_window_that_closes_during_the_build_holds_the_restart(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'clock').write_text('0330\n')
+        (self.tmp / 'clock_after_build').write_text('0501\n')               # the build ran past the window
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the quiet window 03:00-05:00 has closed (it is 05:01 here): 0.5.5-proxy is built but not started', got.stdout)
+        self.assertEqual([c for c in self.calls() if ' up ' in c], [], 'the public exit was not restarted outside its window')
+        (self.tmp / 'clock').write_text('0400\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
     @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
     def test_signatures_are_checked_for_a_node_as_for_the_stack(self):

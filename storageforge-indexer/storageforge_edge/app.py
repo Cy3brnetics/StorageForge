@@ -5,6 +5,7 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     GET  /api/v1/tls       the certificate's SHA-256, signed with the controller's hybrid key: what a node pins it by
     POST /api/v1/enrol     a node joins with its token and public keys (controller.Controller.enrol)
     POST /api/v1/bundle    a node fetches its newest bundle, by a signed request
+    POST /api/v1/release   the release this controller runs, signed for the node that asks by a signed request (its updater's ceiling)
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
     POST /api/v1/logs      a node sends a batch of its log lines and its status, by a signed request (logship.py)
     POST /api/v1/acme-dns  an exit's DNS-01 proof for a certificate it gets over DNS-01, by a signed request (edgedns.acme_txt)
@@ -14,7 +15,7 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     POST /api/v1/admin/adopt   a main controller redeems a one-time admin token and has its key pinned (admin.py)
     POST /api/v1/admin     a main controller's signed request: status, a backup, or a plan of the few kinds a deploy needs (admin.py)
 
-The nodes' own listener (create_app(..., nodes_only=True), `serve --nodes-listen`) has the first six and the two worker routes, and
+The nodes' own listener (create_app(..., nodes_only=True), `serve --nodes-listen`) has the first seven and the two worker routes, and
 nothing else: it is what the controller's link forwards to from the controller's edge network address (link.py), so it is where every
 node calls once it has enrolled, and where they enrol over the edge network (tokens.py, sfe2). A pull that comes to the controller's own address instead is
 noted (the node-public-url alert), and once a node has called over the edge network, the controller's own address refuses it.
@@ -102,8 +103,13 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None, no
     @node_route('/api/v1/bundle', ('POST',))
     def bundle():
         with controller.connect() as conn:
-            # release: the controller's own, which a node's updater takes as the newest it may install (node.note_controller_release)
-            return jsonify(bundle=controller.fetch_bundle(conn, body(), via=via), release=__version__)
+            return jsonify(bundle=controller.fetch_bundle(conn, body(), via=via))
+
+    @node_route('/api/v1/release', ('POST',))
+    def release():
+        # the release this controller runs, signed for the node that asks: its updater takes nothing newer (Controller.release_statement)
+        with controller.connect() as conn:
+            return jsonify(controller.release_statement(conn, body(), via=via))
 
     @node_route('/api/v1/report', ('POST',))
     def report():

@@ -58,6 +58,8 @@ from . import bundles, edgenet, keys, seal, tls, tokens
 DEFAULT_STATE = '/var/lib/storageforge-edge-node'
 # A release as the controller says it (its storageforge_index.__version__): 0.6.16, or 0.6.15.8
 RELEASE = re.compile(r'[0-9]{1,5}(\.[0-9]{1,5}){2,3}')
+RELEASE_FRESH = 120         # seconds a controller's release statement is taken for, either side of now
+READY_FILE = 'ready.json'   # in the exit's or the site's run folder: what its loop last did, for `ready` (the updater's readiness)
 DEFAULT_ROOT = '/etc/storageforge-edge'
 COMMAND_TIMEOUT = 120
 OUTPUT_TAIL = 1500
@@ -427,13 +429,33 @@ class Node:
         """A batch of logs and status (logship.py), signed as every request is. (status, the controller's answer)."""
         return transport('/api/v1/logs', self.signed('logs', now, logs=batch))
 
-    def note_controller_release(self, release) -> None:
-        """The release the controller runs, as its bundle answer says it (from 0.6.16 on), kept in node.json: the host's updater
-        (docker/update/storageforge-update, `release --controller`) installs no release newer than it, so a node never runs ahead
-        of the controller that compiles its bundles. A controller that does not say it leaves what was kept."""
-        if isinstance(release, str) and RELEASE.fullmatch(release) and self.state.get('controller_release') != release:
-            self.state['controller_release'] = release
-            self.save()
+    def controller_release(self, transport, now: int | None = None) -> str:
+        """The release the controller runs, asked now: its answer is a statement signed with the controller's pinned key, for this
+        node, over the nonce of this request and a time no more than RELEASE_FRESH seconds from now. Nothing is kept: a controller
+        that went back to an older release says the older one, and one that cannot be reached says none (NodeError). The host's
+        updater (docker/update/storageforge-update, `release --controller`) installs no release newer than this."""
+        now = int(now if now is not None else time.time())
+        envelope = self.signed('release', now)
+        status, answer = transport('/api/v1/release', envelope)
+        if status != 200:
+            raise NodeError(f'the controller answered {status}: {str(answer.get("error", ""))[:200]}')
+        if not isinstance(answer, dict) or set(answer) != {'statement', 'signature'} or not isinstance(answer['statement'], dict):
+            raise NodeError('the controller\'s answer is not a signed release statement')
+        st = answer['statement']
+        try:
+            keys.verify(self.state['controller_public'], keys.NS_RELEASE, keys.canonical(st), answer['signature'])
+        except (keys.EdgeSignError, ValueError) as exc:
+            raise NodeError(f'the release statement is not signed by the pinned controller key: {exc}') from None
+        if set(st) != {'purpose', 'release', 'node', 'nonce', 'ts', 'controller'} or st['purpose'] != 'release':
+            raise NodeError('the release statement has not exactly purpose, release, node, nonce, ts and controller')
+        if st['node'] != self.name or st['nonce'] != envelope['request']['nonce'] \
+                or st['controller'] != self.state['controller_fingerprint']:
+            raise NodeError('the release statement answers another question (another node, nonce or controller): a replay')
+        if type(st['ts']) is not int or abs(now - st['ts']) > RELEASE_FRESH:
+            raise NodeError(f'the release statement is more than {RELEASE_FRESH} seconds old or ahead: check the clocks')
+        if not isinstance(st['release'], str) or not RELEASE.fullmatch(st['release']):
+            raise NodeError('the release statement names no release')
+        return st['release']
 
     def take(self, bundle, run=run_command) -> dict | None:
         """A bundle the controller gave (a pull's answer, or the enrolment's), verified and applied. None when it is the one in use
@@ -465,7 +487,6 @@ class Node:
         status, answer = transport('/api/v1/bundle', self.signed('bundle', now))
         if status != 200:
             return {'serial': last, 'ok': False, 'reason': f'the controller answered {status}: {answer.get("error", "")}', 'reported': False}
-        self.note_controller_release(answer.get('release'))
         rep = self.take(answer.get('bundle'), run)
         if rep is None:
             owed = self.state.get('unreported')
@@ -568,13 +589,17 @@ def join_with(path, token_text: str, root=DEFAULT_ROOT, url: str = '', run=run_c
     raise NodeError('the controller was not reached over the edge network')
 
 
-def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr, after=None) -> None:
+def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr, after=None,
+              mark=None) -> None:
     """Pulls every `every` seconds, for ever or for `rounds`. An unreachable controller is said and tried again: the node goes on
-    serving what it has (rule 16). after(): what the node does after each pull (a site connector ships its status, logship.py)."""
+    serving what it has (rule 16). after(): what the node does after each pull (a site connector ships its status, logship.py).
+    mark(pulled): told after each round whether the controller answered its pull (the readiness file, mark_ready)."""
     done = 0
     while rounds is None or done < rounds:
+        pulled = False
         try:
             result = node.pull_once(transport)
+            pulled = reached(result)
             print(f'{node.name}: {"ok" if result["ok"] else "failed"}: {result["reason"].splitlines()[0]}', file=out)
         except (OSError, ValueError, NodeError) as exc:
             print(f'{node.name}: the controller could not be reached: {exc}', file=out)
@@ -583,6 +608,8 @@ def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = Non
                 after()
             except (OSError, ValueError, NodeError) as exc:
                 print(f'{node.name}: shipping its status failed: {exc}', file=out)
+        if mark is not None:
+            mark(pulled)
         done += 1
         if rounds is None or done < rounds:
             sleep(every)
@@ -594,21 +621,112 @@ def this_release() -> str:
     return __version__
 
 
-def release_cmd(state, controller: bool, out=None) -> int:
-    """`release`: this node's release; with --controller, the release its controller last said it runs, or exit status 3 when
-    it has not said one yet (a controller older than 0.6.16, or no pull since). docker/update/storageforge-update reads it."""
+def reached(result: dict) -> bool:
+    """Whether a pull_once result is the controller's answer (applied, up to date or a bundle that failed), not a refusal."""
+    return not str(result.get('reason', '')).startswith('the controller answered')
+
+
+def ask_transport(node: Node):
+    """The controller as node.transport() reaches it, for a command run beside the node's own loop: it writes nothing to the
+    node's state (a new certificate the controller signs for is taken for this question only), so the loop's state is never
+    overwritten by an older copy of it."""
+    def call(path: str, payload: dict) -> tuple[int, dict]:
+        last = None
+        for url in node.urls():
+            try:
+                return HttpsTransport(url, pin=node.state.get('tls_sha256'), controller_public=node.state['controller_public'])(path, payload)
+            except (OSError, NodeError) as exc:
+                last = exc
+        raise last or NodeError('this node has no address for its controller')
+    return call
+
+
+def release_cmd(state, controller: bool, out=None, transport=None) -> int:
+    """`release`: this node's release; with --controller, the release its controller runs, asked now and taken only signed by
+    the pinned controller key and fresh (Node.controller_release), or exit status 3 when it cannot be had: a controller that is
+    not reached, is older than 0.6.16 (it has no /api/v1/release) or answers anything else. Nothing kept from before is ever
+    used. docker/update/storageforge-update reads it just before it chooses a release and again just before it restarts."""
     out = out or sys.stdout
     if not controller:
         print(this_release(), file=out)
         return 0
     try:
-        got = Node(state).state.get('controller_release')
-    except (NodeError, OSError, ValueError):
-        got = None
-    if not (isinstance(got, str) and RELEASE.fullmatch(got)):
-        print('the controller has not said its release yet', file=sys.stderr)
+        n = Node(state)
+        got = n.controller_release(transport or ask_transport(n))
+    except (NodeError, OSError, ValueError, KeyError) as exc:
+        print(f'the controller\'s release could not be had now: {exc}', file=sys.stderr)
         return 3
     print(got, file=out)
+    return 0
+
+
+# ── readiness, for the host's updater ───────────────────────────────
+def clear_ready(run) -> None:
+    """At the start of the exit's or the site's loop: what an earlier start said is not this one's."""
+    with contextlib.suppress(FileNotFoundError):
+        (Path(run) / READY_FILE).unlink()
+
+
+def mark_ready(run, node: Node, started: tuple[bool, str], failed_before, pulled: bool, now: int | None = None) -> None:
+    """After each round of the loop: this release, when, how the set in use was taken at the start (started: (ok, what was said)),
+    the failed bundle there was at the start (failed_before: its serial or None, so a bundle the release before refused is not
+    held against this one), and whether the controller answered this round's pull. `ready` reads it."""
+    data = {'release': this_release(), 'at': int(now if now is not None else time.time()), 'pid': os.getpid(),
+            'started': bool(started[0]), 'started_said': str(started[1])[:300], 'failed_before': failed_before, 'pulled': bool(pulled),
+            'applied': node.state.get('last_applied')}
+    run = Path(run)
+    tmp = run / f'.{READY_FILE}.{secrets.token_hex(4)}'
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, run / READY_FILE)
+
+
+def failed_serial(node: Node):
+    failed = node.state.get('last_failed')
+    return failed.get('serial') if isinstance(failed, dict) and type(failed.get('serial')) is int else None
+
+
+def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[bool, str, dict]:
+    """(ready, why, what the loop said): the loop of this release has run since it started, ran lately, took the set in use at
+    its start, and applied the newest bundle it was given since, or was given none."""
+    now = int(now if now is not None else time.time())
+    try:
+        data = json.loads((Path(run) / READY_FILE).read_text())
+        if not isinstance(data, dict):
+            raise ValueError
+    except FileNotFoundError:
+        return False, 'its loop has not finished a round since it started', {}
+    except (OSError, ValueError):
+        return False, f'{READY_FILE} cannot be read', {}
+    if data.get('release') != this_release():
+        return False, f'its loop runs {data.get("release")}, not {this_release()}', data
+    if type(data.get('at')) is not int or now - data['at'] > max(180, 3 * every):
+        return False, 'its loop has not finished a round lately: it is stuck or stopped', data
+    if not data.get('started'):
+        return False, f'the set in use was not taken at the start: {data.get("started_said")}', data
+    last = node.state.get('last_applied')
+    if type(last) is not int or last < 1:
+        return False, 'no bundle is applied', data
+    failed = failed_serial(node)
+    if failed is not None and failed > last and failed != data.get('failed_before'):
+        reason = str((node.state.get('last_failed') or {}).get('reason', '')).splitlines()[:1]
+        return False, f'bundle {failed} failed: {reason[0] if reason else "no reason given"}', data
+    cur = Path(node.state['root']) / 'current'
+    if not cur.is_symlink() or os.readlink(cur) != f'sets/{last}' or not cur.is_dir():
+        return False, f'the set in use is not bundle {last}', data
+    return True, f'bundle {last} applied', data
+
+
+def ready_cmd(checks, out=None) -> int:
+    """`ready`: each (name, check) in turn, check() -> (ok, why); exit status 0 when every one passes, 1 at the first that does not."""
+    out = out or sys.stdout
+    for name, check in checks:
+        try:
+            ok, why = check()
+        except (NodeError, OSError, ValueError, KeyError) as exc:
+            ok, why = False, str(exc)
+        print(f'{name}: {"ready" if ok else "not ready"}: {why}', file=out)
+        if not ok:
+            return 1
     return 0
 
 
