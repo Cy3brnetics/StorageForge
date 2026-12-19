@@ -1726,7 +1726,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     n = edgenode.Node(state)
     n.on_switched = lambda: print(f'edge exit: the controller is reached over the edge network only now; {reload(state, Path(n.state["root"]))[1]}',
                                   file=out)
-    print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
+    edgenode.clear_ready(run_dir())
+    failed_before = edgenode.failed_serial(n)
+    started = reload(state, Path(n.state['root']))
+    print(f'edge exit: {started[1]}', file=out)
     AuditSink()
     pinauth = exitpin.PinAuth(state)
     pinauth.start()
@@ -1755,8 +1758,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     secondary = exitdns.Secondary(state, run_dir(), out)
     doh = exitdoh.Service(dns, certs_dir(state), logs_dir(), out)
     while True:
+        pulled = False
         try:
             result = n.pull_once(transport)
+            pulled = edgenode.reached(result)
             print(f'{n.name}: {"ok" if result["ok"] else "failed"}: {result["reason"].splitlines()[0]}', file=out)
         except (OSError, ValueError, edgenode.NodeError) as exc:
             print(f'{n.name}: the controller could not be reached: {exc}', file=out)
@@ -1814,6 +1819,10 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                 print(f'{n.name}: its logs were not taken ({shipped["status"]}): {shipped["error"]}', file=out)
         except (OSError, ValueError, edgenode.NodeError) as exc:
             print(f'{n.name}: its logs could not be shipped: {exc}', file=out)
+        try:
+            edgenode.mark_ready(run_dir(), n, started, failed_before, pulled)
+        except OSError as exc:
+            print(f'edge exit: its readiness could not be written: {exc}', file=out)
         time.sleep(every)
 
 
@@ -1969,6 +1978,72 @@ def route(state: Path, name: str) -> tuple[bool, str]:
     return True, '; '.join(said)
 
 
+# ── ready: what the host's updater waits for after it restarts the exit ──
+def nginx_answers(port: int = 80, timeout: float = 15) -> tuple[bool, str]:
+    """Whether nginx answers HTTP on this exit's port 80: a certificate check's path, which every set serves (common/acme.conf),
+    for a name it does not serve, so no resource and no target is asked."""
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout) as s:
+            s.sendall(b'GET /.well-known/acme-challenge/sfe-ready HTTP/1.0\r\nHost: sfe-ready.invalid\r\n\r\n')
+            first = s.recv(64)
+    except OSError as exc:
+        return False, f'nothing answers on port {port}: {exc}'
+    if not first.startswith(b'HTTP/'):
+        return False, f'port {port} answered, but not with HTTP'
+    line = first.split(b'\r\n')[0].decode('ascii', 'replace')[:40]
+    return True, f'nginx answers on port {port} ({line})'
+
+
+def soa_query(zone: str, qid: int) -> bytes:
+    labels = [part.encode('idna') for part in zone.rstrip('.').split('.') if part]
+    return (qid.to_bytes(2, 'big') + b'\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+            + b''.join(bytes([len(part)]) + part for part in labels) + b'\x00' + b'\x00\x06\x00\x01')
+
+
+def nameserver_answers(state: Path, port: int = exitdns.PORT, timeout: float = 5) -> tuple[bool, str]:
+    """Whether NSD answers on port 5300 (published as 53), with authority, for the SOA of a domain the set in use gives this exit.
+    An exit given no domain yet has nothing to answer for: NSD is not started then, and that is not a fault."""
+    files = current_set(state) or {}
+    text = files.get(exitdns.FILE)
+    if not text:
+        return True, 'the set in use gives this exit no domain: nothing to answer for yet'
+    try:
+        zones = [z['name'] for z in exitdns.parse(text)['zones']]
+    except (exitdns.DnsConfError, KeyError, TypeError) as exc:
+        return False, f'{exitdns.FILE}: {exc}'
+    if not zones:
+        return True, 'the set in use gives this exit no domain: nothing to answer for yet'
+    zone = zones[0]
+    qid = int.from_bytes(os.urandom(2), 'big')
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.connect(('127.0.0.1', port))
+            s.send(soa_query(zone, qid))
+            got = s.recv(4096)
+    except (OSError, UnicodeError) as exc:
+        return False, f'NSD does not answer on port {port} for {zone}: {exc}'
+    if len(got) < 12 or int.from_bytes(got[:2], 'big') != qid or not got[2] & 0x80:
+        return False, f'port {port} gave no answer to the question for {zone}'
+    rcode, aa = got[3] & 0x0F, bool(got[2] & 0x04)
+    if rcode != 0 or not aa:
+        return False, f'NSD answers for {zone} without authority (rcode {rcode}): it has not taken the zone'
+    return True, f'NSD answers on port {port} for {zone}, with authority'
+
+
+def ready(state: Path, nameserver: bool, out=None) -> int:
+    """`ready`: the exit is serving as this release, which docker/update/storageforge-update waits for before it keeps a release:
+    its loop has run since it started and lately, it took the set in use at the start and the newest bundle since, nginx
+    answers, and with --nameserver (the exit publishes 53: compose.nameserver.yml) NSD answers for its domains. Exit status 1
+    at the first that does not hold."""
+    n = edgenode.Node(state)
+    every = float(_env('STORAGEFORGE_EDGE_PULL_EVERY', '60'))
+    checks = [('bundle', lambda: edgenode.loop_ready(run_dir(), n, every)[:2]), ('nginx', nginx_answers)]
+    if nameserver:
+        checks.append(('nameserver', lambda: nameserver_answers(state)))
+    return edgenode.ready_cmd(checks, out)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='storageforge-edge-exit', description='The exit.')
     p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
@@ -1993,8 +2068,19 @@ def main(argv=None) -> int:
     lg = sub.add_parser('login', help='the sign-in (this exit\'s Authelia)').add_subparsers(dest='sub', required=True)
     lg.add_parser('codes', help='the one-time codes it wrote: registering a second factor on the portal asks for one')
     lg.add_parser('totp', help='make a TOTP secret for a user here, and show it once').add_argument('user')
+    edgenode.add_release_parser(sub)
+    sub.add_parser('ready', help='whether this exit serves as its release should (for the updater)').add_argument(
+        '--nameserver', action='store_true', help='it publishes 53: NSD must answer for its domains')
     args = p.parse_args(argv)
     state = state_path(args.state)
+    if args.cmd == 'release':
+        return edgenode.release_cmd(state, args.controller)
+    if args.cmd == 'ready':
+        try:
+            return ready(state, args.nameserver)
+        except (edgenode.NodeError, OSError, ValueError, KeyError) as exc:
+            print(f'not ready: {exc}')
+            return 1
     try:
         if args.cmd == 'selftest':
             return selftest()

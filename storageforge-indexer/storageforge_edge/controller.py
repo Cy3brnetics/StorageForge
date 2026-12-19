@@ -340,6 +340,18 @@ class Controller:
                            (node['name'],)).fetchone()
         return {'manifest': json.loads(row[0]), 'signature': json.loads(row[1])} if row else None
 
+    def release_statement(self, conn, envelope, now: int | None = None, via: str | None = None) -> dict:
+        """The release this controller runs, for the node that signed envelope (a 'release' request), signed with the controller's
+        hybrid key over the node's name and the request's nonce and time: the node's updater installs no release newer than it, and
+        takes it only fresh and only from this key (node.Node.controller_release; docker/update/storageforge-update). Nothing is
+        kept on either side: a controller that went back to an older release says the older one at the next question."""
+        from storageforge_index import __version__
+        now = int(now if now is not None else time.time())
+        req, node = self.check_request(conn, envelope, 'release', now, via)
+        statement = {'purpose': 'release', 'release': __version__, 'node': node['name'], 'nonce': req['nonce'], 'ts': now,
+                     'controller': self.fingerprint}
+        return {'statement': statement, 'signature': self.key.sign(keys.NS_RELEASE, keys.canonical(statement))}
+
     def take_report(self, conn, envelope, now: int | None = None, via: str | None = None) -> None:
         now = int(now if now is not None else time.time())
         req, node = self.check_request(conn, envelope, 'report', now, via)
