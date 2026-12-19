@@ -65,7 +65,9 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'cloudinit_templates', 'cloudinit_template_versions',         # cloud-init templates and every version, which saved plans pin
              'pq_verifiers',                         # which ML-DSA key each host's verifier pinned: lost, its deploys and agent requests would be refused
              'pq_allowances',                        # the classical key exchange each installed script allows: lost, a stale one would go unseen
-             'pq_legacy')                            # what an earlier version installed, whose ssh allows classical: lost, it would go unseen
+             'pq_legacy',                            # what an earlier version installed, whose ssh allows classical: lost, it would go unseen
+             'preupdate_policies',                   # each host's pre-update snapshot policy: typed by people
+             'preupdate_snapshots')                  # which pre-update snapshots exist and whether their restore was tested: the host keeps only the newest records
 # Left out of essentials: a rescan or the next deploy rebuilds these, they are history, or they are sessions.
 # Every table is in exactly one of the two lists (tests/test_consistency.py).
 REBUILDABLE = ('host_kex', 'network_scans', 'network_scan_hosts', 'traffic_samples', 'netdash_samples', 'mounts', 'scans', 'directories', 'file_records', 'file_fts', 'file_changes', 'scan_denied', 'scan_jobs',

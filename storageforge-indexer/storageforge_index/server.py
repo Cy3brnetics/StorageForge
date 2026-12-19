@@ -204,7 +204,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
-               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_ring, routes_copies, routes_datacenter, routes_sfnetdevices, routes_mgmtgw, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_lockdown, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
+               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_access, routes_ring, routes_copies, routes_datacenter, routes_sfnetdevices, routes_mgmtgw, routes_git, routes_hostpaths, routes_logrules, routes_notifications, routes_infra, routes_lockdown, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads, preupdate, routes_preupdate)
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
@@ -330,6 +330,7 @@ DEPLOYABLES: dict[str, Deployable] = {
     updates.KIND: Deployable(),
     'clamav': Deployable(_by_name, digest=clamav.digest),
     'security': Deployable(_by_name, digest=security.digest),
+    preupdate.KIND: Deployable(lambda c, ref: deploy.canonical(c, str(ref or '')), digest=preupdate.digest, deletes=preupdate.deletes),
 }
 
 
@@ -1252,7 +1253,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "sfnetdevicesview.js", "mgmtgwview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "adminview.js", "setupview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
+    @web.get('/<any("locales.js", "i18n.js", "session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "sfnetrulesview.js", "ringview.js", "lockdownview.js", "mapview.js", "netscanview.js", "netdash.js", "topoview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "sfnetdevicesview.js", "mgmtgwview.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "datacenterview.js", "hostpathsview.js", "preupdateview.js", "adminview.js", "setupview.js", "adminpage.js", "featuresview.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js", "pqsshview.js", "cryptoinventoryview.js", "wlcapture.js", "vmcopy.js", "wlactions.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -1990,6 +1991,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_planner.register(web, ctx)
     routes_datacenter.register(web, ctx)   # the Datacenter page: overview, locations and notes
     routes_hostpaths.register(web, ctx)    # a host's paths: the addresses it is reached at, in order
+    routes_preupdate.register(web, ctx)    # a host's pre-update snapshots: policy, records, restore steps
     routes_access.register(web, ctx)       # access rules and lists, and the StorageForge network's default deny and Traffic tab
     routes_ring.register(web, ctx)         # relay paths of the storage network (ringpath.py)
     routes_lockdown.register(web, ctx)     # administration only over the storage network, observe first (lockdown.py)
@@ -2600,7 +2602,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                        groups=engine.recent(c, 25), keys=[r[0] for r in c.all('SELECT name FROM ssh_keys ORDER BY name')],
                        alerts=alerts.list_alerts(c), drift=alerts.drift(c),
                        settings=alerts.settings(c) if 'settings.manage' in current_user.permissions else alerts.public_settings(c),
-                       runs=deploy.history(c, limit=30), plans=moves.list_plans(c), updates=updates.overview(c),
+                       runs=deploy.history(c, limit=30), plans=moves.list_plans(c), updates=updates.overview(c), preupdate=preupdate.overview(c),
                        share_hosts=shares.designed_hosts(c))
 
     @web.post('/api/deploy/setup-script')     # POST with a JSON body: it makes the deploy keys on first use
@@ -2673,7 +2675,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return clamav.deploy_items(db, c, str(ref or ''), mode, actor(), bool(options.get('run')), bool(options.get('remove')))
         if kind == 'security':
             return security.deploy_items(db, c, str(ref or ''), mode, actor(), bool(options.get('remove')), bool(options.get('rearm')))
-        raise ValueError('kind is jobs, shares, changes, tasks, schedules, updates, clamav or security')
+        if kind == preupdate.KIND:
+            return preupdate.deploy_items(c, str(ref or ''), mode, options)
+        raise ValueError('kind is jobs, shares, changes, tasks, schedules, updates, clamav, security or preupdate')
 
     def need_for_commands(c, kind, ref):
         """Raw commands run as root, so deploying them takes hosts.command, whoever wrote them. Taking them off a host doesn't."""
@@ -2726,6 +2730,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         the items, so it cannot stand beside report (a dry run's permission) or remove (which needs no hosts.command)."""
         if options.get('run') and (mode != 'apply' or options.get('remove')):
             raise ValueError('run needs mode apply, and cannot be combined with remove')
+        if options.get('verify') and (kind != preupdate.KIND or mode != 'apply' or options.get('remove') or options.get('run')):
+            raise ValueError('verify is for pre-update snapshots, needs mode apply, and goes alone')
         if mode == 'apply':
             need('deploy.apply')
             if kind == 'security':     # the sentinel is what catches ransomware, so taking it off a host is not an ordinary deploy
@@ -2755,7 +2761,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if mode not in ('report', 'apply'):
             raise ValueError('mode is report or apply')
         c = conn()
-        options = {k: bool(body[k]) for k in ('remove', 'paused', 'destructive', 'run', 'rearm', 'fix_perms') if body.get(k)}
+        options = {k: bool(body[k]) for k in ('remove', 'paused', 'destructive', 'run', 'rearm', 'fix_perms', 'verify') if body.get(k)}
         need_for_deploy(c, kind, ref, mode, options)
         # building a jobs apply stores new job tokens and retires dropped jobs. The checks below only need the hosts, so for that
         # case they look at a report build (same hosts, nothing stored) and the apply is built once they have all passed

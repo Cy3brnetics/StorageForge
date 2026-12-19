@@ -304,6 +304,7 @@ MEDIUM = {
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',
+    'test_preupdate.Tool',              # bash running sf-preupdate against stand-in zfs, zpool and findmnt
     # longer API walks
     'test_audit_2026_11_03.EveryWayToAHold',
     'test_consistency.EgressFirewall',

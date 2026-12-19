@@ -569,6 +569,8 @@ echo '@@tasks'; for f in /var/lib/storageforge/tasks/*.last /var/lib/storageforg
 for t in /etc/systemd/system/sf-task-*.timer; do [ -e "$t" ] && echo "TASK-TIMER $(basename "$t") $(systemctl is-enabled "$(basename "$t")" 2>/dev/null)"; done
 echo '@@schedules'; for f in /var/lib/storageforge/scheduler/*/runs.jsonl; do [ -r "$f" ] && tail -n 50 "$f"; done
 echo '@@runs'; [ -r /var/lib/storageforge/run/runs.jsonl ] && tail -n 100 /var/lib/storageforge/run/runs.jsonl
+echo '@@preupdate'; [ -r /var/lib/storageforge/preupdate/records.jsonl ] && tail -n 400 /var/lib/storageforge/preupdate/records.jsonl
+for f in /usr/local/sbin/sf-preupdate /etc/storageforge/preupdate.conf /etc/apt/apt.conf.d/80storageforge-preupdate /etc/pacman.d/hooks/00-storageforge-preupdate.hook /etc/sudoers.d/storageforge-preupdate; do [ -e "$f" ] && echo "HAVE $f"; done
 echo '@@moves'; for f in /var/lib/storageforge/moves/*/*; do [ -r "$f" ] && printf '%s\t%s\n' "${f#/var/lib/storageforge/moves/}" "$(head -c 200 "$f" | head -n 1)"; done
 echo '@@health'; cat /var/lib/storageforge/health/report 2>/dev/null
 echo '@@snapshots'; command -v zfs >/dev/null 2>&1 && zfs list -H -p -t snapshot -o name,creation 2>/dev/null | awk -F'[@\t]' '{c[$1]++; if ($3 > m[$1]) m[$1] = $3} END {for (d in c) print "zfs\t" d "\t" c[d] "\t" m[d]}'
@@ -687,6 +689,7 @@ class HostInventory:
     tasks: str = ''   # run lines / status of storage tasks
     schedules: str = ''  # run lines of StorageForge unified scheduler tasks
     runs: str = ''    # nonces and exit codes of StorageForge deploy runs
+    preupdate: str = ''  # pre-update snapshot records and which of its files are installed (preupdate.py)
     managed: str = '' # sha256sum -c of what deploys wrote, StorageForge fstab lines, job timers (drift)
     ids: str = ''     # users and groups with UID/GID >= 1000 (NFS ownership check)
     packages: str = ''  # the package manager, and which NFS, SMB, rsync and rsnapshot programs are installed (what a deploy would add)
@@ -708,7 +711,7 @@ class HostInventory:
         return json.dumps({
             'collected_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
             'lsblk': self.lsblk, 'zpool_status': self.zpool_status, 'zfs_props': self.zfs_props, 'df': self.df, 'lvs': self.lvs, 'access': self.access, 'scan_user': self.user, 'nfs': self.nfs, 'smb': self.smb, 'btrfs': self.btrfs,
-            'jobs': self.jobs, 'tasks': self.tasks, 'schedules': self.schedules, 'runs': self.runs, 'managed': self.managed, 'ids': self.ids, 'packages': self.packages,
+            'jobs': self.jobs, 'tasks': self.tasks, 'schedules': self.schedules, 'runs': self.runs, 'preupdate': self.preupdate, 'managed': self.managed, 'ids': self.ids, 'packages': self.packages,
             'configs': self.configs, 'accounts': self.accounts, 'authkeys': self.authkeys, 'moves': self.moves, 'health': self.health, 'snapshots': self.snapshots, 'snapjobs': self.snapjobs, 'backupjobs': self.backupjobs,
             'pkglist': self.pkglist, 'services': self.services, 'fstab_verify': self.fstab_verify, 'mounts': [asdict(m) for m in self.mounts],
         })
@@ -846,7 +849,7 @@ def inventory_of(sec: dict[str, str], host: str, local: bool = False) -> HostInv
                          access=access, user=user, nfs=sec.get('nfs', '').strip(), smb=sec.get('smb', '').strip(),
                          btrfs=sec.get('btrfs', '').strip(), jobs=sec.get('jobs', '').strip(), clamav=sec.get('clamav', '').strip(), secevents=sec.get('secevents', '').strip(),
                          tasks=sec.get('tasks', '').strip(), schedules=sec.get('schedules', '').strip(),
-                         runs=sec.get('runs', '').strip(), fstab_verify=sec.get('fstabverify', '').strip(),
+                         runs=sec.get('runs', '').strip(), preupdate=sec.get('preupdate', '').strip(), fstab_verify=sec.get('fstabverify', '').strip(),
                          managed=sec.get('managed', '').strip(), ids=sec.get('ids', '').strip(),
                          packages=sec.get('packages', '').strip(), moves=sec.get('moves', '').strip(),
                          health=parse_report(sec.get('health', '')), snapshots=parse_snapshots(sec.get('snapshots', '')),

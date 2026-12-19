@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+- **Pre-update snapshots** (#22). A snapshot of a host's whole root filesystem right before its packages change, on any root filesystem: a ZFS snapshot of the root dataset, a snapper pre/post pair or a read-only snapshot on btrfs, an LVM snapshot (thin, or classic with a warning), and on plain ext4 and xfs a file-level copy with hard links to a folder you choose, which is not atomic and says so (services can be stopped while it is taken). The scan picks the backend. It is taken before apt runs (the Proxmox web UI's upgrade too), before pacman, before **System updates** (dnf and zypper included), and before `storageforge-update apply` installs a release (`STORAGEFORGE_UPDATE_SNAPSHOT`: `try`, `required` or `off`). Retention keeps the newest few up to an age, a size guard skips and alerts when the pool is too full, and the update goes on without a snapshot unless the host is set to stop it. Each snapshot is recorded with the packages to be changed or the release it came before. **Verify newest** checks that a snapshot reads back as a root, and **Restore steps…** gives the commands to roll back per backend, with the boot side (kernels on an EFI partition). Nothing rolls back by itself. The System updates list shows each host's newest snapshot and whether the way back was verified or tested. Host menu, **Pre-update snapshots…**; it is set up by a deploy of kind `preupdate`, dry run first. Automatic rollback with boot counting is designed, not built. [Pre-update snapshots](docs/preupdate-snapshots.md)
+
 ## 0.6.15.8 — 2026-12-17
 
 Changes to the edge only (the `proxy` and `mcp-proxy` branches). This branch changes nothing but its version.
