@@ -308,7 +308,7 @@ class FileMap(unittest.TestCase):
         mark = lambda mount, sid: self.conn.execute('UPDATE mounts SET last_scan_id = :s WHERE mount_id = :m', {'s': sid, 'm': mount})
         with mock.patch.object(folders, 'dir_index', counting):
             first = get().get_json()
-            self.assertEqual(built, [sorted([nas, pc])])
+            self.assertEqual(sorted(built), [[nas], [pc]], 'one mount at a time (issue #19)')
             self.assertEqual({c['path'] for c in first['folder_copies'][0]['copies']} if first['folder_copies'] else set(), {'/data/one', '/data/two'})
             mark(pc, scan('pc', 'ok'))              # pc was scanned: only its mount is read again
             built.clear(); get()

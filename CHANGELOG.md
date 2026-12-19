@@ -4,7 +4,20 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ## Unreleased
 
+### Fixed
+- **The file map no longer runs the folder analysis out of memory on a large PostgreSQL index, and stops retrying when it does** ([#19](https://git.oddlyfuntional.us/Gabe/StorageForge/issues/19)). On PostgreSQL, the analyses read `file_records` through psycopg's ordinary cursor. That cursor holds the whole result in the app's memory before the first batch is returned, so a 13 M-file index sent every row to the worker at once, and the kernel killed it at the container's 2 GB. Each new request started another worker, which was killed the same way. Now:
+  - **Large reads stream on PostgreSQL too.** The folder index, cold folders, the file map's exact copies and the copy checks read through a server-side cursor, 50,000 rows at a time. Reading 2 M rows went from 342 to 77 MiB.
+  - **The folder index is compact and built one mount at a time.** It is held in arrays, about 200 bytes a folder, where it took about a kilobyte, so it holds one mount's work at a time instead of the whole fleet's. Results are unchanged: at 2 M files and 1.6 M folders the index is identical to the one before, array for array. Peak memory at that size:
+
+    | | before | after |
+    |---|---|---|
+    | the folder index | 1,871 MiB | 344 MiB |
+    | the file map with twin folders | 1,871 MiB | 346 MiB |
+    | cold folders | 1,008 MiB | 656 MiB |
+  - **A worker that runs out of memory is not started on every request.** The analyses that need the folder index are refused for 10 minutes, then for twice as long each time it fails again, up to 4 hours. A restart clears this. A worker counts as out of memory when the container's cgroup counts an OOM kill while it ran, or when it dies twice in a row. The file map says the index is too large for the memory limit, gives the limit and names the setting that raises it. The server answers `507` with that message instead of `500`. Cold folders and the quick file map still load.
+
 ### Added
+- **`STORAGEFORGE_MEM_LIMIT` in `.env`** sets the app container's memory limit (`2g` unless set). Run `docker compose up -d` after changing it. [Database](docs/database.md)
 - **Host users: Linux and Samba accounts kept the same across every host** (Admin → Host Users). Add, change and remove an account (UID kept the same everywhere, groups, shell, the hosts it belongs on, Samba, lock), each applied as a signed deploy, with a dry run and a sync for hosts that missed one. **New passwords for everyone → CSV** gives every account a new random password on each of its hosts, Samba too, and downloads them once as a CSV; one account can be given a new password the same way. Passwords go to hosts on the signed runner's standard input and are kept nowhere: not in the database, the script, the run output or the audit log. StorageForge removes only accounts it made, never touches system accounts, and neither puts anyone in a privileged group nor changes, unlocks or sets the password of an account in one without `hosts.command`. New permission `hostusers.manage` (high risk); new table `host_users` (migration 110). **Unit-tested only**: the script has run against stand-in account tools, not yet on a lab host. [Host users](docs/host-users.md)
 
 ## 0.6.15.8 — 2026-12-17
