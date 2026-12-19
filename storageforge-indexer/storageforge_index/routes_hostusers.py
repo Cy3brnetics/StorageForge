@@ -2,7 +2,9 @@
 takes deploy.report or deploy.apply, a privileged group in the list (adding one, or changing or setting the password of an account in
 one) takes hosts.command, and deleting a home folder takes deploy.destructive.
 Privilege is also judged on each host: a row saved (or given a password) by someone without hosts.command carries host_command 0, and
-the sync script then changes an account already on a host only where the host shows it unprivileged (hostusers.privileged_here).
+the sync script then makes or changes an account on a host only where the host shows it, as asked for (name, UID, primary group and
+the groups added), unprivileged (privileged_want in hostusers.SYNC_BODY). need_groups below is only a first gate: its fixed list
+cannot see a host's own sudo, doas or polkit groups, which the host checks.
 A password is in one answer only, the one that set it, as a CSV; it is in no audit row, run output or stored script."""
 from __future__ import annotations
 

@@ -259,6 +259,11 @@ class Script(Base):
         self.sudoers = Path(self.tmp) / 'sudoers'
         self.sudoers_d = Path(self.tmp) / 'sudoers.d'
         self.sudoers_d.mkdir()
+        self.doas = Path(self.tmp) / 'doas.conf'
+        self.polkit = Path(self.tmp) / 'polkit'
+        self.polkit.mkdir()
+        self.nsswitch = Path(self.tmp) / 'nsswitch.conf'
+        self.nsswitch.write_text('passwd: files\ngroup: files\n')
         self.sudoers.write_text('Defaults env_reset\n# archie ALL=(ALL) ALL is only a comment\n@includedir %s\n' % self.sudoers_d)
         self.write({'users': {'archie': {'uid': 1000, 'group': 'archie', 'shell': '/bin/bash', 'gecos': '', 'status': 'P', 'expired': False},
                               'daemon': {'uid': 1, 'group': 'daemon', 'shell': '/usr/sbin/nologin', 'gecos': '', 'status': 'L', 'expired': False}},
@@ -277,7 +282,8 @@ class Script(Base):
         items = {it['host']: it for it in hostusers.deploy_items(self.conn, mode, passwords)}
         it = items['nas']
         env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_ACCOUNTS': str(self.state),
-               'SF_HOSTUSERS_MARKS': str(self.marks), 'SF_HOSTUSERS_SUDOERS': f'{self.sudoers} {self.sudoers_d}'}
+               'SF_HOSTUSERS_MARKS': str(self.marks), 'SF_HOSTUSERS_SUDOERS': f'{self.sudoers} {self.sudoers_d}',
+               'SF_HOSTUSERS_DOAS': str(self.doas), 'SF_HOSTUSERS_POLKIT': str(self.polkit), 'SF_HOSTUSERS_NSSWITCH': str(self.nsswitch)}
         argv = ['bash', '-c', it['script'], 'sync', *it['args']]
         if os.geteuid() == 0:
             setpriv = shutil.which('setpriv')
@@ -341,9 +347,24 @@ class Script(Base):
             (self.sudoers_d / 'archie').write_text('%archie   ALL=(ALL) ALL   # the archie group\n')
         elif how == 'unreadable include':
             self.sudoers.write_text('#include /etc/sudoers.local\n')
+        elif how == 'doas group':
+            st = self.read()
+            st['groups']['media']['members'].append('archie')
+            self.write(st)
+            self.doas.write_text('# media may administer\npermit persist :media as root\n')
+        elif how == 'doas user':
+            self.doas.write_text('permit nopass setenv { -ENV PS1=$DOAS_PS1 } archie\n')
+        elif how == 'doas unparsed':
+            self.doas.write_text('allow archie\n')
+        elif how == 'polkit':
+            (self.polkit / '49-admins.rules').write_text(
+                'polkit.addAdminRule(function(action, subject) { return ["unix-group:archie"]; });\n')
+        elif how == 'sudo from sssd':
+            self.nsswitch.write_text('passwd: files\nsudoers: files sss\n')
 
     def test_an_account_privileged_on_the_host_is_not_changed_without_hosts_command(self):
-        for how in ('group', 'sudoers', 'sudoers group', 'sudo -l', 'unreadable include'):
+        for how in ('group', 'sudoers', 'sudoers group', 'sudo -l', 'unreadable include', 'doas group', 'doas user', 'doas unparsed',
+                    'polkit', 'sudo from sssd'):
             with self.subTest(how=how):
                 self.setUp()
                 self.privileged_archie(how)
@@ -355,6 +376,93 @@ class Script(Base):
                 self.assertEqual((st['status'], st['shell']), ('P', '/bin/bash'))
                 self.assertFalse(Path(str(self.state) + '.stdin').exists(), 'no password was set')
                 self.assertNotIn('usermod', Path(str(self.state) + '.log').read_text())
+
+    # the HTA's re-review of df0fcc5c: privilege is judged on the state asked for, before anything is changed
+    def assert_untouched(self, out, name, says='privileged here'):
+        self.assertIn(says, self.section(out, name))
+        self.assertFalse(Path(str(self.state) + '.stdin').exists(), 'no password was set')
+        log = Path(str(self.state) + '.log').read_text() if Path(str(self.state) + '.log').exists() else ''
+        for cmd in ('useradd', 'usermod', 'groupadd', 'chpasswd', 'smbpasswd'):
+            self.assertNotIn(cmd, log)
+
+    def test_a_new_account_that_sudoers_already_names_is_not_made_without_hosts_command(self):
+        (self.sudoers_d / 'alice').write_text('alice ALL=(ALL) NOPASSWD: ALL\n')
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 1, out)
+        self.assert_untouched(out, 'alice', 'alice would be privileged here')
+        self.assertIn('names alice', out)
+        self.assertNotIn('alice', self.read()['users'])
+
+    def test_a_group_the_list_adds_that_sudoers_names_is_not_joined_without_hosts_command(self):
+        st = self.read()
+        st['groups']['ops'] = {'gid': 1600, 'members': []}
+        self.write(st)
+        (self.sudoers_d / 'ops').write_text('%ops ALL=(ALL:ALL) ALL\n')
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['ops']}, 't')
+        rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 1, out)
+        self.assert_untouched(out, 'archie', 'archie is privileged here, or would be once changed')
+        self.assertIn('names %ops', out)
+        self.assertNotIn('archie', self.read()['groups']['ops']['members'])
+        self.assertEqual(self.read()['users']['archie']['status'], 'P')
+
+    def test_a_new_account_whose_own_group_sudoers_names_is_not_made_without_hosts_command(self):
+        st = self.read()
+        st['groups']['alice'] = {'gid': 1700, 'members': []}      # there already: useradd would put alice in it (-g alice)
+        self.write(st)
+        (self.sudoers_d / 'alice-group').write_text('%alice ALL=(ALL) ALL\n')
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 1, out)
+        self.assert_untouched(out, 'alice', 'alice would be privileged here')
+        self.assertIn('names %alice', out)
+        self.assertNotIn('alice', self.read()['users'])
+
+    def test_a_new_account_or_group_doas_or_polkit_names_is_refused_and_a_rule_for_a_gid_not_yet_made_too(self):
+        cases = {
+            'doas group of a new group': ('permit persist :ops as root\n', None, {'groups': ['ops']}),
+            'doas user': ('permit alice\n', None, {}),
+            'polkit group': (None, 'polkit.addRule(function(a, s) { if (s.isInGroup("ops")) return polkit.Result.YES; });\n', {'groups': ['ops']}),
+            'sudoers GID a new group could get': ('', None, {'groups': ['ops']}),
+        }
+        for how, (doas, polkit, extra) in cases.items():
+            with self.subTest(how=how):
+                self.setUp()
+                if doas:
+                    self.doas.write_text(doas)
+                if polkit:
+                    (self.polkit / '50-ops.rules').write_text(polkit)
+                if how.startswith('sudoers GID'):
+                    (self.sudoers_d / 'gid').write_text('%#5000 ALL=(ALL) ALL\n')
+                hostusers.create(self.conn, {'username': 'alice', **extra}, 't')
+                rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+                self.assertEqual(rc, 1, out)
+                self.assert_untouched(out, 'alice', 'alice would be privileged here')
+                self.assertNotIn('alice', self.read()['users'])
+
+    def test_with_hosts_command_the_same_accounts_are_made_and_joined(self):
+        st = self.read()
+        st['groups']['ops'] = {'gid': 1600, 'members': []}
+        self.write(st)
+        (self.sudoers_d / 'rules').write_text('alice ALL=(ALL) ALL\n%ops ALL=(ALL) ALL\n')
+        hostusers.create(self.conn, {'username': 'alice'}, 't', host_command=True)
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['ops']}, 't', host_command=True)
+        rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 0, out)
+        st = self.read()
+        self.assertIn('alice', st['users'])
+        self.assertIn('archie', st['groups']['ops']['members'])
+
+    def test_rules_for_someone_else_leave_an_account_unprivileged(self):
+        self.doas.write_text('# admins\npermit persist :wheel as root\ndeny bob\npermit nopass keepenv bob as root cmd /usr/bin/true\n')
+        (self.sudoers_d / 'bob').write_text('bob ALL=(ALL) ALL\n%wheel ALL=(ALL) ALL\nDefaults:alice !lecture\n')
+        (self.polkit / '49-admins.rules').write_text('polkit.addAdminRule(function(a, s) { return ["unix-group:wheel"]; });\n')
+        self.nsswitch.write_text('sudoers: files\n')
+        hostusers.create(self.conn, {'username': 'alice', 'groups': ['media']}, 't')
+        rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('alice', self.read()['groups']['media']['members'])
 
     def test_someone_with_hosts_command_may_change_it_and_an_unprivileged_account_is_changed_either_way(self):
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')

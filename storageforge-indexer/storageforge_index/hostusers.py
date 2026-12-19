@@ -12,9 +12,11 @@ before is looked after (groups, shell, password, lock) but never deleted, and a 
 never touched. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
 UID is taken, or where the account has another UID, says so and skips that account.
 
-Privilege is judged on the host, not from the list: unless the last person to change a row (or set its password) also had
-hosts.command, an account that is already on a host is changed there only when the host shows it unprivileged: UID 1000 or more, in no
-privileged group, and named by no sudo or doas rule (directly or through a group). Otherwise the host reports a conflict and skips it.
+Privilege is judged on the host, on the account as the list asks for it: unless the last person to change a row (or set its password)
+also had hosts.command, a host makes or changes an account only when it shows that the account, once synced (its name, UID, primary
+group, the groups it is in and the groups the list adds), would be unprivileged: UID 1000 or more, in no privileged group, and named by
+no sudo, doas or polkit rule (directly or through a group). It checks before changing anything; what it cannot check counts as
+privileged. Otherwise the host reports a conflict and skips the account.
 """
 from __future__ import annotations
 
@@ -173,8 +175,8 @@ def _uid_clash(conn: Conn, uid: int | None, name: str):
 
 
 def create(conn: Conn, body: dict, by: str, host_command: bool = False) -> dict:
-    """host_command: whoever adds it also has hosts.command, so an account of that name already on a host is taken over there even if
-    the host shows it privileged. Without it such an account is left alone, with a conflict, unless the host shows it unprivileged."""
+    """host_command: whoever adds it also has hosts.command, so the account is made, or one of that name already on a host taken over,
+    even where the host shows it would be privileged. Without it a host makes or changes it only where it shows it would not be."""
     f = _check(conn, body, None)
     name = f['username']
     old = conn.one('SELECT removed_at FROM host_users WHERE username = :u', {'u': name})
@@ -297,7 +299,10 @@ MODE=$( ((APPLY)) && echo apply || echo report )
 # The signed runner runs this under sudo, which resets the environment, so on a host these are always the defaults. Tests point them
 # at stand-ins whatever user runs them (root too), so a test never reads or writes this machine's own.
 MARKS=${SF_HOSTUSERS_MARKS:-/var/lib/storageforge/hostusers}
-SUDOERS=${SF_HOSTUSERS_SUDOERS:-/etc/sudoers /etc/sudoers.d /etc/doas.conf /etc/doas.d}
+SUDOERS=${SF_HOSTUSERS_SUDOERS:-/etc/sudoers /etc/sudoers.d}
+DOAS=${SF_HOSTUSERS_DOAS:-/etc/doas.conf /etc/doas.d}
+POLKIT=${SF_HOSTUSERS_POLKIT:-/etc/polkit-1/rules.d /usr/share/polkit-1/rules.d /etc/polkit-1/localauthority /etc/polkit-1/localauthority.conf.d /var/lib/polkit-1/localauthority}
+NSSWITCH=${SF_HOSTUSERS_NSSWITCH:-/etc/nsswitch.conf}
 TODAY=$(( $(date +%s) / 86400 ))
 PROBLEMS=0
 ok() { printf '  ok        %s\n' "$*"; }
@@ -329,23 +334,54 @@ made_here() { mark_has "$1" "created $2"; }      # StorageForge's useradd made i
 pw_locked() { local st; st=$(passwd -S "$1" 2>/dev/null | awk '{print $2}'); [[ $st == L || $st == LK ]]; }
 expired() { local e; e=$(getent shadow "$1" 2>/dev/null | cut -d: -f8); [[ $e =~ ^[0-9]+$ ]] && ((e <= TODAY)); }
 
-# Prints why u is privileged on this host, and is true; it is false only when the host shows u is not: UID 1000 or more, in no
-# privileged group, and named by no sudo or doas rule, by name, UID or one of its groups. A rule file that cannot be read, or an include
-# of one that is not checked here, counts as privileged: what cannot be checked is not taken as safe.
+# Prints why u, as the list asks for it, would be privileged on this host, and is true; it is false only when the host shows it would
+# not be. What is judged is the state asked for, before anything changes: the name, the UID the list gives it, its primary group (for an
+# account still to be made: the group named after it), the groups it is in now and the groups the list adds. Each is checked against
+# the privileged groups, every sudo rule (by name, #UID, %group, %#GID), every doas rule (by name, UID, :group, :GID) and every polkit
+# rule or authority file that names it or one of its groups. What cannot be checked is not taken as safe: a rule file that cannot be
+# read, a doas line that cannot be parsed, an include of a file not checked here, a netgroup or non-Unix group, sudo rules from LDAP or
+# sssd, a rule naming a GID no group has yet (a group made here could get it), or a UID that is not known yet.
 RE_INCLUDE='^[[:space:]]*[#@]include(dir)?[[:space:]]+([^[:space:]]+)' RE_COMMENT='^[[:space:]]*#' RE_UIDSPEC='^[[:space:]]*#[0-9]'
-privileged_here() {
-  local u=$1 g f x line t myuid mygroups toks=() files=()
-  myuid=$(id -u "$u") || { echo "its UID cannot be read"; return 0; }
-  ((myuid < 1000)) && { echo "UID $myuid"; return 0; }
-  mygroups=$(id -nG "$u" 2>/dev/null) || { echo "its groups cannot be read"; return 0; }
-  for g in $mygroups; do [[ " $PRIV_GROUPS " == *" $g "* ]] && { echo "in group $g"; return 0; }; done
-  for f in $SUDOERS; do
-    if [[ -d $f ]]; then for x in "$f"/*; do [[ -f $x ]] && files+=("$x"); done
-    elif [[ -e $f ]]; then files+=("$f"); fi
+rule_files() {      # the files under the paths given: a folder's files (polkit's, at any depth), a file as it is
+  local p
+  for p in "$@"; do
+    if [[ -d $p ]]; then find "$p" -type f 2>/dev/null | LC_ALL=C sort
+    elif [[ -e $p ]]; then printf '%s\n' "$p"; fi
   done
-  toks=("$u" "#$myuid")
-  for g in $mygroups; do toks+=("%$g" "%:$g" ":$g" "%#$(getent group "$g" | cut -d: -f3)"); done
-  for f in "${files[@]}"; do
+}
+# a GID no group here has, when the account would be in a group still to be made (privileged_want's newgid): that group could get it
+new_gid_named() { [[ $1 =~ ^[0-9]+$ ]] && ((newgid)) && ! getent group "$1" >/dev/null 2>&1; }
+privileged_want() {
+  local u=$1 uid=$2 want=$3 exists=0 g f x t ident line i
+  local -a names=() gids=() added=() sudo_toks=() doas_toks=() pk_toks=() w=()
+  local newgid=0
+  [[ $uid =~ ^[0-9]+$ ]] || { echo "its UID is not known before it is made"; return 0; }
+  ((uid < 1000)) && { echo "UID $uid"; return 0; }
+  if id "$u" >/dev/null 2>&1; then
+    exists=1
+    x=$(id -nG "$u" 2>/dev/null) || { echo "its groups cannot be read"; return 0; }
+    read -r -a names <<<"$x"
+    g=$(getent passwd "$u" | cut -d: -f4); [[ -n $g ]] && x=$(getent group "$g" | cut -d: -f1) && [[ -n $x ]] && names+=("$x")
+  else
+    names=("$u")      # useradd puts it in the group named after it (-g NAME, or -U makes it)
+  fi
+  IFS=, read -r -a added <<<"$want"
+  for g in "${added[@]}"; do [[ -n $g ]] && names+=("$g"); done
+  for g in "${names[@]}"; do
+    [[ " $PRIV_GROUPS " == *" $g "* ]] && { echo "it would be in group $g"; return 0; }
+    x=$(getent group "$g" 2>/dev/null | cut -d: -f3)
+    if [[ -n $x ]]; then gids+=("$x"); else newgid=1; fi
+  done
+  sudo_toks=("$u" "#$uid") doas_toks=("$u" "$uid") pk_toks=("$u" "unix-user:$u" "unix-user:$uid")
+  for g in "${names[@]}"; do sudo_toks+=("%$g" "%:$g") doas_toks+=(":$g") pk_toks+=("$g" "unix-group:$g" "unix-netgroup:$g"); done
+  for x in "${gids[@]}"; do sudo_toks+=("%#$x" "%:#$x") doas_toks+=(":$x"); done
+
+  # sudo: rules from LDAP or sssd cannot be read here
+  if [[ -r $NSSWITCH ]]; then
+    x=$(sed -n 's/^[[:space:]]*sudoers:[[:space:]]*//p' "$NSSWITCH" | tr -s ' \t' ' ')
+    for t in $x; do [[ $t == files ]] || { echo "sudo rules also come from $t, which is not checked here"; return 0; }; done
+  fi
+  while IFS= read -r f; do
     [[ -r $f ]] || { echo "$f cannot be read"; return 0; }
     while IFS= read -r line || [[ -n $line ]]; do
       if [[ $line =~ $RE_INCLUDE ]]; then
@@ -356,12 +392,55 @@ privileged_here() {
       [[ $line =~ $RE_COMMENT && ! $line =~ $RE_UIDSPEC ]] && continue      # a comment; #1000 is a UID
       line=${line%%[[:space:]]#[!0-9]*}
       [[ $line =~ ^[[:space:]]*ALL[[:space:]] ]] && { echo "$f gives everyone a rule"; return 0; }
+      [[ $line =~ ^[[:space:]]*Defaults ]] && continue
       for t in $(tr -s ' \t,=():!' '\n' <<<"$line"); do
-        for x in "${toks[@]}"; do [[ $t == "$x" ]] && { echo "$f names $x"; return 0; }; done
+        for x in "${sudo_toks[@]}"; do [[ $t == "$x" ]] && { echo "$f names $x"; return 0; }; done
+        [[ $t == +[A-Za-z_]* ]] && { echo "$f names netgroup $t, which is not checked here"; return 0; }
+        [[ $t == %:* ]] && { echo "$f names non-Unix group $t, which is not checked here"; return 0; }
+        [[ $t == %#* ]] && new_gid_named "${t#%#}" && { echo "$f names GID ${t#%#}, which a group made here could get"; return 0; }
       done
     done <"$f"
-  done
-  if command -v sudo >/dev/null 2>&1; then     # rules from LDAP or sssd too
+  done < <(rule_files $SUDOERS)
+
+  # doas: permit [options] identity [as target] [cmd ...], identity a name, a UID, :group or :GID. Its own parser: a line that is not
+  # in that form counts as privileged.
+  while IFS= read -r f; do
+    [[ -r $f ]] || { echo "$f cannot be read"; return 0; }
+    x=
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%%#*}
+      if [[ $line == *\\ ]]; then x+="${line%\\} "; continue; fi
+      line="$x$line" x=
+      read -r -a w <<<"$line" || true
+      ((${#w[@]})) || continue
+      [[ ${w[0]} == deny ]] && continue
+      [[ ${w[0]} == permit ]] || { echo "$f has a line that cannot be parsed here"; return 0; }
+      i=1
+      while ((i < ${#w[@]})); do
+        case ${w[i]} in
+          nopass|nolog|persist|keepenv) i=$((i + 1)) ;;
+          setenv) i=$((i + 1)); while ((i < ${#w[@]})) && [[ ${w[i]} != *\} ]]; do i=$((i + 1)); done; i=$((i + 1)) ;;
+          setenv\{*) while ((i < ${#w[@]})) && [[ ${w[i]} != *\} ]]; do i=$((i + 1)); done; i=$((i + 1)) ;;
+          *) break ;;
+        esac
+      done
+      ident=${w[i]:-}; ident=${ident//\"/}
+      [[ -n $ident ]] || { echo "$f has a line that cannot be parsed here"; return 0; }
+      for t in "${doas_toks[@]}"; do [[ $ident == "$t" ]] && { echo "$f permits $ident"; return 0; }; done
+      [[ $ident == :* ]] && new_gid_named "${ident#:}" && { echo "$f permits GID ${ident#:}, which a group made here could get"; return 0; }
+    done <"$f"
+  done < <(rule_files $DOAS)
+
+  # polkit: a rule or authority file that names it or one of its groups (unix-user:, unix-group:, or a quoted name in a .rules file)
+  while IFS= read -r f; do
+    [[ -r $f ]] || { echo "$f cannot be read"; return 0; }
+    while IFS= read -r t; do
+      t=${t//\"/}; t=${t//\'/}
+      for x in "${pk_toks[@]}"; do [[ $t == "$x" ]] && { echo "polkit: $f names $x"; return 0; }; done
+    done < <(grep -oE "\"[^\"]*\"|'[^']*'|unix-(user|group|netgroup):[^;,[:space:]\"']+" "$f" 2>/dev/null | tr ';,' '\n\n')
+  done < <(rule_files $POLKIT)
+
+  if ((exists)) && command -v sudo >/dev/null 2>&1; then     # what sudo itself makes of it now, plugins included
     x=$(sudo -n -l -U "$u" 2>&1)
     [[ $x == *"is not allowed to run sudo"* ]] || { echo "sudo -l lists rules for it"; return 0; }
   fi
@@ -419,6 +498,10 @@ for i in "${!U_NAME[@]}"; do
     if [[ -n $uid ]] && getent passwd "$uid" >/dev/null 2>&1; then
       conflict "UID $uid is already $(getent passwd "$uid" | cut -d: -f1) here: $u not made (give it another UID)"; continue
     fi
+    if [[ $hostcmd != 1 ]] && why=$(privileged_want "$u" "$uid" "$groups"); then
+      conflict "$u would be privileged here ($why): not made (that takes the hosts.command permission: someone with it saves the account again)"
+      continue
+    fi
     if ((APPLY)); then
       doing "useradd $u${uid:+ (UID $uid)}"
       if getent group "$u" >/dev/null 2>&1; then grp=(-g "$u"); else grp=(-U); fi
@@ -435,8 +518,8 @@ for i in "${!U_NAME[@]}"; do
       conflict "$u has UID $cur_uid here, not $uid: not changed (files on shared folders would look like someone else's; renumber it by hand, or give the list its UID)"
       continue
     fi
-    if [[ $hostcmd != 1 ]] && why=$(privileged_here "$u"); then
-      conflict "$u is privileged here ($why): not changed (that takes the hosts.command permission: someone with it saves the account again)"
+    if [[ $hostcmd != 1 ]] && why=$(privileged_want "$u" "${uid:-$cur_uid}" "$groups"); then
+      conflict "$u is privileged here, or would be once changed ($why): not changed (that takes the hosts.command permission: someone with it saves the account again)"
       continue
     fi
     ok "$u is here (UID $cur_uid)"
