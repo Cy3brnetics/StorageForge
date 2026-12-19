@@ -1090,6 +1090,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=str(exc)), 400
         if isinstance(exc, Busy):
             return jsonify(error=str(exc), busy=True), 503, {'Retry-After': str(exc.retry_after)}
+        if isinstance(exc, folderwork.OutOfMemory):     # not a 503: the page would ask again and again, and the answer stays the same for a while
+            return jsonify(error=str(exc), memory=exc.details), 507
         if database_short(exc):
             errlog.trace()                    # kept, so a database that is short again and again can be seen and given more
             return jsonify(error='the database is short of resources for a moment: this is asked for again shortly', busy=True), 503, {'Retry-After': '2'}
@@ -3388,7 +3390,10 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                             keep_last(base, latest, build.result, bool(running))
                     except BaseException as exc:      # handed to whoever waits for it, and logged if nobody does
                         build.error = exc
-                        if not isinstance(exc, (ValueError, LookupError)):
+                        if isinstance(exc, folderwork.OutOfMemory):
+                            if exc.details.get('since', 0) >= time.time() - 5:     # said once when it happens, not for each request it refuses
+                                errlog.say(str(exc))
+                        elif not isinstance(exc, (ValueError, LookupError)):
                             errlog.trace()
                     finally:
                         with folder_lock:
@@ -3474,10 +3479,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                 try:
                     filemap_result(None, parse_size('1MiB'), False, True)
                     fleet_twins()             # and the pairs across hosts, from the same folder index: what the suggestions are made from
-                except Busy:                  # still building, off this thread: it lands in the cache when done
+                except (Busy, folderwork.OutOfMemory):    # still building, off this thread; or refused for now, and said once already
                     pass
             else:                             # the mounts no scan is touching: a page opened meanwhile builds only the rest
-                analysis('index', ())
+                try:
+                    analysis('index', ())
+                except folderwork.OutOfMemory:
+                    pass
     web.warm_filemap = warm_filemap
 
     @web.route('/api/files/ignore', methods=['GET', 'PUT'])

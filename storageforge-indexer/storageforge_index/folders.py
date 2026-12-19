@@ -121,6 +121,14 @@ class MountDirs:
         self.files = array('q', (prints[p][1] for p in self.prints))
         self.size = array('q', (prints[p][2] for p in self.prints))
 
+    @classmethod
+    def made(cls, paths: list[str], running_bytes: array, running_entries: array, prints: list[str], fp: array, files: array,
+             size: array) -> 'MountDirs':
+        """One made by mount_dirs, already sorted and in arrays: the lists themselves, not copies of them."""
+        md = cls.__new__(cls)
+        md.paths, md.bytes, md.entries, md.prints, md.fp, md.files, md.size = paths, running_bytes, running_entries, prints, fp, files, size
+        return md
+
     def _span(self, lo: int, hi: int) -> tuple[int, int]:
         return self.bytes[hi] - self.bytes[lo], self.entries[hi] - self.entries[lo]
 
@@ -158,66 +166,157 @@ def scanning_mounts(conn: Conn) -> set[int]:
                                       (SELECT host_id FROM scans WHERE status = 'running')""")}
 
 
-def dir_index(conn: Conn, host: str | None = None, mounts: list[int] | None = None) -> dict[int, MountDirs]:
-    """The one pass over every file that folder listings and folder comparison both need, by mount. `mounts` limits it
-    to those mounts, so a cache can rebuild only what a scan changed."""
+def indexed_mounts(conn: Conn, host: str | None = None, mounts: list[int] | None = None) -> list[int]:
+    """The indexed mounts, of one host or all, and of those only `mounts` when it is given."""
     hsql = 'AND (h.hostname = :host OR h.ip_address = :host)' if host else ''
     if mounts is not None:
         if not mounts:
-            return {}
+            return []
         hsql += f" AND m.mount_id IN ({', '.join(str(int(m)) for m in mounts)})"
-    dirs = {did: (mid, path) for did, mid, path in conn.all(
-        f"""SELECT d.dir_id, d.mount_id, d.path FROM directories d JOIN mounts m ON m.mount_id = d.mount_id JOIN hosts h ON h.host_id = m.host_id
-            WHERE m.scan_state = 'indexed' {hsql}""", {'host': host})}
-    # per folder: [own-file hash sum, file count, bytes]; children are folded in afterwards
-    own: dict[tuple, list] = {}
-    raw: dict[int, list[int]] = {}         # per folder, as a listing counts it: every row, links and subfolders too
-    cur = conn.execute(f"""SELECT f.mount_id, f.dir_id, f.filename, f.file_size_bytes, f.is_directory, f.is_symlink
-                           FROM file_records f JOIN mounts m ON m.mount_id = f.mount_id JOIN hosts h ON h.host_id = m.host_id
-                           WHERE m.scan_state = 'indexed' {hsql}""", {'host': host})
-    at, acc, total = None, None, None      # a folder's files mostly arrive together: one dict lookup per run of them
-    while rows := cur.fetchmany(50_000):
-        for mid, dir_id, name, size, is_dir, is_link in rows:
-            d = dirs.get(dir_id)
-            if d is None:        # a scan committed a folder after the folders were read: the next build has it
+    return [r[0] for r in conn.all(f"""SELECT m.mount_id FROM mounts m JOIN hosts h ON h.host_id = m.host_id
+                                       WHERE m.scan_state = 'indexed' {hsql} ORDER BY m.mount_id""", {'host': host})]
+
+
+def dir_index(conn: Conn, host: str | None = None, mounts: list[int] | None = None) -> dict[int, MountDirs]:
+    """The one pass over every file that folder listings and folder comparison both need, by mount. `mounts` limits it
+    to those mounts, so a cache can rebuild only what a scan changed. One mount at a time (mount_dirs): what is held while
+    one is built is that mount's, not the fleet's."""
+    out = {}
+    for mid in indexed_mounts(conn, host, mounts):
+        md = mount_dirs(conn, mid)
+        if md is not None:
+            out[mid] = md
+    return out
+
+
+def _depth(path: str) -> int:
+    return 0 if path == '/' else path.count('/')
+
+
+def mount_folders(conn: Conn, mid: int) -> tuple[array, array, list[str]]:
+    """A mount's folders as (dir ids in order, each one's place in paths, the paths sorted): a dir_id is found with one binary search in
+    the ids, and its path is paths[rank[i]]. Reading file_records without a join to directories is one plain pass over the table; a join
+    on a server-side cursor got no parallel workers and took twice as long."""
+    ids, paths = array('q'), []
+    for rows in conn.stream('SELECT dir_id, path FROM directories WHERE mount_id = :m ORDER BY dir_id', {'m': mid}):
+        for did, path in rows:
+            ids.append(did)
+            paths.append(path)
+    n = len(paths)
+    order = sorted(range(n), key=paths.__getitem__)
+    rank = array('q', bytes(8 * n))
+    for k, i in enumerate(order):
+        rank[i] = k
+    return ids, rank, [paths[i] for i in order]
+
+
+def mount_dirs(conn: Conn, mid: int) -> MountDirs | None:
+    """One mount's folders (MountDirs), from one streamed pass over its files, or None when it has none.
+
+    Everything held while it is built is in arrays by a folder's place in the sorted list of its paths, about 200 bytes a folder with
+    the path itself, where dicts of tuples and lists keyed by (mount, path) took about a kilobyte (issue #19: a 13 M-file index on
+    PostgreSQL, about a million folders, did not fit in 2 GB). The files themselves are never held: Conn.stream reads them in batches,
+    on PostgreSQL too."""
+    ids, rank, paths = mount_folders(conn, mid)
+    n = len(paths)
+
+    def at(path: str) -> int:
+        k = bisect_left(paths, path)
+        return k if k < n and paths[k] == path else -1
+
+    # per folder, as a listing counts it: every row, links and subfolders too
+    raw_bytes, raw_entries = array('q', bytes(8 * n)), array('q', bytes(8 * n))
+    # per folder that holds a file or a subfolder, or is one: [own-file hash sum, file count, bytes]; children are folded in afterwards
+    own_sum, own_files, own_bytes, has = array('Q', bytes(8 * n)), array('q', bytes(8 * n)), array('q', bytes(8 * n)), bytearray(n)
+    extra: dict[str, list[int]] = {}       # the same for a folder with no row of its own in directories (an empty one): [sum, files, bytes, fp]
+    last, k = None, -1                     # a folder's files mostly arrive together: one search per run of them
+    for rows in conn.stream('SELECT dir_id, filename, file_size_bytes, is_directory, is_symlink FROM file_records WHERE mount_id = :m',
+                            {'m': mid}):
+        for dir_id, name, size, is_dir, is_link in rows:
+            if dir_id != last:
+                last, i = dir_id, bisect_left(ids, dir_id)
+                k = rank[i] if i < n and ids[i] == dir_id else -1
+            if k < 0:            # a scan committed a folder after the folders were read: the next build has it
                 continue
-            parent = d[1]
-            if dir_id != at:
-                at, acc, total = dir_id, None, raw.setdefault(dir_id, [0, 0])
-            total[0] += size or 0
-            total[1] += 1
+            raw_bytes[k] += size or 0
+            raw_entries[k] += 1
             if is_link:
                 continue
+            parent = paths[k]
             if is_dir:
                 path = (f'/{name}' if parent == '/' else f'{parent}/{name}') if parent else '/'
-                own.setdefault((mid, path), [0, 0, 0])
+                c = at(path)
+                if c >= 0:
+                    has[c] = 1
+                else:
+                    extra.setdefault(path, [0, 0, 0, 0])
                 if parent:
-                    own.setdefault((mid, parent), [0, 0, 0])
+                    has[k] = 1
                 continue
-            if acc is None:
-                acc = own.setdefault((mid, parent), [0, 0, 0])
-            acc[0] = (acc[0] + hash((name, size))) & M64     # file_term, written out: this loop runs once per file
-            acc[1] += 1
-            acc[2] += size or 0
+            has[k] = 1
+            own_sum[k] = (own_sum[k] + hash((name, size))) & M64     # file_term, written out: this loop runs once per file
+            own_files[k] += 1
+            own_bytes[k] += size or 0
     # fold children into parents, deepest first: fp = mix(own files + subfolder (name, fp))
-    prints: dict[int, dict] = {}
-    for key in sorted(own, key=lambda k: 0 if k[1] == '/' else k[1].count('/'), reverse=True):
-        acc = own[key]
-        mid, path = key
-        fp = folder_print(acc[0], acc[1])
-        prints.setdefault(mid, {})[path] = (fp, acc[1], acc[2])
-        if path != '/':
+    fp = array('Q', bytes(8 * n))
+    by_depth: dict[int, list] = {}
+    for k in range(n):
+        if has[k]:
+            by_depth.setdefault(_depth(paths[k]), []).append(k)
+    for path in extra:
+        by_depth.setdefault(_depth(path), []).append(path)
+    for depth in sorted(by_depth, reverse=True):
+        for key in by_depth.pop(depth):
+            if isinstance(key, int):
+                path, files, size = paths[key], own_files[key], own_bytes[key]
+                fp[key] = mine = folder_print(own_sum[key], files)
+            else:
+                e = extra[key]
+                path, files, size = key, e[1], e[2]
+                e[3] = mine = folder_print(e[0], files)
+            if path == '/':
+                continue
             up, _, name = path.rpartition('/')
-            p = own.get((mid, up or '/'))
-            if p is not None:
-                p[0] = (p[0] + child_term(name, fp)) & M64
-                p[1] += acc[1]
-                p[2] += acc[2]
-    by_mount: dict[int, dict] = {}
-    for dir_id, (mid, path) in dirs.items():
-        if path:                               # '' only parents a filesystem's root entry
-            by_mount.setdefault(mid, {})[path] = raw.get(dir_id, [0, 0])
-    return {mid: MountDirs(by_mount.get(mid, {}), prints.get(mid, {})) for mid in {*by_mount, *prints}}
+            up = up or '/'
+            c = at(up)
+            if c >= 0 and has[c]:
+                own_sum[c] = (own_sum[c] + child_term(name, mine)) & M64
+                own_files[c] += files
+                own_bytes[c] += size
+            elif up in extra:
+                e = extra[up]
+                e[0] = (e[0] + child_term(name, mine)) & M64
+                e[1] += files
+                e[2] += size
+    del by_depth
+    first = 1 if n and paths[0] == '' else 0       # '' only parents a filesystem's root entry: not a folder to list
+    listed, run_bytes, run_entries = paths[first:], array('q', [0]), array('q', [0])
+    for k in range(first, n):
+        run_bytes.append(run_bytes[-1] + raw_bytes[k])
+        run_entries.append(run_entries[-1] + raw_entries[k])
+    del raw_bytes, raw_entries
+    prints, p_fp, p_files, p_size = [], array('Q'), array('q'), array('q')
+
+    def take(path: str, print_: int, files: int, size: int):
+        prints.append(path)
+        p_fp.append(print_)
+        p_files.append(files)
+        p_size.append(size)
+    loose, j = sorted(extra), 0
+    for k in range(n):                      # the folders with a print, in path order: those of directories and the others, merged
+        if not has[k]:
+            continue
+        while j < len(loose) and loose[j] < paths[k]:
+            e = extra[loose[j]]
+            take(loose[j], e[3], e[1], e[2])
+            j += 1
+        take(paths[k], fp[k], own_files[k], own_bytes[k])
+    for path in loose[j:]:
+        e = extra[path]
+        take(path, e[3], e[1], e[2])
+    if not listed and not prints:
+        return None
+    return MountDirs.made(listed, run_bytes, run_entries, prints, p_fp, p_files, p_size)
 
 
 _FLEET: list = []                 # [(key, the mount indexes it was made from, result)]: the last few fleet-wide comparisons
@@ -324,18 +423,25 @@ def cold_folders(conn: Conn, host: str | None = None, years: float = 2.0, min_by
         f'SELECT m.mount_id, h.hostname, m.mount_point FROM mounts m JOIN hosts h ON h.host_id = m.host_id '
         f"WHERE m.scan_state = 'indexed' {hsql}", {'host': host})}
     tree: dict[tuple, list] = {}            # (mount, path) → [newest mtime, files, bytes]
-    cur = conn.execute(f"""SELECT f.mount_id, d.path, f.filename, f.file_size_bytes, f.is_directory, f.modified_at
-                           FROM file_records f JOIN directories d ON d.dir_id = f.dir_id JOIN mounts m ON m.mount_id = f.mount_id JOIN hosts h ON h.host_id = m.host_id
-                           WHERE NOT f.is_symlink AND m.scan_state = 'indexed' {hsql}""", {'host': host})
-    while rows := cur.fetchmany(50_000):
-        for mid, parent, name, size, is_dir, mtime in rows:
-            if is_dir:
-                tree.setdefault((mid, posixpath.join(parent, name) if parent else '/'), [0, 0, 0])
-                continue
-            acc = tree.setdefault((mid, parent), [0, 0, 0])
-            acc[0] = max(acc[0], epoch(mtime) or 0)
-            acc[1] += 1
-            acc[2] += size or 0
+    for mid in sorted(mounts):              # a mount at a time, its folders by id (mount_folders): no join for the server to make
+        ids, rank, paths = mount_folders(conn, mid)
+        last, parent = None, None
+        for rows in conn.stream('SELECT dir_id, filename, file_size_bytes, is_directory, modified_at FROM file_records '
+                                'WHERE mount_id = :m AND NOT is_symlink', {'m': mid}):
+            for dir_id, name, size, is_dir, mtime in rows:
+                if dir_id != last:
+                    last, i = dir_id, bisect_left(ids, dir_id)
+                    parent = paths[rank[i]] if i < len(ids) and ids[i] == dir_id else None
+                if parent is None:          # a folder a scan committed after its mount's folders were read
+                    continue
+                if is_dir:
+                    tree.setdefault((mid, posixpath.join(parent, name) if parent else '/'), [0, 0, 0])
+                    continue
+                acc = tree.setdefault((mid, parent), [0, 0, 0])
+                acc[0] = max(acc[0], epoch(mtime) or 0)
+                acc[1] += 1
+                acc[2] += size or 0
+        del ids, rank, paths
     for key in sorted(tree, key=lambda k: 0 if k[1] == '/' else k[1].count('/'), reverse=True):
         mid, path = key
         if path != '/':
@@ -364,5 +470,5 @@ def cold_folders(conn: Conn, host: str | None = None, years: float = 2.0, min_by
             continue                        # its parent is cold too: list the outermost only
         out.append({'host': mounts[mid][0], 'mount': mounts[mid][1], 'path': path, 'files': files, 'bytes': size,
                     'newest': newest})
-    out.sort(key=lambda g: -g['bytes'])
+    out.sort(key=lambda g: (-g['bytes'], g['host'], g['path']))      # ties in one order, whatever order the rows came in
     return {'folders': out[:limit], 'total': len(out), 'bytes': sum(g['bytes'] for g in out), 'cutoff': int(cutoff)}
