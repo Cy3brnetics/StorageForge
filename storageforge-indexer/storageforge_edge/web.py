@@ -345,6 +345,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_monitor():
         c = conn()
         return jsonify(resources=monitor.resources(c), nodes=monitor.health(c), now=int(time.time()), keep_days=edgevisitors.KEEP_DAYS,
+                       release=monitor.controller_release(),
                        device_dns=devicedns.counts(c, int(time.time()) - devicedns.KEEP_MAX * 86400, 'exit'))
 
     @route('/api/monitor/<name>', 'view')

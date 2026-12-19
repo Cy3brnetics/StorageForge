@@ -194,6 +194,11 @@ def _read_one(path: Path, off: int, budget: int, max_bytes: int) -> tuple[list[b
         return lines, pos, skipped, False
 
 
+def _release() -> str:
+    from storageforge_index import __version__
+    return __version__
+
+
 # ── the shipper ─────────────────────────────────────────────────────
 class Shipper:
     """One node's shipping: its place in each log and the batch waiting to be taken, in <state>/ship.json."""
@@ -259,6 +264,8 @@ class Shipper:
                 status = self.status()
             except Exception as exc:                 # noqa: BLE001 - a status that cannot be read is said, not fatal
                 status = {'error': str(exc)[:200]}
+            # the release this node runs: the controller's page and its node-behind alert compare it with its own (monitor.py)
+            status = {**status, 'release': _release()}
             pending = {'batch': {'seq': int(data.get('seq') or 0) + 1, 'at': int(now), **body, 'status': status}, 'cursors': cursors}
             data['pending'] = pending
             self._save(data)

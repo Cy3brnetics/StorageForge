@@ -102,7 +102,8 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None, no
     @node_route('/api/v1/bundle', ('POST',))
     def bundle():
         with controller.connect() as conn:
-            return jsonify(bundle=controller.fetch_bundle(conn, body(), via=via))
+            # release: the controller's own, which a node's updater takes as the newest it may install (node.note_controller_release)
+            return jsonify(bundle=controller.fetch_bundle(conn, body(), via=via), release=__version__)
 
     @node_route('/api/v1/report', ('POST',))
     def report():

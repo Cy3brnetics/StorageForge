@@ -24,6 +24,22 @@
 # reason in the clone's .git/storageforge-update.refused (check shows it), and a line at priority err in the system log. Compose
 # would refuse to start it anyway, and going back each hour would not set it.
 #
+# What it updates is STORAGEFORGE_UPDATE_ROLE (install.sh writes it into the service; issue #20):
+#
+#   stack   the StorageForge stack, docker-compose.yml (and what COMPOSE_FILE in .env adds): the default
+#   edge    SF Edge's controller on its own, docker-compose.edge.yml (install.sh --edge --auto-update)
+#   exit    an SF Edge exit, docker/edge-exit/compose.yml and the files install.sh --exit wrote beside it
+#   site    an SF Edge site connector, docker/edge-site/compose.yml (and STORAGEFORGE_UPDATE_COMPOSE_FILES, as its install.sh
+#           --auto-update records them)
+#
+# An exit or a site never installs a release newer than the one its controller runs: the controller compiles their bundles, so
+# it is updated first and its nodes follow. The node keeps the release the controller says with each bundle, and the newest
+# release taken here is the newest of the channel that is no newer than that one. A controller that has not said it yet (older
+# than 0.6.16) holds them where they are. STORAGEFORGE_UPDATE_WINDOW (HH:MM-HH:MM, the host's local time; it may run past
+# midnight) is when apply may restart what it updates, for an exit the quiet hours install.sh --exit gives it (03:00-05:00 unless
+# --update-window says otherwise); outside it apply says so and installs nothing. In every role a release that does not become
+# healthy is taken back, and the images of the one before are kept until then, so going back is a restart, not a build.
+#
 # The web application has no part in this and cannot start it. docs/operations.md "Updates".
 set -euo pipefail
 
@@ -31,7 +47,8 @@ mode=${1:-check}
 dir=${STORAGEFORGE_DIR:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
 remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
-compose=${STORAGEFORGE_COMPOSE:-docker compose}
+role=${STORAGEFORGE_UPDATE_ROLE:-stack}
+window=${STORAGEFORGE_UPDATE_WINDOW:-}
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
 tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
 channels='main mcp proxy mcp-proxy sf-files'
@@ -42,6 +59,46 @@ die() { say "$*" >&2; exit 1; }
 case $mode in check|apply) ;; *) die "usage: storageforge-update check|apply" ;; esac
 cd "$dir" || die "no folder $dir"
 [ -f docker-compose.yml ] || die "$dir has no docker-compose.yml: set STORAGEFORGE_DIR to the installation's folder"
+
+# The role's compose files (relative to $dir, one a line), the .env its settings are read from, and for a node the service that
+# answers `release --controller`
+service=''
+case $role in
+  stack)
+    envfile=.env
+    files=$({ sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null || true; } | tail -n 1 | tr -d '"'"'"'' | tr ':' '\n')
+    [ -n "$files" ] || files=docker-compose.yml ;;
+  edge)
+    envfile=.env
+    files=docker-compose.edge.yml ;;
+  exit)
+    envfile=docker/edge-exit/.env
+    service='exit'
+    files=docker/edge-exit/compose.yml
+    for f in compose.secrets.yml compose.devices.yml compose.nameserver.yml; do      # written by install.sh --exit, never in git
+      [ ! -f "docker/edge-exit/$f" ] || files="$files"$'\n'"docker/edge-exit/$f"
+    done ;;
+  site)
+    envfile=docker/edge-site/.env
+    service='site'
+    files=$(printf '%s' "${STORAGEFORGE_UPDATE_COMPOSE_FILES:-docker/edge-site/compose.yml}" | tr ':' '\n') ;;
+  *) die "STORAGEFORGE_UPDATE_ROLE is $role: it must be stack, edge, exit or site" ;;
+esac
+if [ -n "${STORAGEFORGE_COMPOSE:-}" ]; then
+  compose=$STORAGEFORGE_COMPOSE
+elif [ "$role" = stack ]; then
+  compose='docker compose'                  # COMPOSE_FILE in .env is read by Compose itself
+else
+  compose='docker compose'
+  for f in $files; do
+    case $f in /*|*..*) die "the compose file $f is not inside $dir" ;; esac
+    [ -f "$f" ] || die "$dir has no $f: is this the installation of an SF Edge $role?"
+    compose="$compose -f $f"
+  done
+fi
+if [ -n "$window" ] && ! [[ $window =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+  die "STORAGEFORGE_UPDATE_WINDOW is $window: it is HH:MM-HH:MM, such as 03:00-05:00"
+fi
 git rev-parse --git-dir >/dev/null 2>&1 || die "$dir is not a git clone: this installation was not started from one, so there is nothing to compare releases with"
 
 # One at a time: a timer and a person, or two timers
@@ -84,14 +141,31 @@ if [ -n "$here" ] && [ "$here" != "$channel" ]; then
 fi
 this_name=$(named "$this" "$channel")
 
+# An exit or a site: the release its controller runs is the newest it may take (the node keeps what the controller said)
+ceiling=''
+if [ -n "$service" ]; then
+  ceiling=$($compose exec -T "$service" "storageforge-edge-$role" release --controller 2>/dev/null | tr -d '\r' | tail -n 1) || ceiling=''
+  if ! [[ v$ceiling =~ $version_re ]]; then
+    say "the controller of this $role has not said which release it runs (it says it from 0.6.16 on, once it is updated and this $role has pulled from it), or the $role is not running: nothing newer than ${this#v} is taken until it has"
+    exit 0
+  fi
+  ceiling=v$ceiling
+fi
+
 tags=$(git ls-remote --tags --refs "$remote") || die "the remote $remote could not be asked for its tags"
 newest=''
+held=''
 while read -r _ ref; do
   tag=${ref#refs/tags/}
   [[ $tag =~ $tag_re ]] || continue
   [ "$(channel_of "$tag")" = "$channel" ] || continue
+  if [ -n "$ceiling" ] && [ "$(key "$tag")" \> "$(key "$ceiling")" ]; then
+    if [ -z "$held" ] || [ "$(key "$tag")" \> "$(key "$held")" ]; then held=$tag; fi
+    continue
+  fi
   if [ -z "$newest" ] || [ "$(key "$tag")" \> "$(key "$newest")" ]; then newest=$tag; fi
 done <<<"$tags"
+[ -z "$held" ] || say "${held#v} is released, newer than ${ceiling#v}, which the controller runs: it waits until the controller has it"
 
 # Newer than this one; when moving to another channel, its release of this same version is taken too
 if [ -z "$newest" ] || [ "$(key "$newest")" \< "$(key "$this")" ] || { [ "$moving" = 0 ] && [ "$(key "$newest")" = "$(key "$this")" ]; }; then
@@ -105,6 +179,20 @@ if [ -s "$refused_file" ] && [ "$mode" = check ]; then
   say "the last apply refused it: $(cat "$refused_file")"
 fi
 [ "$mode" = apply ] || exit 10
+
+# The quiet window: an exit serves the public, and installing restarts it
+if [ -n "$window" ]; then
+  now=$(date +%H%M); from=${window%-*}; to=${window#*-}; from=${from/:/}; to=${to/:/}
+  if [ "$from" \< "$to" ]; then           # 03:00-05:00
+    inside() { [ ! "$now" \< "$from" ] && [ "$now" \< "$to" ]; }
+  else                                    # 23:00-02:00 runs past midnight
+    inside() { [ ! "$now" \< "$from" ] || [ "$now" \< "$to" ]; }
+  fi
+  if ! inside; then
+    say "${newest#v} waits for the quiet window $window (STORAGEFORGE_UPDATE_WINDOW; it is ${now:0:2}:${now:2} here): nothing installed"
+    exit 0
+  fi
+fi
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "files of this clone were changed by hand (git status): not installing over them"
 before=$(git rev-parse HEAD)
@@ -135,9 +223,14 @@ healthy() {     # every container of the installation is running, and those with
   [ "$n" -gt 0 ]
 }
 
-start() {       # build what is checked out and start it; true once it is healthy
-  $compose build --quiet || return 1
-  $compose up -d --remove-orphans --quiet-pull || return 1
+start() {       # build what is checked out and start it; true once it is healthy. start again: the release before, whose images
+                # are still here under its own version: started as they are, built only when they are gone
+  if [ "${1:-}" = again ] && $compose up -d --remove-orphans --no-build; then
+    :
+  else
+    $compose build --quiet || return 1
+    $compose up -d --remove-orphans --quiet-pull || return 1
+  fi
   local until=$(( $(date +%s) + wait_seconds ))
   while [ "$(date +%s)" -lt "$until" ]; do
     healthy && return 0
@@ -148,20 +241,18 @@ start() {       # build what is checked out and start it; true once it is health
 
 # The settings the release's compose files require (${NAME:?...}) that this installation's .env and environment leave empty
 missing_settings() {
-  local files f n v
-  files=$(sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr ':' ' ')
-  [ -n "$files" ] || files=docker-compose.yml
+  local f n v
   for f in $files; do
     git show "refs/tags/$newest:./$f" 2>/dev/null || true
   done | { grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*:\?' || true; } | sed 's/^\${//; s/:?$//' | sort -u | while read -r n; do
     [ -z "${!n:-}" ] || continue
-    v=$(sed -n "s/^$n=//p" .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr -d '[:space:]')
+    v=$(sed -n "s/^$n=//p" "$envfile" 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr -d '[:space:]')
     [ -n "$v" ] || printf '%s\n' "$n"
   done
 }
 missing=$(missing_settings | tr '\n' ' ' | sed 's/ $//')
 if [ -n "$missing" ]; then
-  why="${newest#v} needs ${missing// /, } set in $dir/.env, which this installation does not have: not installed, and ${this#v} keeps running."
+  why="${newest#v} needs ${missing// /, } set in $dir/$envfile, which this installation does not have: not installed, and ${this#v} keeps running."
   case " $missing " in *" STORAGEFORGE_AUTH_DOMAIN "*)
     why="$why STORAGEFORGE_AUTH_DOMAIN is the name browsers open the web UI by, with a dot in it (such as sf.home.lan): people sign in at the sign-in service from that release on. Set it, move the accounts after the update (docs/install.md, Upgrading to the sign-in service), or run install.sh again, which asks for it and does both." ;;
   esac
@@ -172,6 +263,10 @@ if [ -n "$missing" ]; then
   exit 3
 fi
 rm -f "$refused_file"
+
+# Just before anything changes: the place for a snapshot of the host to go back to (issue #22). Nothing is done here yet
+before_install() { :; }
+before_install
 
 git checkout --quiet --detach "$newest" || die "could not check out $newest"
 say "building and starting ${newest#v}"
@@ -188,7 +283,7 @@ fi
 # not touched either way; a release that changes the database's layout says so in its changelog, and backs it up first.
 say "${newest#v} did not become healthy within $wait_seconds seconds: going back to ${this#v}" >&2
 git checkout --quiet --detach "$before"
-if start; then
+if start again; then
   die "${this#v} is running again. ${newest#v} was not installed: see '$compose logs'"
 fi
 die "${this#v} did not come back either: the installation is down. See '$compose logs' in $dir"

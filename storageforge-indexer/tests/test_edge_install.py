@@ -130,6 +130,40 @@ class InstallEdge(unittest.TestCase):
                 self.assertEqual(calls[1], prefix + 'exec -T site storageforge-edge-site status')
                 self.assertEqual('builder prune -f' in calls, status == '0' and prune == '1')
 
+    def test_site_auto_update_installs_its_own_timer_for_the_compose_files_it_was_given(self):
+        """issue #20: the site connector updates itself with the stack's signed-release updater, as the role site"""
+        script = REPO / 'storageforge-indexer/docker/edge-site/install.sh'
+        app = REPO / 'storageforge-indexer'
+        self.docker.write_text(FAKE_DOCKER.replace('case "$*" in', 'case "$*" in\n  *"site status") exit 0 ;;'))
+        units = self.root / 'units'
+        units.mkdir()
+        for name, body in (('systemctl', f'#!/bin/sh\necho "systemctl $*" >> {self.log}\n'), ('sleep', '#!/bin/sh\nexit 0\n')):
+            (self.root / name).write_text(body)
+            (self.root / name).chmod(0o755)
+        env = {'PATH': f'{self.root}:/usr/bin:/bin', 'LOG': str(self.log), 'STORAGEFORGE_UNIT_DIR': str(units)}
+        got = subprocess.run(['sh', str(script), '--auto-update', '--update-window', '02:00-04:00', '-f', 'compose.dns.yml'], env=env,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(calls[0], 'compose -f compose.yml -f compose.dns.yml up -d --build --wait', 'its own options are not Compose\'s')
+        self.assertEqual(calls[-2:], ['systemctl daemon-reload', 'systemctl enable --now storageforge-site-update.timer'])
+        service = (units / 'storageforge-site-update.service').read_text().splitlines()
+        for line in (f'Environment=STORAGEFORGE_DIR={app}', 'Environment=STORAGEFORGE_UPDATE_ROLE=site',
+                     'Environment=STORAGEFORGE_UPDATE_COMPOSE_FILES=docker/edge-site/compose.yml:docker/edge-site/compose.dns.yml',
+                     f'Environment=STORAGEFORGE_UPDATE_SIGNERS={app}/docker/update/release_signers', 'Environment=STORAGEFORGE_UPDATE_WINDOW=02:00-04:00',
+                     f'ExecStart={app}/docker/update/storageforge-update apply'):
+            self.assertIn(line, service)
+        self.assertFalse([line for line in service if 'CHANNEL' in line], 'it follows the branch or release tag the clone has')
+        self.assertEqual((units / 'storageforge-site-update.timer').read_text(), (app / 'docker/update/storageforge-update.timer').read_text())
+        self.assertIn('Automatic updates are on', got.stdout)
+        for args, why in ((['--update-window', '02:00-04:00'], 'is for --auto-update'), (['--auto-update', '--update-window', '2-4'], 'HH:MM-HH:MM'),
+                          (['--auto-update', '-f', '../../docker-compose.yml'], 'beside this one')):
+            self.log.write_text('')
+            got = subprocess.run(['sh', str(script), *args], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(got.returncode, 1, args)
+            self.assertIn(why, got.stderr, args)
+            self.assertEqual(self.log.read_text(), '', 'nothing started')
+
     def test_it_writes_the_settings_starts_the_stack_and_says_how_to_make_the_first_admin(self):
         out = self.install(domain='edge.example.net', bind='192.0.2.10', port='9443')
         self.assertEqual(out.returncode, 0, out.stderr)

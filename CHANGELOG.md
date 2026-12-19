@@ -2,6 +2,17 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+- **SF Edge updates itself** (issue #20). `install.sh --edge --auto-update` and `install.sh --exit --auto-update` install the same hourly, signed-release updater as the stack (`docker/update/storageforge-update`, now with `STORAGEFORGE_UPDATE_ROLE` = `edge`, `exit` or `site`), as their own units (`storageforge-edge-update`, `storageforge-exit-update`), following the branch of the installed release. The site connector's `docker/edge-site/install.sh --auto-update` does the same (`storageforge-site-update`) for the compose files it was given. Signatures are checked exactly as for the stack.
+- **The controller first, then its nodes.** The controller says its release with every bundle; an exit or a site keeps it and never installs a release newer than its controller's (`storageforge-edge-exit release --controller`, likewise `-site`). A controller older than this release says none, so its nodes wait until it is updated.
+- **Quiet window for exits.** An exit installs only in `--update-window HH:MM-HH:MM` (default 03:00–05:00, this machine's clock); `STORAGEFORGE_UPDATE_WINDOW` for any role.
+- **Node releases on the controller.** Every node says its release in its status; the Monitoring tab shows it, and the `node-behind` alert opens for an exit or a site that runs an older release than the controller.
+
+### Changed
+- **Going back is a restart.** When a new release does not become healthy, `storageforge-update` starts the previous release from the images it kept (`compose up --no-build`), and builds only if they are gone.
+
 ## 0.6.15.8 — 2026-12-17
 
 ### Added

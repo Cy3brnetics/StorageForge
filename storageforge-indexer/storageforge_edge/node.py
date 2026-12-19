@@ -43,6 +43,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -55,6 +56,8 @@ from pathlib import Path
 from . import bundles, edgenet, keys, seal, tls, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-node'
+# A release as the controller says it (its storageforge_index.__version__): 0.6.16, or 0.6.15.8
+RELEASE = re.compile(r'[0-9]{1,5}(\.[0-9]{1,5}){2,3}')
 DEFAULT_ROOT = '/etc/storageforge-edge'
 COMMAND_TIMEOUT = 120
 OUTPUT_TAIL = 1500
@@ -424,6 +427,14 @@ class Node:
         """A batch of logs and status (logship.py), signed as every request is. (status, the controller's answer)."""
         return transport('/api/v1/logs', self.signed('logs', now, logs=batch))
 
+    def note_controller_release(self, release) -> None:
+        """The release the controller runs, as its bundle answer says it (from 0.6.16 on), kept in node.json: the host's updater
+        (docker/update/storageforge-update, `release --controller`) installs no release newer than it, so a node never runs ahead
+        of the controller that compiles its bundles. A controller that does not say it leaves what was kept."""
+        if isinstance(release, str) and RELEASE.fullmatch(release) and self.state.get('controller_release') != release:
+            self.state['controller_release'] = release
+            self.save()
+
     def take(self, bundle, run=run_command) -> dict | None:
         """A bundle the controller gave (a pull's answer, or the enrolment's), verified and applied. None when it is the one in use
         (or there is none); {..., 'again': True} when it is one that failed before, which is not tried again; else the report."""
@@ -454,6 +465,7 @@ class Node:
         status, answer = transport('/api/v1/bundle', self.signed('bundle', now))
         if status != 200:
             return {'serial': last, 'ok': False, 'reason': f'the controller answered {status}: {answer.get("error", "")}', 'reported': False}
+        self.note_controller_release(answer.get('release'))
         rep = self.take(answer.get('bundle'), run)
         if rep is None:
             owed = self.state.get('unreported')
@@ -576,6 +588,35 @@ def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = Non
             sleep(every)
 
 
+# ── the release, for the host's updater ─────────────────────────────
+def this_release() -> str:
+    from storageforge_index import __version__
+    return __version__
+
+
+def release_cmd(state, controller: bool, out=None) -> int:
+    """`release`: this node's release; with --controller, the release its controller last said it runs, or exit status 3 when
+    it has not said one yet (a controller older than 0.6.16, or no pull since). docker/update/storageforge-update reads it."""
+    out = out or sys.stdout
+    if not controller:
+        print(this_release(), file=out)
+        return 0
+    try:
+        got = Node(state).state.get('controller_release')
+    except (NodeError, OSError, ValueError):
+        got = None
+    if not (isinstance(got, str) and RELEASE.fullmatch(got)):
+        print('the controller has not said its release yet', file=sys.stderr)
+        return 3
+    print(got, file=out)
+    return 0
+
+
+def add_release_parser(sub) -> None:
+    r = sub.add_parser('release', help='this node\'s release; --controller: the one its controller runs (for the updater)')
+    r.add_argument('--controller', action='store_true', help='the release the controller last said it runs')
+
+
 # ── the command ─────────────────────────────────────────────────────
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='storageforge-edge-node', description='The SF Edge node on an exit or a site.')
@@ -589,7 +630,10 @@ def main(argv=None) -> int:
     sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
     loop = sub.add_parser('pull', help='pull for ever')
     loop.add_argument('--every', type=float, default=60, help='seconds between pulls (default 60)')
+    add_release_parser(sub)
     args = p.parse_args(argv)
+    if args.cmd == 'release':
+        return release_cmd(state_dir(args.state), args.controller)
     try:
         if args.cmd == 'join':
             token = sys.stdin.readline().strip() if args.token == '-' else args.token

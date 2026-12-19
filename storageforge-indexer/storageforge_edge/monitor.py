@@ -29,6 +29,9 @@ and per node, the alerts, and the notifier that sends them.
     exit-unhealthy  an exit is down for one or more of its resources (exithealth.py: not heard from, or its probes fail)
     dns-failover    a resource's records follow its healthy exits: an exit of it is down and out of them, changed without a plan
     exits-all-down  every exit of a resource is down: its records keep the last set they had (crit)
+    node-behind     an exit or a site runs an older release than the controller (as its last status says it; a node older than
+                    0.6.16 says none). The controller is updated first and its nodes follow, never ahead of it (issue #20,
+                    docker/update/storageforge-update): a node left behind is one that is not updated, or waits for its window
     dns-pinned-down a resource's records are pinned and hold an exit that is down
 
 An alert is sent when it opens, again each day it stays open, and once when it clears. The thresholds, the webhook and the email
@@ -44,6 +47,7 @@ import email.message
 import ipaddress
 import json
 import os
+import re
 import smtplib
 import socket
 import ssl
@@ -335,13 +339,36 @@ def health(conn, now: int | None = None) -> list[dict]:
         for h in (st.get('devices') or [])[:edgedevices.MAX_PEERS] if kind == 'exit' else []:
             if isinstance(h, dict) and type(h.get('at')) is int and (name, h.get('peer')) in devices:
                 dev.append({'device': devices[(name, h['peer'])], 'at': h['at'] or None, 'age': (at - h['at']) if h['at'] and at else None})
+        release = st.get('release') if isinstance(st.get('release'), str) and RELEASE.fullmatch(st['release']) else None
         out.append({'name': name, 'kind': kind, 'state': state, 'last_pull': last_pull, 'applied': applied, 'made': made,
+                    'release': release, 'behind': bool(raw) and behind(release),
                     'last_ship': last_ship, 'status_at': at, 'handshakes': shakes, 'devices': dev,
                     'certs': [c for c in st.get('certs') or [] if isinstance(c, dict)] if kind == 'exit' else [],
                     'counters': counters, 'dropped_in': (st.get('dropped_in') or [])[:10], 'dropped_out': (st.get('dropped_out') or [])[:10],
                     'bans_total': st.get('bans_total') or 0, 'geoip': st.get('geoip'),
                     'last_report': json.loads(report) if report else None})
     return out
+
+
+# ── releases ────────────────────────────────────────────────────────
+RELEASE = re.compile(r'[0-9]{1,5}(\.[0-9]{1,5}){2,3}')
+
+
+def release_key(release: str) -> tuple[int, ...]:
+    """A release as numbers that compare in order: 0.6.15 is 0.6.15.0, and 0.6.15.10 comes after 0.6.15.9."""
+    parts = [int(p) for p in release.split('.')]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def controller_release() -> str:
+    from storageforge_index import __version__
+    return __version__
+
+
+def behind(release: str | None) -> bool:
+    """Whether a node that says release (None: it said none, so it is older than 0.6.16) runs an older release than this
+    controller."""
+    return release is None or release_key(release) < release_key(controller_release())
 
 
 # ── alerts ──────────────────────────────────────────────────────────
@@ -384,6 +411,13 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                                   f'The certificate exit {n["name"]} serves for {c.get("domain")} ends on '
                                   f'{time.strftime("%Y-%m-%d", time.gmtime(end))}. The exit renews it 30 days ahead: this one was not renewed. '
                                   f'Check that the domain points at the exit and that port 80 reaches it.'))
+        if n['kind'] in ('exit', 'site') and n['behind']:
+            ours = controller_release()
+            out.append(_alert('node-behind', n['name'], 'warn', f'{n["kind"].capitalize()} {n["name"]} runs an older release',
+                              f'{n["kind"].capitalize()} {n["name"]} runs {n["release"] or "a release older than 0.6.16"}, and the '
+                              f'controller runs {ours}. Its bundles are made for the controller\'s release. Turn on its automatic '
+                              f'updates (install.sh --exit --auto-update, or the site connector\'s install.sh --auto-update), or run its '
+                              f'installer again (docs/edge-exit.md, "Updates").'))
         if n['kind'] == 'exit':
             eg = n['counters'].get('device_egress')
             eg = eg.get('packets') if isinstance(eg, dict) else 0
@@ -535,7 +569,7 @@ def _title_of(kind: str, subject: str) -> str:
             'mgmt-public': 'The controller\'s page is no longer published on the internet',
             'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
             'dns-signatures': f'DNSSEC signatures of {subject} are fresh again',
-            'cert-failed': f'Certificate {subject} was issued',
+            'cert-failed': f'Certificate {subject} was issued', 'node-behind': f'{subject} runs the controller\'s release',
             'exit-unhealthy': f'Exit {subject} is healthy again', 'dns-failover': f'The records of {subject} hold its active exits again',
             'exits-all-down': f'An exit of {subject} is healthy again', 'dns-pinned-down': f'The pinned records of {subject} hold no down exit'}.get(kind, f'{kind} {subject}')
 

@@ -716,8 +716,11 @@ def main(argv=None) -> int:
     d = sub.add_parser('render', help='print the firewall and nginx configuration a targets.conf makes')
     d.add_argument('file', nargs='?', help='a targets.conf (default: the set in use\'s)')
     sub.add_parser('status', help='the node and the firewall\'s counters')
+    edgenode.add_release_parser(sub)
     args = p.parse_args(argv)
     state = state_path(args.state)
+    if args.cmd == 'release':
+        return edgenode.release_cmd(state, args.controller)
     try:
         if args.cmd == 'run':
             return run(state, args.root, args.every)

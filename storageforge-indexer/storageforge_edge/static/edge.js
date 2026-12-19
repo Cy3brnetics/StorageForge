@@ -1925,7 +1925,8 @@ loaders.monitor = async (refresh = false) => {
   fill($('#monres'), m.resources.map((r) => [r.name, num(r.day.requests), spark(r.hours), num(r.day.errors_4xx + r.day.errors_5xx),
     num(r.day.denied), num(r.day.waf_blocks), `${num(r.week.requests)} requests, ${num(r.week.waf_blocks)} blocks`,
     el('button', { class: 'btn sm', onclick: () => openMonitor(r.name).catch((err) => say($('#banner'), err.message)) }, 'Details')]));
-  fill($('#monnodes'), m.nodes.map((n) => [n.name, n.kind, ago(n.last_pull, m.now), `${n.applied} / ${n.made}`,
+  fill($('#monnodes'), m.nodes.map((n) => [n.name, n.kind,
+    n.status_at ? `${n.release || 'older than 0.6.16'}${n.behind ? ` (behind ${m.release})` : ''}` : '', ago(n.last_pull, m.now), `${n.applied} / ${n.made}`,
     n.handshakes.map((h) => `${h.peer}: ${h.age === null ? 'never' : `${h.age} s`}`).join(', ') || 'none',
     n.certs.map((c) => `${c.domain}: ${c.placeholder ? 'self-signed until issued' : `until ${new Date(c.not_after * 1000).toLocaleDateString()}`}`).join(', ') || (n.kind === 'exit' ? 'none' : ''),
     `in ${num((n.counters.dropped_in || {}).packets)}, out ${num((n.counters.dropped_out || {}).packets)}` + (n.bans_total ? `, ${num(n.bans_total)} CrowdSec bans` : ''),

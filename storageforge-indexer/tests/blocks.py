@@ -283,6 +283,7 @@ MEDIUM = {
     'test_osinstall_more.StartedByBios',
     'test_osoffer.OnlyInThatSystem',
     'test_selfupdate.Installer',
+    'test_selfupdate.EdgeRoles',               # the same script as SF Edge's controller, an exit and a site: their compose files, the controller's release as a ceiling, the quiet window
     'test_release_channels.Workflow',          # release.yml's own shell in bash, against a clone whose origin has the four branches
     'test_release_channels.Installer',         # install.sh --auto-update against a local repository, with stand-in docker and systemctl
     'test_install_lxc.NftCheck',               # install.sh's private-bridge table through nft -c, and its boot loader, in a namespace of the test's own

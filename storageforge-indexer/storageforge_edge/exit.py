@@ -1992,8 +1992,11 @@ def main(argv=None) -> int:
     lg = sub.add_parser('login', help='the sign-in (this exit\'s Authelia)').add_subparsers(dest='sub', required=True)
     lg.add_parser('codes', help='the one-time codes it wrote: registering a second factor on the portal asks for one')
     lg.add_parser('totp', help='make a TOTP secret for a user here, and show it once').add_argument('user')
+    edgenode.add_release_parser(sub)
     args = p.parse_args(argv)
     state = state_path(args.state)
+    if args.cmd == 'release':
+        return edgenode.release_cmd(state, args.controller)
     try:
         if args.cmd == 'selftest':
             return selftest()

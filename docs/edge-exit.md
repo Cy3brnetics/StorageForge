@@ -288,6 +288,32 @@ The logs are in the `edge-exit-logs` volume: `access.json` (one JSON line per re
 `stream.json`, `error.log`, `modsec_audit.json` and `acme.log`. The exit also ships them to the edge controller, which keeps 14
 days of them: see [SF Edge: monitoring](edge-monitoring.md).
 
+## Updates
+
+An exit, a site connector and a controller on its own update themselves with the same signed-release updater as the
+StorageForge stack ([Operations, Updates](operations.md#updates)): each hour it looks for a newer release tag of the branch
+installed, installs it only when it is signed by a key in `docker/update/release_signers`, and goes back to the release before,
+from the images still on the machine, when the new one is not healthy.
+
+    sh install.sh --edge --auto-update                                    # the controller: storageforge-edge-update.timer
+    sh install.sh --exit --auto-update [--update-window 03:00-05:00]      # an exit: storageforge-exit-update.timer
+    ./install.sh --auto-update [--update-window HH:MM-HH:MM] [-f compose.dns.yml]   # a site, in docker/edge-site: storageforge-site-update.timer
+
+**The controller first.** The controller compiles its nodes' bundles, so a node never takes a release newer than the one its
+controller runs: the controller says its release with every bundle, the node keeps it, and the updater on the node's machine
+asks it (`docker compose exec exit storageforge-edge-exit release --controller`, or `site storageforge-edge-site` on a site).
+A controller older than 0.6.16 says none, and its nodes take nothing until it is updated. Update the controller by hand or let
+its timer do it; its exits and sites follow within the hour (an exit in its window).
+
+**An exit's quiet window.** An exit serves the public, and installing restarts it, so it installs only between the times of
+`--update-window` (03:00 to 05:00 by default, this machine's clock; a window may run past midnight). Outside it the updater says
+the release waits and changes nothing. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
+
+**Behind.** Every node says its release in its status. The controller's Monitoring tab shows it beside each exit and site, and
+the `node-behind` alert opens for one that runs an older release than the controller.
+
+To stop it: `systemctl disable --now storageforge-exit-update.timer` (or `-edge-`, `-site-`).
+
 ## What is not done yet
 
 Every part is built: remote devices are on [their page](edge-devices.md), and the deploy wizard (which can make the guest with `pct`

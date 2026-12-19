@@ -329,7 +329,8 @@ esac
         (self.tmp / 'unhealthy').write_text('0.5.5\n')
         got = self.run_it('apply', STORAGEFORGE_UPDATE_WAIT='1')
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
-        self.assertEqual([c.split(':')[0] for c in self.calls()], ['0.5.5', '0.5.5', '0.5.4', '0.5.4'])
+        self.assertEqual(self.calls(), ['0.5.5: compose build --quiet', '0.5.5: compose up -d --remove-orphans --quiet-pull',
+                                        '0.5.4: compose up -d --remove-orphans --no-build'], 'going back is a restart of the images kept, not a build')
         self.assertIn('0.5.4 is running again', got.stderr)
 
     def test_a_release_that_does_not_build_is_never_started(self):
@@ -547,6 +548,152 @@ esac
             got = self.run_it('check')
         self.assertEqual(got.returncode, 1)
         self.assertIn('another update is running', got.stderr)
+
+
+@unittest.skipUnless(shutil.which('git') and shutil.which('flock'), 'needs git and flock')
+class EdgeRoles(unittest.TestCase):
+    """SF Edge's parts (issue #20): the controller on its own (edge), an exit and a site connector, each from its own compose files,
+    an exit or a site never ahead of its controller's release, and an exit only in its quiet window."""
+
+    FILES = {'docker-compose.edge.yml': 'services: {edge: {environment: {D: "${STORAGEFORGE_EDGE_DOMAIN:?set it}"}}}\n',
+             'docker/edge-exit/compose.yml': 'services: {exit: {ports: ["${STORAGEFORGE_EDGE_WG_PORT:?set it}:1/udp"]}}\n',
+             'docker/edge-site/compose.yml': 'services: {site: {}}\n',
+             'docker/edge-site/compose.dns.yml': 'services: {site: {}}\n'}
+
+    run_it, here, on = Installer.run_it, Installer.here, Installer.on
+
+    def setUp(self):
+        Installer.setUp(self)
+        for name, text in self.FILES.items():
+            (self.upstream / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.upstream / name).write_text(text)
+        self.on('v0.5.4-proxy')
+        # The stand-in docker reads the compose files it was given (-f) aside, and answers `release --controller` from ./controller
+        (self.bin / 'docker').write_text(f'''#!/bin/sh
+version=$(sed -n "s/^__version__ = '\\(.*\\)'$/\\1/p" storageforge_index/__init__.py 2>/dev/null)
+echo "$version: $*" >> {self.tmp}/calls
+args=$(echo "$*" | sed 's/ -f [^ ]*//g')
+case "$args" in
+  "compose exec -T "*" release --controller") echo "$*" >> {self.tmp}/asked; [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
+  "compose build"*) ! grep -qx "$version" {self.tmp}/unbuildable 2>/dev/null ;;
+  "compose up"*) echo "$version" > {self.tmp}/running ;;
+  "compose ps -q") echo c1 ;;
+  "builder prune -f") ;;
+  inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
+esac
+''')
+
+    def calls(self):
+        return [c for c in Installer.calls(self) if 'release --controller' not in c]
+
+    def proxy(self, version, **kw):
+        release(self.upstream, version, tag=f'v{version}-proxy', **kw)
+
+    def controller(self, version):
+        (self.tmp / 'controller').write_text(f'{version}\n')
+
+    def test_the_controller_on_its_own_updates_from_its_own_compose_file_and_settings(self):
+        self.proxy('0.5.5')
+        (self.clone / '.env').write_text('STORAGEFORGE_EDGE_DOMAIN=edge.example.net\n')
+        (self.upstream / 'docker-compose.yml').write_text('services: {x: {environment: {A: "${STORAGEFORGE_AUTH_DOMAIN:?set it}"}}}\n')
+        self.proxy('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertEqual(self.calls()[:2], ['0.5.6: compose -f docker-compose.edge.yml build --quiet',
+                                            '0.5.6: compose -f docker-compose.edge.yml up -d --remove-orphans --quiet-pull'],
+                         'the stack\'s own compose file and its sign-in setting have nothing to do with it')
+        self.assertFalse((self.tmp / 'asked').exists(), 'the controller asks nobody which release it may take')
+
+    def test_the_controllers_settings_are_still_checked(self):
+        self.proxy('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (3, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('STORAGEFORGE_EDGE_DOMAIN set in', got.stderr)
+
+    def test_an_exit_takes_no_release_newer_than_its_controllers(self):
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        (self.clone / 'docker/edge-exit/compose.secrets.yml').write_text('secrets: {}\n')      # written by install.sh, not in git
+        for v in ('0.5.5', '0.5.6', '0.5.7'):
+            self.proxy(v)
+        self.controller('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertIn('0.5.7-proxy is released, newer than 0.5.6, which the controller runs: it waits', got.stdout)
+        files = '-f docker/edge-exit/compose.yml -f docker/edge-exit/compose.secrets.yml'
+        self.assertEqual(self.calls()[:2], [f'0.5.6: compose {files} build --quiet', f'0.5.6: compose {files} up -d --remove-orphans --quiet-pull'])
+        self.assertIn(f'compose {files} exec -T exit storageforge-edge-exit release --controller', (self.tmp / 'asked').read_text())
+        again = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((again.returncode, self.here()), (0, '0.5.6'))
+        self.assertIn('this is 0.5.6-proxy, the newest release of proxy', again.stdout)
+        self.controller('0.5.7')                                 # the controller has it now
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.7'), got.stdout + got.stderr)
+
+    def test_an_exit_whose_controller_has_said_nothing_stays(self):
+        self.proxy('0.5.5')
+        for mode in ('check', 'apply'):
+            got = self.run_it(mode, STORAGEFORGE_UPDATE_ROLE='exit')
+            self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+            self.assertIn('has not said which release it runs', got.stdout)
+        self.controller('latest; rm -rf /')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), 'not a release: nothing taken')
+
+    def test_an_exit_installs_only_in_its_quiet_window(self):
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy('0.5.5')
+        self.controller('0.5.5')
+        h = time.localtime().tm_hour
+
+        def hh(n):
+            return f'{(h + n) % 24:02d}:00'
+        got = self.run_it('check', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW=f'{hh(2)}-{hh(3)}')
+        self.assertEqual(got.returncode, 10, 'check says it is there, window or not')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW=f'{hh(2)}-{hh(3)}')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn(f'waits for the quiet window {hh(2)}-{hh(3)}', got.stdout)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='25:00-26:00')
+        self.assertEqual((got.returncode, self.calls()), (1, []))
+        self.assertIn('it is HH:MM-HH:MM', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW=f'{hh(-1)}-{hh(1)}')    # past midnight too
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_an_exit_that_is_not_healthy_goes_back_to_the_images_it_kept(self):
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy('0.5.5')
+        self.controller('0.5.5')
+        (self.tmp / 'unhealthy').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertEqual(self.calls()[-1], '0.5.4: compose -f docker/edge-exit/compose.yml up -d --remove-orphans --no-build')
+        self.assertNotIn('builder prune', ' '.join(self.calls()), 'nothing is pruned when it did not go through')
+
+    @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+    def test_signatures_are_checked_for_a_node_as_for_the_stack(self):
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'ours', '-f', str(self.tmp / 'ours')], check=True)
+        signers = self.tmp / 'signers'
+        signers.write_text(f'release@storageforge namespaces="git" {(self.tmp / "ours.pub").read_text()}')
+        (self.clone / 'docker/edge-site/.env').write_text('')
+        self.proxy('0.5.5')
+        self.controller('0.5.9')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='site', STORAGEFORGE_UPDATE_SIGNERS=str(signers))
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('not signed by a key', got.stderr)
+        self.proxy('0.5.6', sign=str(self.tmp / 'ours'))
+        files = 'docker/edge-site/compose.yml:docker/edge-site/compose.dns.yml'
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='site', STORAGEFORGE_UPDATE_SIGNERS=str(signers), STORAGEFORGE_UPDATE_COMPOSE_FILES=files)
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertEqual(self.calls()[0], '0.5.6: compose -f docker/edge-site/compose.yml -f docker/edge-site/compose.dns.yml build --quiet')
+        self.assertIn('exec -T site storageforge-edge-site release --controller', (self.tmp / 'asked').read_text())
+
+    def test_an_unknown_role_and_compose_files_outside_the_clone_are_refused(self):
+        self.proxy('0.5.5')
+        for env in ({'STORAGEFORGE_UPDATE_ROLE': 'router'},
+                    {'STORAGEFORGE_UPDATE_ROLE': 'site', 'STORAGEFORGE_UPDATE_COMPOSE_FILES': '../../etc/compose.yml'},
+                    {'STORAGEFORGE_UPDATE_ROLE': 'site', 'STORAGEFORGE_UPDATE_COMPOSE_FILES': '/etc/compose.yml'},
+                    {'STORAGEFORGE_UPDATE_ROLE': 'site', 'STORAGEFORGE_UPDATE_COMPOSE_FILES': 'docker/edge-site/none.yml'}):
+            got = self.run_it('apply', **env)
+            self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'), env)
 
 
 if __name__ == '__main__':
