@@ -55,6 +55,7 @@ FRESH_PASSWORD = {
     ('PUT', '/api/hostusers/<name>'),
     ('DELETE', '/api/hostusers/<name>'),
     ('POST', '/api/hostusers/<name>/forget'),
+    ('POST', '/api/hostusers/<name>/adopt'),      # takes over an account that was on a host before: hosts.command
     ('POST', '/api/hostusers/sync'),
     ('POST', '/api/hostusers/passwords'),
     ('POST', '/api/deploy/adopt'),

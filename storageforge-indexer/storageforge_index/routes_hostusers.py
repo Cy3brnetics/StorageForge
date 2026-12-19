@@ -1,6 +1,8 @@
 """Web routes: host accounts in bulk (hostusers.py). Every route takes hostusers.manage (permissions.py); one that runs on hosts also
 takes deploy.report or deploy.apply, a privileged group in the list (adding one, or changing or setting the password of an account in
-one) takes hosts.command, and deleting a home folder takes deploy.destructive.
+one) takes hosts.command, as does removing an account in one or adopting an account that was on a host before StorageForge, and
+deleting a home folder takes deploy.destructive. A run started by someone without hosts.command carries every row as if saved without
+it (hostusers.deploy_items), so it applies nothing that needs it.
 Privilege is also judged on each host: a row saved (or given a password) by someone without hosts.command carries host_command 0, and
 the sync script then makes or changes an account on a host only where the host shows it, as asked for (name, UID, primary group and
 the groups added), unprivileged (privileged_want in hostusers.SYNC_BODY). need_groups below is only a first gate: its fixed list
@@ -28,7 +30,7 @@ def register(web, ctx):
 
     def start(c, mode: str, title: str, passwords: dict | None = None) -> str | None:
         need('deploy.apply' if mode == 'apply' else 'deploy.report')
-        items = hostusers.deploy_items(c, mode, passwords)
+        items = hostusers.deploy_items(c, mode, passwords, has_host_command())
         if not items:
             return None
         who = actor()
@@ -82,9 +84,10 @@ def register(web, ctx):
         need('deploy.apply')
         if request.method == 'DELETE':
             remove_home = bool(body.get('remove_home'))
+            need_groups(hostusers.get(c, name)['groups'])     # taking a sudo account away is a lock-out of an admin: hosts.command
             if remove_home:
                 need('deploy.destructive')
-            hostusers.remove(c, name, remove_home, actor())
+            hostusers.remove(c, name, remove_home, actor(), has_host_command())
             gid = start(c, 'apply', f'host users: remove {name}')
             core.audit(c, actor(), 'hostusers.remove', 'ok', None, {'username': name, 'remove_home': remove_home, 'group': gid})
             return answer(c, gid, removed=name)
@@ -95,6 +98,20 @@ def register(web, ctx):
         gid = start(c, 'apply', f'host users: change {name}')
         core.audit(c, actor(), 'hostusers.update', 'ok', None, {'username': name, 'group': gid,
                    **{k: u[k] for k in ('uid', 'full_name', 'shell', 'groups', 'hosts', 'samba', 'locked') if k in body}})
+        return answer(c, gid, user=u)
+
+    @web.post('/api/hostusers/<name>/adopt')
+    @login_required
+    @password_confirmed
+    def api_hostuser_adopt(name):
+        """An account of this name and UID that was on a host before StorageForge is taken over there: its password, groups, shell,
+        full name, lock and Samba entry become the list's. Without this such an account is a conflict and left alone."""
+        c = conn()
+        need('hosts.command')
+        need('deploy.apply')
+        u = hostusers.adopt(c, name, actor())
+        gid = start(c, 'apply', f'host users: adopt {name}')
+        core.audit(c, actor(), 'hostusers.adopt', 'ok', None, {'username': name, 'uid': u['uid'], 'hosts': u['hosts'], 'group': gid})
         return answer(c, gid, user=u)
 
     @web.post('/api/hostusers/<name>/forget')

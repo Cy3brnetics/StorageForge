@@ -20,7 +20,7 @@ from storageforge_index import deploy, hostusers, server, users
 PW = 'a long enough password'
 FAKE = Path(__file__).with_name('fixtures') / 'fake_accounts.py'
 TOOLS = ('id', 'getent', 'useradd', 'usermod', 'userdel', 'groupadd', 'gpasswd', 'chpasswd', 'passwd', 'smbpasswd', 'pdbedit', 'pkill',
-         'sudo')
+         'sudo', 'findmnt', 'stat')
 NOBODY = 65534
 
 
@@ -245,6 +245,65 @@ class Routes(Base):
         self.assertTrue(all(it['args'] == [] and 'data' not in it for it in items))
 
 
+    # T31 review of 51414426, finding L1: package and system names are refused when listed, not only on a host
+    def test_package_system_and_group_names_are_refused(self):
+        for name in ('postgres', '_apt', 'www-data', 'nobody', 'systemd-timesync', 'ubuntu', 'pi', 'mysql', 'ssl-cert', 'kmem', 'tty',
+                     'users', 'docker', 'sudo'):
+            with self.assertRaises(hostusers.HostUserError, msg=name):
+                hostusers.create(self.conn, {'username': name}, 't')
+
+    # finding M1: system groups beyond the old fixed list take hosts.command at the API too
+    def test_system_groups_take_hosts_command(self):
+        for g in ('kmem', 'ssl-cert', 'ssh_keys', 'tty', 'utmp', 'crontab', 'shadow', 'disk', 'adm', 'systemd-journal', 'docker', 'lxd',
+                  'libvirt', 'wheel', 'sudo', 'root', 'sambashare', 'video', 'input'):
+            self.assertEqual(hostusers.privileged([g]), [g], g)
+        self.assertEqual(hostusers.privileged(['users', 'sfshare', 'media']), [])
+        admin = self.client()
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        for g in ('kmem', 'ssl-cert', 'tty'):
+            self.assertEqual(c.post('/api/hostusers', json={'username': 'carl', 'groups': [g]}).status_code, 403, g)
+
+    # finding H1: adopting an account that was there before is its own action, takes hosts.command and is audited
+    def test_adopting_takes_hosts_command_and_is_audited(self):
+        admin = self.client()
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        self.assertEqual(c.post('/api/hostusers', json={'username': 'alice', 'uid': 1001}).status_code, 200)
+        self.assertFalse(hostusers.get(self.conn, 'alice')['adopt'])
+        self.assertIn('U_ADOPT=(0)', self.started[-1][0][0]['script'])
+        self.assertEqual(c.post('/api/hostusers/alice/adopt', json={}).status_code, 403)
+        self.assertFalse(hostusers.get(self.conn, 'alice')['adopt'])
+        self.assertEqual(admin.post('/api/hostusers/alice/adopt', json={}).status_code, 200)
+        self.assertTrue(hostusers.get(self.conn, 'alice')['adopt'])
+        self.assertIn('U_ADOPT=(1)', self.started[-1][0][0]['script'])
+        self.assertIn('hostusers.adopt', self.audit_text())
+
+    # finding L2: a run by someone without hosts.command applies nothing that needs it, and adopts nothing
+    def test_a_run_without_hosts_command_carries_no_row_as_saved_with_it(self):
+        admin = self.client()
+        admin.post('/api/hostusers', json={'username': 'ops', 'groups': ['sudo']})
+        admin.post('/api/hostusers/ops/adopt', json={})
+        self.assertIn('U_HOSTCMD=(1)', self.started[-1][0][0]['script'])
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        self.assertEqual(c.post('/api/hostusers/sync', json={'mode': 'apply'}).status_code, 200)
+        script = self.started[-1][0][0]['script']
+        self.assertIn('U_HOSTCMD=(0)', script)
+        self.assertIn('U_ADOPT=(0)', script)
+        self.assertTrue(hostusers.get(self.conn, 'ops')['host_command'], 'the row itself is unchanged')
+
+    # finding L2: removing an account in a privileged group takes hosts.command
+    def test_removing_a_privileged_account_takes_hosts_command(self):
+        admin = self.client()
+        admin.post('/api/hostusers', json={'username': 'ops', 'groups': ['sudo']})
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        self.assertEqual(c.delete('/api/hostusers/ops', json={}).status_code, 403)
+        self.assertIsNone(hostusers.get(self.conn, 'ops')['removed_at'])
+        self.assertEqual(admin.delete('/api/hostusers/ops', json={}).status_code, 200)
+
+
 class Script(Base):
     """The sync script in bash, as the runner would run it, against fake account tools and a fake Samba."""
 
@@ -263,6 +322,8 @@ class Script(Base):
         self.polkit = Path(self.tmp) / 'polkit'
         self.polkit.mkdir()
         self.nsswitch = Path(self.tmp) / 'nsswitch.conf'
+        self.home = Path(self.tmp) / 'home'
+        self.home.mkdir()
         self.nsswitch.write_text('passwd: files\ngroup: files\n')
         self.sudoers.write_text('Defaults env_reset\n# archie ALL=(ALL) ALL is only a comment\n@includedir %s\n' % self.sudoers_d)
         self.write({'users': {'archie': {'uid': 1000, 'group': 'archie', 'shell': '/bin/bash', 'gecos': '', 'status': 'P', 'expired': False},
@@ -276,14 +337,20 @@ class Script(Base):
     def read(self):
         return json.loads(self.state.read_text())
 
-    def run_sync(self, mode='apply', passwords=None):
+    def adopted(self, name):
+        """As if someone with hosts.command adopted it, and someone without it saved it last."""
+        self.conn.execute('UPDATE host_users SET adopt = 1, host_command = 0 WHERE username = :u', {'u': name})
+
+    def run_sync(self, mode='apply', passwords=None, host_command=True):
         """Always unprivileged: run as root (a dev box, a container), the script is run as nobody, so a tool the stand-ins lack fails
         instead of changing this machine's accounts, and the marks and sudoers it reads are the test's own."""
-        items = {it['host']: it for it in hostusers.deploy_items(self.conn, mode, passwords)}
+        items = {it['host']: it for it in hostusers.deploy_items(self.conn, mode, passwords,
+                                                                      **({} if host_command else {'host_command': False}))}
         it = items['nas']
         env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_ACCOUNTS': str(self.state),
                'SF_HOSTUSERS_MARKS': str(self.marks), 'SF_HOSTUSERS_SUDOERS': f'{self.sudoers} {self.sudoers_d}',
-               'SF_HOSTUSERS_DOAS': str(self.doas), 'SF_HOSTUSERS_POLKIT': str(self.polkit), 'SF_HOSTUSERS_NSSWITCH': str(self.nsswitch)}
+               'SF_HOSTUSERS_DOAS': str(self.doas), 'SF_HOSTUSERS_POLKIT': str(self.polkit), 'SF_HOSTUSERS_NSSWITCH': str(self.nsswitch),
+               'SF_HOSTUSERS_HOME_BASE': str(self.home)}
         argv = ['bash', '-c', it['script'], 'sync', *it['args']]
         if os.geteuid() == 0:
             setpriv = shutil.which('setpriv')
@@ -305,15 +372,17 @@ class Script(Base):
         hostusers.create(self.conn, {'username': 'alice'}, 't')
         rc, out = self.run_sync('apply')
         self.assertEqual(rc, 0, out)
-        self.assertEqual((self.marks / 'alice').read_text(), 'created 3000\n')
+        self.assertEqual((self.marks / 'alice').read_text(), f'created 3000\nhome-made {self.home / "alice"}\n')
 
     # finding 1: an account StorageForge did not make is never deleted
-    def test_an_account_that_was_there_is_kept_even_after_storageforge_added_a_group_and_locked_it(self):
+    def test_an_adopted_account_is_kept_even_after_storageforge_added_a_group_and_locked_it(self):
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['media'], 'locked': True}, 't')
+        hostusers.adopt(self.conn, 'archie', 't')
         rc, out = self.run_sync('apply')
         self.assertEqual(rc, 0, out)
+        self.assertIn('archie adopted (UID 1000', out)
         self.assertIn('archie', self.read()['groups']['media']['members'])
-        self.assertEqual(sorted((self.marks / 'archie').read_text().split('\n')), ['', 'group media', 'locked'])
+        self.assertEqual(sorted((self.marks / 'archie').read_text().split('\n')), ['', 'adopted 1000', 'group media', 'locked'])
         hostusers.remove(self.conn, 'archie', True, 't')
         rc, out = self.run_sync('apply')
         self.assertEqual(rc, 0, out)
@@ -368,7 +437,8 @@ class Script(Base):
             with self.subTest(how=how):
                 self.setUp()
                 self.privileged_archie(how)
-                hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')     # adopts it, no groups
+                hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')
+                self.adopted('archie')
                 rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
                 self.assertEqual(rc, 1, out)
                 self.assertIn('archie is privileged here', self.section(out, 'archie'))
@@ -400,6 +470,7 @@ class Script(Base):
         self.write(st)
         (self.sudoers_d / 'ops').write_text('%ops ALL=(ALL:ALL) ALL\n')
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['ops']}, 't')
+        self.adopted('archie')
         rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
         self.assertEqual(rc, 1, out)
         self.assert_untouched(out, 'archie', 'archie is privileged here, or would be once changed')
@@ -407,16 +478,15 @@ class Script(Base):
         self.assertNotIn('archie', self.read()['groups']['ops']['members'])
         self.assertEqual(self.read()['users']['archie']['status'], 'P')
 
-    def test_a_new_account_whose_own_group_sudoers_names_is_not_made_without_hosts_command(self):
+    def test_a_new_account_whose_own_group_is_already_there_is_not_made_even_with_hosts_command(self):
         st = self.read()
-        st['groups']['alice'] = {'gid': 1700, 'members': []}      # there already: useradd would put alice in it (-g alice)
+        st['groups']['alice'] = {'gid': 1700, 'members': []}      # there already: useradd would have put alice in it
         self.write(st)
         (self.sudoers_d / 'alice-group').write_text('%alice ALL=(ALL) ALL\n')
-        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        hostusers.create(self.conn, {'username': 'alice'}, 't', host_command=True)
         rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
         self.assertEqual(rc, 1, out)
-        self.assert_untouched(out, 'alice', 'alice would be privileged here')
-        self.assertIn('names %alice', out)
+        self.assert_untouched(out, 'alice', 'a group named alice is already here (GID 1700): alice not made')
         self.assertNotIn('alice', self.read()['users'])
 
     def test_a_new_account_or_group_doas_or_polkit_names_is_refused_and_a_rule_for_a_gid_not_yet_made_too(self):
@@ -448,6 +518,7 @@ class Script(Base):
         (self.sudoers_d / 'rules').write_text('alice ALL=(ALL) ALL\n%ops ALL=(ALL) ALL\n')
         hostusers.create(self.conn, {'username': 'alice'}, 't', host_command=True)
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'groups': ['ops']}, 't', host_command=True)
+        hostusers.adopt(self.conn, 'archie', 't')
         rc, out = self.run_sync('apply', {'alice': 'Sup3rSecretPassword'})
         self.assertEqual(rc, 0, out)
         st = self.read()
@@ -466,6 +537,7 @@ class Script(Base):
 
     def test_someone_with_hosts_command_may_change_it_and_an_unprivileged_account_is_changed_either_way(self):
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')
+        self.adopted('archie')
         rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.read()['users']['archie']['shell'], '/usr/bin/zsh')
@@ -481,6 +553,7 @@ class Script(Base):
         st['smb']['archie'] = 'enabled'
         self.write(st)
         hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'samba': True}, 't')
+        self.adopted('archie')
         rc, out = self.run_sync('apply', {'archie': 'Sup3rSecretPassword'})
         self.assertEqual(rc, 0, out)
         self.assertIn('its Samba account was there before', out)
@@ -576,7 +649,7 @@ class Script(Base):
 
     def test_removal_takes_only_what_storageforge_made(self):
         hostusers.create(self.conn, {'username': 'alice'}, 't')
-        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000}, 't')      # there before: looked after, never deleted
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000}, 't')      # there before: a conflict, never deleted
         self.run_sync('apply')
         hostusers.remove(self.conn, 'alice', False, 't')
         hostusers.remove(self.conn, 'archie', False, 't')
@@ -597,6 +670,151 @@ class Script(Base):
         self.assertIn('UID 1000 is already archie here: bob not made', out)
         self.assertNotIn('bob', self.read()['users'])
 
+
+    # ── T31 review of 51414426 ──
+    # H1: an account that was there before StorageForge is a conflict, and nothing of it is changed, whoever saved the row
+    def test_an_account_that_was_there_is_not_taken_over_without_adoption(self):
+        st = self.read()
+        st['smb']['archie'] = 'enabled'
+        self.write(st)
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'full_name': 'Taken Over', 'shell': '/usr/bin/zsh',
+                                     'groups': ['media'], 'samba': True, 'locked': True}, 't', host_command=True)
+        rc, out = self.run_sync('apply', {'archie': 'Fake-Test-Pw-1'})
+        self.assertEqual(rc, 1, out)
+        self.assertIn('archie was here before StorageForge (UID 1000): not changed', out)
+        self.assert_untouched(out, 'archie', 'was here before StorageForge')
+        a = self.read()['users']['archie']
+        self.assertEqual((a['gecos'], a['shell'], a['status'], a['expired']), ('', '/bin/bash', 'P', False))
+        self.assertNotIn('archie', self.read()['groups']['media']['members'])
+        self.assertEqual(self.read()['smb'], {'archie': 'enabled'})
+        self.assertFalse((self.marks / 'archie').exists())
+        rc, out = self.run_sync('report')
+        self.assertIn('archie was here before StorageForge', out)
+
+    def test_adoption_is_not_carried_by_a_run_without_hosts_command(self):
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'shell': '/usr/bin/zsh'}, 't')
+        hostusers.adopt(self.conn, 'archie', 't')
+        rc, out = self.run_sync('apply', {'archie': 'Fake-Test-Pw-1'}, host_command=False)
+        self.assertEqual(rc, 1, out)
+        self.assert_untouched(out, 'archie', 'was here before StorageForge')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read()['users']['archie']['shell'], '/usr/bin/zsh')
+        rc, out = self.run_sync('apply', host_command=False)       # adopted on this host now: looked after from here on
+        self.assertEqual(rc, 0, out)
+
+    # H2: a home that was already there is used and never deleted
+    def test_a_home_that_was_there_is_never_deleted(self):
+        bob = self.home / 'bob'
+        bob.mkdir()
+        (bob / 'precious.txt').write_text('fake data from before\n')
+        st = self.read()
+        st['owners'] = {str(bob): 3000}       # a shared NFS home, owned by the same UID on every host
+        self.write(st)
+        hostusers.create(self.conn, {'username': 'bob'}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('its home folder', self.section(out, 'bob'))
+        self.assertEqual((self.marks / 'bob').read_text(), 'created 3000\n')
+        hostusers.remove(self.conn, 'bob', True, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('bob', self.read()['users'])
+        self.assertIn('home folder kept: StorageForge did not make', out)
+        self.assertNotIn('userdel -r', Path(str(self.state) + '.log').read_text())
+        self.assertTrue((bob / 'precious.txt').exists())
+
+    def test_a_home_storageforge_made_goes_only_when_not_a_mount_point_nor_shared(self):
+        names = ('plain', 'mounted', 'inside', 'shared', 'linked')
+        for n in names:
+            hostusers.create(self.conn, {'username': n}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        for n in names:
+            self.assertIn(f'home-made {self.home / n}', (self.marks / n).read_text())
+        st = self.read()
+        st['mounts'] = [['/', 'ext4'], [str(self.home / 'mounted'), 'tmpfs'], [str(self.home / 'inside' / 'share'), 'ext4'],
+                        [str(self.home / 'shared'), 'nfs4']]
+        self.write(st)
+        (self.home / 'linked').rmdir()
+        (self.home / 'linked').symlink_to(self.home / 'plain')
+        for n in names:
+            hostusers.remove(self.conn, n, True, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((self.home / 'plain').exists(), out)
+        self.assertIn('is a mount point', self.section(out, 'mounted'))
+        self.assertIn('is mounted inside', self.section(out, 'inside'))
+        self.assertIn('is a mount point', self.section(out, 'shared'))
+        self.assertIn('symbolic link', self.section(out, 'linked'))
+        for n in ('mounted', 'inside', 'shared'):
+            self.assertTrue((self.home / n).is_dir(), n)
+            self.assertNotIn(n, self.read()['users'])
+
+    def test_a_home_on_a_network_file_system_is_kept(self):
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        self.run_sync('apply')
+        st = self.read()
+        st['mounts'] = [['/', 'ext4'], [str(self.home), 'nfs4']]      # /home itself is shared
+        self.write(st)
+        hostusers.remove(self.conn, 'alice', True, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('is on nfs4, a shared or network file system', out)
+        self.assertTrue((self.home / 'alice').is_dir())
+
+    def test_userdel_failing_is_reported_with_its_error(self):
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        self.run_sync('apply')
+        st = self.read()
+        st['userdel_fails'] = 'user alice is currently used by process 4242'
+        self.write(st)
+        hostusers.remove(self.conn, 'alice', True, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('alice: userdel failed (exit 8)', out)
+        self.assertIn('userdel: user alice is currently used by process 4242', out)
+
+    # M1: a system group (GID under 1000) is privileged on the host, whatever its name
+    def test_a_system_group_is_not_joined_without_hosts_command(self):
+        st = self.read()
+        st['groups'].update({'kmem': {'gid': 15, 'members': []}, 'odd-sys': {'gid': 120, 'members': []},
+                             'users': {'gid': 100, 'members': []}})
+        self.write(st)
+        hostusers.create(self.conn, {'username': 'carl', 'groups': ['odd-sys']}, 't')
+        hostusers.create(self.conn, {'username': 'dora', 'groups': ['kmem']}, 't')
+        hostusers.create(self.conn, {'username': 'erin', 'groups': ['users']}, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('system group odd-sys (GID 120)', self.section(out, 'carl'))
+        self.assertIn('would be privileged here', self.section(out, 'dora'))
+        st = self.read()
+        self.assertNotIn('carl', st['users'])
+        self.assertNotIn('dora', st['users'])
+        self.assertIn('erin', st['groups']['users']['members'])
+
+    # M2: a group already named like a new account is a conflict, like a taken UID
+    def test_a_group_named_like_a_new_account_is_a_conflict(self):
+        hostusers.create(self.conn, {'username': 'media'}, 't', host_command=True)
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('a group named media is already here (GID 1500): media not made', out)
+        self.assertNotIn('media', self.read()['users'])
+
+    # L2: removing an account a host shows privileged takes hosts.command there too
+    def test_a_privileged_account_is_not_removed_without_hosts_command(self):
+        hostusers.create(self.conn, {'username': 'alice'}, 't')
+        self.run_sync('apply')
+        (self.sudoers_d / 'alice').write_text('alice ALL=(ALL) ALL\n')
+        hostusers.remove(self.conn, 'alice', False, 't')
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('alice is privileged here', out)
+        self.assertIn('alice', self.read()['users'])
+        self.conn.execute("UPDATE host_users SET host_command = 1 WHERE username = 'alice'")      # removed again by someone with it
+        rc, out = self.run_sync('apply')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('alice', self.read()['users'])
 
 if __name__ == '__main__':
     unittest.main()

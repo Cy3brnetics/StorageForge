@@ -123,11 +123,18 @@ async function huPassword(u) {
 
 async function huRemove(u) {
   const f = await formDialog({ title: `Remove ${u.username}?`, confirm: 'Remove',
-    body: `Taken off ${huWhere(u)}, with its Samba account, where it was made from here. An account that was on a host before is left there.`,
-    fields: [{ name: 'remove_home', label: 'Delete its home folder too (takes deploy.destructive)', type: 'checkbox', value: false }] });
+    body: `Taken off ${huWhere(u)}, with its Samba account, where it was made from here. An account that was on a host before (adopted or not) is left there.`,
+    fields: [{ name: 'remove_home', label: 'Delete its home folder too, where it was made from here (takes deploy.destructive). A home that was there before, a mount point or one on a shared or network file system (an NFS /home) is always kept', type: 'checkbox', value: false }] });
   if (f === null) return;
   const got = await huSend(`/api/hostusers/${encodeURIComponent(u.username)}`, 'DELETE', f);
   huAfter(got, `${u.username} is being removed.`);
+}
+
+async function huAdopt(u) {
+  if (!(await confirmDialog({ title: `Adopt ${u.username} where it was there before?`, confirm: 'Adopt', danger: true,
+    body: `On ${huWhere(u)}, an account ${u.username} that was there before this server managed it, with UID ${u.uid}, is taken over: its password, Samba password, groups, shell, full name and lock become the list's. Without this it is left alone and reported as a conflict. An adopted account is never deleted from here. Takes hosts.command, and is audited.` }))) return;
+  const got = await huSend(`/api/hostusers/${encodeURIComponent(u.username)}/adopt`, 'POST', {});
+  huAfter(got, `${u.username} is being adopted.`);
 }
 
 async function huRotateAll() {
@@ -146,7 +153,7 @@ async function huSync(mode) {
 
 function huRow(u) {
   const apply = can('deploy.apply');
-  const tags = [u.uid != null ? `UID ${u.uid}` : '', u.groups.length ? `groups ${u.groups.join(', ')}` : 'no extra groups', u.shell, u.samba ? 'Samba' : '', u.locked ? 'locked' : ''].filter(Boolean).join(' · ');
+  const tags = [u.uid != null ? `UID ${u.uid}` : '', u.adopt ? 'adopted' : '', u.groups.length ? `groups ${u.groups.join(', ')}` : 'no extra groups', u.shell, u.samba ? 'Samba' : '', u.locked ? 'locked' : ''].filter(Boolean).join(' · ');
   return el('li', {},
     el('div', { class: 'row wrap' }, text('span', u.username, 'bold'), u.full_name ? text('span', u.full_name, 'muted') : '', u.locked ? text('span', 'locked', 'st-failed small') : ''),
     text('span', `${tags} · on ${huWhere(u)}`, 'm'),
@@ -154,6 +161,7 @@ function huRow(u) {
     apply ? el('div', { class: 'row wrap' },
       button('Edit', () => huDo(() => huEdit(u)), 'btn ghost sm'),
       button('New password', () => huDo(() => huPassword(u)), 'btn ghost sm'),
+      can('hosts.command') && !u.adopt ? button('Adopt existing', () => huDo(() => huAdopt(u)), 'btn ghost sm') : '',
       button('Remove', () => huDo(() => huRemove(u)), 'btn ghost sm danger')) : '');
 }
 

@@ -4,6 +4,8 @@
 -- removed_at: deleted from the list; each sync still takes the account off the hosts StorageForge made it on, until it is forgotten.
 -- host_command: the last person to change the row or set its password also had hosts.command. Without it, an account that is already
 -- on a host is changed there only when the host shows it unprivileged (no privileged group, no sudo or doas rule, UID 1000 or more).
+-- adopt: someone with hosts.command chose to take over accounts of this name that were on a host before StorageForge (an audited
+-- action of its own). Without it such an account is a conflict and is never changed.
 CREATE TABLE host_users (
     username             TEXT     NOT NULL PRIMARY KEY,
     uid                  INTEGER,
@@ -15,6 +17,7 @@ CREATE TABLE host_users (
     locked               INTEGER  NOT NULL DEFAULT 0,
     remove_home          INTEGER  NOT NULL DEFAULT 0,
     host_command         INTEGER  NOT NULL DEFAULT 0,
+    adopt                INTEGER  NOT NULL DEFAULT 0,
     created_by           TEXT,
     created_at           BIGINT   NOT NULL,
     updated_by           TEXT,
