@@ -238,7 +238,10 @@ own Authelia (inside the exit's container, on 127.0.0.1 over TLS, as its own use
    front of resources, or `plan new login-set --set exit=exit1 --set portal=auth.example.net`). The session cookie is for the portal's
    domain minus its first label (`example.net` here), so `files.example.net` can share it and `files.example.org` cannot (a finding
    says so). The exit gets a certificate for the portal like any resource's, and the portal has the WAF in front of it (with the
-   password field left out of its targets).
+   password field left out of its targets). When an external domain on the Domains page holds the portal's name, the controller
+   writes its `A` or `AAAA` record to the exit's public address (labelled `portal:<exit>`) and moves or removes it with the portal;
+   the plan shows it. When the domain's DNS is not kept here, or is kept by hand, the plan says so and the record is listed under
+   *DNS records to add by hand* on the Domains page (and in the wizard's Finish setup list): add it where the DNS lives.
 2. Add the people who sign in, on the controller (they are not the controller's admins):
 
         storageforge-edge login user add alice --group staff --email alice@example.net    # asks for the password

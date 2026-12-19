@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **An exit's sign-in portal gets its DNS record.** After `login-set`, the portal's domain (`auth.example.org`) had no record, so it got no Let's Encrypt certificate and visitors sent to it got no answer. When an external domain kept here holds the portal's name, the controller now writes its `A` or `AAAA` record to the exit's public address, labelled `portal:<exit>`, and moves or removes it with the portal; a domain added later takes it too, and a record of your own at the name still wins. When the domain's DNS is not kept here, or is kept by hand, the record is listed under **DNS records to add by hand**, on the Domains page and in the wizard's **Finish setup** list (a mark made before it appeared does not cover it). The `login-set` plan shows the record it adds or takes away. [The sign-in](docs/edge-exit.md#the-sign-in)
+
 ## 0.6.15.8 — 2026-12-17
 
 ### Added

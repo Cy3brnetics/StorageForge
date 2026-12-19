@@ -418,6 +418,24 @@ class Checklist(Case):
         with self.assertRaises(ed.DeployError):
             edgesetup.mark(self.conn, 'plans', True, 'gabe')
 
+    def test_a_sign_in_portal_the_edge_cannot_write_is_listed_and_a_mark_does_not_cover_it(self):
+        self.save()
+        for i in ('dns',):
+            edgesetup.mark(self.conn, i, True, 'gabe')
+        self.assertEqual(self.item(edgesetup.status(self.conn), 'dns')['status'], 'done')
+        # the edge controller reports a record it cannot put in place itself: an exit's portal on a domain it does not host (issue #23)
+        portal = {'name': 'auth.example.com', 'type': 'A', 'value': td.PUBLIC, 'of': 'exit exit1\'s sign-in portal', 'exit': 'exit1'}
+        alerts.set_setting(self.conn, ec.STATUS_KEY, {'ok': True, 'at': 1000, 'tried_at': 1000, 'data': {'dns_by_hand': [portal, {'bad': 1}]}},
+                           'system')
+        dns = self.item(edgesetup.status(self.conn), 'dns')
+        self.assertEqual(dns['status'], 'action', 'marked before the portal was there: the mark does not cover it')
+        self.assertIn(('auth.example.com', 'A', td.PUBLIC, 'exit exit1\'s sign-in portal'),
+                      [(r['name'], r['type'], r['value'], r.get('of')) for r in dns['records']])
+        self.assertEqual(len(dns['records']), 3, 'the resource\'s two, and the portal\'s; nothing from a malformed entry')
+        self.assertEqual(edgesetup.mark(self.conn, 'dns', True, 'gabe')['items'][3]['status'], 'done')
+        self.save()                                         # saved again as it was: the mark, and what it covered, stay
+        self.assertEqual(self.item(edgesetup.status(self.conn), 'dns')['status'], 'done')
+
     def test_the_page_names_its_address_for_a_browser_not_this_controllers_way_in(self):
         self.save()
         ec.pin_deployed(self.conn, 'https://edge.example.net:8470', 'a' * 64, 'b' * 64, 'system', host='exit1')

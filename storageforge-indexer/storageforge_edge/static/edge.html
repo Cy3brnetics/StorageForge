@@ -638,6 +638,11 @@
       difference is shown and waits for you: it is never overwritten silently. An internal domain is answered on private networks only,
       to remote devices by their exit and on the LAN by the controller (or the server it is pushed to).</p></details>
     <table id="domains"><thead><tr><th>Domain</th><th>Kind</th><th>Where its DNS lives</th><th class="adv">Nameservers</th><th>Certificates</th><th>Resources</th><th>State</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="dnsbyhand" class="card" hidden>
+      <h2>DNS records to add by hand</h2>
+      <p class="muted">Their domain's DNS is not kept here, or is kept by hand: add them where it lives.</p>
+      <table id="dnsbyhandlist"><thead><tr><th>Name</th><th>Type</th><th>Value</th><th>For</th></tr></thead><tbody></tbody></table>
+    </div>
 
     <div id="zone" class="card" hidden>
       <h2 id="zonetitle">Records</h2>
