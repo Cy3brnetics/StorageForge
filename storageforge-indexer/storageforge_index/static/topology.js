@@ -1107,6 +1107,7 @@ function hostMenu(doc) {
   const h = doc.host;
   return [{ heading: h }, { label: 'Scan now', run: () => queueScan(h) }, { label: 'Scan schedule…', run: () => editSchedule(h) },
     typeof openHostPaths === 'function' ? { label: 'Paths…', run: () => openHostPaths(h) } : null,
+    typeof openPreupdate === 'function' ? { label: 'Pre-update snapshots…', run: () => openPreupdate(h) } : null,
     doc.bp ? { label: '+ Link…', run: () => addLink(doc) } : null, doc.bp ? { label: '+ Export…', run: () => addExport(doc) } : null,
     doc.bp && (doc.bp.exports || []).length ? { label: 'Manage shares…', run: () => openSharesManager(h) } : null,
     doc.bp && designedShares(doc).length ? { label: 'Deploy shares…', run: () => deployShares(doc) } : null,

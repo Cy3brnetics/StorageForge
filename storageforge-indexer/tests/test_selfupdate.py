@@ -332,6 +332,29 @@ esac
         self.assertEqual([c.split(':')[0] for c in self.calls()], ['0.5.5', '0.5.5', '0.5.4', '0.5.4'])
         self.assertIn('0.5.4 is running again', got.stderr)
 
+    def test_apply_takes_a_pre_update_snapshot_first_when_the_host_has_them(self):
+        tool = self.tmp / 'sf-preupdate'
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/snapshots\n[ ! -e {self.tmp}/snap-fails ]\n')
+        tool.chmod(0o755)
+        (self.bin / 'sudo').write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')      # the account is not root: through sudo -n
+        (self.bin / 'sudo').chmod(0o755)
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stderr)
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines(), ['pre storageforge --release v0.5.5'])
+        self.assertIn('pre-update snapshot of this host taken', got.stdout)
+        release(self.upstream, '0.5.6')
+        (self.tmp / 'snap-fails').write_text('')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'), 'required: nothing installed without one')
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines()[-1], 'pre storageforge --release v0.5.6 --require')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(self.tmp / 'none'), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'))
+        self.assertIn('no pre-update snapshot tool', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), 'try: a failed snapshot does not hold the release back')
+        self.assertIn('could not be taken', got.stdout)
+
     def test_a_release_that_does_not_build_is_never_started(self):
         release(self.upstream, '0.5.5')
         (self.tmp / 'unbuildable').write_text('0.5.5\n')
