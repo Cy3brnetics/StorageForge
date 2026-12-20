@@ -282,7 +282,9 @@ esac
         trust = {} if 'STORAGEFORGE_UPDATE_SIGNERS' in env or env.pop('trust', True) is False else {'STORAGEFORGE_UPDATE_TRUST_REMOTE': '1'}
         return subprocess.run([str(SCRIPT), mode], capture_output=True, text=True,
                               env={'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.tmp), 'TMPDIR': str(self.tmp), 'STORAGEFORGE_DIR': str(self.clone),
-                                   'STORAGEFORGE_UPDATE_WAIT': '60', **GIT_ENV, **trust, **env})
+                                   'STORAGEFORGE_UPDATE_WAIT': '60',
+                                   # never this machine's own sf-preupdate (through sudo): a test that wants one names its stand-in
+                                   'STORAGEFORGE_PREUPDATE_TOOL': str(self.tmp / 'no-sf-preupdate'), **GIT_ENV, **trust, **env})
 
     def calls(self):
         f = self.tmp / 'calls'
@@ -719,6 +721,43 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
         self.assertEqual(self.calls()[-1], '0.5.4: compose -f docker/edge-exit/compose.yml up -d --remove-orphans --no-build')
         self.assertNotIn('builder prune', ' '.join(self.calls()), 'nothing is pruned when it did not go through')
+
+    def test_every_role_takes_the_pre_update_snapshot_just_before_it_installs(self):
+        """before_install (issue #20) is where #22's pre-update snapshot is taken, in an exit as in the stack: through sudo -n with the
+        release it comes before, only when a release is going in, nothing when the host has no sf-preupdate, and a failed one stops
+        the update only when STORAGEFORGE_UPDATE_SNAPSHOT=required (sf-preupdate's own --require)."""
+        tool = self.tmp / 'sf-preupdate'
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/snapshots\n[ ! -e {self.tmp}/snap-fails ]\n')
+        tool.chmod(0o755)
+        (self.bin / 'sudo').write_text(f'#!/bin/sh\n[ "$1" = -n ] || exit 1\nshift\necho sudo >> {self.tmp}/snapshots\nexec "$@"\n')
+        (self.bin / 'sudo').chmod(0o755)
+        snaps = lambda: (self.tmp / 'snapshots').read_text().splitlines() if (self.tmp / 'snapshots').exists() else []
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy('0.5.5')
+        self.proxy('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here(), snaps()), (0, '0.5.4', []), 'the controller said nothing: nothing goes in, no snapshot')
+        self.controller('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(snaps(), ['sudo', 'pre storageforge --release v0.5.5-proxy'])
+        self.assertIn('pre-update snapshot of this host taken', got.stdout)
+        self.assertLess(got.stdout.index('pre-update snapshot'), got.stdout.index('building 0.5.5'), 'before anything changes')
+        self.controller('0.5.6')
+        (self.tmp / 'snap-fails').write_text('')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'), 'required: nothing installed without one')
+        self.assertEqual(snaps()[-1], 'pre storageforge --release v0.5.6-proxy --require')
+        self.assertNotIn('0.5.6: compose', ' '.join(self.calls()))
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), 'try (the default): a failed snapshot does not hold the release back')
+        self.assertIn('could not be taken: installing v0.5.6-proxy without one', got.stdout)
+        self.proxy('0.5.7')
+        self.controller('0.5.7')
+        n = len(snaps())
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')         # no sf-preupdate on this host
+        self.assertEqual((got.returncode, self.here(), len(snaps())), (0, '0.5.7', n), got.stdout + got.stderr)
+        self.assertIn('pre-update snapshots are not set up on this host', got.stdout)
 
     def exit_ready_for(self, version):
         (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')

@@ -51,7 +51,7 @@ A host may already have one: a hand-made `DPkg::Pre-Invoke` in `/etc/apt/apt.con
 
 ### StorageForge's own updates
 
-`storageforge-update apply` runs `sf-preupdate pre storageforge --release <tag>` before it installs a release, through `sudo -n` when it does not run as root. The policy's *account* (`sudo_user`, such as `storageforge`) gets one sudoers line in `/etc/sudoers.d/storageforge-preupdate` that allows only that command. `STORAGEFORGE_UPDATE_SNAPSHOT` in the service decides what happens when no snapshot can be taken:
+`storageforge-update apply` runs `sf-preupdate pre storageforge --release <tag>` before it installs a release, through `sudo -n` when it does not run as root. It does so in every role it updates (the stack, and on the `proxy` branches SF Edge's controller, exits and sites), only once a release is going in: after the quiet window, the controller's release, the signature and the settings have allowed it, just before the checkout and the build. The policy's *account* (`sudo_user`, such as `storageforge`) gets one sudoers line in `/etc/sudoers.d/storageforge-preupdate` that allows only that command. `STORAGEFORGE_UPDATE_SNAPSHOT` in the service decides what happens when no snapshot can be taken:
 
 - `try` (the default): take one when the host's pre-update snapshots are set up, and go on without one otherwise.
 - `required`: install nothing without one.

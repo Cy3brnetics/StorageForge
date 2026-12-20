@@ -317,10 +317,6 @@ if [ -n "$missing" ]; then
 fi
 rm -f "$refused_file"
 
-# Just before anything changes: the place for a snapshot of the host to go back to (issue #22). Nothing is done here yet
-before_install() { :; }
-before_install
-
 # A snapshot of this host's root filesystem before the release goes in, where the host's pre-update snapshots are set up (they
 # install sf-preupdate, and a sudoers line for this account). STORAGEFORGE_UPDATE_SNAPSHOT: try (the default) takes one when it can and
 # goes on without one, required installs nothing without one, off takes none. The snapshot's record names the release it came before.
@@ -341,7 +337,12 @@ pre_snapshot() {
   [ "$want" = required ] && die "the pre-update snapshot failed, and STORAGEFORGE_UPDATE_SNAPSHOT=required: $newest not installed"
   say "the pre-update snapshot could not be taken: installing $newest without one"
 }
-pre_snapshot
+
+# Just before anything changes, in every role (the stack, the controller, an exit, a site): the snapshot of the host to go back to
+# (issue #22). It is taken after the window, the controller's release, the signature and the settings have said yes, so a run that
+# installs nothing takes none
+before_install() { pre_snapshot; }
+before_install
 
 git checkout --quiet --detach "$newest" || die "could not check out $newest"
 say "building ${newest#v}"
