@@ -1,6 +1,6 @@
 'use strict';
 /* Standalone Administration & Vault window (/admin): manages Keys, Enclave/Agent/SSH CA,
-   Connections, Secrets, Accounts & Roles, and Audit Log & Backups cleanly in focused sections. */
+   Connections, Secrets, Accounts & Roles, Host Users, and Audit Log & Backups cleanly in focused sections. */
 
 const AD_SECS = {
   setup: [t('setup.title'), t('setup.sub')],
@@ -9,6 +9,7 @@ const AD_SECS = {
   enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, host agents, and short-lived SSH certificates.'],
   secrets: ['Secrets', 'Manage vault secrets used by plan steps.'],
   users: [t('admin.users.title'), t('admin.users.sub')],
+  hostusers: ['Host Users', 'Create, change and remove Linux and Samba accounts across every host, and change all their passwords at once.'],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and essentials backups of this server.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
   features: [t('features.title'), t('features.sub')],
@@ -22,6 +23,7 @@ function adAllowed(sec) {
   if (sec === 'connections') return can('keys.view') || can('deploy.view');
   if (sec === 'keys' || sec === 'enclave' || sec === 'secrets') return can('keys.view');
   if (sec === 'users') return can('users.manage') || can('roles.manage');
+  if (sec === 'hostusers') return can('hostusers.manage');
   if (sec === 'audit') return can('audit.view') || can('audit.verify') || can('backups.view');
   if (sec === 'features') return can('settings.manage');
   return true;
@@ -37,6 +39,7 @@ function adOpen(sec, push = true) {
     $('#instpw').value = '';
     const token = $('#plattoken');
     if (token) token.value = '';
+    if (typeof huForgetCsv === 'function') huForgetCsv();     // new passwords stay on screen only while their section does
   }
   AD.sec = sec;
   document.querySelectorAll('#adnav button').forEach((b) => {
@@ -58,6 +61,7 @@ function adOpen(sec, push = true) {
   if (sec === 'enclave') { loadEnclave(); if (sfFeatureOn('agent')) loadAgents(); loadSshCa(); }
   if (sec === 'secrets') loadSecrets();
   if (sec === 'users') loadUsers();
+  if (sec === 'hostusers') loadHostUsers();
   if (sec === 'audit') loadAudit();
   if (sec === 'maintenance' && typeof loadMaintenance === 'function') loadMaintenance();
   if (sec === 'features') loadFeatures();

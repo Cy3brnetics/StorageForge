@@ -58,6 +58,7 @@ Every feature StorageForge has, what it does, how it works and where to find it.
 | [Deployed jobs](deploying.md#deployed-jobs) | **Deploy** | `deploy status` | Used |
 | [Sync engine](deploying.md#sync-engine) | Move step options | | Tiers |
 | [Existing snapshot jobs](deploying.md#existing-snapshot-jobs) | **Deploy** | | Used (found, not imported), Tiers |
+| [Pre-update snapshots](deploying.md#pre-update-snapshots) | Host menu, **Deploy** | | Not run |
 | [Alerts](deploying.md#alerts) | **Deploy** | `deploy alerts` | Used, with ntfy |
 | [Drift](deploying.md#drift) | **Deploy** | `deploy status` | Shown, Tiers |
 | [Remote nodes](deploying.md#remote-nodes) | **Deploy** | `remote` | Shown (tunnel off), Tiers |

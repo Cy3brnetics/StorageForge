@@ -198,14 +198,14 @@ def takes_password(methods: list[str] | None) -> bool:
 
 def blockers(conn, hosts: list[str], kind: str) -> list[dict]:
     """Hosts a deploy of this kind cannot run on, from what is known without touching them."""
-    if kind not in ('shares', 'jobs', 'tasks', 'changes', 'schedules', 'updates', 'clamav', 'security'):
+    if kind not in ('shares', 'jobs', 'tasks', 'changes', 'schedules', 'updates', 'clamav', 'security', 'preupdate'):
         return []
     out = []
     for host in dict.fromkeys(hosts):
         rows = conn.all('SELECT facts_json, checked_at FROM host_checks WHERE host = :h', {'h': host})
         facts = (loads(rows[0][0]) or {}) if rows else facts_from_scan(conn, host)
         for it in findings(facts, rows[0][1] if rows else None):     # a saved clock reading is compared with when it was read
-            if it['level'] == 'crit' and (kind not in ('changes', 'schedules', 'updates') or 'systemd' not in it['text']):   # change plans, cron schedules and updates need no units
+            if it['level'] == 'crit' and (kind not in ('changes', 'schedules', 'updates', 'preupdate') or 'systemd' not in it['text']):   # change plans, cron schedules, updates and their snapshots need no units
                 out.append({'host': host, 'text': it['text']})
     return out
 

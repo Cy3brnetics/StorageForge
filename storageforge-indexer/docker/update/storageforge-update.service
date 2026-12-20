@@ -15,4 +15,6 @@ Environment=STORAGEFORGE_DIR=/opt/StorageForge/storageforge-indexer
 Environment=STORAGEFORGE_UPDATE_CHANNEL=main
 # Without a signers file apply installs nothing: the release key's public half, shipped in docker/update/release_signers
 Environment=STORAGEFORGE_UPDATE_SIGNERS=/opt/StorageForge/storageforge-indexer/docker/update/release_signers
+# A pre-update snapshot of this host before each release: try (take one when the host's pre-update snapshots are set up), required, off
+Environment=STORAGEFORGE_UPDATE_SNAPSHOT=try
 ExecStart=/opt/StorageForge/storageforge-indexer/docker/update/storageforge-update apply
