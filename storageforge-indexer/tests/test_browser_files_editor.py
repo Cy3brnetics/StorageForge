@@ -1,5 +1,10 @@
 """SF Files' editor in Chromium (Playwright): a text file opened, edited through the hidden textarea (typing, a multi-cursor edit, undo),
 its diff shown, and saved through the guarded write path to the host (a stand-in). Heavy; skips without Playwright (CI has it)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import threading
 import unittest
 

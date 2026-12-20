@@ -1,6 +1,11 @@
 """Copies on other hosts in a real browser (the owner's request of 2026-11-19): the duplicates views show a copy on another host as a
 possible backup and offer no trash for it, a trash that would take the last copy is not staged, a pair is kept in sync from a plan
 the user deploys, and the suggestions can be answered. Needs playwright and its chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import unittest

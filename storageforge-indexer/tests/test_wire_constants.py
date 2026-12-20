@@ -7,6 +7,11 @@ constant that was renamed, moved or given a form this reader does not know fails
 
 Some lists look alike and are not pairs: hostlogs.FIELDS and agent/src/journal.rs FIELDS differ on purpose (the agent also reads
 _TRANSPORT), so they are not compared here."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import re
 import unittest

@@ -11,6 +11,11 @@ WireGuardThroughIt: two real WireGuard interfaces, each in a network namespace o
 a fourth), whose only way to each other is the forwarder in a fifth: the tunnel works, a forged initiation from a sixth namespace moves
 nothing, and an end whose NAT gives it a new port is followed after its next handshake.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import os
 import random

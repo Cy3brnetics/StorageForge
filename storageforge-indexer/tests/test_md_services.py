@@ -1,5 +1,10 @@
 """mdadm arrays and services on a copy of a host: the scan of a whole-disk array, the md-array and services steps
 (run as Bash against stand-in mdadm and systemctl), what the copy plans, and the fixes the lab run found."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

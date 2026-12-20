@@ -4,6 +4,11 @@ through storageforge-agentctl and off again after, never a shell in the agent, a
 What is real: storageforge-agentctl built by cargo, taking the controller's signed console-open and console-close; the key made for the
 session; the account's authorized_keys written as that account; the database on SQLite and PostgreSQL; the console's session, closed.
 What stands in: the host's root, a folder, and its accounts (one of them this test's own, since only root can become another)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import time
 import unittest

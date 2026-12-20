@@ -1,5 +1,10 @@
 """Vault, ephemeral agent, audit chain, graph, .canvas export and HTTP API.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import datetime as dt
 import json
@@ -2137,12 +2142,21 @@ class ScriptHeaderTests(DBCase):
             alerts.save_settings(self.conn, {'report_url': url}, 't')
 
     def write_job_prog(self, root):
+        import shlex
         from storageforge_index.jobscript import JOB_SCRIPT
-        etc = Path('/etc/storageforge') if os.geteuid() == 0 else self.tmp / 'etc'   # root ignores the test paths
+        etc, var = self.tmp / 'etc', self.tmp / 'var'
         (etc / 'serve').mkdir(parents=True, exist_ok=True)
+        var.mkdir(exist_ok=True)
         (etc / 'serve' / 'p9-t1.conf').write_text(f'ROOT={root}\nSNAP=0\n')
+        script = JOB_SCRIPT
+        if os.geteuid() == 0:
+            # root ignores the test paths (#32): run a copy whose own defaults are this test's temporary folder, so the root
+            # chroot test writes nothing in /etc/storageforge, /var/lib/storageforge or /run
+            line = 'ETC=/etc/storageforge VAR=/var/lib/storageforge LOCKS=/run/lock TMPD=/run'
+            self.assertEqual(script.count(line), 1, 'the job script chooses its folders elsewhere now: update this test')
+            script = script.replace(line, 'ETC={} VAR={v} LOCKS={v} TMPD={v}'.format(shlex.quote(str(etc)), v=shlex.quote(str(var))))
         prog = self.tmp / 'storageforge-job'
-        prog.write_text(JOB_SCRIPT)
+        prog.write_text(script)
         wrapper = self.tmp / 'fake-ssh'                     # sshd + the job key's forced command
         wrapper.write_text(f'#!/bin/bash\nshift; exec bash {prog} --serve p9-t1 "$*"\n')
         wrapper.chmod(0o755)

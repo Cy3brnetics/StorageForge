@@ -2,6 +2,11 @@
 filter, the keyboard, an action from the panel through its check to a saved plan, typed confirmation of a destructive step, typing in a review that
 keeps re-checking, the create wizard on a Proxmox node, and cloud-init templates: made, previewed and compared in their dialog, given a vault
 secret by name for a password or a file, and chosen or made on the wizard's First boot page. Nothing is applied: the page only saves plans. Needs Playwright and its Chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import threading

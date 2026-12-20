@@ -7,6 +7,11 @@ exposure, the inventory rows, the routes, and the /ip service change on a Router
 The arithmetic and the nft text first, then nft itself in a user namespace (check mode, a loaded table read back for exposure, and
 the sfnet-rules step's gwguard way back), then the index and the routes.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

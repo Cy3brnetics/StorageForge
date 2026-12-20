@@ -8,6 +8,11 @@ and the page show and change it with a fresh password and step-up.
 
 The controller's builders run with a stand-in ssh that records its argv; the probe, the refusal and the step run against the real sshd
 and ssh of this machine (OpenSSH 10.6) where one can be started unprivileged."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import argparse
 import contextlib
 import getpass
@@ -506,6 +511,7 @@ class SiteGuard(unittest.TestCase):
         'steps_restoretest.py': [r'export BORG_RSH=\$rsh',                                     # only when rsh is set: sf_kex_rsh's ssh word
                                  r'over SSH \(restic sftp:, Borg ssh://', r"placeholder='/srv/backup/restic or sftp:"],   # a docstring; a placeholder
         'steps_tailscale.py': [r"'accept_routes', 'ssh', 'state'", r"F\('ssh', 'bool', 'Tailscale SSH'\)"],   # Tailscale's ssh option
+        'preupdate.py': [r'rsync -aHAXx --numeric-ids --delete \$\{prev:'],                  # a copy of / to a local folder: no remote end
         'tasks.py': [r'"ssh \$kex -p '],
         'tbadapters.py': [r"f'ssh -L "], 'toolbox.py': [r'\(ssh -L '],                         # text shown to a person
     }

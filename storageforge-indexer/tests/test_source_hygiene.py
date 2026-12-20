@@ -1,6 +1,11 @@
 """SF-54: no source file holds a character that makes code read differently from how it runs ("Trojan Source"). A bidirectional control reorders a line on
 screen and in a review tool and changes nothing the interpreter sees, so a comment can appear to be code or code to be a comment. Two of them sat in a character
 class in the host-log scrubber and its test, for the honest reason that the class is about them; a class like that writes them as escapes."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import pathlib
 import re
 import unittest

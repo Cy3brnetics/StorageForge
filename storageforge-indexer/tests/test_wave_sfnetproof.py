@@ -3,6 +3,11 @@ link from an earlier release says what to do (the sfnetproof round of the post-q
 
 RealLinkProof runs the link program itself, in bash, against the stand-in wg and ip of test_wave_pqnet.LinkPsk; OldLink and
 OldLinkPage read the state a link of v0.6.11 leaves, and run that link where git can show it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

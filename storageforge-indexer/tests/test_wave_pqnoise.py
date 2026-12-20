@@ -7,6 +7,11 @@ What is real here: the Python handshakes with cryptography's X25519 and ML-KEM-1
 agents played over real sockets, including one that still speaks the classical handshake; the real enclave program, built with cargo,
 on a socket file; agentview.js under node; the agent list through Flask's test client. The real storageforge-agent meets the
 receiver in test_agent_tunnel.RealAgent and test_agent_receiver.Delivery, which this change runs as they were."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

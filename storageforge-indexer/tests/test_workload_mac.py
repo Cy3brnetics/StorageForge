@@ -1,6 +1,11 @@
 """MAC at deploy (steps_mac.py, steps_workloads.py, wlread.py): :Z and :z for a stack's bind mounts and the folders that must never get
 one, the vm_mac section of the infrastructure reading and the VM findings it gives, and the vm-mac step against stand-in SELinux tools and
 the real apparmor_parser, which checks the local abstraction as libvirt reads it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

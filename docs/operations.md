@@ -436,6 +436,8 @@ docker/update/storageforge-update apply     # installs the newest one
 
 The channel is `STORAGEFORGE_UPDATE_CHANNEL`; when that is unset, it is the branch the clone has checked out, or, when the clone is detached at a release (as it is after each `apply`), that release's channel. A clone where neither tells (a commit of its own, or release tags of two channels on one commit) installs nothing until the variable is set. To move an installation to another channel, set the variable to it: the next `apply` installs that channel's newest release, even one of the same version as the running one, and the installation follows it from then on.
 
+**A snapshot of the Docker host first.** Where the host's [pre-update snapshots](preupdate-snapshots.md) are set up, with the installation's account named in their policy, `apply` takes a snapshot of the host's root before it checks out the new release. `STORAGEFORGE_UPDATE_SNAPSHOT` in the service says what happens without one: `try` (the default) goes on, `required` installs nothing, `off` takes none.
+
 **Automatic updates in one step:** `install.sh --auto-update` (with `--branch` for another channel) writes the service and the timer for the folder it installed, the account that ran it and its channel, with the release key shipped in the repository, and enables the timer. By hand, copy `docker/update/storageforge-update.service` and `.timer` to `/etc/systemd/system`, set the folder, the account and the channel in the service, and `systemctl enable --now storageforge-update.timer`. Use `check` in place of `apply` in the service to be told and install by hand.
 
 Whoever can push a tag to that remote runs their code on your Docker host, so decide who that is:

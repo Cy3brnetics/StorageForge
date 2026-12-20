@@ -1,6 +1,11 @@
 """The rclone-mount step (rclone.py) run for real in bash, with stand-ins for rclone, systemctl and mountpoint: the config is written
 from the vault secrets into a root-only file, crypt's passwords are obscured through a pipe, the file is rewritten only when its inputs
 change, and the unit mounts the encrypted remote."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shlex
 import shutil

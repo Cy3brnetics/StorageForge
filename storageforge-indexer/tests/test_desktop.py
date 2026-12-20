@@ -1,6 +1,11 @@
 """The desktop profile (desktop.py): one description of keys, window rules and displays, rendered for the compositor a machine
 runs. What must hold: nothing in a profile can close a string or a block in a configuration file and start a line of its own;
 a profile says the same thing in each format; and what is rendered for niri is a configuration niri itself accepts."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

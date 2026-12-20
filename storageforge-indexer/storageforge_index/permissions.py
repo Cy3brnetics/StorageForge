@@ -62,6 +62,7 @@ CATALOG = (
         ('agent.privilege', "Give a host's agent a plugin that declares privileges on the host, or accept a new receiver key for its tunnel", True),
         ('access.manage', 'Confirm host keys and grant scan or deploy access', True),
         ('sfnet.devices', "Enrol and revoke operator devices: a person's laptop or phone that reaches every member's SSH and administration panels over the private network", True),
+        ('hostusers.manage', 'Add, change and remove Linux and Samba accounts on enrolled hosts, and set their passwords. Applying also takes deploy.apply, a privileged group such as sudo takes hosts.command', True),
         ('hosts.retire', 'Retire hosts', False),)),
     ('Administration', (
         ('users.manage', 'See who has used the web UI, and turn a person off here', False),
@@ -102,6 +103,7 @@ _WRITE = ('POST', 'PUT', 'DELETE', 'PATCH')
 # First match wins. See required() for a route that matches nothing.
 _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm in (
     (_ANY, r'/api/users(/.*)?', 'users.manage'),
+    (_ANY, r'/api/hostusers(/.*)?', 'hostusers.manage'),            # accounts on the hosts themselves (hostusers.py); applying asks for deploy.apply in the route
     (READ, r'/api/roles', 'users.manage'),                             # who manages users or roles needs to list them (see _ALSO_ALLOW below)
     (_ANY, r'/api/roles(/.*)?', 'roles.manage'),
     (_ANY, r'/api/setup/invites(/[^/]+/(renew|revoke))?', 'accounts.manage'),     # invites (invites.py): new accounts and their one-time links
@@ -145,6 +147,9 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/(hosts|disks|graph|canvas|capacity|planner/.*)', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/schedule', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/paths', 'hosts.view'),                 # a host's paths and their state (hostpaths.py): the index only
+    (READ, r'/api/hosts/[^/]+/preupdate(/[^/]+/restore)?', 'hosts.view'),            # pre-update snapshots, their records and restore steps (preupdate.py)
+    (('PUT',), r'/api/hosts/[^/]+/preupdate', 'plans.edit'),                       # the policy: a deploy (deploy.apply) puts it on the host
+    (('POST',), r'/api/hosts/[^/]+/preupdate/[^/]+/tested', 'deploy.destructive'),   # a person says a rollback to it worked
     (_WRITE, r'/api/hosts/[^/]+/paths(/order|/\d+(/test)?)?', 'access.manage'),   # where connections go, checked by the pinned key, as a host key confirm
     (READ, r'/api/(browse|fs/browse|file-changes|dupes|filemap|files/ignore|folders/.*)', 'files.browse'),
     (_ANY, r'/api/files-index/tokens(/[^/]+)?', 'settings.manage'),     # SF Files' read tokens (filesindex.py): an admin's, password confirmed

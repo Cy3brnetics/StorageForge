@@ -1,6 +1,11 @@
 """Mount points in a change plan's script (changes.py), read from the kernel's mount table and never from the path: a network mount whose
 server is gone hangs every stat of it, and a report sat at its unmount task for good (the owner's cachyos-x8664 and /mnt/net/data01-tr01,
 2026-12-15). Also a task the same as an earlier one, which that plan had: flagged, and done once."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

@@ -4,6 +4,11 @@ behind (the re-audit of 0.6.11, package pg).
 Most of it runs anywhere: a Database made from a postgresql:// URL has the dialect the server sees ('postgres'), pg_dump is a
 stand-in that records what it was given, and the web routes run through Flask with that Database. RealPg runs pg_dump,
 pg_restore and psql against a real server, when STORAGEFORGE_TEST_PG names one (tests/README.md)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

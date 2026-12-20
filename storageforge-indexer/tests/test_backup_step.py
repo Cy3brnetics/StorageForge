@@ -1,6 +1,11 @@
 """The backup step of a Moves plan (design 2026-11-27-backup-tools-design, BK-04): the method in moves.normalize, the step check with the
 Toolbox fix offer and the retention warning, the downloadable script that reports a backup step and never runs it, and the jobs deploy
 that refuses the kinds it does not make yet. Plans saved before the method existed keep their plan_hash."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

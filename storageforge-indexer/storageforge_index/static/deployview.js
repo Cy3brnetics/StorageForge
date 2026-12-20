@@ -388,6 +388,13 @@ function updatePill(u) {
   if (u.pending === null) return text('span', u.status ? 'count unknown' : 'not checked', 'pill unknown');
   return u.pending ? text('span', `${u.pending} update${u.pending === 1 ? '' : 's'}`, 'pill local-only') : text('span', 'up to date', 'pill protected');
 }
+function preupdatePill(p) {          // the host's newest pre-update snapshot (preupdate.py), and whether the way back to it was proven
+  if (!p || !p.installed) return '';
+  if (!p.newest) return text('span', 'no pre-update snapshot', 'pill broken');
+  const proven = p.tested_at ? 'restore tested' : p.verified ? 'verified' : 'restore untested';
+  return el('span', { class: `pill ${p.tested_at || p.verified ? 'protected' : 'unknown'}`, title: 'Open the host\'s Pre-update snapshots for the restore steps' },
+    `snapshot ${when(p.newest.created_at)} · ${proven}`);
+}
 function updatesSection(d) {
   const rows = d.updates || [], able = rows.filter((u) => !u.blocked);
   const running = (d.groups || []).some((g) => g.kind === 'updates' && g.state === 'running');
@@ -400,7 +407,7 @@ function updatesSection(d) {
     el('div', { class: 'row wrap' }, el('h3', {}, 'System updates'), el('span', { class: 'row tools' }, check, updateAll)),
     text('p', 'Runs each host\'s own package manager, on every host at once. One host failing does not stop the others, local config files are kept, and nothing reboots: hosts that need it are marked here.', 'muted small'),
     rows.length ? el('ul', { class: 'dklist' }, ...rows.map((u) => el('li', {}, el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, u.host), updatePill(u),
-      u.reboot ? text('span', 'reboot waiting', 'pill local-only') : '',
+      u.reboot ? text('span', 'reboot waiting', 'pill local-only') : '', preupdatePill((d.preupdate || {})[u.host]),
       text('span', u.blocked || [u.manager, u.checked_at ? `checked ${when(u.checked_at)}` : '', u.updated_at ? `updated ${when(u.updated_at)}` : ''].filter(Boolean).join(' · '), 'muted small'),
       el('span', { class: 'row tools' }, u.group ? button('Output', () => openGroup(u.group), 'btn ghost sm') : '',
         u.blocked ? '' : button('Update', async () => {

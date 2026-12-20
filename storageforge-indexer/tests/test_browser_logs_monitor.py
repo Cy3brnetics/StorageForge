@@ -2,6 +2,11 @@
 open log alerts, new kinds of line as text, ingest health, and the ways into the logs from a notification and from a disk or a mount. The
 counts behind it are real: weeks of lines stored through hostlogs.store, a pickup at a time, before the server starts. Needs Playwright and
 its Chromium, which CI installs; without them this skips and says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import time

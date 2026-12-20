@@ -69,11 +69,13 @@ async function fmLoad() {
     if (seq !== FM.seq) return;
     FM.comparing = false;
     if (!FM.data) FM.data = { folders: [], links: [], groups: [], folder_copies: [], hidden: { groups: 0, bytes: 0 }, broken_links: [], ignore: {}, reclaimable: 0, checksummed: 0, folders_total: 0, groups_total: 0 };
-    FM.error = err.message; fmDraw();
+    FM.error = err.message;
+    FM.memory = err.status === 507 ? err.message : '';   // the folder comparison ran out of memory: said even when the quick map is showing
+    fmDraw();
   }
 }
 function fmTake(d) {
-  FM.data = d; FM.error = '';
+  FM.data = d; FM.error = ''; FM.memory = '';
   fmIndexCopies(d);
   FM.folderBy = new Map(d.folders.map((f) => [f.key, f]));
   FM.dupBelow = new Map();                 // host + path → how much below it has copies elsewhere
@@ -472,6 +474,7 @@ function fmDraw() {
     d.folders_total > d.folders.length ? text('span', `largest ${d.folders.length} of ${d.folders_total} folders shown`) : '',
     d.hidden.groups ? text('span', `${d.hidden.groups.toLocaleString()} sets hidden as system, backups or ignored`) : '',
     FM.comparing ? text('span', 'Comparing folders…') : '',
+    FM.memory && L.cards.length ? text('span', FM.memory, 'fmmemory') : '',
     d.stale ? text('span', STALE_TEXT, 'stale') : '',
     el('span', {}, el('i', { class: 'k' }), 'copies'), el('span', {}, el('i', { class: 'k across' }), 'copies across hosts'),
     el('span', {}, el('i', { class: 'k symlink' }), 'symlink, bind'), el('span', {}, el('i', { class: 'k share' }), 'share'),

@@ -1,6 +1,11 @@
 """Setting up deploy access on a host (deploy.enroll): a password goes to the host once, through access.sudo_run, so everything that can be
 refused is refused before it does, and what happened is in the audit log either way. sudo_run and the signed probe are replaced here; the
 vault, the bindings and the audit chain are real."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

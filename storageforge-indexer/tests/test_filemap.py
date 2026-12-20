@@ -1,5 +1,10 @@
 """Graph view file map: duplicate sets, ignore rules, and broken-link flags that respect them.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import subprocess
 import tempfile
@@ -308,7 +313,7 @@ class FileMap(unittest.TestCase):
         mark = lambda mount, sid: self.conn.execute('UPDATE mounts SET last_scan_id = :s WHERE mount_id = :m', {'s': sid, 'm': mount})
         with mock.patch.object(folders, 'dir_index', counting):
             first = get().get_json()
-            self.assertEqual(built, [sorted([nas, pc])])
+            self.assertEqual(sorted(built), [[nas], [pc]], 'one mount at a time (issue #19)')
             self.assertEqual({c['path'] for c in first['folder_copies'][0]['copies']} if first['folder_copies'] else set(), {'/data/one', '/data/two'})
             mark(pc, scan('pc', 'ok'))              # pc was scanned: only its mount is read again
             built.clear(); get()

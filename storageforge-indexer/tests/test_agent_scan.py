@@ -5,6 +5,11 @@ SSH scan on a host that has both.
 
 What is real: the plugin program, built by cargo, spoken to over its pipes as the agent speaks to it; agentplugins.take, remote.inventory_of
 and the database on SQLite and PostgreSQL. What stands in: the host, a folder."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import struct

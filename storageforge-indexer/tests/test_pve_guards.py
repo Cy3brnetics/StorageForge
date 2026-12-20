@@ -1,4 +1,9 @@
 """The generic VM and LXC steps refuse a Proxmox VE node, and plain LXC can be started, stopped and snapshotted."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import subprocess

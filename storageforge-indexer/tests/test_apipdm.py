@@ -7,6 +7,11 @@ gives fields and types (no whole example answers), so each sample is built from 
                                                       pve-node, pve-qemu, pve-lxc, pve-storage, pve-network, pbs-node, pbs-datastore
     /pbs/remotes/{remote}/datastore/{d}/snapshots     as the Backup Server's own snapshot list
     /access/permissions                               the map of ACL path to privilege to propagate bit, paths /resource/{remote}..."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import time
 
 try:

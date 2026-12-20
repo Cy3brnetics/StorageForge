@@ -508,6 +508,13 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
             backups_after_scan(db, conn, inv.hostname, getattr(inv, 'backupjobs', None), log=log)
         except Exception as exc:
             log(f'  imported backups: {exc}')
+        if getattr(inv, 'preupdate', None) is not None:  # pre-update snapshots the host's hooks took, and which hooks are there (preupdate.py)
+            try:
+                from .preupdate import ingest as preupdate_ingest
+                if n := preupdate_ingest(conn, inv.hostname, inv.preupdate):
+                    log(f'  picked up {n} pre-update snapshot record(s)')
+            except Exception as exc:
+                log(f'  pre-update snapshots: {exc}')
         if getattr(inv, 'runs', None) or getattr(inv, 'tasks', None) or getattr(inv, 'schedules', None):
             try:
                 from . import confirm

@@ -11,6 +11,11 @@ from a LAN peer, a storage network peer and a Docker-like container behind DNAT,
 sf0 and the exemptions are not, a session open before the enforce survives it, a reboot inside the window takes it back, lock-off
 takes it away, and the lifeline opens SSH to its listed sources only and closes again.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

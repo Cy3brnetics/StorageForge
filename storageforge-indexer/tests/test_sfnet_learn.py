@@ -4,6 +4,11 @@ relay learns its ends by; the signed paths carry it with no direct endpoint need
 lines), from the steer file both ends' pull scripts write alike; the sfnet-relay step installs the learning relay's program and unit
 beside socat's under the same rollback timer and meters; the lockdown's relay guard counts it. The forwarder itself is test_learnfwd;
 the data path with real WireGuard, NATs and relays that fail is test_sfnet_ring_docker (its learning steps)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

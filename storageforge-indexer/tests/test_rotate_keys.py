@@ -2,6 +2,11 @@
 its schedule without signing anyone out, an old one checks cookies only for as long as a session can last, and it is made from two
 things neither of which signs alone; the vault key is derived again and every DEK rewrapped on its schedule, inside the key enclave
 with no secret handed over, and no key's ciphertext changes; a rotation that fails says so until one succeeds."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

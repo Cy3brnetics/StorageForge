@@ -1,6 +1,11 @@
 """A host whose /etc/fstab has a line findmnt --verify rejects (an unplugged USB disk's line, on cachyos-x8664) is an alert: it can
 stop the host at boot, and before 2026-11-26 it made every deploy that edits fstab fail. The scan reads findmnt --verify, and the alert
 names each line, why, and how to fix it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import unittest

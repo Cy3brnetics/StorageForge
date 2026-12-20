@@ -1,6 +1,11 @@
 """The gaps phase 9 left in the learning relay, closed: the count of ways in of a pair with both ends behind NAT (the lockdown's
 safety), the controller's link and the members' probes upgraded in place, the clock-free slot rule and the direct retries of a
 learning pair, and the path drill of a learning pair. The learning relay itself is test_learnfwd and test_sfnet_learn."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

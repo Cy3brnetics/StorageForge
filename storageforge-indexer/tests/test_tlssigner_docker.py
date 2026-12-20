@@ -5,6 +5,11 @@ nothing else; a reissue asked for by the app's uid is served without a restart o
     STORAGEFORGE_TEST_TLS_DOCKER=1 python -m unittest test_tlssigner_docker
 
 Every Docker object it makes is named setupwiz-..., and removed by that name."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

@@ -4,6 +4,11 @@ What must hold: a key exchange refusal is charged to the deploy host only when i
 one address has one form, in what a host-run script compares and in what an exception may be granted to; `days` is a whole number or a
 400; Check all says it has ended only once its audit entry is written and the next one is accepted; and the web shows a host or a device,
 in the policy routes and in the crypto inventory, only to an account that may see that host or device."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json
