@@ -90,6 +90,7 @@ FRESH_PASSWORD = {
     ('PUT', '/api/hosts/<name>/paths/order'),
     ('POST', '/api/hosts/<name>/paths/<int:path_id>/test'),  # logs in to the host with its scan key
     ('DELETE', '/api/hosts/<name>'),
+    ('POST', '/api/hosts/<name>/preupdate/<sid>/tested'),   # says a rollback to a pre-update snapshot worked: deploy.destructive (preupdate.py)
     ('DELETE', '/api/keys/<name>'),
     ('POST', '/api/keys/install'),
     ('PUT', '/api/agents/<host>'),                # the per-host switch of the optional agent
@@ -381,6 +382,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/git/status'),
     ('POST', '/api/git/survey'),
     ('PUT', '/api/hosts/<name>/schedule'),
+    ('PUT', '/api/hosts/<name>/preupdate'),       # the pre-update snapshot policy, saved as a plan: the preupdate deploy (deploy.apply) asks
     ('POST', '/api/jobs/report'),
     ('POST', '/api/jobs/state'),
     ('POST', '/api/keys'),
