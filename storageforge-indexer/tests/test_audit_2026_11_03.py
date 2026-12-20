@@ -1,4 +1,9 @@
 """The 2026-11-03 audit: routes reaching around a permission, the runner's refusals, and the limits new routes need."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import inspect
 import json
@@ -18,8 +23,6 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from storageforge_index import changes, clamav, deploy, mapdesign, permissions, preflight, secplus, secscripts as sx, security, server, tasks, users, webauthn
 from storageforge_index.vault import Vault
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = T.PW
 

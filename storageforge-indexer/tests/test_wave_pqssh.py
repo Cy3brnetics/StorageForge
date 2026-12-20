@@ -8,6 +8,11 @@ and the page show and change it with a fresh password and step-up.
 
 The controller's builders run with a stand-in ssh that records its argv; the probe, the refusal and the step run against the real sshd
 and ssh of this machine (OpenSSH 10.6) where one can be started unprivileged."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import argparse
 import contextlib
 import getpass
@@ -37,8 +42,6 @@ from storageforge_index import (access, changes, cli, console, hostkeys, keyinst
                                 remote, remotes, secplus, security, steps_pqssh, users, vault, webauthn)
 from storageforge_index.remote import RemoteError
 from test_security import PW, Base
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / 'storageforge_index'

@@ -1,6 +1,11 @@
 """The clean room, compliance per profile, btrfs retention and the blast radius, as they behave. The clean-room script runs against
 stand-ins for mount, zfs, podman, docker, virsh and qemu-img that keep their state in files, so a test can see what was started,
 under which name, and that --remove takes it down before it unmounts. Routes go through Flask's test client."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import json
 import os
@@ -18,8 +23,6 @@ except ImportError:      # run as tests.test_x from the project folder
 from storageforge_index import security
 from storageforge_index import secscripts as sx
 from storageforge_index.db import Database
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 REAL_TOUCH = shutil.which('touch')
 

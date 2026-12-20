@@ -8,6 +8,11 @@ confirmed by key like any host.
 RealLink runs the link program itself, with real wg and ip, on the machines of wgworld.py: the controller is one network namespace
 and each host another, and whether they can talk is asked of the kernel.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

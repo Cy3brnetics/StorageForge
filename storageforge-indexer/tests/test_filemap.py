@@ -1,5 +1,10 @@
 """Graph view file map: duplicate sets, ignore rules, and broken-link flags that respect them.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import subprocess
 import tempfile

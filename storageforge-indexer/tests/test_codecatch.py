@@ -4,6 +4,11 @@ and from nothing else; nothing is taken before STARTTLS, over less than TLS 1.3,
 service's, or for a recipient the envelope does not name; a code lives 5 minutes, or 10 after it was first shown; and no code is ever
 written to a log line."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import contextlib
 import io

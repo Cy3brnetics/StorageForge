@@ -5,6 +5,11 @@ index from SSH and the agent checked against each other, and the plugin's privil
 What is real: the database on SQLite and PostgreSQL with its file index tables, the routes and the audit log, and in InDocker the real
 plugin program with the real kernel's fanotify, in a container given the plugin's declared capabilities. What stands in: in the first
 classes the readings are the plugin's form; the host's own processes, in InDocker, are this machine's."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import queue
@@ -22,8 +27,6 @@ import test_agent
 import test_agent_plugins
 import test_agent_trust
 from storageforge_index import agentfiles, agentplugins, agentwatch, alerts, sfagent
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Base(test_agent_plugins.Base):

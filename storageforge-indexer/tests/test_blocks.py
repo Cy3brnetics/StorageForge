@@ -1,5 +1,10 @@
 """tests/blocks.py names every class that is medium or heavy. A renamed or removed class would drop silently into light, which runs after every
 change and has to stay quick, so a name that is no longer a class fails here. So does a class in both lists, and a browser test outside heavy."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import unittest
 from pathlib import Path

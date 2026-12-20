@@ -12,6 +12,11 @@ What must hold:
 - a move plan's --install replaces the units StorageForge wrote, v0.6.11's included, and leaves anyone else's;
 - the plan check of a host with a shared address agrees with the conf the same plan writes (pm-sshseam-2).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import hashlib
 import io

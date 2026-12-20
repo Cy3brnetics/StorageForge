@@ -7,6 +7,11 @@ requests; the database (SQLite, and PostgreSQL with STORAGEFORGE_TEST_PG), the v
 LastWord. What stands in: the host, as in test_agent. Its docker here is a small program that keeps the arguments the container was
 made with and answers `inspect` and `diff` as Docker does for a container made so (the shape of Docker's answers is the real one, and
 agent/src/outside.rs's tests hold it); RealDocker in test_agent runs the real Docker."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil
@@ -18,8 +23,6 @@ import dbfactory
 import test_agent
 import test_agent_receiver
 from storageforge_index import agentaction, agentguard, agentwatch, notifications, sfagent
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 # A stand-in for docker that remembers how the container was made and describes it as Docker would. It starts the real agent where
 # Docker would start the container. Values are read from the arguments storageforge-agentctl gave; nothing here is a fixed answer.

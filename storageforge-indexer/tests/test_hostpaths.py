@@ -8,6 +8,11 @@ storage network takes nothing else; and every SSH caller of a scanned host goes 
 RealSsh makes real connections: two addresses in 127.0.0.0/8, the host's own with nothing listening, and a second where a real sshd
 holds the pinned key (or, in the last test, another key).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import getpass
 import json
 import os
@@ -26,8 +31,6 @@ import dbfactory
 from storageforge_index import hostpaths, remote, users, vault
 from storageforge_index.db import HostIdentityError
 from storageforge_index.remote import RemoteError
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SRC = Path(__file__).resolve().parent.parent / 'storageforge_index'
 SSHD = shutil.which('sshd') or '/usr/sbin/sshd'

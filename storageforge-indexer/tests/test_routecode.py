@@ -2,6 +2,11 @@
 send the code of the moment on every request that changes keys, the enclave, deploys, consoles or host access; the code is for one
 route, one method and one half minute; a session that did not ask is left as it was; a copied cookie gets no route key without a
 fresh second factor; and taking the code out of the path changes nothing about which rules a route falls under."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import tempfile
 import time

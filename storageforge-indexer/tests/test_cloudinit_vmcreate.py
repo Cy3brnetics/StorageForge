@@ -7,6 +7,11 @@ hash that no longer matches. The rendered files reach t_vm_create as base64 word
 umask 077, the report says what the seed holds and reads libvirt's dynamic_ownership, and the step's check reads the template, its
 values and the rendered files, with the cloud-config keys vendored in cloudinit_keys. Runs on PostgreSQL too (dbfactory).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import re

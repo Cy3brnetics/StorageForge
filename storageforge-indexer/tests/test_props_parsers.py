@@ -6,6 +6,11 @@ before the /proc/self/mountinfo fallback could run.
 
 Two kinds of input: readings built from each parser's own section names and words, and the real fixtures under tests/fixtures with lines
 dropped, repeated, swapped, cut short or spliced with junk."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import unittest
 from pathlib import Path

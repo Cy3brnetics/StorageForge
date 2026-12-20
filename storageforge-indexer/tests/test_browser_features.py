@@ -1,6 +1,11 @@
 """Admin → Features in a real browser: an admin turns Moves off (Backup jobs, which needs it, goes with it, and the page says so), reviews
 and confirms; the Moves tab, its sidebar link and its palette entry are gone and its API says it is turned off; then it is turned on
 again and all of it is back. Under the page's own CSP, with no page error. Without Playwright it skips and says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import unittest

@@ -2,6 +2,11 @@
 was given and asks the real askpass helper for the password, as ssh does. The password is the one secret here that a person typed: it reaches
 ssh through the askpass helper's environment only, never argv, a file or a log, and the scratch folder that held the public key is gone after,
 whether the install worked or not. test_platform covers the routes around it with install_public_key replaced; nothing ran it before."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

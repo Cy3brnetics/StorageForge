@@ -5,6 +5,11 @@ What must hold: inventory(conn) gives every section on a fresh database and neve
 record shows up with the right status (an agent on the old tunnel, a verifier without ML-DSA, a key exchange exception, a host probed
 classical, a host report over X25519, an SFNet pair without a preshared key); the route, the CLI and the Admin card show it to those
 who may see the SSH key exchange policy; and the guard fails on a classical primitive in the source that no row accounts for."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import fnmatch

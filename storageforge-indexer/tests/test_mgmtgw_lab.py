@@ -14,6 +14,11 @@ gateway's other interface is forwarded into the LAN, and nothing from sf0 is for
 moves the traffic to the other gateway with the routes left in place; a subnet taken away leaves no route behind on the controller or
 the hub; a subnet the controller is on itself is not routed into the tunnel.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import os

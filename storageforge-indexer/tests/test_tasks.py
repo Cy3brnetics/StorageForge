@@ -1,5 +1,10 @@
 """Storage tasks (blocks → Bash), the share wizard's checks and the file system browser.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil
@@ -15,8 +20,6 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
 from storageforge_index import fsmap, jobs, moves, scriptkit, shares, tasks
 from storageforge_index.db import Database, dir_id
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 
 class Fleet(unittest.TestCase):

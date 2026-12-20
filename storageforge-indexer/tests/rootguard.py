@@ -15,12 +15,17 @@ The choice, and why it is this one: the overrides stay root-proof in production,
     `nobody`. That user must be able to write the checkout (tests/ci.sh chowns it to a user of its own for the same reason). Use it only in
     a container or VM made for the tests.
 
-Every way in is covered: tests/run.py calls guard() first, tests/conftest.py does for pytest, and `python -m unittest discover -s tests`
-imports test_0_rootguard.py first (discovery sorts by name). The test modules that run the root tools call install() too, so running one
-module alone is covered as well.
+  - The one test that needs root (a real chroot, listed in ROOT_TESTS) runs as root only with SF_TESTS_ROOT_ONLY=<its id>, through
+    unittest (install()), and then only that test may run: any other test, or any class set-up but its own, ends the process (exit 2)
+    before it starts. run.py and pytest refuse it. The Docker test stage uses it; the host check below still runs at the end.
 
-At the end of a run, check() compares /etc/sudoers.d, /etc/systemd/system, /usr/local/sbin, `nft list tables` (when this user may list them)
-and whether /etc/storageforge or /var/lib/storageforge appeared, with how they were at the start, and fails the run if any changed.
+Every way in is covered: tests/run.py calls guard() first, tests/conftest.py does for pytest, and every tests/test_*.py calls install() as
+its first statement, before it imports anything else, so `unittest discover`, `python -m unittest test_x` and `python -m unittest tests.test_x`
+are all covered (test_0_rootguard checks that no test module lacks it).
+
+At the end of a run, check() compares /etc/sudoers.d, /etc/systemd/system, /usr/local/sbin, /usr/local/bin, /etc/group,
+/var/cache/storageforge, root's ~/.local/share/storageforge and `nft list tables` (when this user may list them), and whether /etc/storageforge
+or /var/lib/storageforge appeared, with how they were at the start, and fails the run if any changed.
 """
 import atexit
 import os
@@ -29,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 OPT_IN = 'SF_TESTS_ALLOW_ROOT'
@@ -36,7 +42,21 @@ AS_USER = 'SF_TESTS_USER'
 CHECKED_BY = 'SF_TESTS_HOST_CHECK_BY'           # set by run.py and conftest.py, who compare at the end themselves; inherited by run.py's workers
 CHECKOUT = Path(__file__).resolve().parent.parent
 
-WATCHED = ('/etc/sudoers.d', '/etc/systemd/system', '/usr/local/sbin')
+ROOT_ONLY = 'SF_TESTS_ROOT_ONLY'
+ROOT_TESTS = frozenset({                         # module.Class.test: the only tests that may run as root, one at a time
+    'test_platform.ScriptHeaderTests.test_job_keys_read_the_job_folder_and_nothing_else',   # a real chroot (Docker test stage)
+})
+
+
+def _root_home() -> str:
+    try:
+        return pwd.getpwuid(0).pw_dir
+    except KeyError:
+        return '/root'
+
+
+WATCHED = ('/etc/sudoers.d', '/etc/systemd/system', '/usr/local/sbin', '/usr/local/bin', '/etc/group', '/var/cache/storageforge',
+           os.path.join(_root_home(), '.local/share/storageforge'))
 APPEARS = ('/etc/storageforge', '/var/lib/storageforge', '/etc/storageforge-agent', '/var/lib/storageforge-agent')
 
 REFUSED = f"""The unit suite does not run as root.
@@ -107,15 +127,60 @@ def drop(who: pwd.struct_passwd, checkout: Path = CHECKOUT) -> None:
     print(f'rootguard: started as root with {OPT_IN}=1, running as {who.pw_name} (uid {who.pw_uid})', file=sys.stderr, flush=True)
 
 
-def guard(euid=None, environ=None, dropper=None) -> None:
-    """Returns at once unless this process is root. As root: refuses, or drops for good with the opt-in."""
+def guard(euid=None, environ=None, dropper=None, only=None) -> None:
+    """Returns at once unless this process is root. As root: refuses, or drops for good with the opt-in, or, with SF_TESTS_ROOT_ONLY
+    naming a test in ROOT_TESTS and a way in that can hold the run to it (only, from install()), stays root for that one test."""
     euid = os.geteuid() if euid is None else euid
     environ = os.environ if environ is None else environ
     if euid != 0:
         return
-    if environ.get(OPT_IN) != '1':
-        raise Refused(REFUSED)
-    (dropper or drop)(target(environ))
+    if environ.get(OPT_IN) == '1':
+        (dropper or drop)(target(environ))
+        return
+    wanted = environ.get(ROOT_ONLY)
+    if wanted:
+        if wanted not in ROOT_TESTS:
+            raise Refused(f'{ROOT_ONLY}={wanted}: not a test that may run as root (rootguard.ROOT_TESTS)')
+        if only is None:
+            raise Refused(f'{ROOT_ONLY} is for `python -m unittest` selecting that one test, not this runner')
+        only(wanted)
+        return
+    raise Refused(REFUSED)
+
+
+def _short(test) -> str:
+    return '.'.join(test.id().split('.')[-3:])        # test_platform.X.y, also when run as tests.test_platform.X.y
+
+
+def _leaves(suite):
+    for t in suite:
+        if t is None:
+            continue
+        if isinstance(t, unittest.TestSuite):
+            yield from _leaves(t)
+        else:
+            yield t
+
+
+def hold_to(allowed: str, stop=None) -> None:
+    """As root, unittest may run `allowed` and nothing else: a suite holding any other test (so before any class set-up of
+    another class runs), or any other test, ends the process."""
+    stop = stop or (lambda why: (print(why, file=sys.stderr, flush=True), os._exit(2)))
+    suite_run, case_run = unittest.TestSuite.run, unittest.TestCase.run
+
+    def held_suite(self, result, debug=False):
+        stray = sorted({t.id() for t in _leaves(self) if _short(t) != allowed})
+        if stray:
+            return stop(f'{ROOT_ONLY}={allowed}: as root only that test may run, and this run holds {len(stray)} other(s), '
+                        f'first {stray[0]}. Select it alone (-k).')
+        return suite_run(self, result, debug)
+
+    def held_case(self, result=None):
+        if _short(self) != allowed:
+            return stop(f'{ROOT_ONLY}={allowed}: {self.id()} may not run as root.')
+        return case_run(self, result)
+    unittest.TestSuite.run, unittest.TestCase.run = held_suite, held_case
+    print(f'rootguard: root, for {allowed} alone ({ROOT_ONLY})', file=sys.stderr, flush=True)
 
 
 def refuse_loudly(fn, *a, **kw):
@@ -209,13 +274,14 @@ _installed = False
 
 
 def install() -> None:
-    """For the ways in that have no runner of their own (unittest discover, one module run alone): refuse or drop root, and unless run.py
-    or pytest compares the host at the end, compare it here, at exit."""
+    """First statement of every test module, for the ways in that have no runner of their own (unittest discover, one module run alone):
+    refuse or drop root (or hold a root run to its one ROOT_TESTS test), and unless run.py or pytest compares the host at the end, compare
+    it here, at exit."""
     global _installed
     if _installed:
         return
     _installed = True
-    refuse_loudly(guard)
+    refuse_loudly(guard, only=hold_to)
     if os.environ.get(CHECKED_BY):
         return
     os.environ[CHECKED_BY] = 'atexit'

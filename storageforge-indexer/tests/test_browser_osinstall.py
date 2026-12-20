@@ -1,6 +1,11 @@
 """Rebuild → a second system beside the first, and desktop profiles, in a real browser (roadmap section 7, phases 8 and 9): the
 form becomes change plans, a system that is there is started or removed through a plan, a cancelled question changes nothing on
 the page, and a profile is made, shown as a compositor would get it, saved, edited and deleted. Needs playwright and its chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import threading

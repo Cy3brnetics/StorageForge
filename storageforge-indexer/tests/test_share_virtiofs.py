@@ -1,6 +1,11 @@
 """virtiofs shares through the share wizard's code (netshares.py, share_virtiofs.py): saved and checked like the other drivers, the script
 carries the domain and tag of each mount, the domain XML editor adds and takes out only StorageForge's devices, and the report runs on the
 KVM host (with a stub virsh) and on a VM."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import subprocess
 import sys

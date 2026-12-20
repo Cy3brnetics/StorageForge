@@ -6,6 +6,11 @@ tunnel, starting itself again to load it, and sending what the plugin reported a
 receiver checks it; nft loading the agent's egress rule in a network namespace of its own, and that rule stopping a connection.
 
 Skipped where there is no cargo."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json
@@ -24,8 +29,6 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 from storageforge_index import agenttunnel as t, deploy, pqsign
 
 import test_agent
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 RUST_VECTOR = {k: bytes.fromhex(v) for k, v in (line.split(' ') for line in (Path(__file__).resolve().parents[1] / 'wire/src/noise_ikhfs_vector.txt')
                                                  .read_text().splitlines() if line and not line.startswith('#'))}

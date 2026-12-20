@@ -1,6 +1,11 @@
 """The adapter per backup tool (backuptools.py, design 2026-11-27-backup-tools-design, BK-03): what each tool can reach and which
 versions it runs, the credential names a backend may set, the words of every verb for each tool and kind, the parsers of what the tools
 print, and the Bash of storageforge-job, which is built from the same tables and runs the same words (Bash, against stand-in tools)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shlex

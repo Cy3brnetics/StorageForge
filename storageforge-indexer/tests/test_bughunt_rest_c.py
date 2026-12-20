@@ -1,5 +1,10 @@
 """Regressions of the last bug-hunt round (changes, confirm, design versions, steps, toolbox, what-if): each fails on the code as it was."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

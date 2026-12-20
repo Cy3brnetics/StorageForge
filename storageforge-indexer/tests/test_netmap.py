@@ -1,5 +1,10 @@
 """The network map and dashboard: cables from LLDP on both ends, shared segments, folded VLAN sightings, OSPF that is down, spanning
 tree roles, a Linux host found by its MAC, your own nodes, drawn and hidden links, and the dashboard's history and what it says to handle."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 import unittest

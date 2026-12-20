@@ -1,5 +1,10 @@
 """Every route's rules in one table, so a new one has to say what it is (EQ-04). Walks the URL map, as test_every_route_is_listed
 does for permissions. Docs: concepts rules 13 and 14."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import inspect
 import re
 import subprocess
@@ -13,8 +18,6 @@ from flask_login import login_required
 from storageforge_index import deploy, server, users
 from storageforge_index.db import Database
 from signin import sign_in
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 PW = 'a long enough password'
 

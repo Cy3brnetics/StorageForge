@@ -9,6 +9,11 @@ enclave is a fake that answers per the contract with pqsign-rs; the vault, its s
 tests/vectors/pqsign/ holds cases for the Rust verifier to be checked against (pqsign-rs): `python tests/test_wave_pqsign.py
 --write-vectors` writes the cases that have no file yet, with fresh signatures (ML-DSA signing is hedged, so the bytes differ each
 time; delete a file to write it again)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json
@@ -27,8 +32,6 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 
 import dbfactory
 from storageforge_index import deploy, pqsign, sfagent, vault
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent

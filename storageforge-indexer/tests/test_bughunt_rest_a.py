@@ -1,4 +1,9 @@
 """Regressions from the bug hunt (rest, set A): the container label, the egress firewall's port list."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import subprocess
 import unittest

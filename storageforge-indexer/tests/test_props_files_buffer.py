@@ -1,6 +1,11 @@
 """SF Files' editor buffer (static/editor/buffer.js, the piece table) by properties: any sequence of inserts and deletes, run in Node, gives
 the text, line count, lines and line starts a plain string does, CR LF and surrogate pairs at piece boundaries included, and a snapshot
 restores exactly. One Node process for the whole run, asked one example at a time. Skips without node or hypothesis."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil

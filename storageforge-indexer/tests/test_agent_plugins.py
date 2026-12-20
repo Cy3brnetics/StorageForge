@@ -5,6 +5,11 @@ health and gaps (agentwatch.py), and the whole road with the real agent, the rea
 What is real: the receiver and its sessions (test_agent_receiver's played agents), the database on SQLite and PostgreSQL, hostlogs and
 the log rules, and in LogsRoad the real storageforge-agentctl, storageforge-agent and the logs and heartbeat plugins, signed by a release
 key made for the run, reading journal files systemd's own systemd-journal-remote wrote. What stands in: the host, a folder."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil
@@ -20,8 +25,6 @@ import dbfactory
 import test_agent
 import test_agent_receiver
 from storageforge_index import agentingest, agentwatch, hostlogs, logrules, sfagent
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SEQ = '0123456789abcdef0123456789abcdef'
 REMOTE = '/usr/lib/systemd/systemd-journal-remote'

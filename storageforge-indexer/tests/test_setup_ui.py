@@ -10,6 +10,11 @@ error once the authority is a trust root in a fresh NSS database (certutil), and
 outside its constraints, or under one of its names, is refused. python's cryptography refuses the authority's leading-dot excluded
 subtrees as malformed; this is the proof that a browser takes them. Without Playwright or certutil it skips and says so."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime
 import http.server

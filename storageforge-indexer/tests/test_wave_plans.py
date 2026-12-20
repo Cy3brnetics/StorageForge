@@ -2,6 +2,11 @@
 steps that saved with no typed confirmation, step titles from the server, the Clone form's map, skip and services, the cutover plan,
 and the disk-image step's snapshot size, initramfs and fstab. Each test drives the code (the command line, the API, the generated
 bash under stand-ins) and checks what it did."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import hashlib
 import io

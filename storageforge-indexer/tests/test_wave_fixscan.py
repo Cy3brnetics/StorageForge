@@ -6,6 +6,11 @@ What is real here: the scan wrapper (scansign.WRAP with pqsign.BASH_SIGN) run by
 real ssh-keygen and the real openssl (4.1.1 here) making the keys and the signatures; the setup's key step (access.MLDSA_SETUP); the
 signature checked by Python's cryptography, by openssl pkeyutl and by the agent's Rust verifier (the sigcheck example, with ml-dsa).
 A stand-in openssl that knows no ML-DSA plays a host whose openssl is older than 3.5."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import os
@@ -28,8 +33,6 @@ import dbfactory  # noqa: E402
 from storageforge_index import access, cryptoinventory, pqsign, scansign  # noqa: E402
 from storageforge_index.scansign import BadSignature, Signing  # noqa: E402
 from test_scansign import Here  # noqa: E402
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 ROOT = Path(__file__).resolve().parents[1]
 OPENSSL = shutil.which('openssl')

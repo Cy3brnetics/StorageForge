@@ -19,6 +19,11 @@ Verifies that when StorageForge is completely shut off:
      via BOTH signed root deploy probes AND unprivileged scan-only SSH catch-up.
 """
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import getpass
 import hashlib
@@ -61,8 +66,6 @@ from storageforge_index import (
     vault,
 )
 from storageforge_index.remote import known_hosts_name
-import rootguard  # noqa: E402
-rootguard.install()  # never as root, never this machine's /etc: run alone, this module is covered too (#32)
 
 SECRET = b'offline-resilience-vault-secret-at-least-32-bytes'
 ADMIN_PW = 'a very strong offline test password'

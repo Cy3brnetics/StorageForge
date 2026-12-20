@@ -1,5 +1,10 @@
 """Removing old shares from a host's own config in the shares manager and the share wizard, in a real browser (oldshares.py,
 test_oldshares.py). Needs Playwright and its Chromium; without them this skips and says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 import re

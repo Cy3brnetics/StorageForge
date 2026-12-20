@@ -2,6 +2,11 @@
 
 Named to sort first, so `python -m unittest discover -s tests` imports it, and so refuses or drops root, before any other test module.
 Nothing here becomes root or drops from it: the uid is handed in."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import pwd
 import subprocess
@@ -11,9 +16,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import rootguard
-
-rootguard.install()
 
 
 def user(name, uid, home='/nonexistent'):
@@ -103,6 +105,131 @@ class Guard(unittest.TestCase):
         self.assertEqual(first, Path(__file__).name, 'discovery must import this module before any other')
 
 
+SWEEP = r"""
+import importlib, os, sys
+import rootguard
+os.geteuid = lambda: 0                       # as root, for the guard; nothing here is really root
+for k in (rootguard.OPT_IN, rootguard.ROOT_ONLY, rootguard.CHECKED_BY):
+    os.environ.pop(k, None)
+class Stopped(BaseException):
+    pass
+def refuse(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except rootguard.Refused:
+        raise Stopped()
+rootguard.refuse_loudly = refuse
+for name in sys.argv[1:]:
+    rootguard._installed = False
+    sys.modules.pop(name, None)
+    try:
+        importlib.import_module(name)
+    except Stopped:
+        continue
+    except BaseException as e:
+        print(f'{name} (import failed before any refusal: {type(e).__name__})')
+        continue
+    print(name)
+"""
+
+
+class EveryModule(unittest.TestCase):
+    """Every test file refuses root on its own, whichever way it is run (#32): one module run alone used to write the host."""
+    here = Path(__file__).resolve().parent
+
+    def test_every_test_module_refuses_root_when_run_alone(self):
+        names = sorted(p.stem for p in self.here.glob('test_*.py'))
+        self.assertGreater(len(names), 300)
+        env = {**os.environ, 'PYTHONPATH': os.pathsep.join(filter(None, (str(self.here.parent), os.environ.get('PYTHONPATH'))))}
+        r = subprocess.run([sys.executable, '-c', SWEEP, *names], cwd=self.here, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertEqual(r.stdout.split('\n')[:-1], [], 'these test modules can be run alone as root: start them with the guard '
+                                                       '(tests/README.md, never as root)')
+
+    def test_the_guard_is_every_test_modules_first_statement(self):
+        import ast
+        late = []
+        for f in sorted(self.here.glob('test_*.py')):
+            body = ast.parse(f.read_text()).body
+            i = 1 if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) else 0
+            while i < len(body) and isinstance(body[i], ast.ImportFrom) and body[i].module == '__future__':
+                i += 1
+            ok = (i + 1 < len(body) and 'rootguard' in ast.unparse(body[i]) and isinstance(body[i], (ast.Try, ast.Import))
+                  and ast.unparse(body[i + 1]) == 'rootguard.install()')
+            if not ok:
+                late.append(f.name)
+        self.assertEqual(late, [], 'rootguard.install() must come before anything else is imported')
+
+
+class RootOnly(unittest.TestCase):
+    """The one test that needs root (a chroot) runs as root alone, in the Docker test stage, and nothing else does."""
+    ID = 'test_platform.ScriptHeaderTests.test_job_keys_read_the_job_folder_and_nothing_else'
+
+    def test_it_stays_root_only_for_a_listed_test_through_unittest(self):
+        held = []
+        rootguard.guard(euid=0, environ={rootguard.ROOT_ONLY: self.ID}, dropper=lambda w: self.fail('dropped'), only=held.append)
+        self.assertEqual(held, [self.ID])
+        for env, only in (({rootguard.ROOT_ONLY: 'test_x.A.test_b'}, held.append),       # not listed
+                          ({rootguard.ROOT_ONLY: self.ID}, None),                          # run.py and pytest cannot hold a run to one test
+                          ({rootguard.ROOT_ONLY: ''}, held.append)):
+            with self.assertRaises(rootguard.Refused):
+                rootguard.guard(euid=0, environ=env, dropper=lambda w: self.fail('dropped'), only=only)
+        self.assertEqual(held, [self.ID])
+        drops = []
+        with mock.patch.object(rootguard, 'target', lambda env: user('tester', 1500)):
+            rootguard.guard(euid=0, environ={rootguard.OPT_IN: '1', rootguard.ROOT_ONLY: self.ID}, dropper=drops.append, only=held.append)
+        self.assertEqual((len(drops), held), (1, [self.ID]), 'the opt-in drops: it wins')
+
+    def test_a_held_run_stops_before_any_other_test_or_class_setup(self):
+        ran, stops = [], []
+
+        class Stop(Exception):
+            pass
+
+        def stop(why):
+            stops.append(why)
+            raise Stop
+
+        class ScriptHeaderTests(unittest.TestCase):
+            setUpClass = classmethod(lambda cls: ran.append('setUpClass'))
+
+            def test_job_keys_read_the_job_folder_and_nothing_else(self):
+                ran.append('the root test')
+
+            def test_other(self):
+                ran.append('other')
+        ScriptHeaderTests.__module__, ScriptHeaderTests.__qualname__ = 'test_platform', 'ScriptHeaderTests'   # its id, as discovered
+        mine, other = ScriptHeaderTests('test_job_keys_read_the_job_folder_and_nothing_else'), ScriptHeaderTests('test_other')
+        with mock.patch.object(unittest.TestSuite, 'run', unittest.TestSuite.run), \
+             mock.patch.object(unittest.TestCase, 'run', unittest.TestCase.run):
+            rootguard.hold_to(self.ID, stop=stop)
+            with self.assertRaises(Stop):
+                unittest.TestSuite([unittest.TestSuite([mine, other])]).run(unittest.TestResult())
+            self.assertEqual(ran, [])
+            with self.assertRaises(Stop):
+                other.run(unittest.TestResult())
+            result = unittest.TestResult()
+            unittest.TestSuite([mine]).run(result)
+            self.assertEqual((ran, result.wasSuccessful()), (['setUpClass', 'the root test'], True))
+        self.assertEqual(len(stops), 2)
+        self.assertIn('test_other', stops[0])
+
+    def test_the_docker_test_stage_runs_only_that_test_as_root(self):
+        dockerfile = (self.here_ / 'Dockerfile').read_text()
+        stage = dockerfile.split('FROM build AS test', 1)[1].split('\nFROM ', 1)[0]
+        steps = [s for s in stage.split('&&') if 'unittest' in s]
+        self.assertEqual(len(steps), 2, steps)
+        self.assertIn('SF_TESTS_ALLOW_ROOT=1', steps[0])
+        root = steps[1]
+        self.assertNotIn('SF_TESTS_ALLOW_ROOT', root)
+        self.assertIn(f'{rootguard.ROOT_ONLY}={self.ID}', root)
+        self.assertIn(self.ID, rootguard.ROOT_TESTS)
+        self.assertIn('-p test_platform.py', root)
+        self.assertIn('-k ' + self.ID.rsplit('.', 1)[1], root)
+
+    here_ = Path(__file__).resolve().parents[1]
+
+
 class HostCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -149,6 +276,25 @@ class HostCheck(unittest.TestCase):
             before = self.snap()
             os.utime(sd, ns=(os.stat(sd).st_atime_ns, os.stat(sd).st_mtime_ns + 10**9))
             self.assertIn('changed  ' + str(sd), rootguard.changes(before, self.snap()))
+
+    def test_the_paths_the_root_runs_wrote_are_watched(self):
+        watched = set(rootguard.WATCHED)
+        for p in ('/etc/sudoers.d', '/etc/systemd/system', '/usr/local/sbin', '/usr/local/bin', '/etc/group', '/var/cache/storageforge'):
+            self.assertIn(p, watched)
+        self.assertIn(os.path.join(pwd.getpwuid(0).pw_dir, '.local/share/storageforge'), watched)
+
+    def test_a_watched_file_and_a_folder_that_appears_are_each_found(self):
+        group, cache = self.tmp / 'group', self.tmp / 'cache-storageforge'
+        group.write_text('root:x:0:\n')
+        before = rootguard.snapshot((str(group), str(cache)), ())
+        with group.open('a') as g:
+            g.write('storageforge-agent:x:999:\n')
+        (cache / 'kopia').mkdir(parents=True)
+        (cache / 'kopia' / 'p12-s1').write_text('x')
+        found = rootguard.changes(before, rootguard.snapshot((str(group), str(cache)), ()))
+        self.assertIn('changed  ' + str(group), found)
+        self.assertIn('added    ' + str(cache), found)
+        self.assertIn('added    ' + str(cache / 'kopia' / 'p12-s1'), found)
 
     def test_nft_that_this_user_may_not_list_is_left_out(self):
         self.nft.write_text('#!/bin/sh\necho "Operation not permitted" >&2; exit 1\n')

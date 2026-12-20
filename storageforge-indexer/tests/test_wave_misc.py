@@ -1,4 +1,9 @@
 """Behavioral tests for Wave-2 work package `misc` (all 13 items)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

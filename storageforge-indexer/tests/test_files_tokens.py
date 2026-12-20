@@ -1,5 +1,10 @@
 """The main controller's SF Files read tokens (filesindex.py): one row each, so a use recorded at the same time as a revoke cannot
 bring the token back (review M3), kept as their hash, in the backup."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import unittest
 from pathlib import Path

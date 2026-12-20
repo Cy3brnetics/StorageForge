@@ -2,6 +2,11 @@
 release key over the official catalog's manifest, an operator key over a custom entry, which the controller only verifies), updates of
 the official catalog, the override layer and that it survives an update, the method chosen and why, risk labels, staging an install as a
 change plan, and the check at script time that refuses a step whose entry, override or signature is not what was staged."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

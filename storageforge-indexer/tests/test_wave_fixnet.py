@@ -2,6 +2,11 @@
 lines an earlier release wrote repaired), the TLS group a session is credited with only from the stack's own nginx, the default
 proxy's group tuples, WireGuard peers outside SFNet and the controller's own TLS clients. Run against stand-ins, the real openssl and
 a temporary database."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import json
 import os
