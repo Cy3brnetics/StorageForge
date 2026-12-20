@@ -108,6 +108,7 @@ MEDIUM = {
     'test_files_editor.EngineInNode',   # the editor engine's buffer and tokenizer in node (skips without it)
     'test_files_controller.FilesIndex',  # a real local scan per test, read through the controller's files-index routes
     'test_files_controller.WriteBack',   # a real local scan per test, corrected through the controller's write-back route
+    'test_hostusers.Script',            # the host accounts sync script, in bash, against stand-in account tools
     'test_wave_pqinventory.Guard',      # reads every source file of the app, the Rust crates and the image scripts
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys

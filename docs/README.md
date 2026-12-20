@@ -39,6 +39,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 | [Platform connections](api-connections.md) | Proxmox VE, Backup Server and Datacenter Manager read through their APIs: the least each token needs, the read-back, the pinned certificate, and what a taken-over web app can do with a token |
 | [Secrets for plan steps](secrets.md) | The secret store: secrets made, shown once, brought to a step on the runner's stdin, rotated and removed, and what the web app can get from it |
 | [Privacy and personal data](privacy.md) | What StorageForge stores that can identify people (accounts, the audit log, file names, host logs, console recordings, share activity), how long each is kept, what to decide before turning monitoring on, and how to answer a rights request |
+| [Host users](host-users.md) | Linux and Samba accounts kept the same across every host: add, change, remove, and new passwords for everyone at once as a one-time CSV. Unit-tested, not lab-tested |
 | [Deployments](deployments.md) | Deploy access, the signed runner, deployed jobs, alerts and drift |
 | [Remote nodes](remote-nodes.md) | Hosts behind NAT that dial in through a locked-down tunnel |
 | [The agent](agent.md) | The optional agent, switched on per host: its two programs, accounts and one sudoers line, runtimes, signed plugins and manifest, and what it can and cannot do. Built, not lab-tested |
