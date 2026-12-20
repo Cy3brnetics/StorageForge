@@ -339,21 +339,26 @@ controller runs. The updater on the node's machine asks the node (`docker compos
 --controller`, or `site storageforge-edge-site` on a site), and the node asks the controller then and there: the answer counts
 only when it is signed by the controller's pinned key, names this node and this question, and is at most two minutes old.
 Nothing is kept from an earlier answer, so a controller that went back to an older release holds its nodes at that one. It is
-asked when the updater chooses a release and again just before the restart. A controller that cannot be reached, or is older
+asked when the updater chooses a release and again after the build. A controller that cannot be reached, or is older
 than 0.6.16 and cannot say, means nothing is installed. Update the controller by hand or let its timer do it; its exits and
 sites follow within the hour (an exit in its window).
 
 **An exit's quiet window.** An exit serves the public, and installing restarts it, so it installs only between the times of
 `--update-window` (03:00 to 05:00 by default, this machine's clock; a window may run past midnight). Outside it the updater says
-the release waits and changes nothing. The window is checked again after the build, just before the restart: a build that ran
-past the window is not started, and the next window starts it. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
+the release waits and changes nothing. The window is checked again after the build, as the last thing before the restart
+(after the controller has answered, since that question can take a while): a build or an answer that ran past the window is
+not started, and the next window starts it. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
 
 **Ready, not only running.** After the restart the updater waits for the new release to be ready, then for it to stay ready
-for a minute (`STORAGEFORGE_UPDATE_SETTLE`, in seconds). If it isn't, the release before comes back. The controller must pass
-its health check. An exit is asked with `storageforge-edge-exit ready`: its loop has run under the new release, it took the set
+for `STORAGEFORGE_UPDATE_SETTLE` seconds (three minutes for an exit or a site, one for the controller). If it isn't, the
+release before comes back. The controller must pass its health check. An exit is asked with `storageforge-edge-exit ready`: its loop has run under the new release, it took the set
 in use and the newest bundle, nginx answers on port 80, and when the exit is a nameserver (`--exit-nameserver`) NSD answers with
 authority on port 5300 for a domain it serves. A site is asked with `storageforge-edge-site ready`: its loop took the bundle,
 the controller answered its last pull, and an exit has shaken hands on its edge network interface in the last five minutes.
+A loop that hangs is not ready: its last round may be at most two and a half pull intervals old (150 seconds at the default
+`STORAGEFORGE_EDGE_PULL_EVERY` of 60), `ready` says when that round was, and the updater settles for longer than that, whatever
+`STORAGEFORGE_UPDATE_SETTLE` says, and wants a newer round meanwhile. So a loop that finishes one round under the new release
+and then hangs goes stale before the settling ends, and the release before comes back.
 
 **Behind.** Every node says its release in its status. The controller's Monitoring tab shows it beside each exit and site, and
 the `node-behind` alert opens for one that runs an older release than the controller.

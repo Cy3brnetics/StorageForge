@@ -171,6 +171,27 @@ class Ready(unittest.TestCase):
         with mock.patch.object(edgenode, 'this_release', return_value='0.0.1'):
             self.assertFalse(edgenode.loop_ready(self.run, self.node, 60)[0], 'what an older release wrote')
 
+    def test_a_round_is_fresh_for_two_and_a_half_pulls_and_ready_says_which_round(self):
+        self.assertEqual([edgenode.ready_fresh(e) for e in (60, 30, 1, 0.1)], [150, 75, 3, 1])
+        self.apply()
+        at = int(time.time())
+        self.assertTrue(self.loop(now=at)[0])
+        self.assertTrue(edgenode.loop_ready(self.run, self.node, 60, at + 150)[0])
+        ok, why, _ = edgenode.loop_ready(self.run, self.node, 60, at + 151)
+        self.assertEqual((ok, 'lately' in why), (False, True), 'shorter than the 180 s the updater now settles for')
+        seen = {}
+
+        def bundle():
+            ok, why, data = edgenode.loop_ready(self.run, self.node, 60, at)
+            seen.update(data)
+            return ok, why
+        out = io.StringIO()
+        self.assertEqual(edgenode.ready_cmd([('bundle', bundle)], out, (seen, 60)), 0)
+        self.assertEqual(out.getvalue().splitlines()[-1], f'round {at} fresh 150', 'the updater wants a newer round while it settles')
+        out = io.StringIO()
+        self.assertEqual(edgenode.ready_cmd([('bundle', lambda: (False, 'no'))], out, ({}, 60)), 1)
+        self.assertEqual(out.getvalue(), 'bundle: not ready: no\n', 'no round when it is not ready')
+
     def test_not_ready_without_a_bundle_or_with_another_set_in_use(self):
         self.assertEqual(self.loop()[:2], (False, 'no bundle is applied'))
         self.apply()

@@ -42,6 +42,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -685,9 +686,17 @@ def failed_serial(node: Node):
     return failed.get('serial') if isinstance(failed, dict) and type(failed.get('serial')) is int else None
 
 
+def ready_fresh(every: float) -> int:
+    """How old, in seconds, the loop's last round may be for `ready`: two and a half rounds (150 s at the default 60), so a round
+    that waited on an unreachable controller still counts, and a loop that hangs is not ready soon after. The updater settles
+    for longer than this and wants a newer round meanwhile (docker/update/storageforge-update), so a loop that finished one
+    round and then hung is not kept."""
+    return max(1, math.ceil(2.5 * every))
+
+
 def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[bool, str, dict]:
-    """(ready, why, what the loop said): the loop of this release has run since it started, ran lately, took the set in use at
-    its start, and applied the newest bundle it was given since, or was given none."""
+    """(ready, why, what the loop said): the loop of this release has run since it started, ran lately (ready_fresh), took the set
+    in use at its start, and applied the newest bundle it was given since, or was given none."""
     now = int(now if now is not None else time.time())
     try:
         data = json.loads((Path(run) / READY_FILE).read_text())
@@ -699,7 +708,7 @@ def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[b
         return False, f'{READY_FILE} cannot be read', {}
     if data.get('release') != this_release():
         return False, f'its loop runs {data.get("release")}, not {this_release()}', data
-    if type(data.get('at')) is not int or now - data['at'] > max(180, 3 * every):
+    if type(data.get('at')) is not int or now - data['at'] > ready_fresh(every):
         return False, 'its loop has not finished a round lately: it is stuck or stopped', data
     if not data.get('started'):
         return False, f'the set in use was not taken at the start: {data.get("started_said")}', data
@@ -716,8 +725,10 @@ def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[b
     return True, f'bundle {last} applied', data
 
 
-def ready_cmd(checks, out=None) -> int:
-    """`ready`: each (name, check) in turn, check() -> (ok, why); exit status 0 when every one passes, 1 at the first that does not."""
+def ready_cmd(checks, out=None, loop: tuple[dict, float] | None = None) -> int:
+    """`ready`: each (name, check) in turn, check() -> (ok, why); exit status 0 when every one passes, 1 at the first that does not.
+    loop: (what the loop said, filled in by the checks; its pull interval): when every check passes, the last line is
+    `round <when the loop last finished a round> fresh <ready_fresh>`, which the updater reads to see the loop go on."""
     out = out or sys.stdout
     for name, check in checks:
         try:
@@ -727,6 +738,8 @@ def ready_cmd(checks, out=None) -> int:
         print(f'{name}: {"ready" if ok else "not ready"}: {why}', file=out)
         if not ok:
             return 1
+    if loop is not None:
+        print(f'round {int(loop[0]["at"])} fresh {ready_fresh(loop[1])}', file=out)
     return 0
 
 

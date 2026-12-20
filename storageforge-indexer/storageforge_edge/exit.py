@@ -2038,10 +2038,16 @@ def ready(state: Path, nameserver: bool, out=None) -> int:
     at the first that does not hold."""
     n = edgenode.Node(state)
     every = float(_env('STORAGEFORGE_EDGE_PULL_EVERY', '60'))
-    checks = [('bundle', lambda: edgenode.loop_ready(run_dir(), n, every)[:2]), ('nginx', nginx_answers)]
+    seen = {}
+
+    def bundle():
+        ok, why, data = edgenode.loop_ready(run_dir(), n, every)
+        seen.update(data)
+        return ok, why
+    checks = [('bundle', bundle), ('nginx', nginx_answers)]
     if nameserver:
         checks.append(('nameserver', lambda: nameserver_answers(state)))
-    return edgenode.ready_cmd(checks, out)
+    return edgenode.ready_cmd(checks, out, (seen, every))
 
 
 def main(argv=None) -> int:
