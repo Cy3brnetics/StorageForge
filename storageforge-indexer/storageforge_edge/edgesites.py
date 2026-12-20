@@ -445,9 +445,10 @@ def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=(), dns
         for f in t['forwards']:
             for name in f['exits']:
                 ex = t['exits'][name]['address']
+                why = _q(f'{f["resource"]} from exit {name}')
                 for clause in win_clauses:
                     L.append(f'\t\tiifname "{iface}" {_fam(ex)} saddr {ex} {_fam(me)} daddr {me} {f["proto"]} dport {f["port"]} {clause}counter accept '
-                             f'comment {_q(f"{f["resource"]} from exit {name}")}')
+                             f'comment {why}')
     if dns:
         L += _dns_lines(iface, dns)
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',

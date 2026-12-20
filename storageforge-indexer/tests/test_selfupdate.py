@@ -615,7 +615,15 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         (self.bin / 'date').chmod(0o755)
 
     def run_it(self, mode, **env):
-        return Installer.run_it(self, mode, **{'STORAGEFORGE_UPDATE_SETTLE': '0', **env})
+        # each node's place in its window is its own test (test_each_exit_waits_for_its_own_place_in_the_window): 0 here
+        env = {'STORAGEFORGE_UPDATE_SETTLE': '0', 'STORAGEFORGE_UPDATE_OFFSET': '0', **env}
+        return Installer.run_it(self, mode, **{k: v for k, v in env.items() if v is not None})      # None: not set at all
+
+    def forget_failed(self):
+        """What an operator does to have a release that was taken back tried again (issue #35, L1)"""
+        failed = self.clone / '.git' / 'storageforge-update.failed'
+        self.assertTrue(failed.is_file(), 'the release taken back is written down')
+        failed.unlink()
 
     def calls(self):
         return [c for c in Installer.calls(self) if 'release --controller' not in c and ' ready' not in c]
@@ -725,6 +733,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('its loop has not finished a round lately', got.stderr)
         (self.tmp / 'ready_left').unlink()
+        self.forget_failed()
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
         self.assertGreater(len((self.tmp / 'ready_asked').read_text().splitlines()), 3, 'asked again and again while it settles')
@@ -753,6 +762,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('the controller does not pass its health check', got.stderr)
         (self.tmp / 'nohealthcheck').unlink()
+        self.forget_failed()
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
@@ -805,6 +815,94 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
+    @staticmethod
+    def place(name, room=90):
+        """Minutes after the window's start that the updater gives a node of this name: cksum's checksum of it, within the window
+        but its last half hour"""
+        return int(subprocess.run(['cksum'], input=name, capture_output=True, text=True, check=True).stdout.split()[0]) % room
+
+    def test_each_exit_waits_for_its_own_place_in_the_window(self):
+        """issue #35, M1: exits on the same window are not all restarted in the same minutes"""
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'sleep').write_text(f'#!/bin/sh\necho "$1" >> {self.tmp}/slept\nexec /usr/bin/sleep 0.2\n')
+        names = [n for n in (f'exit-{i}' for i in range(40)) if self.place(n) > 0][:4]
+        places = [self.place(n) for n in names]
+        self.assertGreater(len(set(places)), 1, 'names give places across the window')
+        self.assertTrue(all(0 < p < 90 for p in places), 'never in its last half hour (03:00-05:00 leaves 90 minutes)')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')      # each run stops after its wait: nothing is installed, or written as failed
+        (self.tmp / 'clock').write_text('0300\n')
+        for name, at in zip(names, places):
+            (self.tmp / 'slept').unlink(missing_ok=True)
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00',
+                              STORAGEFORGE_UPDATE_OFFSET=None, STORAGEFORGE_UPDATE_NODE=name)
+            slot = f'{3 + at // 60:02d}:{at % 60:02d}'
+            self.assertIn(f"0.5.5-proxy waits for this exit's place in the window, {slot} ({name}, {at} minutes after 03:00): {at} minutes",
+                          got.stdout, got.stderr)
+            self.assertEqual((self.tmp / 'slept').read_text().splitlines()[0], str(at * 60), 'it sleeps until its place')
+            self.assertIn('0.5.5-proxy could not be built', got.stderr)
+        self.assertFalse((self.clone / '.git' / 'storageforge-update.failed').exists(), 'a build that failed restarted nothing: tried again')
+        name, at = names[0], places[0]
+        (self.tmp / 'clock').write_text(f'{3 + at // 60:02d}{at % 60:02d}\n')        # its place has come: no wait
+        (self.tmp / 'unbuildable').unlink()
+        (self.tmp / 'slept').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00',
+                          STORAGEFORGE_UPDATE_OFFSET=None, STORAGEFORGE_UPDATE_NODE=name)
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn(f"this exit's place in the window is {3 + at // 60:02d}:{at % 60:02d} ({name}): it has come", got.stdout)
+        self.assertNotIn(str(at * 60), (self.tmp / 'slept').read_text().splitlines() if (self.tmp / 'slept').exists() else [])
+
+    def test_the_place_in_the_window_can_be_set_and_must_be_inside_it(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'clock').write_text('2310\n')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET='70')
+        self.assertIn("waits for this exit's place in the window, 00:10 (", got.stdout, 'past midnight too')
+        self.assertIn('70 minutes after 23:00): 60 minutes', got.stdout)
+        for bad, why in (('120', 'past the end of the window 23:00-01:00'), ('soon', 'it is a number of minutes')):
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET=bad)
+            self.assertEqual(got.returncode, 1, bad)
+            self.assertIn(why, got.stderr)
+        before = len(self.calls())
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET=None)
+        self.assertNotIn('place in the window', got.stdout, 'the controller is one: it has no place to take')
+        self.assertGreaterEqual(len(self.calls()), before)
+
+    def test_a_release_taken_back_is_not_tried_again_until_a_newer_one(self):
+        """issue #35, L1: a release that never becomes ready is not installed and taken back every hour of every window"""
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        failed = self.clone / '.git' / 'storageforge-update.failed'
+        tag, why = failed.read_text().splitlines()
+        self.assertEqual(tag, 'v0.5.5-proxy')
+        self.assertRegex(why, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ 0\.5\.5-proxy did not become ready within 1 seconds')
+        self.assertIn('it is not tried again until a newer release comes', (self.tmp / 'syslog').read_text())
+        calls = self.calls()
+        for _ in range(2):                                                   # the next hours of the window
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+            self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+            self.assertIn('0.5.5-proxy was installed here and taken back (', got.stdout)
+        self.assertEqual(self.calls(), calls, 'neither built nor restarted again')
+        got = self.run_it('check', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual(got.returncode, 10)
+        self.assertIn(f'0.5.5-proxy was installed here and taken back ({why}): it is not tried again until a newer release comes, '
+                      f'or {failed} is removed', got.stdout)
+        self.proxy('0.5.6')                                                 # the fixed release
+        self.controller('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertFalse(failed.exists(), 'a release installed clears it')
+
+    def test_a_release_that_could_not_be_started_is_written_down_too(self):
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'docker').write_text((self.bin / 'docker').read_text().replace(
+            '"compose up"*) echo "$version" > ', '"compose up"*) [ "$version" != 0.5.5 ] || exit 1; echo "$version" > '))
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual((self.clone / '.git' / 'storageforge-update.failed').read_text().splitlines()[0], 'v0.5.5-proxy')
+        self.assertIn('0.5.5-proxy could not be started', (self.clone / '.git' / 'storageforge-update.failed').read_text())
+
     def test_settling_wants_a_new_round_of_the_loop(self):
         self.exit_ready_for('0.5.5')
         (self.tmp / 'round_frozen').write_text('1000\n')                  # ready each time, but the loop never finishes another round
@@ -812,6 +910,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('its loop has finished no round since 1000', got.stderr)
         (self.tmp / 'round_frozen').unlink()
+        self.forget_failed()
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
@@ -839,6 +938,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         run = e.root / 'run'
         run.mkdir()
         code = ('import sys; from storageforge_edge import exit as x; x.nginx_answers = lambda: (True, "nginx answers"); '
+                'x.waf_answers = lambda: (True, "ModSecurity blocks"); x.bouncer_answers = lambda: (True, "bouncer answered"); '
                 f'sys.exit(x.main(["--state", {json.dumps(str(n.path))}, "ready"]))')
         (self.tmp / 'ready_cmd').write_text(f'#!/bin/sh\nexport PYTHONPATH={HERE} STORAGEFORGE_EDGE_EXIT_RUN={run} '
                                             f'STORAGEFORGE_EDGE_PULL_EVERY=1\ncd {HERE}\nexec {sys.executable} -c \'{code}\'\n')

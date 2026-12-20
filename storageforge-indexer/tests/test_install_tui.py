@@ -190,7 +190,8 @@ class Base(unittest.TestCase):
             d.mkdir()
         update = self.upstream / 'storageforge-indexer' / 'docker' / 'update'
         update.mkdir(parents=True)
-        for name in ('storageforge-update', 'storageforge-update.timer', 'storageforge-update.service', 'release_signers'):
+        for name in ('storageforge-update', 'storageforge-update.timer', 'storageforge-edge-update.timer', 'storageforge-update.service',
+                     'release_signers'):
             shutil.copy2(HERE / 'docker' / 'update' / name, update)
         init = self.upstream / 'storageforge-indexer' / 'storageforge_index' / '__init__.py'
         init.parent.mkdir(parents=True)
@@ -363,7 +364,8 @@ class NonInteractive(Base):
                      f'ExecStart={app}/docker/update/storageforge-update apply'):
             self.assertIn(line, service)
         self.assertFalse([line for line in service if 'WINDOW' in line], 'the controller has no quiet window unless one is given')
-        self.assertTrue((self.units / 'storageforge-edge-update.timer').is_file())
+        self.assertEqual((self.units / 'storageforge-edge-update.timer').read_text(), (HERE / 'docker/update/storageforge-edge-update.timer').read_text(),
+                         'issue #35: SF Edge\'s parts wait longer at random than the stack')
         self.assertEqual([c for c in self.calls() if c.startswith('systemctl')], ['systemctl daemon-reload'])
         self.assertIn('systemctl enable --now storageforge-edge-update.timer', got.stdout)
 
