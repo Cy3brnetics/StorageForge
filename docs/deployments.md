@@ -77,6 +77,8 @@ The report runs first on every host. Apply stops at the first host that fails. E
 
 **Deploy > System updates** updates hosts' operating system packages. **Update all hosts** installs every pending update on every host set up for deploys, and **Check for updates** only reports them. Each host also has its own **Update** button. Starting one needs `deploy.apply` (`deploy.report` for a check) and a password typed in the last 5 minutes, like any other deploy.
 
+Where a host's [pre-update snapshots](preupdate-snapshots.md) are set up, an update takes a snapshot of its root before installing anything, whatever its package manager. The list shows each host's newest one and whether the way back to it was verified or tested.
+
 | Manager | Update | How it is counted |
 | :--- | :--- | :--- |
 | apt | `upgrade --with-new-pkgs`; `dist-upgrade` on Proxmox | simulated run |

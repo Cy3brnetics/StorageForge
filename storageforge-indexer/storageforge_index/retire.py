@@ -16,6 +16,7 @@ from .db import Conn, loads
 # when a table with a host column is neither here nor in KEPT, nor tied to the hosts row by a cascading foreign key.
 HOST_TABLES = (
     ('deploy_access', 'host', None),
+    ('preupdate_policies', 'host', None),               # its pre-update snapshot policy: nothing is left to set up
     ('graph_nodes', 'host', 'graph_nodes'),
     ('graph_snapshots', 'host', None),                  # the host leaves the map's history too
     ('clamav_detections', 'host', 'clamav'),
@@ -85,6 +86,7 @@ KEPT = {
     'schedule_runs': 'belongs to a schedule and goes with it by foreign key, and retire is refused while the host has a schedule',
     'audit_log': 'kept on purpose: the audit log keeps what happened to the host',
     'deploy_runs': 'kept on purpose: deploy history stays',
+    'preupdate_snapshots': 'kept on purpose: which snapshots were taken before its updates is history, as its deploy runs are',
     'design_versions': 'kept on purpose: the versions of a design are its history, and a design can be kept past its host',
     'blueprint_archive_v1': 'kept on purpose: the archive of designs from before they were stored by section, which nothing writes',
     'ssh_certificates': 'kept on purpose: the revocation list is made from the certificates that were issued',

@@ -305,6 +305,12 @@ MEDIUM = {
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',
+    'test_preupdate.Tool',              # bash running sf-preupdate against stand-in zfs, zpool and findmnt
+    'test_preupdate.ToolLvm',           # the same against stand-in lvs, vgs and lvcreate
+    'test_preupdate.ToolBtrfs',         # the same against stand-in btrfs and snapper
+    'test_preupdate.ToolRsync',         # a real file-level copy of a throwaway tree, and its restore
+    'test_preupdate.RestoreRuns',       # the restore steps run against stand-ins, btrfs on a throwaway tree
+    'test_preupdate.OtherHooks',        # hand-made hooks found, disabled and put back on a throwaway /etc
     # longer API walks
     'test_audit_2026_11_03.EveryWayToAHold',
     'test_consistency.EgressFirewall',
