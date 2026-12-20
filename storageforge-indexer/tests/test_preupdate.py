@@ -49,6 +49,17 @@ class Detect(unittest.TestCase):
         self.assertIsNone(d['backend'])
         self.assertIn('container', d['why'])
 
+    def test_a_container_is_refused_on_any_storage(self):
+        """F8 of #34: an LXC on LVM-thin or a directory is not offered lvm or a copy."""
+        for i in (inv('ext4', '/dev/mapper/pve-vm--101--disk--0', packages='pm apt-get\ncontainer lxc', lvs=LVS_THIN),
+                  inv('ext4', '/var/lib/vz/images/101/rootfs', packages='pm apt-get\ncontainer lxc'),
+                  inv('btrfs', '/dev/sda1[/@]', packages='pm pacman\ncontainer systemd-nspawn')):
+            d = preupdate.detect(i)
+            self.assertIsNone(d['backend'], i)
+            self.assertIn('container', d['why'])
+        self.assertIn('container $c', remote.INVENTORY_SCRIPT)
+        self.assertIn('systemd-detect-virt -c', remote.INVENTORY_SCRIPT)
+
     def test_btrfs_uses_snapper_when_root_has_a_config_and_plain_snapshots_otherwise(self):
         snaps = {'snapper': ['root'], 'snapper_paths': {'root': '/'}}
         d = preupdate.detect(inv('btrfs', '/dev/nvme0n1p2[/@]', packages='pm pacman', snapshots=snaps))
@@ -162,7 +173,7 @@ class Plans(Base):
         self.assertIn('/var/lib/vz/images', conf.split('SF_SKIP_DIRS=(')[1].split(')')[0], 'guest storage is never in a copy')
         self.assertIn('SF_EXCLUDES=(/srv/big_dir)', conf)
         s = preupdate.script(p)
-        self.assertIn('storageforge ALL=(root) NOPASSWD: /usr/local/sbin/sf-preupdate pre storageforge *', __import__('base64').b64decode(
+        self.assertIn('storageforge ALL=(root) NOPASSWD: /usr/local/sbin/sf-preupdate pre storageforge --release *', __import__('base64').b64decode(
             re.search(r"printf '%s' (\S+) \| base64 -d >\"\$t\"", s).group(1)).decode())
         self.assertIn('not atomic', s)
 
@@ -197,6 +208,11 @@ class Plans(Base):
         self.assertIn(lab + '.disabled', p['warnings'][0])
         self.assertIn('REPLACE=1 ', preupdate.script(p))
         self.assertNotEqual(before, preupdate.digest(self.conn, 'pmx'), 'a dry run of the other choice is stale')
+        self.assertIn(f'PLANNED=({lab})', preupdate.script(p), 'the deploy disables only what the plan showed')
+        shown = preupdate.digest(self.conn, 'pmx')
+        preupdate.ingest(self.conn, 'pmx', f'OTHER {lab}\nOTHER /etc/pacman.d/hooks/05-timeshift.hook\nHAVE {preupdate.TOOL_PATH}')
+        self.assertNotEqual(shown, preupdate.digest(self.conn, 'pmx'), 'F7 of #34: a hook the dry run did not show makes it stale')
+        preupdate.ingest(self.conn, 'pmx', f'OTHER {lab}\nHAVE {preupdate.TOOL_PATH}')
         self.assertIn('restore_hooks', preupdate.script(p, remove=True))
         preupdate.ingest(self.conn, 'pmx', f'HAVE {preupdate.TOOL_PATH}')
         self.assertEqual(preupdate.plan(self.conn, 'pmx')['warnings'], [], 'gone at the next scan')
@@ -241,9 +257,15 @@ class OtherHooks(unittest.TestCase):
         t = str(self.tmp)
         return text.replace('/etc/apt/', f'{t}/etc/apt/').replace('/etc/pacman.d/', f'{t}/etc/pacman.d/').replace('/usr/share/libalpm/', f'{t}/usr/share/libalpm/')
 
-    def run_body(self, *args, replace=1, call='other_hooks'):
+    def scan(self):
+        got = subprocess.run(['sh', '-c', self.moved(remote.OTHER_HOOKS_SH)], capture_output=True, text=True, timeout=30).stdout
+        return [l[6:] for l in got.splitlines() if l.startswith('OTHER ')]
+
+    def run_body(self, *args, replace=1, call='other_hooks', planned=None):
         from storageforge_index.scriptkit import HELPERS
-        text = HELPERS + f'REPLACE={replace} REPLACED={self.tmp}/replaced\n' + self.moved(preupdate.BODY) + call + '\n'
+        planned = self.scan() if planned is None else planned       # what the dry run showed: by default, what a scan finds now
+        text = (HELPERS + f'REPLACE={replace} REPLACED={self.tmp}/replaced PLANNED=({" ".join(shlex.quote(x) for x in planned)})\n'
+                + self.moved(preupdate.BODY) + call + '\n')
         got = subprocess.run(['bash', '-s', '--', *args], input=text, capture_output=True, text=True, timeout=30)
         self.assertEqual(got.returncode, 0, got.stderr)
         return got.stdout
@@ -294,6 +316,14 @@ class OtherHooks(unittest.TestCase):
         self.assertFalse((self.apt / '05pre-update-snapshot.disabled').exists())
         self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink())
         self.assertFalse((self.tmp / 'replaced').exists())
+
+    def test_only_the_hooks_the_plan_showed_are_disabled(self):
+        """F7 of #34: a hook found at apply time that the dry run (the last scan) did not show is reported, never disabled."""
+        out = self.run_body('--apply', planned=[f'{self.apt}/05pre-update-snapshot'])
+        self.assertTrue((self.apt / '05pre-update-snapshot.disabled').exists())
+        self.assertFalse((self.pac / '05-snap-pac-pre.hook').is_symlink(), 'not in the plan: left alone')
+        self.assertIn('the last scan did not show it', out)
+        self.assertEqual(self.journal(), [['rename', f'{self.apt}/05pre-update-snapshot', f'{self.apt}/05pre-update-snapshot.disabled']])
 
     def test_an_existing_disabled_file_is_not_overwritten(self):
         older = self.apt / '05pre-update-snapshot.disabled'
@@ -370,6 +400,39 @@ class Records(Base):
         self.assertTrue(preupdate.health(self.conn, 'pmx')['tested_at'])
         with self.assertRaises(LookupError):
             preupdate.mark_tested(self.conn, 'pmx', 'sf-preupdate-20990101-000000', '', 'admin')
+
+    def test_a_name_that_no_backend_makes_is_never_made_into_steps(self):
+        """F5 of #34: a record's name goes into the restore commands. One no backend makes for that id is kept as a failed attempt,
+        and a row from before that check gets no steps; every value in the steps is quoted."""
+        now = int(time.time())
+        sid = 'sf-preupdate-20261218-100000'
+        self.host('pmx', inv('zfs', 'rpool/ROOT/pve-1', packages='pm apt-get\nplatform proxmox 8.4'))
+        evil = f"rpool/ROOT/x'$(touch /tmp/pwned)'@{sid}"
+        self.assertEqual(preupdate.ingest(self.conn, 'pmx', rec(sid, 'ok', now, name=evil)), 1)
+        [r] = preupdate.records(self.conn, 'pmx')
+        self.assertEqual((r['status'], r['name']), ('failed', ''))
+        self.assertIn('not one zfs makes', r['reason'])
+        for backend, name, ok in (('zfs', f'rpool/ROOT/pve-1@{sid}', True), ('zfs', 'rpool/ROOT/pve-1@nightly', False),
+                                  ('snapper', 'root#41', True), ('snapper', 'root#41; id', False), ('btrfs', f'/.sf-preupdate/{sid}', True),
+                                  ('btrfs', '/home', False), ('lvm', f'pve/{sid}', True), ('lvm', 'pve/root', False),
+                                  ('rsync', f'/mnt/backup/{sid}', True), ('rsync', f'/mnt/b ack/{sid}', False), ('rsync', f'/../{sid}', False),
+                                  ('tar', f'/x/{sid}', False)):
+            self.assertEqual(preupdate.name_ok(backend, name, sid), ok, (backend, name))
+        # a row ingested before the check
+        self.conn.execute("""INSERT INTO preupdate_snapshots (host, snap_id, backend, name, trigger_by, created_at, status, reason, packages_json, command,
+                                                             before_release, kernel, size_bytes, atomic, detail_json, seen_at)
+                             VALUES ('pmx', 'sf-preupdate-20261218-110000', 'zfs', :n, 'apt', :t, 'ok', '', '[]', '', '', '', NULL, 1, '{}', :t)""",
+                          {'n': evil.replace(sid, 'sf-preupdate-20261218-110000'), 't': now})
+        with self.assertRaises(ValueError):
+            preupdate.restore_steps(self.conn, 'pmx', 'sf-preupdate-20261218-110000')
+        # a subvolume from the scan with a quote in it stays one word
+        self.host('arch', inv('btrfs', "/dev/sda2[/@x'$(id)]"))
+        preupdate.ingest(self.conn, 'arch', json.dumps({'id': sid, 'at': now, 'backend': 'btrfs', 'status': 'ok', 'name': f'/.sf-preupdate/{sid}'}))
+        for st in preupdate.restore_steps(self.conn, 'arch', sid)['steps']:
+            for c in st['commands']:
+                if c.startswith(('mv ', 'btrfs ')):
+                    self.assertTrue(all("$(id)" not in w or w.startswith("/mnt/@x'$(id)") for w in shlex.split(c)[1:]), c)
+                    self.assertEqual(len(shlex.split(c)), 3 if c.startswith('mv ') else 5, c)
 
     def test_restore_steps_for_every_backend(self):
         now = int(time.time())
@@ -460,10 +523,14 @@ def key(cmdline: str) -> str:
 STUB = r'''#!/bin/bash
 n=${0##*/}; D=@D@
 case " @LOGGED@ " in *" $n "*) printf '%s %s\n' "$n" "$*" >>"$D/calls" ;; esac
-if [[ -e $D/$n.sleep ]]; then s=$(cat "$D/$n.sleep"); rm -f "$D/$n.sleep"; exec sleep "$s"; fi     # hangs once
 k=$(printf '%s' "$n $*" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-200)
+if [[ -e $D/$n.sleep && ( ! -e $D/$n.sleep.match || $k == "$(cat "$D/$n.sleep.match")"* ) ]]; then     # hangs once
+  s=$(cat "$D/$n.sleep"); rm -f "$D/$n.sleep" "$D/$n.sleep.match"; exec sleep "$s"
+fi
+rc=0; [[ -e $D/rc/$n ]] && rc=$(cat "$D/rc/$n")
+for f in "$D"/pre/*; do [[ -f $f && $k == "$(head -n 1 "$f")"* ]] && { tail -n +3 "$f"; rc=$(sed -n 2p "$f"); }; done
 [[ -e $D/out/$k ]] && cat "$D/out/$k"
-rc=0; [[ -e $D/rc/$n ]] && rc=$(cat "$D/rc/$n"); [[ -e $D/rc/$k ]] && rc=$(cat "$D/rc/$k")
+[[ -e $D/rc/$k ]] && rc=$(cat "$D/rc/$k")
 exit "$rc"
 '''
 # btrfs: a snapshot is a copy of the folder (or an empty one when it would hold itself), a delete removes it
@@ -498,6 +565,10 @@ class Stand(unittest.TestCase):
         self.stub('btrfs', BTRFS)
         self.conf = self.tmp / 'preupdate.conf'
         self.write_conf()
+        # no snapshot of a run's name is there before the run (F1 of #34 checks), and an LV this tool made carries its tag
+        self.answer_start('zfs list -H -o name -t snapshot -- ', rc=1)
+        self.answer_start('lvs --noheadings -o lv_name -- ', rc=1)
+        self.answer_start('lvs --noheadings -o lv_tags -- ', 'storageforge-preupdate\n')
         tool = (preupdate.TOOL.replace('PATH=/usr/local/sbin:', f'PATH={self.bin}:/usr/local/sbin:', 1)
                 .replace(f'CONF={preupdate.CONF_PATH}', f'CONF={self.conf}').replace(f'STATE={preupdate.STATE}', f'STATE={self.state}')
                 .replace('\nROOT= ', f'\nROOT={self.root} ', 1).replace('/run/sf-preupdate', str(self.tmp / 'run'))
@@ -518,16 +589,24 @@ class Stand(unittest.TestCase):
         if rc is not None:
             (self.d / 'rc' / key(cmdline)).write_text(str(rc))
 
-    def hang(self, name, seconds=30):
+    def hang(self, name, seconds=30, match=None):
+        """name hangs once: at its next call, or with match at its next call whose command line starts so."""
         (self.d / f'{name}.sleep').write_text(str(seconds))
+        if match:
+            (self.d / f'{name}.sleep.match').write_text(key(match))
+
+    def answer_start(self, start, out='', rc=0):
+        """Every command line that starts with start answers out, with exit code rc (an exact answer() still wins)."""
+        (self.d / 'pre').mkdir(exist_ok=True)
+        (self.d / 'pre' / key(start)).write_text(f'{key(start)}\n{rc}\n{out}')
 
     def write_conf(self, detected=None, backend=None, extra='', **more):
         self.conf.write_text(preupdate.conf_text({'backend': backend or self.BACKEND, 'detected': detected or self.DETECTED,
                                                   'policy': {**preupdate.DEFAULTS, **more}}) + extra)
 
-    def run_it(self, *args, stdin=''):
+    def run_it(self, *args, stdin='', env=None):
         return subprocess.run([str(self.tool), *args], input=stdin, capture_output=True, text=True, timeout=120,
-                              env={'PATH': os.environ['PATH'], 'HOME': str(self.tmp)})
+                              env={'PATH': os.environ['PATH'], 'HOME': str(self.tmp), **(env or {})})
 
     def records(self):
         f = self.state / 'records.jsonl'
@@ -557,7 +636,8 @@ class Tool(Stand):
         [r] = self.records()
         self.assertEqual((r['status'], r['trigger'], r['packages'], r['atomic'], r['backend']), ('ok', 'pacman', ['linux', 'linux-firmware', 'id'], True, 'zfs'))
         self.assertRegex(r['name'], r'^rpool/ROOT/pve-1@sf-preupdate-\d{8}-\d{6}$')
-        self.assertEqual(self.calls('zfs'), [f'zfs snapshot -- {r["name"]}'])
+        self.assertEqual(self.calls('zfs'), [f'zfs list -H -o name -t snapshot -- {r["name"]}', f'zfs snapshot -- {r["name"]}'],
+                         'is the name free (F1 of #34), then the snapshot')
         self.assertTrue((self.state / 'snaps' / r['id']).exists())
         again = self.run_it('pre', 'storageforge', '--release', 'v0.6.16')
         self.assertEqual((again.returncode, len(self.records())), (0, 1), 'one moments old covers the next')
@@ -606,9 +686,102 @@ class Tool(Stand):
         self.assertEqual(sorted(p.name for p in snaps.iterdir()), sorted([ids[2], ids[4], 'not-ours']))
         self.assertEqual([r['status'] for r in self.records()], ['removed'] * 3)
 
+    def test_a_name_that_is_there_already_is_never_taken_or_removed(self):
+        """F1 of #34: the clock stepped back onto an earlier second, or a lost state file. zfs snapshot would fail with "dataset already
+        exists", and the cleanup after a failure used to destroy the existing snapshot."""
+        self.answer_start('zfs list -H -o name -t snapshot -- rpool/ROOT/pve-1@sf-preupdate-', 'rpool/ROOT/pve-1@sf-preupdate-x\n', rc=0)
+        self.answer_start('zfs snapshot', 'cannot create snapshot: dataset already exists\n', rc=1)
+        got = self.run_it('pre', 'manual')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        [r] = self.records()
+        self.assertEqual(r['status'], 'failed')
+        self.assertIn('already there', r['reason'])
+        self.assertEqual([c for c in self.calls('zfs') if not c.startswith('zfs list')], [], 'no snapshot, and above all no destroy')
+        self.assertEqual(self.run_it('pre', 'manual', '--require').returncode, 1)
+
+    def test_a_failed_snapshot_removes_only_what_this_run_made(self):
+        """F1 of #34: the name was not there before the run, the snapshot failed half way: what it left is removed."""
+        self.answer_start('zfs snapshot', 'cannot create snapshot: out of space\n', rc=1)
+        self.run_it('pre', 'manual')
+        r = self.records()[-1]
+        self.assertEqual(r['status'], 'failed')
+        self.assertEqual([c for c in self.calls('zfs') if not c.startswith('zfs list')], [f'zfs snapshot -- rpool/ROOT/pve-1@{r["id"]}'],
+                         'zfs list says it is not there: nothing to destroy')
+
+    def test_the_service_account_cannot_rotate_snapshots_out(self):
+        """F2 of #34: through sudo, only "pre storageforge --release R" runs; one snapshot per release; never any retention."""
+        snaps = self.state / 'snaps'
+        snaps.mkdir(parents=True)
+        now = int(time.time())
+        ids = [f'sf-preupdate-2026121{d}-100000' for d in range(1, 4)]
+        for i, sid in enumerate(ids):           # three snapshots, the newest an hour old: keep 3 means the next one rotates the oldest out
+            (snaps / sid).write_text(f'zfs\trpool/ROOT/pve-1@{sid}\t{now - (4 - i) * 3600}\t\t\n')
+        sudo = {'SUDO_USER': 'storageforge', 'SUDO_UID': '999'}
+        for args in (('pre', 'manual'), ('pre', 'apt'), ('pre', 'storageforge'), ('pre', 'updates', '--release', 'v9.1'),
+                     ('pre', 'storageforge', '--release', 'v9.1', '--deadline', '999999')):
+            self.assertEqual(self.run_it(*args, env=sudo).returncode, 2, args)
+        self.assertEqual(self.records(), [])
+        got = self.run_it('pre', 'storageforge', '--release', 'v9.1', env=sudo)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        [r] = self.records()
+        self.assertEqual((r['status'], r['release']), ('ok', 'v9.1'))
+        self.assertIn('retention runs at the next update root starts', got.stderr)
+        self.assertEqual([c for c in self.calls('zfs') if 'destroy' in c], [], 'no retention from storageforge-update')
+        f = snaps / r['id']                                    # an hour ago: past the dedupe, so only the one-per-release rule stops the next
+        parts = f.read_text().split('	')
+        f.write_text('	'.join(parts[:2] + [str(now - 3600)] + parts[3:]))
+        again = self.run_it('pre', 'storageforge', '--release', 'v9.1', env=sudo)
+        self.assertEqual(again.returncode, 0)
+        self.assertIn('before v9.1 already', again.stderr)
+        self.assertEqual(sum(1 for r in self.records() if r['status'] == 'ok'), 1, 'one snapshot per release')
+        self.assertEqual(sorted(p.name for p in snaps.iterdir()), sorted(ids + [r['id']]), 'every snapshot is still there')
+        self.assertEqual(self.run_it('pre', 'storageforge', '--release', 'v9.1').returncode, 0, 'root running storageforge-update: the same rule')
+        self.assertEqual(len(self.records()), 1)
+
+    def test_dedupe_counts_from_when_the_snapshot_was_taken(self):
+        """F6 of #34: post rewrites the state file when the update ends; a later update must not be covered by a snapshot taken long before."""
+        self.assertEqual(self.run_it('pre', 'manual').returncode, 0)
+        [r] = self.records()
+        f = self.state / 'snaps' / r['id']
+        backend, name, at, pre, post = f.read_text().rstrip('\n').split('\t')
+        f.write_text('\t'.join([backend, name, str(int(at) - 1200), pre, post]) + '\n')     # taken 20 minutes ago
+        self.run_it('post', 'manual')                                                     # the update ended just now
+        self.assertLess(time.time() - f.stat().st_mtime, 60, 'post touched the file')
+        time.sleep(1.1)                                                                   # a new second, so a new id
+        got = self.run_it('pre', 'apt')
+        self.assertNotIn('covers this update', got.stderr)
+        self.assertEqual([x['status'] for x in self.records()], ['ok', 'post', 'ok'])
+
+    def test_a_state_file_never_points_retention_at_someone_elses_snapshot(self):
+        """T2 of #34: a state file with this tool's name whose recorded snapshot is not the one of that id: never destroyed, whatever backend."""
+        snaps = self.state / 'snaps'
+        snaps.mkdir(parents=True)
+        now = int(time.time())
+        ids = [f'sf-preupdate-2026121{d}-100000' for d in range(1, 8)]
+        bad = {ids[0]: 'zfs\trpool/ROOT/pve-1@nightly', ids[1]: 'zfs\trpool/data/vm-100-disk-0@' + ids[0], ids[2]: 'lvm\tpve/root',
+               ids[3]: 'btrfs\t/home', ids[4]: 'rsync\t' + str(self.root)}
+        for i, sid in enumerate(ids):
+            (snaps / sid).write_text(f'{bad.get(sid, "zfs" + chr(9) + "rpool/ROOT/pve-1@" + sid)}\t{now - (8 - i) * 3600}\t\t\n')
+        self.assertEqual(self.run_it('prune').returncode, 0)
+        self.assertEqual(self.calls('zfs', 'lvremove', 'btrfs'), [], 'the oldest five are past keep 3, and none of them names its own snapshot')
+        self.assertTrue(self.root.exists())
+        self.assertEqual(sorted(p.name for p in snaps.iterdir()), sorted(ids), 'kept, for a person to look at')
+
+    def test_a_config_others_can_write_is_not_read(self):
+        """T3 of #34: preupdate.conf is sourced as root, so one a group or everyone can write is refused."""
+        for mode in (0o664, 0o646):
+            self.conf.chmod(mode)
+            got = self.run_it('pre', 'manual')
+            self.assertEqual(got.returncode, 0)
+            self.assertIn('not reading it', got.stderr)
+        self.assertEqual((self.records(), self.calls('zfs')), ([], []))
+        self.conf.chmod(0o644)
+        self.assertEqual(self.run_it('pre', 'manual').returncode, 0)
+        self.assertEqual(self.records()[-1]['status'], 'ok')
+
     def test_a_hung_snapshot_is_stopped_at_the_deadline_and_the_update_goes_on(self):
         self.write_conf(extra='SF_DEADLINE=2\n')
-        self.hang('zfs')
+        self.hang('zfs', match='zfs snapshot')
         started = time.monotonic()
         got = self.run_it('pre', 'apt')
         self.assertLess(time.monotonic() - started, 20, 'the hook gave the package manager back')
@@ -620,14 +793,14 @@ class Tool(Stand):
 
     def test_a_hung_snapshot_stops_the_update_when_one_is_required(self):
         self.write_conf(extra='SF_DEADLINE=2\n', block=True)
-        self.hang('zfs')
+        self.hang('zfs', match='zfs snapshot')
         started = time.monotonic()
         got = self.run_it('pre', 'apt')
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual(got.returncode, 1)
         self.assertIn('timed out', self.records()[0]['reason'])
         self.write_conf(extra='SF_DEADLINE=600\n')
-        self.hang('zfs')
+        self.hang('zfs', match='zfs snapshot')
         got = self.run_it('pre', 'manual', '--require', '--deadline', '2')
         self.assertEqual((got.returncode, self.records()[-1]['status']), (1, 'failed'), '--deadline overrides the policy')
 
@@ -717,7 +890,21 @@ class ToolLvm(Stand):
         r = self.records()[0]
         self.assertEqual(r['status'], 'failed')
         self.assertIn('timed out', r['reason'])
-        self.assertEqual(self.calls('lvremove'), [f'lvremove -q -y -- pve/{r["id"]}'], 'lvs said it was there: removed')
+        self.assertEqual(self.calls('lvremove'), [f'lvremove -q -y -- pve/{r["id"]}'], 'lvs said it was there, with the tag: removed')
+
+    def test_an_lv_that_is_there_already_or_without_the_tag_is_never_removed(self):
+        """F1 of #34: lvcreate fails with "already exists": the existing LV is left alone. And an LV without the tag is never removed."""
+        self.answer_start('lvs --noheadings -o lv_name -- pve/sf-preupdate-', '  sf-preupdate-x\n', rc=0)
+        (self.d / 'rc' / 'lvcreate').write_text('5')
+        self.run_it('pre', 'manual')
+        self.assertIn('already there', self.records()[-1]['reason'])
+        self.assertEqual((self.calls('lvcreate'), self.calls('lvremove')), ([], []))
+        self.answer_start('lvs --noheadings -o lv_name -- pve/sf-preupdate-', rc=5)
+        self.answer_start('lvs --noheadings -o lv_tags -- ', '  other-tag\n')
+        self.run_it('pre', 'manual')
+        self.assertEqual(self.records()[-1]['status'], 'failed')
+        self.assertEqual(len(self.calls('lvcreate')), 1)
+        self.assertEqual(self.calls('lvremove'), [], 'no storageforge-preupdate tag: not ours to remove')
 
 
 class ToolBtrfs(Stand):
@@ -915,11 +1102,72 @@ class ToolRsync(Stand):
         self.assertNotIn('--delete', json.dumps([c for _, _, cs in steps for c in cs]))
         self.assertIn('without --delete', json.dumps(steps))
 
+    def df(self, size, used, avail):
+        self.stub('df', f'#!/bin/bash\nprintf "Filesystem 1-blocks Used Available Capacity Mounted on\\n/dev/x {size} {used} {avail} %s%%%% /\\n" '
+                        f'{(used * 100 + size - 1) // size}\n')
+
+    def test_a_first_copy_that_does_not_fit_is_refused(self):
+        """T1 of #34: the first copy is the whole root, and it has to fit where it goes."""
+        dest = self.tmp / 'small'
+        dest.mkdir()
+        self.write_conf(copy_dest=str(dest), min_free_pct=0)
+        self.answer(f'mountpoint -q {self.root}/boot', rc=1)
+        self.df(1000, 900, 100)                     # the root uses 900, the destination has 100 free
+        got = self.run_it('pre', 'apt')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        r = self.records()[-1]
+        self.assertEqual(r['status'], 'skipped')
+        self.assertIn('a first copy of / takes about 900', r['reason'])
+        self.assertEqual(list(dest.iterdir()), [])
+
+    def test_a_later_copy_that_does_not_fit_is_refused_before_it_starts(self):
+        """F3 and T1 of #34: a later copy is estimated with rsync's dry run (hard links to the copy before cost nothing), and refused
+        when what it adds would leave less than the policy keeps free: it never fills the disk."""
+        dest = self.root / 'srv/sysbackup'
+        self.write_conf(copy_dest=str(dest), excludes=['/srv/media'], quiesce=['postgresql.service'], min_free_pct=10)
+        self.answer(f'mountpoint -q {self.root}/boot', rc=1)
+        self.answer(f'findmnt -no TARGET --target {dest}', f'{self.root}\n')
+        self.df(10_000_000, 1000, 9_999_000)
+        first = self.run_it('pre', 'apt')
+        self.assertEqual(self.records()[-1]['status'], 'ok', first.stderr)
+        for f in (self.state / 'snaps').iterdir():     # an hour ago: no dedupe
+            parts = f.read_text().split('\t')
+            f.write_text('\t'.join(parts[:2] + [str(int(parts[2]) - 3600)] + parts[3:]))
+        (self.root / 'usr/bin/big').write_bytes(b'x' * 300_000)      # the update to come adds 300 kB
+        time.sleep(1.1)
+        self.df(1_000_000, 750_000, 250_000)            # 25% free: enough by percentage, not for what the copy adds
+        (self.d / 'calls').unlink(missing_ok=True)
+        got = self.run_it('pre', 'manual', '--require')
+        self.assertEqual(got.returncode, 1, got.stderr)
+        r = self.records()[-1]
+        self.assertEqual(r['status'], 'skipped')
+        self.assertIn('this copy adds about', r['reason'])
+        self.assertEqual(self.calls('systemctl'), [], 'refused before any service was stopped')
+        self.assertEqual(sorted(p.name for p in dest.iterdir() if p.name.endswith(('.part', '.cut'))), [], 'nothing was started')
+        self.df(10_000_000, 1000, 9_999_000)
+        self.assertEqual(self.run_it('pre', 'manual').returncode, 0)
+        self.assertEqual(self.records()[-1]['status'], 'ok', 'with room, the same copy goes')
+
+    def test_a_partial_copy_on_the_root_filesystem_is_gone_before_the_update_goes_on(self):
+        """F3 of #34: on the root filesystem, what a failed copy left is removed before the hook returns, not in the background."""
+        dest = self.root / 'srv/sysbackup'
+        self.write_conf(copy_dest=str(dest))
+        self.answer(f'mountpoint -q {self.root}/boot', rc=1)
+        self.answer(f'findmnt -no TARGET --target {dest}', f'{self.root}\n')
+        self.df(10_000_000, 1000, 9_999_000)
+        self.stub('rsync', '#!/bin/bash\n[[ " $* " == *" --dry-run "* ]] && { echo "Total transferred file size: 10 bytes"; exit 0; }\n'
+                           'mkdir -p -- "${@: -1}"; head -c 100000 /dev/zero >"${@: -1}/big"; exit 11\n')
+        got = self.run_it('pre', 'apt')
+        self.assertEqual(got.returncode, 0)
+        self.assertIn('rsync failed (exit 11)', self.records()[-1]['reason'])
+        self.assertEqual([p.name for p in dest.iterdir()], [], 'removed at once: no sleep needed')
+
     def test_quiesced_services_start_again_when_the_copy_runs_out_of_time(self):
         self.write_conf(copy_dest=str(self.root / 'srv/sysbackup'), quiesce=['postgresql.service'], extra='SF_DEADLINE=3\n')
         self.answer(f'mountpoint -q {self.root}/boot', rc=1)
         self.stub('df', '#!/bin/bash\nprintf "Filesystem 1-blocks Used Available Capacity Mounted on\\n/dev/x 1000000 1000 999000 1%% /\\n"\n')
-        self.stub('rsync', '#!/bin/bash\nmkdir -p -- "${@: -1}"\nexec sleep 30\n')
+        self.stub('rsync', '#!/bin/bash\n[[ " $* " == *" --dry-run "* ]] && { echo "Number of files: 3"; echo "Total transferred file size: 10 bytes"; exit 0; }\n'
+                           'mkdir -p -- "${@: -1}"\nexec sleep 30\n')
         for require, rc in ((False, 0), (True, 1)):
             for f in (self.state / 'snaps').glob('*'):
                 f.unlink()
@@ -990,6 +1238,45 @@ class RestoreRuns(Base):
         self.assertIn('zpool set bootfs=rpool/ROOT/pve-1-restore-20261218 rpool', calls)
         self.assertIn('proxmox-boot-tool kernel pin 6.8.12-4-pve', calls)
         self.assertIn(f'zfs rollback -r rpool/ROOT/pve-1@{sid}', calls)
+        # the rename route: the clone takes the root's own name, so no boot setting has to change (F4 of #34)
+        self.assertIn('zfs rename rpool/ROOT/pve-1 rpool/ROOT/pve-1-broken-20261218', calls)
+        self.assertIn(f'zfs clone -o mountpoint=/ -o canmount=noauto rpool/ROOT/pve-1-broken-20261218@{sid} rpool/ROOT/pve-1', calls)
+        self.assertIn('zfs promote rpool/ROOT/pve-1', calls)
+
+    def test_zfs_clone_names_itself_on_the_command_line_inside_the_clone(self):
+        """F4 of #34: the kernel command line has to name the clone in the clone too, or its first proxmox-boot-tool refresh (or
+        update-grub) points the boot entries back at the broken root. The edits run here with the real sed, on throwaway trees: the
+        clone mounted at the target, and a stand-in for the running root."""
+        sid = 'sf-preupdate-20261218-100000'
+        live, clone = self.tmp / 'live', self.tmp / 'mnt'
+        for root in (live, clone):
+            (root / 'etc/kernel').mkdir(parents=True)
+            (root / 'etc/default').mkdir(parents=True)
+            (root / 'etc/kernel/cmdline').write_text('root=ZFS=rpool/ROOT/pve-1 boot=zfs quiet\n')
+            (root / 'etc/default/grub').write_text('GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX="root=ZFS=rpool/ROOT/pve-1 boot=zfs"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+        for platform, edited in (('pm apt-get\nplatform proxmox 8.4', ('etc/kernel/cmdline', 'etc/default/grub')), ('pm apt-get', ('etc/default/grub',))):
+            host = f'h{len(platform)}'
+            self.host(host, inv('zfs', 'rpool/ROOT/pve-1', packages=platform))
+            preupdate.ingest(self.conn, host, rec(sid, 'ok', int(time.time()), name=f'rpool/ROOT/pve-1@{sid}', kernel='6.8.12-4-pve'))
+            got = preupdate.restore_steps(self.conn, host, sid, target=str(clone))
+            [step] = [st for st in got['steps'] if st['title'].startswith('Or roll back by a clone')]
+            seds = [c for c in step['commands'] if c.startswith('sed ')]
+            self.assertEqual(len(seds), len(edited), seds)
+            for c in seds:
+                c = c.replace(' /etc/', f' {live}/etc/')
+                for word in shlex.split(c)[3:]:
+                    self.assertTrue(word.startswith(str(self.tmp)), f'{word} is outside the test folder: {c}')
+                subprocess.run(['sed', *shlex.split(c)[1:]], check=True, timeout=30)
+            for root in (live, clone):
+                for f in edited:
+                    text = (root / f).read_text()
+                    self.assertIn('root=ZFS=rpool/ROOT/pve-1-restore-20261218', text, (root, f))
+                    self.assertNotIn('root=ZFS=rpool/ROOT/pve-1 ', text, (root, f))
+            self.assertIn('GRUB_CMDLINE_LINUX="root=ZFS=rpool/ROOT/pve-1-restore-20261218 boot=zfs"', (clone / 'etc/default/grub').read_text(),
+                          'a second edit replaces the first, it does not add another root=')
+            text = json.dumps(got['steps'])
+            self.assertNotIn('update-grub reads bootfs', text)
+            self.assertIn('mount -t zfs -o zfsutil rpool/ROOT/pve-1-restore-20261218', text)
 
     def test_lvm_and_snapper(self):
         sid = 'sf-preupdate-20261218-100000'
