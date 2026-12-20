@@ -5,18 +5,28 @@
                         and given back once, as a CSV, to whoever asked. No password is kept: not in the database, the script,
                         the run output or the audit log.
 
-On a host, StorageForge removes only an account it made itself: /var/lib/storageforge/hostusers/NAME lists what it did there, and
-`created UID` in it, written only when its useradd made the account, is what lets it delete one (and only while the UID is still that).
-The groups, Samba entry and lock it added are listed too; a Samba entry only when its smbpasswd -a made it. An account that was there
-before is looked after (groups, shell, password, lock) but never deleted, and a system account (UID under 1000) or a reserved name is
-never touched. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
+On a host, StorageForge changes only an account it owns there: /var/lib/storageforge/hostusers/NAME lists what it did, and
+`created UID` in it, written only when its useradd made the account, is what lets it change or delete one (and only while the UID is
+still that). `home-made PATH` is written only when that useradd made the home folder too: a home that was already there (a shared NFS
+home, someone's old data, a mount point) is never deleted, and neither is one that is now a mount point, has a mount inside it, or is
+on a network file system. The groups, Samba entry and lock it added are listed too; a Samba entry only when its smbpasswd -a made it.
+An account that was there before StorageForge is a conflict and is not changed at all (password, Samba password, groups, shell, full
+name, lock): only adopting it, a separate action that takes hosts.command and is audited, lets a host take it over (`adopted UID` in
+its mark), and an adopted account is still never deleted. An adoption is of the UID the row had then, on the hosts it was on then
+(adopt_uid, adopt_hosts): a row moved to another UID or other hosts adopts nothing new until it is adopted again, and someone without
+hosts.command who moves it undoes the adoption. Once adopted on a host, the account is StorageForge's there like one it made: whoever
+may change an unprivileged account may change it (password included). A group already named like a new account is a conflict too
+(useradd would make it the account's own group), and a system account (UID under 1000) or a reserved name is never touched: the
+script refuses reserved names itself, whatever row it is given. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
 UID is taken, or where the account has another UID, says so and skips that account.
 
 Privilege is judged on the host, on the account as the list asks for it: unless the last person to change a row (or set its password)
 also had hosts.command, a host makes or changes an account only when it shows that the account, once synced (its name, UID, primary
-group, the groups it is in and the groups the list adds), would be unprivileged: UID 1000 or more, in no privileged group, and named by
-no sudo, doas or polkit rule (directly or through a group). It checks before changing anything; what it cannot check counts as
-privileged. Otherwise the host reports a conflict and skips the account.
+group, the groups it is in and the groups the list adds), would be unprivileged: UID 1000 or more, in no privileged group and no system
+group (GID under 1000, but for `users`), and named by no sudo, doas or polkit rule (directly or through a group). It checks before
+changing anything; what it cannot check counts as privileged. Otherwise the host reports a conflict and skips the account. Removing an
+account is judged the same way. A run started by someone without hosts.command carries every row as if saved without it, and adopts
+nothing.
 """
 from __future__ import annotations
 
@@ -42,14 +52,36 @@ MIN_PASSWORD = 12
 PASSWORD_LENGTH = 20
 # letters and digits, without the ones people misread: a CSV handed to someone is typed in by hand as often as pasted
 ALPHABET = ''.join(c for c in string.ascii_letters + string.digits if c not in 'Il1O0o')
-# names that are the system's own, or StorageForge's: never made, changed or removed from here
-RESERVED = frozenset({'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy', 'www-data',
-                      'backup', 'list', 'irc', 'gnats', 'nobody', 'nfsnobody', 'systemd-network', 'systemd-resolve', 'messagebus',
-                      'sshd', 'polkitd', 'adm', 'halt', 'shutdown', 'operator', 'ftp', 'storageforge', 'storageforge-deploy',
-                      'storageforge-agent', 'storageforge-agentctl', 'sfshare'})
-# groups that make an account root, or close to it: putting someone in one takes hosts.command, as raw commands do
-PRIVILEGED_GROUPS = frozenset({'root', 'sudo', 'wheel', 'admin', 'adm', 'docker', 'lxd', 'incus-admin', 'libvirt', 'kvm', 'disk',
-                               'shadow', 'systemd-journal', 'staff', 'storageforge', 'storageforge-deploy'})
+# groups that make an account root, or close to it, or let it read what is not its own (keys, memory, terminals, logs): putting someone
+# in one takes hosts.command, as raw commands do. The hosts go further: there any group with a GID under 1000 (but `users`) counts.
+PRIVILEGED_GROUPS = frozenset({
+    'root', 'sudo', 'wheel', 'admin', 'adm', 'docker', 'lxd', 'incus', 'incus-admin', 'libvirt', 'libvirt-qemu', 'kvm', 'disk', 'shadow',
+    'systemd-journal', 'staff', 'storageforge', 'storageforge-deploy', 'kmem', 'mem', 'ssl-cert', 'ssh_keys', 'tty', 'utmp', 'crontab',
+    'cron', 'sys', 'bin', 'daemon', 'lp', 'lpadmin', 'mail', 'man', 'news', 'uucp', 'proxy', 'www-data', 'backup', 'operator', 'list',
+    'irc', 'src', 'gnats', 'nogroup', 'nobody', 'sambashare', 'input', 'video', 'render', 'audio', 'plugdev', 'netdev', 'dialout',
+    'floppy', 'cdrom', 'tape', 'voice', 'fax', 'dip', 'sgx', 'tss', 'systemd-network', 'systemd-resolve', 'systemd-timesync',
+    'systemd-coredump', 'messagebus', 'polkitd', 'ssh', 'sshd', 'bluetooth', 'scanner', 'lock', 'audit', 'dbus', 'games', 'ftp',
+    'postdrop', 'postfix', 'sasl', 'shutdown', 'halt', 'sync', 'wireshark', 'pcap', 'tcpdump', 'vboxusers', 'podman', 'containerd',
+    'microk8s', 'lxc', 'qemu', 'haclient', 'ceph', 'mysql', 'postgres', 'redis', 'syslog', 'log', 'admins', 'sysadmin'})
+# names that are the system's own, a package's or StorageForge's: never made, changed or removed from here. Any name of a known system
+# group above, any name that starts with _ or systemd-, and these. A host refuses every account under UID 1000 besides.
+RESERVED = frozenset({
+    'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy', 'www-data', 'backup', 'list', 'irc',
+    'gnats', 'nobody', 'nfsnobody', 'messagebus', 'sshd', 'polkitd', 'adm', 'halt', 'shutdown', 'operator', 'ftp', 'storageforge',
+    'storageforge-deploy', 'storageforge-agent', 'storageforge-agentctl', 'sfshare', 'postgres', 'mysql', 'mariadb', 'redis', 'mongodb',
+    'memcache', 'memcached', 'rabbitmq', 'elasticsearch', 'nginx', 'apache', 'httpd', 'lighttpd', 'caddy', 'haproxy', 'squid', 'bind',
+    'named', 'dnsmasq', 'unbound', 'avahi', 'avahi-autoipd', 'colord', 'cups', 'cups-pk-helper', 'saned', 'pulse', 'rtkit', 'geoclue',
+    'gdm', 'lightdm', 'sddm', 'usbmux', 'uuidd', 'tcpdump', 'tss', 'landscape', 'pollinate', 'fwupd-refresh', 'dhcpcd', 'chrony',
+    'ntp', 'ntpsec', 'postfix', 'exim', 'Debian-exim', 'dovecot', 'dovenull', 'clamav', 'opendkim', 'snmp', 'zabbix', 'nagios',
+    'prometheus', 'grafana', 'influxdb', 'docker', 'dockremap', 'containerd', 'libvirt-qemu', 'libvirt-dnsmasq', 'qemu', 'lxd',
+    'syslog', 'statd', 'rpc', 'rpcuser', 'nslcd', 'sssd', 'kernoops', 'whoopsie', 'speech-dispatcher', 'hplip', 'nm-openvpn',
+    'nm-openconnect', 'ubuntu', 'debian', 'pi', 'admin', 'user', 'guest', 'vagrant', 'ec2-user', 'centos', 'fedora', 'alpine',
+    'cloud-user', 'core', 'git', 'gitlab-runner', 'jenkins', 'nut', 'tor', 'debian-tor', 'debian-transmission', 'plex', 'jellyfin',
+    'emby', 'minecraft', 'ollama', 'nvidia-persistenced', 'sambashare', 'nogroup', 'users'})
+
+
+def reserved(name: str) -> bool:
+    return name in RESERVED or name in PRIVILEGED_GROUPS or name.startswith(('_', 'systemd-', 'storageforge'))
 
 
 class HostUserError(ValueError):
@@ -61,7 +93,8 @@ def _row(r: dict) -> dict:
     return {'username': r['username'], 'uid': r['uid'], 'full_name': r['full_name'], 'shell': r['shell'],
             'groups': json.loads(r['groups_json'] or '[]'), 'hosts': json.loads(r['hosts_json'] or '[]'),
             'samba': bool(r['samba']), 'locked': bool(r['locked']), 'remove_home': bool(r['remove_home']),
-            'host_command': bool(r['host_command']),
+            'host_command': bool(r['host_command']), 'adopt': bool(r.get('adopt') or 0), 'adopt_uid': r.get('adopt_uid'),
+            'adopt_hosts': json.loads(r.get('adopt_hosts_json') or '[]'),
             'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_by': r['updated_by'], 'updated_at': r['updated_at'],
             'password_changed_at': r['password_changed_at'], 'removed_at': r['removed_at']}
 
@@ -126,8 +159,8 @@ def _check(conn: Conn, body: dict, current: dict | None) -> dict:
         name = str(body.get('username') or '').strip()
         if not USERNAME.fullmatch(name):
             raise HostUserError('a username is lower case letters, digits, _ and -, starts with a letter or _, up to 32')
-        if name in RESERVED:
-            raise HostUserError(f'{name} is a system or StorageForge account, and is not managed here')
+        if reserved(name):
+            raise HostUserError(f'{name} is a system, package or StorageForge account or group name, and is not managed here')
         out['username'] = name
     if 'uid' in body or current is None:
         uid = body.get('uid')
@@ -175,8 +208,9 @@ def _uid_clash(conn: Conn, uid: int | None, name: str):
 
 
 def create(conn: Conn, body: dict, by: str, host_command: bool = False) -> dict:
-    """host_command: whoever adds it also has hosts.command, so the account is made, or one of that name already on a host taken over,
-    even where the host shows it would be privileged. Without it a host makes or changes it only where it shows it would not be."""
+    """host_command: whoever adds it also has hosts.command, so the account is made even where the host shows it would be privileged.
+    Without it a host makes or changes it only where it shows it would not be. An account of that name that was on a host before is
+    never taken over by this: that is adopt()."""
     f = _check(conn, body, None)
     name = f['username']
     old = conn.one('SELECT removed_at FROM host_users WHERE username = :u', {'u': name})
@@ -190,7 +224,7 @@ def create(conn: Conn, body: dict, by: str, host_command: bool = False) -> dict:
               'lk': int(f.get('locked', False)), 'hc': int(bool(host_command)), 'by': by, 't': now}
     if old:      # made again after it was removed: the row comes back as new
         conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                        locked = :lk, remove_home = 0, host_command = :hc, created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
+                        locked = :lk, remove_home = 0, host_command = :hc, adopt = 0, adopt_uid = NULL, adopt_hosts_json = '[]', created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
                         password_changed_at = NULL, removed_at = NULL WHERE username = :u""", params)
     else:
         conn.execute("""INSERT INTO host_users (username, uid, full_name, shell, groups_json, hosts_json, samba, locked, host_command,
@@ -206,20 +240,43 @@ def update(conn: Conn, name: str, body: dict, by: str, host_command: bool = Fals
     if 'uid' in f:
         _uid_clash(conn, f['uid'], name)
     merged = {**cur, **f}
+    # an adoption is of one UID on the hosts it was made for; who moves the row to another UID or other hosts without hosts.command
+    # undoes it, so a later run (whoever starts it) cannot take over someone else's account for them
+    moved = merged['uid'] != cur['uid'] or set(merged['hosts']) != set(cur['hosts'])
+    keep_adopt = cur['adopt'] and (host_command or not moved)
     conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                    locked = :lk, host_command = :hc, updated_by = :by, updated_at = :t WHERE username = :u""",
+                    locked = :lk, host_command = :hc, adopt = :ad, updated_by = :by, updated_at = :t WHERE username = :u""",
                  {'u': name, 'i': merged['uid'], 'fn': merged['full_name'], 'sh': merged['shell'], 'g': json.dumps(merged['groups']),
                   'h': json.dumps(merged['hosts']), 'sm': int(merged['samba']), 'lk': int(merged['locked']),
-                  'hc': int(bool(host_command)), 'by': by,
+                  'hc': int(bool(host_command)), 'ad': int(bool(keep_adopt)), 'by': by,
                   't': int(time.time())})
     return get(conn, name)
 
 
-def remove(conn: Conn, name: str, remove_home: bool, by: str) -> None:
+def adopt(conn: Conn, name: str, by: str) -> dict:
+    """Accounts of this name that were on a host before StorageForge (same name, same UID) are taken over by the next run: their
+    password, groups, shell, full name, lock and Samba entry are then StorageForge's to set. The caller has checked hosts.command and
+    audits it. An adopted account is still never deleted from here."""
+    cur = get(conn, name)
+    if cur['uid'] is None:
+        raise HostUserError(f'{name} has no UID: an account is adopted by its name and UID')
+    hosts = targets(conn, [cur]).get(name, [])
+    conn.execute("""UPDATE host_users SET adopt = 1, adopt_uid = :i, adopt_hosts_json = :h, host_command = 1, updated_by = :by,
+                    updated_at = :t WHERE username = :u""", {'u': name, 'i': cur['uid'], 'h': json.dumps(hosts), 'by': by, 't': int(time.time())})
+    return get(conn, name)
+
+
+def adopts_on(r: dict, host: str) -> bool:
+    """Whether host may adopt the row's account: adopted with this very UID, for this very host."""
+    return bool(r.get('adopt')) and r.get('uid') is not None and r.get('adopt_uid') == r['uid'] and host in (r.get('adopt_hosts') or [])
+
+
+def remove(conn: Conn, name: str, remove_home: bool, by: str, host_command: bool = False) -> None:
+    """host_command: as for a change. Without it a host removes the account only where it shows it unprivileged."""
     get(conn, name)
     now = int(time.time())
-    conn.execute('UPDATE host_users SET removed_at = :t, remove_home = :rh, updated_by = :by, updated_at = :t WHERE username = :u',
-                 {'u': name, 'rh': int(remove_home), 'by': by, 't': now})
+    conn.execute("""UPDATE host_users SET removed_at = :t, remove_home = :rh, host_command = :hc, updated_by = :by, updated_at = :t
+                    WHERE username = :u""", {'u': name, 'rh': int(remove_home), 'hc': int(bool(host_command)), 'by': by, 't': now})
 
 
 def forget(conn: Conn, name: str) -> None:
@@ -303,6 +360,11 @@ SUDOERS=${SF_HOSTUSERS_SUDOERS:-/etc/sudoers /etc/sudoers.d}
 DOAS=${SF_HOSTUSERS_DOAS:-/etc/doas.conf /etc/doas.d}
 POLKIT=${SF_HOSTUSERS_POLKIT:-/etc/polkit-1/rules.d /usr/share/polkit-1/rules.d /etc/polkit-1/localauthority /etc/polkit-1/localauthority.conf.d /var/lib/polkit-1/localauthority}
 NSSWITCH=${SF_HOSTUSERS_NSSWITCH:-/etc/nsswitch.conf}
+HOME_BASE=${SF_HOSTUSERS_HOME_BASE:-$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p')}
+HOME_BASE=${HOME_BASE:-/home}; HOME_BASE=${HOME_BASE%/}
+SYSTEM_GROUPS_OK=' users '      # the one group under GID 1000 that gives nothing: every other one counts as privileged
+# file systems a home on which is never deleted from here: shared or network ones, where another host's (or person's) data may be
+NET_FS=' nfs nfs4 cifs smb3 smbfs ncpfs ceph cephfs glusterfs fuse.glusterfs fuse.sshfs fuse.rclone fuse.s3fs fuse.cephfs 9p virtiofs lustre afs openafs davfs gpfs ocfs2 gfs2 beegfs moosefs fuse.moosefs orangefs '
 TODAY=$(( $(date +%s) / 86400 ))
 PROBLEMS=0
 ok() { printf '  ok        %s\n' "$*"; }
@@ -321,7 +383,7 @@ if ((APPLY)) && [[ ! -t 0 ]] && IFS= read -r -t 10 line && [[ $line == "SF-HOSTU
     PW[$name]=$b64
   done
 fi
-line= b64=
+line='' b64=''
 
 HAS_SMB=0; command -v smbpasswd >/dev/null 2>&1 && command -v pdbedit >/dev/null 2>&1 && HAS_SMB=1
 smb_known() { ((HAS_SMB)) && pdbedit -L 2>/dev/null | cut -d: -f1 | grep -qx "$1"; }
@@ -333,6 +395,31 @@ mark_drop() { ((APPLY)) || return 0; rm -f -- "${MARKS:?}/${1:?}"; }
 made_here() { mark_has "$1" "created $2"; }      # StorageForge's useradd made it, with this UID: the only account it may delete
 pw_locked() { local st; st=$(passwd -S "$1" 2>/dev/null | awk '{print $2}'); [[ $st == L || $st == LK ]]; }
 expired() { local e; e=$(getent shadow "$1" 2>/dev/null | cut -d: -f8); [[ $e =~ ^[0-9]+$ ]] && ((e <= TODAY)); }
+owned() { made_here "$1" "$2" || mark_has "$1" "adopted $2"; }      # made here, or adopted on purpose: the only accounts changed
+
+# Prints why u's home h must be kept, and is true; false only when it may go with userdel -r: StorageForge's useradd made that very
+# folder (home-made in the mark), it is a real folder (no link) owned by the account, it is not a mount point, nothing is mounted inside
+# it, and the file system it is on is not a shared or network one. What cannot be checked keeps it.
+home_kept() {
+  local u=$1 h=$2 uid=$3 m t fs best='' bestfs=''
+  [[ -n $h && $h == /* ]] || { echo "its home is not a full path"; return 0; }
+  mark_has "$u" "home-made $h" || { echo "StorageForge did not make $h"; return 0; }
+  [[ -L $h ]] && { echo "$h is a symbolic link"; return 0; }
+  [[ -d $h ]] || { echo "$h is not a folder"; return 0; }
+  [[ $(realpath -e -- "$h" 2>/dev/null) == "$h" ]] || { echo "$h leads somewhere else"; return 0; }
+  [[ $(stat -c %u -- "$h" 2>/dev/null) == "$uid" ]] || { echo "$h is not owned by UID $uid"; return 0; }
+  m=$(findmnt -rn -o TARGET,FSTYPE 2>/dev/null) && [[ -n $m ]] || { echo "the mounts cannot be read (findmnt)"; return 0; }
+  while read -r t fs; do
+    t=$(printf '%b' "$t")       # findmnt -r writes a space as \x20
+    [[ $t == "$h" ]] && { echo "$h is a mount point"; return 0; }
+    [[ $t == "$h"/* ]] && { echo "$t is mounted inside $h"; return 0; }
+    if [[ $t == / || $h == "$t"/* ]] && ((${#t} >= ${#best})); then best=$t bestfs=$fs; fi
+  done <<<"$m"
+  [[ -n $bestfs ]] || { echo "the file system of $h cannot be told"; return 0; }
+  [[ $NET_FS == *" $bestfs "* || $bestfs == fuse* ]] && { echo "$h is on $bestfs, a shared or network file system"; return 0; }
+  if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$h" 2>/dev/null; then echo "$h is a mount point"; return 0; fi
+  return 1
+}
 
 # Prints why u, as the list asks for it, would be privileged on this host, and is true; it is false only when the host shows it would
 # not be. What is judged is the state asked for, before anything changes: the name, the UID the list gives it, its primary group (for an
@@ -370,7 +457,11 @@ privileged_want() {
   for g in "${names[@]}"; do
     [[ " $PRIV_GROUPS " == *" $g "* ]] && { echo "it would be in group $g"; return 0; }
     x=$(getent group "$g" 2>/dev/null | cut -d: -f3)
-    if [[ -n $x ]]; then gids+=("$x"); else newgid=1; fi
+    if [[ -n $x ]]; then
+      [[ $x =~ ^[0-9]+$ ]] || { echo "group $g has no GID that can be read"; return 0; }
+      ((x < 1000)) && [[ $SYSTEM_GROUPS_OK != *" $g "* ]] && { echo "it would be in system group $g (GID $x)"; return 0; }
+      gids+=("$x")
+    else newgid=1; fi
   done
   sudo_toks=("$u" "#$uid") doas_toks=("$u" "$uid") pk_toks=("$u" "unix-user:$u" "unix-user:$uid")
   for g in "${names[@]}"; do sudo_toks+=("%$g" "%:$g") doas_toks+=(":$g") pk_toks+=("$g" "unix-group:$g" "unix-netgroup:$g"); done
@@ -467,8 +558,13 @@ echo "host users · $MODE on $(uname -n)"
 nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin
 for i in "${!U_NAME[@]}"; do
   u=${U_NAME[$i]} uid=${U_UID[$i]} gecos=${U_GECOS[$i]} sh=${U_SHELL[$i]} groups=${U_GROUPS[$i]} smb=${U_SAMBA[$i]}
-  lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]} hostcmd=${U_HOSTCMD[$i]}
+  lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]} hostcmd=${U_HOSTCMD[$i]} adopt=${U_ADOPT[$i]:-0}
   section "$u ($want)"
+  # the API refuses these names; a row that came in some other way (a restored backup) is refused here too: the deploy user, the
+  # system's, a package's, a system group's
+  if [[ " $RESERVED_NAMES $PRIV_GROUPS " == *" $u "* || $u == _* || $u == systemd-* || $u == storageforge* ]]; then
+    conflict "$u is a reserved name (system, package or StorageForge): not touched"; continue
+  fi
   [[ $sh == /usr/sbin/nologin ]] && sh=$nologin
   if id "$u" >/dev/null 2>&1; then cur_uid=$(id -u "$u"); else cur_uid=; fi
   if [[ -n $cur_uid ]] && ((cur_uid < 1000)); then conflict "$u is a system account here (UID $cur_uid): not touched"; continue; fi
@@ -482,14 +578,27 @@ for i in "${!U_NAME[@]}"; do
       continue
     fi
     if [[ -n $uid && $cur_uid != "$uid" ]]; then info "$u has UID $cur_uid here, not $uid: kept (remove it by hand if it should go)"; continue; fi
+    if [[ $hostcmd != 1 ]] && why=$(privileged_want "$u" "$cur_uid" ""); then
+      conflict "$u is privileged here ($why): not removed (that takes the hosts.command permission: someone with it removes it again)"
+      continue
+    fi
+    home=$(getent passwd "$u" | cut -d: -f6) rm_home=0
+    if [[ $rmhome == 1 ]]; then
+      if why=$(home_kept "$u" "$home" "$cur_uid"); then info "$u: home folder kept: $why"; else rm_home=1; fi
+    fi
     if ((APPLY)); then
       if mark_has "$u" samba && smb_known "$u"; then doing "smbpasswd -x $u"; smbpasswd -x "$u" >/dev/null || conflict "$u: smbpasswd -x failed"; fi
       pkill -KILL -u "$u" 2>/dev/null || true
-      if [[ $rmhome == 1 ]]; then doing "userdel -r $u"; userdel -r "$u" 2>/dev/null     # 12: the account went, its home did not all
-      else doing "userdel $u (home kept)"; userdel "$u"; fi
-      if id "$u" >/dev/null 2>&1; then conflict "$u: userdel failed"; else mark_drop "$u"; ok "$u removed"; fi
+      if ((rm_home)); then doing "userdel -r $u"; err=$(userdel -r "$u" 2>&1); rc=$?
+      else doing "userdel $u (home kept)"; err=$(userdel "$u" 2>&1); rc=$?; fi
+      [[ -n $err ]] && printf '%s\n' "$err" | sed 's/^/  userdel:  /'
+      if id "$u" >/dev/null 2>&1; then conflict "$u: userdel failed (exit $rc)"
+      else
+        mark_drop "$u"
+        if ((rc)); then conflict "$u removed, but userdel ended with exit $rc (12: its home or mail was not all removed)"; else ok "$u removed"; fi
+      fi
     else
-      missing "$u is still here (apply removes it$( [[ $rmhome == 1 ]] && echo ' and its home folder'))"
+      missing "$u is still here (apply removes it$( ((rm_home)) && echo ' and its home folder'))"
     fi
     continue
   fi
@@ -498,16 +607,24 @@ for i in "${!U_NAME[@]}"; do
     if [[ -n $uid ]] && getent passwd "$uid" >/dev/null 2>&1; then
       conflict "UID $uid is already $(getent passwd "$uid" | cut -d: -f1) here: $u not made (give it another UID)"; continue
     fi
+    if x=$(getent group "$u" 2>/dev/null); then      # useradd would make that group, someone else's or the system's, this account's own
+      conflict "a group named $u is already here (GID $(cut -d: -f3 <<<"$x")): $u not made (give the account another name)"; continue
+    fi
     if [[ $hostcmd != 1 ]] && why=$(privileged_want "$u" "$uid" "$groups"); then
       conflict "$u would be privileged here ($why): not made (that takes the hosts.command permission: someone with it saves the account again)"
       continue
     fi
     if ((APPLY)); then
       doing "useradd $u${uid:+ (UID $uid)}"
-      if getent group "$u" >/dev/null 2>&1; then grp=(-g "$u"); else grp=(-U); fi
-      if useradd -m ${uid:+-u "$uid"} "${grp[@]}" -s "$sh" -c "$gecos" "$u"; then
+      home=$HOME_BASE/$u home_was=0
+      [[ -e $home || -L $home ]] && home_was=1      # a shared home, someone's old data, a mount point: used, never made or deleted here
+      if ((home_was)); then mk=(-M -d "$home"); else mk=(-m -d "$home"); fi
+      if useradd "${mk[@]}" ${uid:+-u "$uid"} -U -s "$sh" -c "$gecos" "$u"; then
         # a fresh mark: whatever an earlier one listed was about an account of that name that is gone
-        (umask 077; mkdir -p "$MARKS"; printf 'created %s\n' "$(id -u "$u")" >"$MARKS/$u"); ok "$u made (UID $(id -u "$u"))"
+        (umask 077; mkdir -p "$MARKS"; printf 'created %s\n' "$(id -u "$u")" >"$MARKS/$u"
+         if ((!home_was)) && [[ -d $home && ! -L $home ]]; then printf 'home-made %s\n' "$home" >>"$MARKS/$u"; fi)
+        ok "$u made (UID $(id -u "$u"))"
+        ((home_was)) && info "$u: its home folder $home was already here: used as it is, and never deleted from here"
         [[ -n ${PW[$u]+x} ]] || { passwd -l "$u" >/dev/null 2>&1; info "$u has no password yet: it cannot sign in with one until a password is set"; }
       else conflict "$u: useradd failed"; continue; fi
     else
@@ -518,9 +635,20 @@ for i in "${!U_NAME[@]}"; do
       conflict "$u has UID $cur_uid here, not $uid: not changed (files on shared folders would look like someone else's; renumber it by hand, or give the list its UID)"
       continue
     fi
+    mine=0; owned "$u" "$cur_uid" && mine=1
+    if ((!mine)) && [[ $adopt != 1 ]]; then
+      conflict "$u was here before StorageForge (UID $cur_uid): not changed: its password, groups, shell, full name, lock and Samba stay as they are (someone with hosts.command can adopt it, or give the list another name)"
+      continue
+    fi
     if [[ $hostcmd != 1 ]] && why=$(privileged_want "$u" "${uid:-$cur_uid}" "$groups"); then
       conflict "$u is privileged here, or would be once changed ($why): not changed (that takes the hosts.command permission: someone with it saves the account again)"
       continue
+    fi
+    if ((!mine)); then
+      if ((APPLY)); then
+        # a fresh mark: an account made by hand is StorageForge's from now on, but was never made by it (so never deleted)
+        (umask 077; mkdir -p "$MARKS"; printf 'adopted %s\n' "$cur_uid" >"$MARKS/$u"); ok "$u adopted (UID $cur_uid; it was here before StorageForge: never deleted from here)"
+      else missing "$u was here before StorageForge: apply adopts it (UID $cur_uid)"; fi
     fi
     ok "$u is here (UID $cur_uid)"
     cur_sh=$(getent passwd "$u" | cut -d: -f7)
@@ -608,25 +736,30 @@ def sync_script(conn: Conn, host: str, rows: list[dict] | None = None) -> str:
     rows = listing(conn, removed=True) if rows is None else rows
     where = targets(conn, rows)
     q = shlex.quote
-    cols = {k: [] for k in ('NAME', 'UID', 'GECOS', 'SHELL', 'GROUPS', 'SAMBA', 'LOCKED', 'STATE', 'RMHOME', 'HOSTCMD')}
+    cols = {k: [] for k in ('NAME', 'UID', 'GECOS', 'SHELL', 'GROUPS', 'SAMBA', 'LOCKED', 'STATE', 'RMHOME', 'HOSTCMD', 'ADOPT')}
     for r in rows:
         present = r['removed_at'] is None and host in where.get(r['username'], [])
         for k, v in (('NAME', r['username']), ('UID', r['uid'] or ''), ('GECOS', r['full_name']), ('SHELL', r['shell']),
                      ('GROUPS', ','.join(r['groups'])), ('SAMBA', int(r['samba'])), ('LOCKED', int(r['locked'])),
                      ('STATE', 'present' if present else 'absent'), ('RMHOME', int(r['remove_home'])),
-                     ('HOSTCMD', int(r['host_command']))):
+                     ('HOSTCMD', int(r['host_command'])), ('ADOPT', int(adopts_on(r, host)))):
             cols[k].append(q(str(v)))
     header = ('#!/usr/bin/env bash\n'
               '# Written by StorageForge: the host accounts list (hostusers.py). Passwords come on stdin, never in this script.\n'
               'set -u\nexport LC_ALL=C\n'
               f'PRIV_GROUPS={q(" ".join(sorted(PRIVILEGED_GROUPS)))}\n'
+              f'RESERVED_NAMES={q(" ".join(sorted(RESERVED)))}\n'
               + ''.join(f'U_{k}=({" ".join(v)})\n' for k, v in cols.items()))
     return header + SYNC_BODY
 
 
-def deploy_items(conn: Conn, mode: str, passwords: dict[str, str] | None = None) -> list[dict]:
-    """One signed run per enrolled host. passwords go to each host the account belongs on, on stdin, in an apply only."""
+def deploy_items(conn: Conn, mode: str, passwords: dict[str, str] | None = None, host_command: bool = True) -> list[dict]:
+    """One signed run per enrolled host. passwords go to each host the account belongs on, on stdin, in an apply only.
+    host_command: whoever starts the run has it. Without it every row goes as if saved without it (a host changes, makes or removes
+    an account only where it shows it unprivileged) and nothing is adopted, whoever saved the row."""
     rows = listing(conn, removed=True)
+    if not host_command:
+        rows = [{**r, 'host_command': False, 'adopt': False} for r in rows]
     where = targets(conn, rows)
     args = ['--apply'] if mode == 'apply' else []
     items = []
