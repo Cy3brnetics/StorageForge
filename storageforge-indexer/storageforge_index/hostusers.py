@@ -89,12 +89,22 @@ class HostUserError(ValueError):
 
 
 # ── the list ─────────────────────────────────────────────────────────
+def _str_list(raw) -> list[str]:
+    """A JSON list of strings as it is stored; anything else (not JSON, a string, an object, a list with something other than
+    strings in it) is an empty list. It names where an account may be adopted, so what cannot be read adopts nothing."""
+    try:
+        v = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except ValueError:
+        return []
+    return list(v) if isinstance(v, list) and all(isinstance(x, str) for x in v) else []
+
+
 def _row(r: dict) -> dict:
     return {'username': r['username'], 'uid': r['uid'], 'full_name': r['full_name'], 'shell': r['shell'],
             'groups': json.loads(r['groups_json'] or '[]'), 'hosts': json.loads(r['hosts_json'] or '[]'),
             'samba': bool(r['samba']), 'locked': bool(r['locked']), 'remove_home': bool(r['remove_home']),
             'host_command': bool(r['host_command']), 'adopt': bool(r.get('adopt') or 0), 'adopt_uid': r.get('adopt_uid'),
-            'adopt_hosts': json.loads(r.get('adopt_hosts_json') or '[]'),
+            'adopt_hosts': _str_list(r.get('adopt_hosts_json')),
             'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_by': r['updated_by'], 'updated_at': r['updated_at'],
             'password_changed_at': r['password_changed_at'], 'removed_at': r['removed_at']}
 
@@ -268,7 +278,9 @@ def adopt(conn: Conn, name: str, by: str) -> dict:
 
 def adopts_on(r: dict, host: str) -> bool:
     """Whether host may adopt the row's account: adopted with this very UID, for this very host."""
-    return bool(r.get('adopt')) and r.get('uid') is not None and r.get('adopt_uid') == r['uid'] and host in (r.get('adopt_hosts') or [])
+    hosts = r.get('adopt_hosts')
+    hosts = hosts if isinstance(hosts, list) and all(isinstance(x, str) for x in hosts) else []
+    return bool(r.get('adopt')) and r.get('uid') is not None and r.get('adopt_uid') == r['uid'] and host in hosts
 
 
 def remove(conn: Conn, name: str, remove_home: bool, by: str, host_command: bool = False) -> None:

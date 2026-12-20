@@ -506,6 +506,7 @@ class SiteGuard(unittest.TestCase):
         'steps_restoretest.py': [r'export BORG_RSH=\$rsh',                                     # only when rsh is set: sf_kex_rsh's ssh word
                                  r'over SSH \(restic sftp:, Borg ssh://', r"placeholder='/srv/backup/restic or sftp:"],   # a docstring; a placeholder
         'steps_tailscale.py': [r"'accept_routes', 'ssh', 'state'", r"F\('ssh', 'bool', 'Tailscale SSH'\)"],   # Tailscale's ssh option
+        'preupdate.py': [r'rsync -aHAXx --numeric-ids --delete \$\{prev:'],                  # a copy of / to a local folder: no remote end
         'tasks.py': [r'"ssh \$kex -p '],
         'tbadapters.py': [r"f'ssh -L "], 'toolbox.py': [r'\(ssh -L '],                         # text shown to a person
     }

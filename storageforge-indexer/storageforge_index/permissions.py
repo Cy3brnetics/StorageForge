@@ -147,6 +147,9 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/(hosts|disks|graph|canvas|capacity|planner/.*)', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/schedule', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/paths', 'hosts.view'),                 # a host's paths and their state (hostpaths.py): the index only
+    (READ, r'/api/hosts/[^/]+/preupdate(/[^/]+/restore)?', 'hosts.view'),            # pre-update snapshots, their records and restore steps (preupdate.py)
+    (('PUT',), r'/api/hosts/[^/]+/preupdate', 'plans.edit'),                       # the policy: a deploy (deploy.apply) puts it on the host
+    (('POST',), r'/api/hosts/[^/]+/preupdate/[^/]+/tested', 'deploy.destructive'),   # a person says a rollback to it worked
     (_WRITE, r'/api/hosts/[^/]+/paths(/order|/\d+(/test)?)?', 'access.manage'),   # where connections go, checked by the pinned key, as a host key confirm
     (READ, r'/api/(browse|fs/browse|file-changes|dupes|filemap|files/ignore|folders/.*)', 'files.browse'),
     (_ANY, r'/api/files-index/tokens(/[^/]+)?', 'settings.manage'),     # SF Files' read tokens (filesindex.py): an admin's, password confirmed

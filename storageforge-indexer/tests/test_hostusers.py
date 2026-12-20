@@ -115,6 +115,18 @@ class List(Base):
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
 
 
+    # T31 round 3, N1: adopt_hosts_json is read as a list of strings only; anything else adopts nowhere, and nothing crashes
+    def test_an_unreadable_adopt_hosts_list_adopts_nowhere(self):
+        hostusers.create(self.conn, {'username': 'alice', 'uid': 1001}, 't')
+        for raw in ('not json', '"nas"', '{"nas": 1}', '["nas", 5]', 'null', '5', '[["nas"]]', ''):
+            with self.subTest(raw=raw):
+                self.conn.execute("UPDATE host_users SET adopt = 1, adopt_uid = 1001, adopt_hosts_json = :h WHERE username = 'alice'", {'h': raw})
+                self.assertEqual(hostusers.get(self.conn, 'alice')['adopt_hosts'], [])
+                self.assertIn('U_ADOPT=(0)', hostusers.sync_script(self.conn, 'nas'))
+        self.conn.execute("""UPDATE host_users SET adopt_hosts_json = '["nas"]' WHERE username = 'alice'""")
+        self.assertIn('U_ADOPT=(1)', hostusers.sync_script(self.conn, 'nas'))
+        self.assertFalse(hostusers.adopts_on({'adopt': True, 'uid': 1001, 'adopt_uid': 1001, 'adopt_hosts': 'nas'}, 'nas'))
+
 class Routes(Base):
     def setUp(self):
         super().setUp()
