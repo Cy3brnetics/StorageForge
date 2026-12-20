@@ -1,4 +1,9 @@
 """Bugs found in the plan, share, scheduler, snapshot-job and toolbox code: each test fails on the code as it was."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

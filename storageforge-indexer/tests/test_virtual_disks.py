@@ -1,6 +1,11 @@
 """Block devices that lsblk calls disks but that live on other storage: a Proxmox VE node's ZFS volumes (zd*, one per VM disk) and
 Ceph RBD images (rbd*). Counted as disks, they added every VM's disk to the host's raw capacity and every guest's own partitions to its
 usable space."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from storageforge_index import osoffer

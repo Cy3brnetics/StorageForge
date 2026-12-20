@@ -1,5 +1,10 @@
 """The parts the three block-disk share kinds (iSCSI, NBD, NVMe over TCP) share, in blockshares.py: the sparse image on the server,
 the blank-disk decision a client helper runs at boot, the one-client rule and the format note. The Bash runs against stand-ins only."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import subprocess
 import tempfile

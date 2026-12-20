@@ -3,6 +3,11 @@ carry; two-ended relay tolerance in steps() and the pull script; route() and _ho
 sfnet-relay step (socat units with their limits, meters, a rollback timer, no forwarding, no Ansible) planned only on relay members;
 the probe reading its steer file and a drill's force file; the controller's link running the probe (LINK v3); and the drill step.
 The data path itself, with real WireGuard, socat and relays that fail, is test_sfnet_ring_docker."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

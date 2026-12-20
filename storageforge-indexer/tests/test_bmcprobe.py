@@ -5,6 +5,11 @@ about, and the checklist's verdicts from those results.
 No real BMC was probed. SimulatedBmc runs against DMTF's Redfish mockup server and ipmi_sim when SF_BMC_SIM names where they listen,
 as `redfish=127.0.0.1:18000,redfish_tls=127.0.0.1:18443,ipmi=127.0.0.1:16230` (docs/infrastructure-map.md says how they were run).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
 import json
 import os

@@ -2,6 +2,11 @@
 must hold: each kind of task has an allowance of its own, on top of the one per key, and a count; secrets leave at most so often for
 one kind of task; and the notification center opens on what the enclave itself counted, where the web app cannot change it, and
 closes an hour after the count last moved."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import subprocess
 import time

@@ -2,6 +2,11 @@
 (docker/update/storageforge-update). What must hold: only a release tag newer than this version is ever offered or installed; the
 application's request leaves the way alerts do and says nothing about the installation; and the installer goes back when the new
 release does not become healthy, and installs nothing it was told to verify and could not."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
 import os
 import shutil
@@ -332,6 +337,29 @@ esac
         self.assertEqual(self.calls(), ['0.5.5: compose build --quiet', '0.5.5: compose up -d --remove-orphans --quiet-pull',
                                         '0.5.4: compose up -d --remove-orphans --no-build'], 'going back is a restart of the images kept, not a build')
         self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_apply_takes_a_pre_update_snapshot_first_when_the_host_has_them(self):
+        tool = self.tmp / 'sf-preupdate'
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/snapshots\n[ ! -e {self.tmp}/snap-fails ]\n')
+        tool.chmod(0o755)
+        (self.bin / 'sudo').write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')      # the account is not root: through sudo -n
+        (self.bin / 'sudo').chmod(0o755)
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stderr)
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines(), ['pre storageforge --release v0.5.5'])
+        self.assertIn('pre-update snapshot of this host taken', got.stdout)
+        release(self.upstream, '0.5.6')
+        (self.tmp / 'snap-fails').write_text('')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'), 'required: nothing installed without one')
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines()[-1], 'pre storageforge --release v0.5.6 --require')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(self.tmp / 'none'), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'))
+        self.assertIn('no pre-update snapshot tool', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), 'try: a failed snapshot does not hold the release back')
+        self.assertIn('could not be taken', got.stdout)
 
     def test_a_release_that_does_not_build_is_never_started(self):
         release(self.upstream, '0.5.5')

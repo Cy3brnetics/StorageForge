@@ -1,5 +1,10 @@
 """A share mounted over the StorageForge network (sfnet) names its server by its sfnet address (10.203.0.1:/export): the graph
 and the canvas still trace it to that server (graph.host_addresses)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from test_tasks import Fleet

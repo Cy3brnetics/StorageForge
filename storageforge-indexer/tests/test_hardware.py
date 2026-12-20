@@ -1,6 +1,11 @@
 """Hardware differences in a copy (phase 3c): what of a package list belongs on the machine it lands on (a VM or
 hardware, its CPU vendor and graphics, a Raspberry Pi or not, its architecture and x86-64 level), the services that
 follow the same rule, and the checks made when a plan is checked."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

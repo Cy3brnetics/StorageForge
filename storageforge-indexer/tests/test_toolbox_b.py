@@ -4,6 +4,11 @@ tbadapters_b.py, steps_toolbox_b.py): each entry passes the schema and becomes s
 the adapters add, run as Bash against stand-ins that print what the real programs printed (tests/fixtures/toolbox, recorded from Debian 13
 packages, Trivy 0.76 and Grype 0.122), read back; each adapter on that reading, and its actions saved as plans; and the steps of the panels
 (caddy-route, ips-decision, trivy-scan) run against stand-in programs on folders standing in for the host's."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

@@ -6,6 +6,11 @@ inside the container is recorded, not run. Checked: the container's creation, wh
 on a command line, that the run inside cannot make a container of its own, a re-run, --no-lxc, an installation on the host that
 stays there, the options refused, the private bridge with its NAT table (and nft -c on it, for real, in a namespace of the test's
 own), and the plain question."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

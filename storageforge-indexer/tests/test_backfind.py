@@ -1,6 +1,11 @@
 """restic, Borg and Kopia backups nobody here deployed: BACKFIND's search and its redaction on the host, its parse, the scan's section, the
 root probe and its routes, and Kopia repositories in Protection (design 2026-11-27-backup-tools-design, BK-11).
 Run with: python3 -m unittest tests.test_backfind"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

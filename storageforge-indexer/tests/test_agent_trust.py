@@ -5,6 +5,11 @@ privilege that needs a person (POST /api/agents/<host>/plugins), and that nothin
 What is real: the database (SQLite, and PostgreSQL with STORAGEFORGE_TEST_PG), the web app through Flask's test client with real
 accounts, roles and the password window, the audit chain. sfagent.apply is replaced where a route would reach a host: what it does
 there is test_agent_receiver.Delivery's."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

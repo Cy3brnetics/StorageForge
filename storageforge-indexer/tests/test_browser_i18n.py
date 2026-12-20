@@ -2,6 +2,11 @@
 a catalog has it, the switcher's choice kept and applied to the markup and the shared chrome. Needs playwright and its chromium.
 
 The pseudo-locale en-XA stands in for a translation: it is written from English by tools/i18n.py, so it covers every extracted key."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import tempfile
 import threading

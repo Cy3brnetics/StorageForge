@@ -5,6 +5,11 @@ a value exists only on the host when the step runs: the random hash of vm-create
 os-install reads (its SSH host keys, its data mounts, its network). Filled as the script fills them, it gives the golden files of
 test_cloudinit_goldens byte for byte, and the user-data reaches the step's Bash function as one base64 word, never as Bash text.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

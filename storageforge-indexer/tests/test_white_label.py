@@ -4,6 +4,11 @@ logo and a favicon (branding.py), and every page shows those; with no name set t
 The scan below reads every file the browser is sent (static/, the string catalogs) for the product name, outside the few places a person
 does not read it as a name: comments, and compound identifiers such as a CLI or program name, a path, an env var or a file name. Each
 other exception is listed with its reason in EXCEPTIONS."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import re

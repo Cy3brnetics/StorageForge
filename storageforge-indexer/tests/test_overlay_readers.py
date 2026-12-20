@@ -4,6 +4,11 @@ ZeroTier's peers, and the scrubber that takes the credentials out of a configura
 Each sample says where its format comes from. Where the real program is on this machine it is run (nebula-cert, openssl, awk);
 the others are samples of what the tool's own source or documentation prints. What must hold everywhere: no reader raises, a
 credential in a file is in nothing that comes back, and no person's name is kept."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

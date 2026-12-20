@@ -1,6 +1,11 @@
 """Bonds, addresses, routes and DHCP (steps_network.py), written in netplan, NetworkManager, systemd-networkd or ifupdown, whichever the
 host uses. The Bash runs against stand-ins for ip, netplan, nmcli, networkctl and ifup that keep their state in files, so each test
 can look at what was written, run the way back the rollback timer would run, and run the step again to see it finds its own work."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

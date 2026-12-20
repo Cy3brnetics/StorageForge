@@ -1,5 +1,10 @@
 """Remote nodes: the install script, the keys it may use, and the tunnel's lockdown against a real sshd running the
 config the container ships. Reverse tunnels from real machines through the real container are lab tier 7."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import socket

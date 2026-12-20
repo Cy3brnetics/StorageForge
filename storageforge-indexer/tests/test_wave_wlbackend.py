@@ -1,5 +1,10 @@
 """Wave-2 wlbackend regression suite: multi-engine Docker/Podman + networks, LXC/Proxmox records,
 IaC export coverage/fixes/CLI, and Toolbox real t_trash."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

@@ -1,5 +1,10 @@
 """Quiesced snapshots of a stack (stack-snapshot, steps_workloads.py): the check against the index, and the script against stand-in
 docker, findmnt, stat, zfs and btrfs. Stop, snapshot, start; the stack runs again even when a snapshot fails; the method is recorded."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shlex

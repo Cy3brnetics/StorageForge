@@ -2,6 +2,11 @@
 stand-in podman, systemctl, package managers and curl on folders standing in for the host's: a report changes nothing; a rootless install
 makes its account, subordinate ids, lingering and Quadlet unit and starts it once; a package install binds the socket to the exposure's
 address; a binary is installed only when its SHA-256 is the entry's; a refused step does nothing; a removal keeps the data."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import io
 import json

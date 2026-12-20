@@ -3,6 +3,11 @@ What must hold: a service a running tunnel publishes is public in the exposure v
 open; a tunnel whose routes cannot be read is unknown, never fine; and a token is in a file only its owner reads, on no command
 line, in no output. cloudflared and Newt are not installed here, so the steps run against stand-ins that record what they were
 started with; neither step has met the real program."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

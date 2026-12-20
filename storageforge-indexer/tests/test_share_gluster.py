@@ -1,5 +1,10 @@
 """GlusterFS shares through the share wizard's code (netshares.py, share_gluster.py): checked and saved like the others, the volume is made
 by the server after its peers have run their part, a design that does not fit is refused, and the script runs as a report on every side."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import subprocess
 import tempfile

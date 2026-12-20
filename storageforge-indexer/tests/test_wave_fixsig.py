@@ -3,6 +3,11 @@ verifier, and the findings about signatures around it.
 
 Real crypto throughout: Python's cryptography, the agent's verifier built with cargo (the sigcheck example), the real ssh-keygen and
 the real openssl (4.1.1 here) for the bash of the hosts, beside a stand-in openssl with no ML-DSA where a host cannot check one."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

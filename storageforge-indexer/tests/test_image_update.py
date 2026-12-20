@@ -1,6 +1,11 @@
 """The image-update step (steps_workloads.py): its check, and the update itself with the real Docker and compose. Pulling needs a
 registry, so the pull alone is played by a wrapper around the real docker that tags another local image under the name the stack runs,
 as a registry with a newer image would: the recreate, the healthcheck and the rollback are Docker's own."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shlex
 import shutil

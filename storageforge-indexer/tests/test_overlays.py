@@ -1,6 +1,11 @@
 """Private networks (roadmap section 2): the naming, and each tool's status read into one shape. The texts here are what the tools
 print, cut down. What must hold: a network is named for whose it is, never guessed as Tailscale; no reader raises on anything a host
 could send; and no user or account name is kept."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import unittest
 
