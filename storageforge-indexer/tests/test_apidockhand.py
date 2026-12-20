@@ -10,6 +10,11 @@ Where the samples come from: the @openapi blocks of Dockhand's own routes, githu
     GET /api/containers      [{id, name, image, state, status}] (resp-200-example)
     GET /api/stacks          the listComposeStacks entries (name, containers, status) with sourceType added from Dockhand's database
     GET /api/users           [{id, username, email, displayName, isAdmin, isActive, isSso, authProvider}] (needs users:view)"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 from unittest import mock

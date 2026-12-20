@@ -9,6 +9,11 @@ template, tags, info), entities/server.rs (ServerListItemInfo: state, address, p
 (StackListItemInfo: server_id, state, status, services [{service, image, update_available}]), entities/deployment.rs
 (DeploymentListItemInfo: state, status, custom_name, image, server_id), entities/docker/container.rs (ContainerListItem: name, id,
 image, state, status); api/read/user.rs (ListUsers is admin only), api/read/permission.rs (GetPermission factors in user groups)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 
 try:

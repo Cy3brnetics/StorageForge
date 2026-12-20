@@ -1,6 +1,11 @@
 """Every command of the command line, on a database a real scan filled. It's how people script StorageForge, and at the audit of
 2026-11-03 most of it had never been run by a test. Exit codes are part of what these commands promise.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

@@ -6,6 +6,11 @@ its own clock, and what a host cannot learn by itself is recorded and shown); a 
 and says so; the share drivers and rclone follow the policy too.
 
 The scripts run in bash against stand-in ssh, scp, git, restic, borg and rclone that record their argv (test_wave_pqssh.stand_ins)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

@@ -1,5 +1,10 @@
 """rotation.py: every key changed, for when one may have leaked. The hosts here are a stand-in: each account is an authorized_keys list,
 and a login works when the key's line is in it. The two shell lines that edit authorized_keys run for real, under /bin/sh in a temporary HOME."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

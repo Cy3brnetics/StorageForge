@@ -1,6 +1,11 @@
 """netconsole and pstore (roadmap 3 phase 5): kernel messages over UDP to a receiver on a real socket, taken only from a known address and
 port and held to a rate; the plan step that sets netconsole up, its Bash run for real against stand-ins for ip and modprobe in a
 directory that plays the host's /etc and /sys; and the last panic read from pstore by the scan's own script, run for real on files."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

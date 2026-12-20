@@ -1,5 +1,10 @@
 """btrfs, ZFS and LVM operations: forms and checks, the generated scripts, and send/receive on one host run against stand-ins for
 btrfs and zfs (nothing here needs a real pool or root). Alerts from what scans and the server already know. A send between two hosts: test_sends.py."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import datetime as dt
 import json
 import os

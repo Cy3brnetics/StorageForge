@@ -1,5 +1,10 @@
 """Opening a web console (console.open_session): the route and key it takes, what it refuses, and what it spawns. A stand-in ssh and virsh
 on PATH write down their arguments and stay open like a terminal would; the vault, its bindings and the private agent are real."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

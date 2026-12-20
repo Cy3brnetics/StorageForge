@@ -26,6 +26,11 @@ STORAGEFORGE_TEST_RING_IMAGE names it, or ring-p4-node:1 is built from alpine:3 
 runs is named ring-p4-* (eight containers and three networks) and removed by name afterwards, also when it fails; the image is kept.
 About four minutes."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import base64
 import json

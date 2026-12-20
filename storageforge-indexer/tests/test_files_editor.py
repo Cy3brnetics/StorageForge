@@ -1,6 +1,11 @@
 """SF Files' editor engine, first slice (static/editor/*.js), run in Node where it is installed: the piece table against a plain string
 through random edits (line counts, lines, offsets, CR LF across pieces, snapshots), the decoder and detectors, and the tokenizer
 re-tokenising from a line's start state as it would after an edit. Skips without node."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

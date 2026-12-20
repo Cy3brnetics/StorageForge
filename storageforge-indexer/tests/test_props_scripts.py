@@ -5,6 +5,11 @@ person could act on.
 
 The canary is a command, sfcanary, that leaves a file when it runs. The scripts are checked as text (no sfcanary outside quotes and heredocs),
 with bash -n, and some are run against the stand-in btrfs, zfs, ssh and sudo of test_sends.TwoHosts."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import itertools
 import re
 import shutil

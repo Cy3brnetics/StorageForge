@@ -1,5 +1,10 @@
 """S3 shares through the share wizard's code (netshares.py, share_s3.py): saved and checked like the other protocols, the script serves the
 folder with rclone and keeps the keys out of itself, an apply brings each side only its own vault secrets, and the report runs on both."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import subprocess
 import tempfile

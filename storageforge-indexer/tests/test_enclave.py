@@ -2,6 +2,11 @@
 code made. What must hold: it opens exactly the vault's own ciphertexts, so nothing stored changes; a signature made inside verifies
 against the key's public half; a key made inside is one the vault can use; no request gets a private key or the KEK out; and its
 limits are its own. Skipped where there is no cargo."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import hmac

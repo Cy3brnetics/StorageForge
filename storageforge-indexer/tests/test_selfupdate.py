@@ -2,6 +2,11 @@
 (docker/update/storageforge-update). What must hold: only a release tag newer than this version is ever offered or installed; the
 application's request leaves the way alerts do and says nothing about the installation; and the installer goes back when the new
 release does not become healthy, and installs nothing it was told to verify and could not."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
 import os
 import shutil

@@ -41,6 +41,11 @@ four and a half minutes. STORAGEFORGE_TEST_LOCKDOWN_PREFIX (lock-p7) and STORAGE
 otherwise, so that two runs on one Docker host do not take each other's containers.
 """
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import inspect
 import json

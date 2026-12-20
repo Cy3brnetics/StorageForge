@@ -5,6 +5,11 @@ share is widened only when every one of them has an exception; a host never scan
 becomes the host's at its first scan; the state a page shows comes from the port StorageForge uses; a failed `ssh -Q kex` is asked
 again; Check all runs in the background, one at a time; a retired host or removed device takes its exception with it; the routes show
 each subject only to those who may see it; no operator option adds a hop outside the policy; the tunnel sshd is post-quantum only."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

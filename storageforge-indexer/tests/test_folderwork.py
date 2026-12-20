@@ -1,5 +1,10 @@
 """serve()'s folder analysis worker (folderwork.py): a process of its own, so the analyses don't share the web's interpreter, and replaceable,
 so a worker that dies costs one request an error and nothing more."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import signal

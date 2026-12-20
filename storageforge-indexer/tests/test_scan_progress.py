@@ -1,6 +1,11 @@
 """How far a running scan is (the progress bars in the web UI's Scans list). What must hold: a real scan names its stages in order
 and its counters end at what the scan stored; the jobs list carries a running scan's progress and a waiting scan's place; and a
 finished scan leaves nothing behind."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import tempfile
 import threading

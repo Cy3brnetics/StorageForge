@@ -6,6 +6,11 @@ as an unknown one; of two password posts one wins; the public routes are rate-li
 of a link whose password was set, or to an admin with a fresh second factor; the link is spent once its person signs in with two
 factors; and no log line, audit row or table carries a token or a code."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

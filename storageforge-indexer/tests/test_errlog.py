@@ -1,4 +1,9 @@
 """A daemon thread writing to stderr must not abort the process as it exits (Fatal Python error, exit 134)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import subprocess
 import sys
 import unittest

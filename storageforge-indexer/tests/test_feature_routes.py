@@ -1,6 +1,11 @@
 """The web routes the test audit of 2026-11-03 found no test had ever called, on real data: a real scan of a real folder, and
 scripts that really run wherever the machine running the tests can answer them. tests/lab/tiers_features.py runs the same features on the VMs.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import csv
 import hashlib

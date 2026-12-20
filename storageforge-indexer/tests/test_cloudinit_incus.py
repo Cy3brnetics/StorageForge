@@ -7,6 +7,11 @@ init on its standard input. The image must carry cloud-init (an images: alias of
 the script its variant before it makes anything. The report reads each profile's own cloud-init keys, which the instance's replace.
 Incus refuses a template that names a vault secret. A step without a template keeps its script line. Runs on PostgreSQL too (dbfactory).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import os
 import re

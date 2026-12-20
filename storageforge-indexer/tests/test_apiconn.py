@@ -4,6 +4,11 @@ read-only unless an action is turned on. Tested against a real TLS server on 127
 
 What must hold above all: the token is in no URL, no log line, no error message and no row of the database but its own ciphertext, and
 nothing is sent with it to a server whose certificate a person did not accept."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import os

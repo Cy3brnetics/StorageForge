@@ -1,6 +1,11 @@
 """A cloud-init template's text is data (cloudinit.py, CT-03): any note, full name, file, command word or extra block is refused with a
 ValueError that says why, or rendered into user-data that YAML reads back to exactly what was written, with no marker of StorageForge's
 in it that the template did not get from the renderer."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import unittest
 

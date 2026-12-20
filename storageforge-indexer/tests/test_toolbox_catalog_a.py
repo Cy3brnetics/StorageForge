@@ -6,6 +6,11 @@ uid an image runs as, and labels for licences and outside accounts.
 Each entry passes the schema, is listed in the manifest, becomes a plan whose script is valid Bash for every method it has, and takes
 its secrets from the vault as files. The adapters parse what the real tools print: the Headscale sample was printed by headscale 0.29.7
 in a container with a Tailscale node joined to it (tests/fixtures/toolbox), and the probes run as Bash against stand-ins that print it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shlex

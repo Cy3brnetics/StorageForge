@@ -1,6 +1,11 @@
 """Random tests of the network language (rostranspiler.py). Its values become shell lines, XML and device commands, so what parse() accepts has to be
 safe to write into any of them, and what it refuses has to be refused with a DslError and nothing else. test_routers.Language pins single inputs;
 these draw statements from the schema itself, so a new path or attribute is covered the day it is added."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ipaddress
 import os
 import re

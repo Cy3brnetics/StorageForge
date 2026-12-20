@@ -12,6 +12,11 @@ stack's own name on its tailnet, STORAGEFORGE_TS_DOMAIN. What must hold:
 With docker and the pinned image here, Authelia itself checks the configuration for three names. The three together on a live
 network are test_authelia.LiveStack."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import contextlib
 import io

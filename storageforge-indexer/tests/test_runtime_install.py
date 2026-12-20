@@ -2,6 +2,11 @@
 standing in for the host's root: what the report says (present, installable, blocked, and why) for each family, that the report changes
 nothing, what an apply installs and sets up, rootless setup, and the Docker repository whose key is installed only when its fingerprint
 is the pinned one, checked by the real gpg against keys made for the test."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

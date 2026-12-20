@@ -2,6 +2,11 @@
 clock: UTC. Before, alert and notice texts were in the controller's local time and said nothing, the CLI mixed UTC and local time in one
 program, and a workstation install that was not in UTC showed two times for one moment with no way to tell them apart. An open alert whose
 text changes only in its time is the same alert: it is not opened or pushed again."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import tempfile

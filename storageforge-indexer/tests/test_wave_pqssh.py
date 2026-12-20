@@ -8,6 +8,11 @@ and the page show and change it with a fresh password and step-up.
 
 The controller's builders run with a stand-in ssh that records its argv; the probe, the refusal and the step run against the real sshd
 and ssh of this machine (OpenSSH 10.6) where one can be started unprivileged."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import argparse
 import contextlib
 import getpass

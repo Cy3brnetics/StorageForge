@@ -2,6 +2,11 @@
 with the real openssl against the groups and suites parsed out of the configurations; which group a session and a host's report
 used, believed only from the proxy; and WireGuard preshared keys for SFNet pairs, the controller's link and device peers, run
 against stand-in wg, with the key looked for everywhere it must not be."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

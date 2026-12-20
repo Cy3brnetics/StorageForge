@@ -10,6 +10,11 @@ with pagination {total, pageSize, page}; listSites.ts gives siteId, niceId, name
 OpenAPI schema of /org/{orgId}/domains gives domainId, baseDomain, verified, type, failed, tries, configManaged, certResolver,
 preferWildcardCert, errorMessage; of /org/{orgId}/api-key/{apiKeyId}/actions, actions [{actionId}]. verifyApiKey.ts splits the Bearer
 value at the dot into the key's ID and its secret."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 

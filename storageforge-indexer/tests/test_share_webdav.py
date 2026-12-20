@@ -1,5 +1,10 @@
 """WebDAV shares through the share wizard's code (netshares.py, share_webdav.py): saved and checked like NFS and SMB, the script serves
 with rclone from an htpasswd vault secret and mounts with rclone on the clients, and runs as a report on both sides."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import subprocess

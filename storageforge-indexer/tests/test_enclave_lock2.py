@@ -2,6 +2,11 @@
 secret derives. What must hold: with it on, the secret alone opens nothing, here or on another machine, with the enclave or without;
 no key's ciphertext changes when it is turned on or off; the recovery share writes the host share again; and the enclave mixes it
 exactly as today's vault does."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import io
 import os

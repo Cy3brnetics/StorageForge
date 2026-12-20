@@ -2,6 +2,11 @@
 enclave when it is there), delivered to a plan step on the signed runner's stdin, rotated everywhere they went or nowhere, and
 removed. What must hold above all: the value is on no command line, in no plan, script, playbook or log, and in no row of the
 database but its own ciphertext. Each of those is searched for it here."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import io

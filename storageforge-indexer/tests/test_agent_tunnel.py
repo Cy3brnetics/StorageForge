@@ -6,6 +6,11 @@ tunnel, starting itself again to load it, and sending what the plugin reported a
 receiver checks it; nft loading the agent's egress rule in a network namespace of its own, and that rule stopping a connection.
 
 Skipped where there is no cargo."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

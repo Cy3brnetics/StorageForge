@@ -1,6 +1,11 @@
 """Workloads as plan steps (steps_workloads.py): compose stacks, LXC containers and Incus instances. What a compose file is read as, the
 checks against the index, the scripts against stand-in lxc, incus, iptables and firewall tools, and a stack brought up by the real Docker
 with the real compose plugin, in a folder of its own, and taken down again."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shlex
 import shutil

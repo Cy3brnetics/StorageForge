@@ -1,5 +1,10 @@
 """rsnapshot and snapper jobs nobody here deployed: finding them, importing them, what each tool's actions do.
 Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil
