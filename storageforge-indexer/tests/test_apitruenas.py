@@ -16,6 +16,11 @@ method's return fields and types and no whole answers, so each sample is built f
     app.query              name, id, state, upgrade_available, human_version, version, custom_app, active_workloads {containers, container_details}
     alert.list             uuid, klass, level, formatted, dismissed, datetime
 The way a date-time crosses the wire ({"$date": ms}) is the middleware's JSON encoder, as midclt prints it; an ISO string is read too."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 

@@ -1,5 +1,10 @@
 """SFTP shares through the share wizard's code (netshares.py, share_sftp.py): saved and checked like NFS and SMB, the generated script
 pins the server's host keys and carries the client's private key only as a vault secret on stdin, and runs as a report on both sides."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import subprocess

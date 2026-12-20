@@ -1,5 +1,10 @@
 """Joining a tailnet as a plan step, with the auth key kept out of every plan, script and log, and the fixes the
 Raspberry Pi copy (2026-11-08) found: tools a copy's own steps need, the size of a copy with hard links, the VM login."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

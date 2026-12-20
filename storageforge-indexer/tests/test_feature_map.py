@@ -1,5 +1,10 @@
 """feature_map.py against the code: every feature in the catalogue has a unit test and a place in the KVM lab, or says why it can't,
 every test and lab check it names exists, every web route and every command is called by some test, and the docs name no tier that isn't there."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import re
 import unittest

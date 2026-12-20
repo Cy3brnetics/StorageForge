@@ -1,5 +1,10 @@
 """Every share protocol in one design: the script carries all the drivers' bash at once, so it must still parse, name no function twice
 with different bodies, and run as a report on the server and on a client."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import importlib
 import os
 import re

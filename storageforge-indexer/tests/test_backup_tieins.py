@@ -5,6 +5,11 @@ check raises the verify alert; a restore test can name a backup job instead of a
 the job's own files (storageforge-job restore-latest), and Kopia joins the restore tests; Kopia's Toolbox panel is a backup tool's, and
 each backup tool's panel lists the host's backup jobs of that tool; the Jobs page's route stages a restore test of a job; and the
 command line has a group 'jobs'."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

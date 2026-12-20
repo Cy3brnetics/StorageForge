@@ -1,6 +1,11 @@
 """The platform API write actions (HF-37) end to end: each step against a real TLS fake of its platform (apifake.py) that answers only
 the documented path and records the body it got, the guide and the read-back agreeing with what each step sends, the stage links and
 per-object stage buttons of the UI run under node, the actions route, and the platforms command of the CLI."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

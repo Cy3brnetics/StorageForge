@@ -2,6 +2,11 @@
 it said three views and no row for Infra, Malware, Security or Logs, when the page had five views and eighteen panels).
 
 The page is read as text, with no browser: index.html says what exists, the Markdown says what is documented."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import unittest
 from pathlib import Path

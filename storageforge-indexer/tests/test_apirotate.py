@@ -5,6 +5,11 @@ the read-back found the platform takes it, it reads what the old one read and ca
 Against the real client and the TLS server of apifake.py. The platform here tells the two tokens apart by the Authorization header
 each request carries, as a real one does: a route answers 401 to a token it does not know. The answers are those of
 test_apireadback.py (Proxmox VE's /access/permissions and token metadata, from pve-docs/api-viewer/apidoc.js, fetched 2026-11-20)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import time
 from signin import sign_in
 

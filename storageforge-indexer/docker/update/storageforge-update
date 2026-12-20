@@ -2,7 +2,8 @@
 # Install the newest StorageForge release on this Docker host, or say that there is one.
 #
 #   storageforge-update check     print the release this is and the newest one; exit 10 when a newer one is there
-#   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy
+#   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy. Where the
+#                                 host's pre-update snapshots are set up, it takes a snapshot of the root first (STORAGEFORGE_UPDATE_SNAPSHOT)
 #
 # It runs in the git clone the installation was started from (the folder with docker-compose.yml, or STORAGEFORGE_DIR). A
 # release is a tag on the clone's remote, in one of five channels, one for each maintained branch:
@@ -340,8 +341,31 @@ if [ -n "$missing" ]; then
 fi
 rm -f "$refused_file"
 
-# Just before anything changes: the place for a snapshot of the host to go back to (issue #22). Nothing is done here yet
-before_install() { :; }
+# A snapshot of this host's root filesystem before the release goes in, where the host's pre-update snapshots are set up (they
+# install sf-preupdate, and a sudoers line for this account). STORAGEFORGE_UPDATE_SNAPSHOT: try (the default) takes one when it can and
+# goes on without one, required installs nothing without one, off takes none. The snapshot's record names the release it came before.
+# STORAGEFORGE_PREUPDATE_TOOL names another path for the tool (tests); the sudoers line allows only the real one.
+pre_snapshot() {
+  local want=${STORAGEFORGE_UPDATE_SNAPSHOT:-try} tool=${STORAGEFORGE_PREUPDATE_TOOL:-/usr/local/sbin/sf-preupdate} run=() extra=()
+  case $want in off) return 0 ;; try) ;; required) extra=(--require) ;; *) die "STORAGEFORGE_UPDATE_SNAPSHOT is try, required or off, not $want" ;; esac
+  if [ ! -x "$tool" ]; then
+    [ "$want" = required ] && die "no pre-update snapshot tool on this host ($tool), and STORAGEFORGE_UPDATE_SNAPSHOT=required: $newest not installed. Set up pre-update snapshots for this host first"
+    say "no pre-update snapshot: pre-update snapshots are not set up on this host"
+    return 0
+  fi
+  [ "$(id -u)" = 0 ] || run=(sudo -n)
+  if ${run[@]+"${run[@]}"} "$tool" pre storageforge --release "$newest" ${extra[@]+"${extra[@]}"}; then
+    say "pre-update snapshot of this host taken (or one moments old covers it)"
+    return 0
+  fi
+  [ "$want" = required ] && die "the pre-update snapshot failed, and STORAGEFORGE_UPDATE_SNAPSHOT=required: $newest not installed"
+  say "the pre-update snapshot could not be taken: installing $newest without one"
+}
+
+# Just before anything changes, in every role (the stack, the controller, an exit, a site): the snapshot of the host to go back to
+# (issue #22). It is taken after the window, the controller's release, the signature and the settings have said yes, so a run that
+# installs nothing takes none
+before_install() { pre_snapshot; }
 before_install
 
 git checkout --quiet --detach "$newest" || die "could not check out $newest"

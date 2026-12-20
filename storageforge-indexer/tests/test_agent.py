@@ -9,6 +9,11 @@ they were called and start the real agent where a runtime would. RealDocker runs
 real image, where Docker and a registry image are at hand.
 
 Skipped where there is no cargo."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

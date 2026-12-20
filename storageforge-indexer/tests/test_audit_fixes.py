@@ -1,4 +1,9 @@
 """Small fixes from the 2026-11-01 code audit that have no better home."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import socket

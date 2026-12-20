@@ -3,6 +3,11 @@
 kernel.js is the one place that talks to the server and the one place that raises a dialog. These tests fail when a script reaches for
 fetch() or a native confirm(), alert() or prompt() again, when a page forgets to load the kernel, or when the server would not serve a
 file a page names (a page with a script that answers 404 stays blank, and nothing says why)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import unittest
 from pathlib import Path

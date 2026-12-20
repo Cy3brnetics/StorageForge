@@ -1,5 +1,10 @@
 """SF Files: the folder in view, checked on its host and set against the index (owner's answer 8): new, gone, changed, unchecked,
 truncated, unreachable, the index unavailable; and the loop's limits: reuse, rate limits, a newer folder cancelling an older check."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import threading
 import time
 import unittest

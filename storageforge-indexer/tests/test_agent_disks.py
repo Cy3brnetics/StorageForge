@@ -3,6 +3,11 @@ sends it, read with the same code the SSH collector's report is read with, compa
 
 What is real: the database on SQLite and PostgreSQL, health._smart, agentplugins.take and the notification center's view. The readings
 are the plugin's form (agent/src/smart.rs, whose own tests decode the disk's bytes); the plugin itself runs in agent/tests/official.rs."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import sqlite3
 import time

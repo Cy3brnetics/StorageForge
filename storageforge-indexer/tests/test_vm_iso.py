@@ -1,6 +1,11 @@
 """VMs from installer ISOs (steps_vmiso.py): the catalog, the check against the infrastructure reading, picking the newest ISO from a
 checksum list in either form, and the script against stand-in virsh, qemu-img and curl. Its virt-install line is handed to the real
 virt-install, against libvirt's own test driver, which builds the domain without a daemon and refuses what it would not accept."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import os
 import shlex

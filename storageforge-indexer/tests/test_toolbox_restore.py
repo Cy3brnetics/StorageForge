@@ -4,6 +4,11 @@ told to, or a damaged copy, or fail, since restic and Borg are not installed her
 backed up, restored and compared too, and then damaged. The key is read from a file and never seen on a command line, the scratch folder
 is removed after each run, the result line is what the adapter of restic and Borg shows, and a scheduled test writes a script that runs
 on its own."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

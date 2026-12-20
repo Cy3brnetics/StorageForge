@@ -14,6 +14,11 @@ The old plan: a plan saved before templates, one step of every kind. Each step k
 every step but vm-create and os-install keeps the words of its line in the plan script. vm-create and os-install deliver their seed as
 base64 words once the renderer writes it, so their line changes and the goldens above prove the seed bytes instead.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

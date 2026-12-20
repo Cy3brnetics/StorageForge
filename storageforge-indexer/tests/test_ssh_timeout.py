@@ -4,6 +4,11 @@ The owner's scan of 10.42.0.100 (2026-12-15) sat at "Reading the host" for 279 m
 the master connection kept the command's stderr open while the host's side ran, and closing it waited for that side to end, which
 it never did. Transport._expire now stops the master when the run has not ended a moment after the kill. The real OpenSSH, both
 ends: an unprivileged sshd on 127.0.0.1."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import socket

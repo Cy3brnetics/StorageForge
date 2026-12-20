@@ -124,7 +124,8 @@ services:
       memlock: { soft: 65536, hard: 65536 }             # lets the vault mlock() decrypted key buffers within LXC/unprivileged limits
     deploy:
       resources:
-        limits: { cpus: "2.0", memory: 2g, pids: 256 }   # 1g was hit constantly with a 6M-file index
+        # 1g was hit constantly with a 6M-file index; a larger index sets STORAGEFORGE_MEM_LIMIT in .env (the file map says when)
+        limits: { cpus: "2.0", memory: "${STORAGEFORGE_MEM_LIMIT:-2g}", pids: 256 }
         reservations: { cpus: "0.25", memory: 256m }
     healthcheck:
       test: ["CMD", "storageforge-index", "healthcheck"]

@@ -1,5 +1,10 @@
 """Every route's rules in one table, so a new one has to say what it is (EQ-04). Walks the URL map, as test_every_route_is_listed
 does for permissions. Docs: concepts rules 13 and 14."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import inspect
 import re
 import subprocess
@@ -51,6 +56,13 @@ FRESH_PASSWORD = {
     ('POST', '/api/bindings'),                  # a binding can allow the console: a shell
     ('PUT', '/api/bindings/<int:binding_id>'),
     ('POST', '/api/deploy/access'),
+    ('POST', '/api/hostusers'),                  # accounts and their passwords on every enrolled host
+    ('PUT', '/api/hostusers/<name>'),
+    ('DELETE', '/api/hostusers/<name>'),
+    ('POST', '/api/hostusers/<name>/forget'),
+    ('POST', '/api/hostusers/<name>/adopt'),      # takes over an account that was on a host before: hosts.command
+    ('POST', '/api/hostusers/sync'),
+    ('POST', '/api/hostusers/passwords'),
     ('POST', '/api/deploy/adopt'),
     ('POST', '/api/deploy/groups/<gid>/retry'),
     ('POST', '/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe", "status"):verb>'),

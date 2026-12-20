@@ -1,6 +1,11 @@
 """The main controller's side of SF Files (filesindex.py, routes_filesindex.py): a read-only route family behind a token made by an
 admin, kept as its hash, limited to its scope of hosts and paths before any answer leaves; and SF Files browsing a really scanned
 folder through it, then checking that folder against what is on disk now (a security checkpoint of the design)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import unittest
 

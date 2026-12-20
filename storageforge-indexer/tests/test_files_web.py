@@ -1,5 +1,10 @@
 """SF Files: one file at a time from its host. Typed by its bytes, served inline only sandboxed, otherwise an attachment; ranges for
 seeking; every read of a file's bytes audited by person with no content; StorageForge's search filtered by the person's rules."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import unittest
 

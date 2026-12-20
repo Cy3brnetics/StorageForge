@@ -1,5 +1,10 @@
 """The stack's tailscale container (docker/tailscale/entrypoint.sh): it joins nothing without a key, joins without taking
 routes, DNS or an exit node, keeps the tailnet away from everything but the web UI, and serves the UI through the proxy."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

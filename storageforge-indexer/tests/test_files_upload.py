@@ -1,6 +1,11 @@
 """SF Files phase 2, uploads (the owner's answers 10 and 11): staged in the container, scanned by its own clamd, copied to the host only
 when clean, quarantined otherwise, failing closed. The clamd here is a stand-in that speaks clamd's protocol (zVERSION, zINSTREAM) on a
 Unix socket of the test's own and flags the EICAR test string, as the real one does."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import io

@@ -3,6 +3,11 @@
 rename are root's; the test is the attacker, racing it while the content streams in. Skips where user namespaces are not allowed.
 
 SFF_TEST_HELPER=path runs them against another helper (to show they fail on one without the fix)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import os

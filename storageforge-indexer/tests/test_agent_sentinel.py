@@ -5,6 +5,11 @@ the agent, which makes them no witness for an action on another host (agentactio
 
 What is real: the plugin program, journal files written by systemd's own systemd-journal-remote, security.ingest_events and the
 database on SQLite and PostgreSQL. What stands in: the host, a folder."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

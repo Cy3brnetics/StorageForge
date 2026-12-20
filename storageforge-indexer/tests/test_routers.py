@@ -1,4 +1,9 @@
 """Routers, switches and firewalls: real output of RouterOS 7.25 and OpenWrt 25.12, captured from the lab's VMs in tests/fixtures, and written-to-format samples for pfSense and IOS, which the lab has no free image of."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import os

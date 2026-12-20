@@ -7,6 +7,11 @@ nothing recorded, and a NaN or a 41-digit number inside the JSON reached the ans
 Loader holds hostdoc's bounds; Readers each reader that took a host's YAML or JSON; MeasureRoute all of it through POST
 /api/infra/measure, one section at a time beside sections that read well; Numbers the numbers inside a host's JSON and YAML and in an
 agent's pushed reading, each through the route that serves it; StrictAnswers the JSON provider that never writes NaN or Infinity."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import time

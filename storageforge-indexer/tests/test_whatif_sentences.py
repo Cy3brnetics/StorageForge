@@ -1,5 +1,10 @@
 """The what-if in plain words (roadmap A4 phase 4, UX-27): sentences() is pure, so these build the answer by hand, and one test goes
 through the real route to prove the new fields sit beside the old ones."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from storageforge_index import whatif

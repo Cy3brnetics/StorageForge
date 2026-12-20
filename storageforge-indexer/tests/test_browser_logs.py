@@ -2,6 +2,11 @@
 bar chart of lines by level and hour that colour alone does not carry, a unit filter, and a way in from a host. The server is real and its
 database holds journal lines for one host and none for another. Needs Playwright and its Chromium, which CI installs; without them this
 skips and says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import time

@@ -6,6 +6,11 @@
 - 3.3-infra-lxc-proxmox-actions: shared wlactions.js in infGuest for LXC and Proxmox (with API/SSH path labelling and guards)
 - 3.3-placement: stale-closure fix across wizard redraws, plus container bind-mount sources and database image detection
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

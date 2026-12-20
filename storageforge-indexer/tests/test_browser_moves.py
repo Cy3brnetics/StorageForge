@@ -1,6 +1,11 @@
 """The Moves page's backup step in a real browser (design 2026-11-27-backup-tools-design, BK-04, and the Jobs page's run job, BK-09): the tool, the repository as three cards
 with Borg's storage service greyed and its reason, the live retention sentence, the key released at each run with its warning in full, the
 check's Toolbox offer as a button that stages the install, and the plan saved. Needs playwright and its chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import tempfile

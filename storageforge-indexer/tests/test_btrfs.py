@@ -1,5 +1,10 @@
 """btrfs beyond what df shows: nested subvolumes in scans, chunk allocation and device health from the scan and the
 collector, and the upkeep tasks, run against a stand-in for btrfs. One test uses a real filesystem when it is on one."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import datetime as dt
 import os
 import shutil
