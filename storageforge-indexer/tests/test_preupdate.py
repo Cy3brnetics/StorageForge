@@ -8,6 +8,11 @@ the Health line and the alerts come from them; restore steps exist for every bac
 with stand-in zfs, zpool and findmnt, takes one snapshot per update, skips (or stops the update, when told to) when there is no room,
 refuses a root that changed, and removes only what retention says.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re
