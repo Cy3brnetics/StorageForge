@@ -2,7 +2,8 @@
 # Install the newest StorageForge release on this Docker host, or say that there is one.
 #
 #   storageforge-update check     print the release this is and the newest one; exit 10 when a newer one is there
-#   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy
+#   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy. Where the
+#                                 host's pre-update snapshots are set up, it takes a snapshot of the root first (STORAGEFORGE_UPDATE_SNAPSHOT)
 #
 # It runs in the git clone the installation was started from (the folder with docker-compose.yml, or STORAGEFORGE_DIR). A
 # release is a tag on the clone's remote, in one of five channels, one for each maintained branch:
@@ -24,6 +25,28 @@
 # reason in the clone's .git/storageforge-update.refused (check shows it), and a line at priority err in the system log. Compose
 # would refuse to start it anyway, and going back each hour would not set it.
 #
+# What it updates is STORAGEFORGE_UPDATE_ROLE (install.sh writes it into the service; issue #20):
+#
+#   stack   the StorageForge stack, docker-compose.yml (and what COMPOSE_FILE in .env adds): the default
+#   edge    SF Edge's controller on its own, docker-compose.edge.yml (install.sh --edge --auto-update)
+#   exit    an SF Edge exit, docker/edge-exit/compose.yml and the files install.sh --exit wrote beside it
+#   site    an SF Edge site connector, docker/edge-site/compose.yml (and STORAGEFORGE_UPDATE_COMPOSE_FILES, as its install.sh
+#           --auto-update records them)
+#
+# An exit or a site never installs a release newer than the one its controller runs: the controller compiles their bundles, so
+# it is updated first and its nodes follow. The node asks the controller which release it runs (`release --controller`) each
+# time, and takes the answer only when it is signed by the controller's pinned key, for this node and this question, and no more
+# than two minutes old; nothing is kept from an earlier answer. The newest release taken here is the newest of the channel that
+# is no newer than that one, and the controller is asked again just before the restart: a controller that went back to an older
+# release, or cannot be reached, or is older than 0.6.16 (it cannot say), means nothing is installed. STORAGEFORGE_UPDATE_WINDOW
+# (HH:MM-HH:MM, the host's local time; it may run past midnight) is when apply may restart what it updates, for an exit the
+# quiet hours install.sh --exit gives it (03:00-05:00 unless --update-window says otherwise): outside it apply says so and
+# installs nothing, and a build that ends after the window closed is not started. In every role a release that does not become
+# ready is taken back, and the images of the one before are kept until then, so going back is a restart, not a build. Ready is
+# more than running: the controller (edge) passes its health check; an exit says `ready` (its loop took the set in use and the
+# newest bundle, nginx answers, and NSD answers for its domains when it publishes 53); a site says `ready` (the same for its
+# bundle, and its tunnel is up). It must stay ready for STORAGEFORGE_UPDATE_SETTLE seconds (60 for these roles, 0 for the stack).
+#
 # The web application has no part in this and cannot start it. docs/operations.md "Updates".
 set -euo pipefail
 
@@ -31,7 +54,9 @@ mode=${1:-check}
 dir=${STORAGEFORGE_DIR:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
 remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
-compose=${STORAGEFORGE_COMPOSE:-docker compose}
+role=${STORAGEFORGE_UPDATE_ROLE:-stack}
+window=${STORAGEFORGE_UPDATE_WINDOW:-}
+case $role in stack) settle=${STORAGEFORGE_UPDATE_SETTLE:-0} ;; *) settle=${STORAGEFORGE_UPDATE_SETTLE:-60} ;; esac
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
 tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
 channels='main mcp proxy mcp-proxy sf-files'
@@ -42,6 +67,50 @@ die() { say "$*" >&2; exit 1; }
 case $mode in check|apply) ;; *) die "usage: storageforge-update check|apply" ;; esac
 cd "$dir" || die "no folder $dir"
 [ -f docker-compose.yml ] || die "$dir has no docker-compose.yml: set STORAGEFORGE_DIR to the installation's folder"
+
+# The role's compose files (relative to $dir, one a line), the .env its settings are read from, and for a node the service that
+# answers `release --controller`
+service=''
+case $role in
+  stack)
+    envfile=.env
+    files=$({ sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null || true; } | tail -n 1 | tr -d '"'"'"'' | tr ':' '\n')
+    [ -n "$files" ] || files=docker-compose.yml ;;
+  edge)
+    envfile=.env
+    files=docker-compose.edge.yml ;;
+  exit)
+    envfile=docker/edge-exit/.env
+    service='exit'
+    files=docker/edge-exit/compose.yml
+    for f in compose.secrets.yml compose.devices.yml compose.nameserver.yml; do      # written by install.sh --exit, never in git
+      [ ! -f "docker/edge-exit/$f" ] || files="$files"$'\n'"docker/edge-exit/$f"
+    done ;;
+  site)
+    envfile=docker/edge-site/.env
+    service='site'
+    files=$(printf '%s' "${STORAGEFORGE_UPDATE_COMPOSE_FILES:-docker/edge-site/compose.yml}" | tr ':' '\n') ;;
+  *) die "STORAGEFORGE_UPDATE_ROLE is $role: it must be stack, edge, exit or site" ;;
+esac
+if [ -n "${STORAGEFORGE_COMPOSE:-}" ]; then
+  compose=$STORAGEFORGE_COMPOSE
+elif [ "$role" = stack ]; then
+  compose='docker compose'                  # COMPOSE_FILE in .env is read by Compose itself
+else
+  compose='docker compose'
+  for f in $files; do
+    case $f in /*|*..*) die "the compose file $f is not inside $dir" ;; esac
+    [ -f "$f" ] || die "$dir has no $f: is this the installation of an SF Edge $role?"
+    compose="$compose -f $f"
+  done
+fi
+if [ -n "$window" ] && ! [[ $window =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+  die "STORAGEFORGE_UPDATE_WINDOW is $window: it is HH:MM-HH:MM, such as 03:00-05:00"
+fi
+[[ $settle =~ ^[0-9]{1,4}$ ]] || die "STORAGEFORGE_UPDATE_SETTLE is $settle: it is a number of seconds"
+# The readiness an exit or a site says (`ready`): an exit that publishes 53 is asked about its nameserver too
+ready_args=''
+case $files in *docker/edge-exit/compose.nameserver.yml*) ready_args='--nameserver' ;; esac
 git rev-parse --git-dir >/dev/null 2>&1 || die "$dir is not a git clone: this installation was not started from one, so there is nothing to compare releases with"
 
 # One at a time: a timer and a person, or two timers
@@ -84,14 +153,36 @@ if [ -n "$here" ] && [ "$here" != "$channel" ]; then
 fi
 this_name=$(named "$this" "$channel")
 
+# An exit or a site: the release its controller runs is the newest it may take. It is asked now, every time, and the node takes
+# the answer only signed by the controller's pinned key and fresh (node.Node.controller_release): vX.Y.Z, or nothing
+ask_ceiling() {
+  local got
+  got=$($compose exec -T "$service" "storageforge-edge-$role" release --controller 2>/dev/null | tr -d '\r' | tail -n 1) || got=''
+  if [[ v$got =~ $version_re ]]; then printf 'v%s' "$got"; fi
+}
+ceiling=''
+if [ -n "$service" ]; then
+  ceiling=$(ask_ceiling)
+  if [ -z "$ceiling" ]; then
+    say "the controller of this $role could not say now, signed and fresh, which release it runs (it is not reached, it is older than 0.6.16, or the $role is not running): nothing newer than ${this#v} is taken until it does"
+    exit 0
+  fi
+fi
+
 tags=$(git ls-remote --tags --refs "$remote") || die "the remote $remote could not be asked for its tags"
 newest=''
+held=''
 while read -r _ ref; do
   tag=${ref#refs/tags/}
   [[ $tag =~ $tag_re ]] || continue
   [ "$(channel_of "$tag")" = "$channel" ] || continue
+  if [ -n "$ceiling" ] && [ "$(key "$tag")" \> "$(key "$ceiling")" ]; then
+    if [ -z "$held" ] || [ "$(key "$tag")" \> "$(key "$held")" ]; then held=$tag; fi
+    continue
+  fi
   if [ -z "$newest" ] || [ "$(key "$tag")" \> "$(key "$newest")" ]; then newest=$tag; fi
 done <<<"$tags"
+[ -z "$held" ] || say "${held#v} is released, newer than ${ceiling#v}, which the controller runs: it waits until the controller has it"
 
 # Newer than this one; when moving to another channel, its release of this same version is taken too
 if [ -z "$newest" ] || [ "$(key "$newest")" \< "$(key "$this")" ] || { [ "$moving" = 0 ] && [ "$(key "$newest")" = "$(key "$this")" ]; }; then
@@ -105,6 +196,23 @@ if [ -s "$refused_file" ] && [ "$mode" = check ]; then
   say "the last apply refused it: $(cat "$refused_file")"
 fi
 [ "$mode" = apply ] || exit 10
+
+# The quiet window: an exit serves the public, and installing restarts it. Asked here and again just before the restart
+inside() {      # true when there is no window, or now is in it; now is set either way
+  now=$(date +%H%M)
+  [ -n "$window" ] || return 0
+  local from=${window%-*} to=${window#*-}
+  from=${from/:/}; to=${to/:/}
+  if [ "$from" \< "$to" ]; then           # 03:00-05:00
+    [ ! "$now" \< "$from" ] && [ "$now" \< "$to" ]
+  else                                    # 23:00-02:00 runs past midnight
+    [ ! "$now" \< "$from" ] || [ "$now" \< "$to" ]
+  fi
+}
+if ! inside; then
+  say "${newest#v} waits for the quiet window $window (STORAGEFORGE_UPDATE_WINDOW; it is ${now:0:2}:${now:2} here): nothing installed"
+  exit 0
+fi
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "files of this clone were changed by hand (git status): not installing over them"
 before=$(git rev-parse HEAD)
@@ -135,33 +243,69 @@ healthy() {     # every container of the installation is running, and those with
   [ "$n" -gt 0 ]
 }
 
-start() {       # build what is checked out and start it; true once it is healthy
-  $compose build --quiet || return 1
-  $compose up -d --remove-orphans --quiet-pull || return 1
-  local until=$(( $(date +%s) + wait_seconds ))
-  while [ "$(date +%s)" -lt "$until" ]; do
-    healthy && return 0
+why_not=''
+ready() {       # healthy, and what the role says it is: running alone is not ready (why_not says what is not)
+  local id
+  healthy || { why_not='not every container is running and healthy'; return 1; }
+  case $role in
+    edge)       # the controller has a health check (its image's), and it must pass it: none is not healthy
+      id=$($compose ps -q edge)
+      [ -n "$id" ] && [ "$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id")" = 'running healthy' ] \
+        || { why_not='the controller does not pass its health check'; return 1; } ;;
+    exit|site)
+      # shellcheck disable=SC2086  # ready_args is one word or none
+      why_not=$($compose exec -T "$service" "storageforge-edge-$role" ready $ready_args 2>&1 | tr -d '\r' | tail -n 1) \
+        || { why_not=${why_not:-the $role does not say it is ready}; return 1; } ;;
+  esac
+  why_not=''
+}
+
+settled() {     # ready within wait_seconds, and ready all the way through settle seconds after that
+  local until since=''
+  until=$(( $(date +%s) + wait_seconds ))
+  while :; do
+    if ready; then
+      [ -n "$since" ] || since=$(date +%s)
+      [ $(( $(date +%s) - since )) -lt "$settle" ] || return 0
+    else
+      since=''
+      [ "$(date +%s)" -lt "$until" ] || return 1
+    fi
     sleep 5
   done
-  return 1
+}
+
+not_now() {     # why the release just built may not be started now, or nothing: the window has closed, or the controller now runs
+                # an older release than it (it went back), or cannot say
+  if ! inside; then
+    printf 'the quiet window %s has closed (it is %s:%s here)' "$window" "${now:0:2}" "${now:2}"
+    return
+  fi
+  if [ -n "$service" ]; then
+    local c
+    c=$(ask_ceiling)
+    if [ -z "$c" ]; then
+      printf 'the controller could not say now, signed and fresh, which release it runs'
+    elif [ "$(key "$newest")" \> "$(key "$c")" ]; then
+      printf 'the controller runs %s now, older than %s' "${c#v}" "${newest#v}"
+    fi
+  fi
 }
 
 # The settings the release's compose files require (${NAME:?...}) that this installation's .env and environment leave empty
 missing_settings() {
-  local files f n v
-  files=$(sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr ':' ' ')
-  [ -n "$files" ] || files=docker-compose.yml
+  local f n v
   for f in $files; do
     git show "refs/tags/$newest:./$f" 2>/dev/null || true
   done | { grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*:\?' || true; } | sed 's/^\${//; s/:?$//' | sort -u | while read -r n; do
     [ -z "${!n:-}" ] || continue
-    v=$(sed -n "s/^$n=//p" .env 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr -d '[:space:]')
+    v=$(sed -n "s/^$n=//p" "$envfile" 2>/dev/null | tail -n 1 | tr -d '"'"'"'' | tr -d '[:space:]')
     [ -n "$v" ] || printf '%s\n' "$n"
   done
 }
 missing=$(missing_settings | tr '\n' ' ' | sed 's/ $//')
 if [ -n "$missing" ]; then
-  why="${newest#v} needs ${missing// /, } set in $dir/.env, which this installation does not have: not installed, and ${this#v} keeps running."
+  why="${newest#v} needs ${missing// /, } set in $dir/$envfile, which this installation does not have: not installed, and ${this#v} keeps running."
   case " $missing " in *" STORAGEFORGE_AUTH_DOMAIN "*)
     why="$why STORAGEFORGE_AUTH_DOMAIN is the name browsers open the web UI by, with a dot in it (such as sf.home.lan): people sign in at the sign-in service from that release on. Set it, move the accounts after the update (docs/install.md, Upgrading to the sign-in service), or run install.sh again, which asks for it and does both." ;;
   esac
@@ -173,22 +317,74 @@ if [ -n "$missing" ]; then
 fi
 rm -f "$refused_file"
 
-git checkout --quiet --detach "$newest" || die "could not check out $newest"
-say "building and starting ${newest#v}"
-if start; then
-  say "installed ${newest#v}"
-  if [ "${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}" = 1 ]; then
-    say "Removing dangling build cache on this Docker host"
-    docker builder prune -f || say "warning: Docker could not prune the build cache"
+# A snapshot of this host's root filesystem before the release goes in, where the host's pre-update snapshots are set up (they
+# install sf-preupdate, and a sudoers line for this account). STORAGEFORGE_UPDATE_SNAPSHOT: try (the default) takes one when it can and
+# goes on without one, required installs nothing without one, off takes none. The snapshot's record names the release it came before.
+# STORAGEFORGE_PREUPDATE_TOOL names another path for the tool (tests); the sudoers line allows only the real one.
+pre_snapshot() {
+  local want=${STORAGEFORGE_UPDATE_SNAPSHOT:-try} tool=${STORAGEFORGE_PREUPDATE_TOOL:-/usr/local/sbin/sf-preupdate} run=() extra=()
+  case $want in off) return 0 ;; try) ;; required) extra=(--require) ;; *) die "STORAGEFORGE_UPDATE_SNAPSHOT is try, required or off, not $want" ;; esac
+  if [ ! -x "$tool" ]; then
+    [ "$want" = required ] && die "no pre-update snapshot tool on this host ($tool), and STORAGEFORGE_UPDATE_SNAPSHOT=required: $newest not installed. Set up pre-update snapshots for this host first"
+    say "no pre-update snapshot: pre-update snapshots are not set up on this host"
+    return 0
   fi
-  exit 0
+  [ "$(id -u)" = 0 ] || run=(sudo -n)
+  if ${run[@]+"${run[@]}"} "$tool" pre storageforge --release "$newest" ${extra[@]+"${extra[@]}"}; then
+    say "pre-update snapshot of this host taken (or one moments old covers it)"
+    return 0
+  fi
+  [ "$want" = required ] && die "the pre-update snapshot failed, and STORAGEFORGE_UPDATE_SNAPSHOT=required: $newest not installed"
+  say "the pre-update snapshot could not be taken: installing $newest without one"
+}
+
+# Just before anything changes, in every role (the stack, the controller, an exit, a site): the snapshot of the host to go back to
+# (issue #22). It is taken after the window, the controller's release, the signature and the settings have said yes, so a run that
+# installs nothing takes none
+before_install() { pre_snapshot; }
+before_install
+
+git checkout --quiet --detach "$newest" || die "could not check out $newest"
+say "building ${newest#v}"
+failed="${newest#v} could not be built"
+if $compose build --quiet; then
+  # The build can take long: the window and the controller's release are asked again just before the restart
+  why=$(not_now)
+  if [ -n "$why" ]; then
+    git checkout --quiet --detach "$before"
+    say "$why: ${newest#v} is built but not started, ${this#v} keeps running, and the next run tries again"
+    exit 0
+  fi
+  say "starting ${newest#v}"
+  failed="${newest#v} could not be started"
+  if $compose up -d --remove-orphans --quiet-pull; then
+    if settled; then
+      say "installed ${newest#v}"
+      if [ "${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}" = 1 ]; then
+        say "Removing dangling build cache on this Docker host"
+        docker builder prune -f || say "warning: Docker could not prune the build cache"
+      fi
+      exit 0
+    fi
+    failed="${newest#v} did not become ready within $wait_seconds seconds and stay ready for $settle seconds${why_not:+ ($why_not)}"
+  fi
 fi
 
-# The images of the release before are still on this host under their own version, so going back is a restart. The data is
-# not touched either way; a release that changes the database's layout says so in its changelog, and backs it up first.
-say "${newest#v} did not become healthy within $wait_seconds seconds: going back to ${this#v}" >&2
+# The images of the release before are still on this host under their own version, so going back is a restart (built only when
+# they are gone). It is kept when it is running and healthy: the release before may be older than `ready`. The data is not
+# touched either way; a release that changes the database's layout says so in its changelog, and backs it up first.
+say "$failed: going back to ${this#v}" >&2
 git checkout --quiet --detach "$before"
-if start; then
+back() {
+  $compose up -d --remove-orphans --no-build || { $compose build --quiet && $compose up -d --remove-orphans --quiet-pull; } || return 1
+  local until=$(( $(date +%s) + wait_seconds ))
+  while [ "$(date +%s)" -lt "$until" ]; do
+    healthy && return 0
+    sleep 5
+  done
+  return 1
+}
+if back; then
   die "${this#v} is running again. ${newest#v} was not installed: see '$compose logs'"
 fi
 die "${this#v} did not come back either: the installation is down. See '$compose logs' in $dir"

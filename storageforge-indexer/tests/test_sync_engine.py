@@ -1,6 +1,11 @@
 """The sync engine in storageforge-job: routes, pre-transfer dedup, the volume lock, state events, snapshot streams,
 duperemove and the room check. The real program runs; ssh, btrfs and duperemove are stand-ins, since they need root, a
 second host or a real pool (the KVM lab is where those get proven)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import fcntl
 import hashlib

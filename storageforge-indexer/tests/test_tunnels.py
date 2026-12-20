@@ -1,5 +1,10 @@
 """Tunnels that publish a service (roadmap section 2, exposure): Cloudflare Tunnel, frp and ngrok, read from their configuration.
 What must hold: what is public is named; a credential in the file is in nothing that comes back; and no reader raises."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import subprocess

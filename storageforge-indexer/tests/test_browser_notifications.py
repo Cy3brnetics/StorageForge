@@ -1,5 +1,10 @@
 """The notification center in a real browser (roadmap section 12): the list ranked, the count in the header, what cannot be snoozed says so,
 and acknowledging and snoozing change what is shown. Needs playwright and its chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import unittest

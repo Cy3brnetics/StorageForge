@@ -2,6 +2,11 @@
 hosts.command and a fresh password; staging takes plans.edit and saves a plan; accepting an unsigned entry asks for the password again),
 the editor's validate and dry run, signing on the operator's machine with the controller only verifying, actions, overrides, updates and
 exposure, and what lands in the audit log."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 from signin import sign_in

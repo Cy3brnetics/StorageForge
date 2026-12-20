@@ -15,9 +15,10 @@
                     (lanpush.py). A private resource may take a name in it beside <name>.edge.internal. Its certificates are
                     proved over DNS-01 in the closest external domain above it (the "parent"), whose zone takes the TXT.
 
-**Records** are a person's, or managed: the controller writes them from what it serves (labelled resource:<name>, ns, glue:<exit>),
-from a certificate's proof (acme:<exit>) or from a scoped API key (key:<name>, pdnsapi.py). A person may pin a managed record (the
-controller then leaves it as it is) or override it (a record of their own at the same name and type wins and is shown as such).
+**Records** are a person's, or managed: the controller writes them from what it serves (labelled resource:<name>, ns, glue:<exit>,
+portal:<exit> for an exit's sign-in portal, device-dns:<exit>), from a certificate's proof (acme:<exit>) or from a scoped API key
+(key:<name>, pdnsapi.py). A person may pin a managed record (the controller then leaves it as it is) or override it (a record of
+their own at the same name and type wins and is shown as such).
 
 **Pushing and drift.** settle() works the managed records out again and pushes each hosted zone: what was pushed last is kept
 (pushed_json). An rrset the host has that differs from what was last pushed was changed by someone else there: it is drift, never
@@ -60,6 +61,7 @@ PERMISSION = {k: 'change' if k in ('records-set', 'zone-import', 'dns-sync') els
 DOMAIN_KINDS = ('external', 'internal')
 HOSTINGS = ('exits', 'provider', 'manual', 'internal')
 SEAL_FILE = 'dns.seal'
+PORTAL = 'portal:'                    # the label of an exit's sign-in portal's record (managed_for, portal_records)
 WILDCARD = 'wc--all'                  # a wildcard certificate's folder: wc--all.<zone> (no host name has -- there)
 MANAGED_TTL, NS_TTL = 300, 3600
 TSIG_ALGORITHM = 'hmac-sha256'
@@ -831,6 +833,11 @@ def managed_for(conn, d: dict, network, client_net=None) -> dict:
                 continue
             put(f'{name}.{zone}.', 'A', MANAGED_TTL, [addr], f'resource:{name}')
     if d['kind'] == 'external':
+        # each exit's sign-in portal (edgelogin, login-set): its domain to that exit's public address, so it answers and gets its
+        # certificate (portal_records)
+        for x in portal_records(conn, network):
+            if x['zone'] == zone and x['address']:
+                put(x['name'] + '.', x['type'], MANAGED_TTL, [x['address']], f'{PORTAL}{x["exit"]}')
         # the remote devices' encrypted DNS, published: dns.<zone> and *.dns.<zone> to its exit (devicedns.public_records)
         from . import devicedns
         for x in devicedns.public_records(conn, network):
@@ -840,7 +847,57 @@ def managed_for(conn, d: dict, network, client_net=None) -> dict:
     return out
 
 
-AUTO = ('resource:', 'ns', 'glue:', 'device-dns:')
+AUTO = ('resource:', 'ns', 'glue:', 'device-dns:', PORTAL)
+
+
+def portal_records(conn, network) -> list[dict]:
+    """The record each exit's sign-in portal needs (edgelogin, login-set): [{exit, name, type, address, zone, hosting, by_hand}].
+    name is the portal's domain, address the exit's public address (None while it has none: no record yet). zone is the external
+    domain kept here closest above it (an internal one answers private networks only), whose managed records then take it (labelled
+    portal:<exit>); hosting is that domain's. by_hand: the record is a person's to add where the domain's DNS is kept, as no
+    external domain here holds it, or it is kept by hand (manual: the record is in its exported zone file too)."""
+    from . import edgelogin
+    out = []
+    for exit_, rec in sorted(edgelogin.portals(conn).items()):
+        name = str(rec.get('portal') or '').lower().rstrip('.') if isinstance(rec, dict) else ''
+        if name:
+            out.append(portal_record(conn, network, exit_, name))
+    return out
+
+
+def portal_record(conn, network, exit_: str, name: str) -> dict:
+    """One exit's portal record, as portal_records gives it: for that exit's portal on name (as login-set's plan shows it)."""
+    address, rtype = _endpoint(network, exit_), None
+    if address:
+        try:
+            rtype = _addr_type(address)
+        except ValueError:
+            address = None
+    d = max((d for d in domains(conn) if d['kind'] == 'external' and (name == d['name'] or name.endswith('.' + d['name']))),
+            key=lambda d: len(d['name']), default=None)
+    hosting = d['hosting'] if d else None
+    return {'exit': exit_, 'name': name, 'type': rtype, 'address': address, 'zone': d['name'] if d else None, 'hosting': hosting,
+            'by_hand': hosting in (None, 'manual')}
+
+
+def portal_text(x: dict) -> str:
+    """How a plan shows a portal's record."""
+    if not x['address']:
+        return f'{x["name"]}: none yet, exit {x["exit"]} has no public address (exit-endpoint); then {x["name"]} A/AAAA to it'
+    rr = f'{x["name"]} {x["type"]} {x["address"]}'
+    if x['zone'] is None:
+        return f'{rr}: to add by hand where {x["name"]}\'s DNS is kept (no domain here holds it)'
+    if x['hosting'] == 'manual':
+        return f'{rr}: written in {x["zone"]} (labelled {PORTAL}{x["exit"]}), kept by hand: add it where its DNS is kept'
+    return f'{rr}: written in {x["zone"]} and pushed (labelled {PORTAL}{x["exit"]})'
+
+
+def by_hand(conn, network=None) -> list[dict]:
+    """The records the controller cannot put in place itself, for a person to add where the domain's DNS is kept: each exit's
+    portal record whose domain is not hosted by the exits or a provider (portal_records). [{name, type, value, of, exit}]."""
+    network = network if network is not None else edgenet.load(conn)
+    return [{'name': x['name'], 'type': x['type'], 'value': x['address'], 'of': f'exit {x["exit"]}\'s sign-in portal', 'exit': x['exit']}
+            for x in portal_records(conn, network) if x['by_hand'] and x['address']]
 
 
 def refresh(conn, zone: str, now: int, network=None, client_net=None) -> bool:
@@ -1447,7 +1504,7 @@ def listing(conn) -> dict:
     return {'domains': out, 'keys': keys, 'providers': [{'kind': k, 'label': dnsproviders.LABELS[k], 'tested': dnsproviders.TESTED[k],
                                                          'options': list(dnsproviders.OPTIONS[k]), 'secrets': list(dnsproviders.SECRETS[k])}
                                                         for k in dnsproviders.KINDS],
-            'types': list(dr.TYPES), 'lan_kinds': list(LAN_KINDS),
+            'types': list(dr.TYPES), 'lan_kinds': list(LAN_KINDS), 'by_hand': by_hand(conn, network),
             'dnssec_algorithms': [{'number': n, 'label': algorithm_text(n), 'default': n == dnsproviders.DNSSEC_DEFAULT}
                                   for n in dnsproviders.DNSSEC_ALGORITHMS],
             'lan': [{'kind': k, 'label': lanpush.LABELS[k], 'options': list(lanpush.OPTIONS[k]), 'secrets': list(lanpush.SECRETS[k])}

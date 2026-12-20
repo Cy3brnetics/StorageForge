@@ -88,7 +88,13 @@ LOG_RATE = '10/minute burst 20 packets'
 MAX_FAILS, FAIL_TIMEOUT = 3, '30s'
 SIGNIN = '127.0.0.1:9091'          # the exit's Authelia: loopback only, TLS
 ADMIN, ADMIN_PORT = 'edge-admin', 8443   # the controller's own page on the client address (edgedevices.ADMIN, ADMIN_PORT)
-SIGNIN_RATE = '10r/s'
+SIGNIN_RATE = '10r/s'             # the portal's sign-in endpoints (SIGNIN_PATHS): a password or a second factor
+PORTAL_RATE = '20r/s'             # the portal's page and the API it reads its state with
+PORTAL_ASSET_RATE = '100r/s'      # the portal's own files: a page load fetches dozens at once (burst twice this)
+# where Authelia's portal is sent a password or a second factor, or starts a password reset: the only paths sfp_signin limits
+SIGNIN_PATHS = '"^/api/(firstfactor|secondfactor|reset-password)(/|$)"'
+# Authelia's portal files (4.39): its scripts and styles under /static/, its translations, and the few files at the top
+PORTAL_ASSETS = '"^/(static/|locales/|favicon\\.ico$|logo\\.png$|manifest\\.json$|robots\\.txt$)"'
 IDENTITY = ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email')
 NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec', 'device', 'user')   # what a rule can match that Authelia cannot see
 HTTP_PROTOCOLS = ('http', 'https')
@@ -893,21 +899,48 @@ def portal_rules(resources: list[dict]) -> list[dict]:
 
 def portal_conf(portal: dict, resources: list[dict], lists: dict) -> str:
     """http/_signin.conf: the sign-in portal of this exit on its own domain (login-set), behind its own rules (portal_rules), WAF
-    (modsec/_signin.conf) and rate limit, proxied to the exit's Authelia."""
+    (modsec/_signin.conf) and rate limits, proxied to the exit's Authelia.
+
+    The portal is three locations, so that opening it can never get a visitor banned (issue #24):
+
+        sign-in   the endpoints a password or a second factor is sent to (SIGNIN_PATHS): the WAF, and the strict sign-in rate
+                  (sfp_signin), whose refusals are logged for CrowdSec as before: a guessing visitor is banned
+        assets    the portal's own files (PORTAL_ASSETS: its scripts, styles, fonts, pictures, translations), GET and HEAD only and
+                  no body: no WAF (nothing a visitor sends reaches a rule's target there, and the CRS took a script's name with
+                  "Password" in it for an attack), a rate (sfp_assets) loose enough for the dozens a page load fetches at once, and
+                  nothing in the error log or CrowdSec's access log
+        the rest  the page and the API it reads its state with: the WAF, and a page rate (sfp_portal) whose refusals are not in the
+                  error log, so CrowdSec's req-limit scenario never reads a page load as an attack
+    """
     domain = _domain(portal['portal'])
     stem = 'sfp_signin'
     rules = accessrules.validate_rules(portal_rules(resources), 'http', None)
     r, burst = rate(SIGNIN_RATE)
+    pr, pburst = rate(PORTAL_RATE)
+    ar, aburst = rate(PORTAL_ASSET_RATE)
+    verdict = [f'        if (${stem}_verdict = close) {{ return 444; }}', f'        if (${stem}_verdict != allow) {{ return 403; }}']
+    waf = ['        modsecurity on;', '        modsecurity_rules_file @CONF@/modsec/_signin.conf;', '        modsecurity_transaction_id "$request_id";']
+    proxy = ['        include @CONF@/common/proxy.conf;', '        include @CONF@/common/identity-off.conf;',
+             '        include @CONF@/common/signin-proxy.conf;']
     out = [f'# the sign-in portal of this exit ({domain}): written by the edge controller. Who may reach it: whoever a sign-in rule could let in.',
            rule_blocks(stem, rules, lists), f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};',
+           f'limit_req_zone $binary_remote_addr zone=sfp_portal:5m rate={pr};',
+           f'limit_req_zone $binary_remote_addr zone=sfp_assets:5m rate={ar};',
            'server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
            f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
            '    set $sfe_resource "";', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;', '    set $sfe_rkey "";',
-           '    set $sfe_user "";', '    include @CONF@/common/server.conf;', '    location / {',
-           f'        if (${stem}_verdict = close) {{ return 444; }}', f'        if (${stem}_verdict != allow) {{ return 403; }}',
-           '        modsecurity on;', '        modsecurity_rules_file @CONF@/modsec/_signin.conf;', '        modsecurity_transaction_id "$request_id";',
-           f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
-           '        include @CONF@/common/identity-off.conf;', '        include @CONF@/common/signin-proxy.conf;', '    }', '}',
+           '    set $sfe_user "";', '    include @CONF@/common/server.conf;',
+           '    # sign-in attempts: the WAF and the strict rate, its refusals logged (CrowdSec bans whoever keeps guessing)',
+           f'    location ~ {SIGNIN_PATHS} {{', *verdict, *waf,
+           f'        limit_req zone={stem} burst={burst} nodelay;', *proxy, '    }',
+           '    # the portal\'s own files: fetched dozens at once by every page load. No WAF, a loose rate, never in CrowdSec\'s logs',
+           f'    location ~ {PORTAL_ASSETS} {{', *verdict, '        limit_except GET { deny all; }', '        modsecurity off;',
+           f'        limit_req zone=sfp_assets burst={aburst} nodelay;', '        limit_req_log_level info;',
+           '        access_log @LOGS@/access.json sfe_json;', '        proxy_pass_request_body off;',
+           '        proxy_set_header Content-Length "";', *proxy, '    }',
+           '    # the page and the API it reads its state with: the WAF, and a page rate whose refusals CrowdSec does not read as an attack',
+           '    location / {', *verdict, *waf,
+           f'        limit_req zone=sfp_portal burst={pburst} nodelay;', '        limit_req_log_level info;', *proxy, '    }', '}',
            'server {', '    listen 80;', f'    server_name {domain};', '    set $sfe_resource "";', '    set $sfe_verdict "";',
            '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";', '    include @CONF@/common/acme.conf;',
            '    location / { return 301 https://$host$request_uri; }', '}']

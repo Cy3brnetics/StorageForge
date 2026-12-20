@@ -2,6 +2,11 @@
 test_props_scripts uses, written where hand-made backups put one (an inline NAME=value, an option's value in both forms, a URL's password,
 a quoted sh -c command, an env file, a unit's Environment, a borgmatic, resticprofile or Kopia config), quoted as the shell, systemd, YAML or
 JSON would need it. None of it comes out of the host."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shlex
 import subprocess

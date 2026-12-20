@@ -9,6 +9,11 @@ names and types the viewer gives:
     /cluster/backup                                items with id, enabled, schedule, storage, vmid, all, exclude, mode, next-run
     /nodes/{node}/storage/{storage}/content        items with volid, vmid, ctime, size, format, protected, verification {state, upid}
 The SSH side of the comparison is the scan's own parser (runtimes/guests.parse_proxmox) on lines in the form the scan script prints."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import time
 from unittest.mock import patch
 from signin import sign_in

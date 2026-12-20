@@ -1,6 +1,11 @@
 """The notification center (notifications.py, roadmap section 12): every alert ranked in one list, what cannot be ignored, a snooze and
 a mute for what can, who is on it, and a history that outlives the alert. alerts.problems is replaced by what each test says is wrong,
 and alerts.send by a recorder: nothing is gathered from hosts and nothing is sent."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import tempfile
 import time

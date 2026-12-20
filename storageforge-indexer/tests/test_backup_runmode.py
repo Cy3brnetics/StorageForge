@@ -3,6 +3,11 @@ host and no key file, StorageForge's own tick starts each run on the step's sche
 expression), once when it is due and once to catch up after it was down, with the key and credentials on the signed runner's stdin, which
 storageforge-job reads into variables and hands to the tool through a pipe or its environment, never a file. A scheduled run acts as the
 person who last deployed the job, and stops with an alert when that person can no longer deploy or when a secret it needs is sensitive."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

@@ -1,6 +1,11 @@
 """The half of lab tier 19 (tests/lab/tiers_enclave.py) that runs without a lab: the tier loads, is registered the way the others are,
 names every check of roadmap section 14's Lab paragraph, and the Python it sends into the server's container and onto sf-ctl is Python.
 Whether the enclave does what the tier asks of it on the lab's controller is the lab's part, and that part has not run."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ast
 import os
 import sys

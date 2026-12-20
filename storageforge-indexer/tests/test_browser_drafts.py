@@ -1,6 +1,11 @@
 """A draft kept in the browser belongs to the account that wrote it (SF-80): the staged change plan and the planner's per-host
 design are stamped with the signed-in name, a second account on the same browser never sees them, and the first finds its own
 again. Drafts from before the stamp have no owner and are dropped. Needs Playwright and its Chromium, which CI installs."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import unittest

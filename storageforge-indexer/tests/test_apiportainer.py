@@ -7,6 +7,11 @@ Where the samples come from: Portainer's Go sources (github.com/portainer/portai
 api/http/handler/users/user_effective_access.go (endpointId, endpointName, roleId, roleName, accessLocation),
 api/http/handler/system/version.go (ServerVersion, ServerEdition CE/EE). The proxied container list is Docker Engine's own
 (Id, Names, Image, State, Status, Labels), as docs.docker.com documents GET /containers/json."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 
 try:

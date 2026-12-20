@@ -29,6 +29,11 @@ Needs Docker and the kernel's WireGuard module, and the image of test_sfnet_ring
 Everything it runs is named ring-p9-* (STORAGEFORGE_TEST_P9_PREFIX names another prefix; nine containers and three networks) and removed by name afterwards, also when it fails; the
 image is kept. About ten minutes."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import io
 import os

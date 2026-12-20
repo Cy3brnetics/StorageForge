@@ -2,6 +2,11 @@
 hold: once someone has enrolled, a key is made, brought in or rotated only with a token the enclave gave for a proof it checked itself,
 a password against a hash it holds or a FIDO2 assertion against a public key it holds and a challenge it made; the web app can neither
 make a token nor use an assertion twice; tries are limited inside; a token runs out by itself; and a lock-down is lifted only by a person."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import io

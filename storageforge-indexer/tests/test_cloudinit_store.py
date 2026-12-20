@@ -1,6 +1,11 @@
 """Cloud-init templates kept (design 2026-11-26-cloud-init-templates, CT-02): the store with its immutable versions, remove, the
 version a saved plan pins, the limits, the comparison in sentences, the API with cloudinit.edit and hosts.command, its audit rows that
 never hold a body, and the CLI. Runs on PostgreSQL too when STORAGEFORGE_TEST_PG is set (dbfactory)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

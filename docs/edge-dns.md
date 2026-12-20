@@ -153,7 +153,8 @@ the zone that has no address, and a `CAA` that leaves out Let's Encrypt for a na
 in the plan.
 
 **Managed records** are the ones the controller makes: a resource's record (`resource:<name>`), the nameservers and their glue
-(`ns`, `glue:<exit>`), a DNS-01 proof (`acme:<exit>`) or a key's change (`key:<name>`). Each is labelled with what made it. **Pin** one
+(`ns`, `glue:<exit>`), an exit's sign-in portal (`portal:<exit>`, [The sign-in](edge-exit.md#the-sign-in)), the remote devices'
+published DNS name (`device-dns:<exit>`), a DNS-01 proof (`acme:<exit>`) or a key's change (`key:<name>`). Each is labelled with what made it. **Pin** one
 and the controller stops changing it; **override** one (edit it) and it becomes yours, and the controller leaves it. Yours always
 win over the controller's. The nameservers and glue of a domain the exits serve are changed with the domain only.
 

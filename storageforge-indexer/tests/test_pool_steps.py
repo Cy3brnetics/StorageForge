@@ -2,6 +2,11 @@
 replaced or attached; md disks added, replaced and grown with the reshape watched; LUKS formatted, opened, closed and given a key, with
 the key on stdin and never on a command line. The Bash runs against stand-in zpool and mdadm that print what the real ones print, and
 against the real cryptsetup on an image file where it is installed (format, add-key and the key test need no root; open does)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shlex
 import shutil

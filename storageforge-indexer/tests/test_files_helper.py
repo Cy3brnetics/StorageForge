@@ -2,6 +2,11 @@
 folder, never below it; a cap with one record past it; names that are not UTF-8; symlinks reported, never followed; the deny list; a
 request that is not one. And SshTransport end to end through a stand-in ssh that runs the helper: the certificate, the pinned host
 key, the key exchange option, and the request on standard input, never on a command line."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import os
 import shutil

@@ -1,5 +1,10 @@
 """The 2026-11-25 bug hunt: injection through task and playbook fields, guards a path or an old account got around, ingest that one
 record could stall, and the proxy lookup that made every request wait on a slow resolver."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import socket

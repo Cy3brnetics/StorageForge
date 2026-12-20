@@ -8,6 +8,11 @@ storage network takes nothing else; and every SSH caller of a scanned host goes 
 RealSsh makes real connections: two addresses in 127.0.0.0/8, the host's own with nothing listening, and a second where a real sshd
 holds the pinned key (or, in the last test, another key).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import getpass
 import json
 import os

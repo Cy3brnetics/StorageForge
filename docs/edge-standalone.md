@@ -89,6 +89,14 @@ More users the same way: `authelia user add NAME --role operator|viewer` (or `--
 `authelia user remove NAME`, `authelia user list`. These work with Authelia stopped: they are the break-glass way in, along with the
 rest of the command line, which needs no sign-in.
 
+**How long a sign-in lasts.** 8 hours at most, and 30 minutes without use. Authelia's "remember me" is off, since a remembered
+session would last a month and skip the inactivity limit. An open page asks the controller for its status every 30 seconds, and the
+sign-in service counts each of those as use, so the page also watches for input itself: after 5 minutes with no mouse, keyboard
+or touch input it stops asking, and after 15 minutes it shows "signing out in 60 s", then signs you out at the sign-in service and
+empties itself; reload to sign in again. Input in another tab of the page keeps you signed in, and signing out in one tab empties
+the others. `authelia idle --minutes N` sets the 15 minutes (5 to 30); open pages take it when reloaded. Applying a plan asks for
+a fresh second factor every time, idle or not.
+
 ## Roles
 
 A user's Authelia groups give them a role here. The highest mapped role wins; a user in no mapped group is refused.

@@ -2,6 +2,11 @@
 real rsync on temporary folders and stand-ins for btrfs, zfs, systemctl, docker, df, mountpoint and sleep that log
 what they were asked. Guards, conditions, Try and Stop, rotating backups, verifying, snapshots and their pruning,
 services and the rest. Nothing here needs root, a pool or a network."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import socket
 import subprocess

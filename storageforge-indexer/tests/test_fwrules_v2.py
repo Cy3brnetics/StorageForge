@@ -6,6 +6,11 @@ Text checks first, then the program in bash against the real nft of a network na
 `boot` stand for a reboot, as in test_wave_net), packets injected across the forward chain, and the same again in a container that
 Docker really restarts.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

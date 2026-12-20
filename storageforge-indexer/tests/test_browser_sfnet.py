@@ -1,5 +1,10 @@
 """The StorageForge network's page in a real browser (roadmap section 2.1): make the network, add members, see what the readings
 confirm, rotate a key, remove a member, save the plan, and the findings. Needs playwright and its chromium."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import tempfile

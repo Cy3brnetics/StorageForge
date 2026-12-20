@@ -1,5 +1,10 @@
 """The store of host readings (readings.py, BE-66): one save, get, data and last_at for the security, infrastructure, device and
 package readings, which security.py, inframeasure, netdevice, secplus, the console and the map share."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import tempfile

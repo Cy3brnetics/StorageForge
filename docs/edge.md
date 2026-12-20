@@ -87,8 +87,10 @@ Each item follows what StorageForge sees, by itself, while it is on screen:
   (`ns1.<domain>` is the first nameserver exit's address, and so on; one exit is `ns1` and `ns2` both, with a warning that it is
   one server), each with a copy button; and its DS records once the edge controller reports them (after DNSSEC is turned on for
   the domain on its page).
-- **DNS records to add by hand**, for a resource whose domain's DNS is kept by hand (its name to its active exits' addresses), and
-  the edge controller's name on the LAN when its page is published on a LAN address.
+- **DNS records to add by hand**, for a resource whose domain's DNS is kept by hand (its name to its active exits' addresses),
+  the edge controller's name on the LAN when its page is published on a LAN address, and what the edge controller reports it
+  cannot write itself: an exit's sign-in portal on a domain whose DNS is not kept there or is kept by hand. A record that appears
+  after the item was marked done asks again.
 - **The edge controller's page**: its address, the SHA-256 of its certificate to compare with what the browser shows, the first
   admin to sign in as, and the second factor to register. The one-time code that registration asks for is written on the edge
   controller's host, and the edge controller's admin API does not hand it out: read it there with

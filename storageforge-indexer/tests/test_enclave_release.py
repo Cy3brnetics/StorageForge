@@ -3,6 +3,11 @@ socket file. What must hold: a secret with a policy is released only for the ste
 cannot be changed or left out in the database; a secret marked sensitive takes a step-up the enclave checks; every release is an entry
 of the audit log that the enclave wrote and signed, which today's vault verifies byte for byte; a release that is not written, and a
 log that was cut short, no longer end where the enclave says, and nothing is released into a cut log until a person accepts it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import io
 import json
 import os

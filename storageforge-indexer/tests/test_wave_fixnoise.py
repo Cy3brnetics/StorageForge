@@ -20,6 +20,11 @@ The patterns here are derived from the base patterns by that rule and compared w
 token by token from the derived pattern. Python's cryptography cannot encapsulate with fixed randomness, so the vectors' second messages
 are read (and every value they lead to checked), not written; the live checks against agenttunnel.py cover the writing side.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import hmac

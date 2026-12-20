@@ -642,11 +642,18 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         probe.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
+    edgenode.clear_ready(run_dir())
+    failed_before = edgenode.failed_serial(n)
+    started = (True, 'nothing to take yet')
     back = n.restore()
     if back is not None:
         print(f'edge site: the set in use: {back[1]}', file=out)
+        started = back
     if (Path(n.state['root']) / 'current' / edgesites.TARGETS_FILE).exists():
-        print(f'edge site: {reload(state, Path(n.state["root"]))[1]}', file=out)
+        took = reload(state, Path(n.state['root']))
+        print(f'edge site: {took[1]}', file=out)
+        if started[0]:
+            started = took
     transport = heard_transport(n.transport(), dns)
     shipper = logship.Shipper(state, logs_dir(state), lambda: ship_status(state, dns))
 
@@ -656,8 +663,13 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         got = shipper.once(n, transport)
         if got is not None and not got['ok']:
             print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
+    def mark(pulled: bool) -> None:
+        try:
+            edgenode.mark_ready(run_dir(), n, started, failed_before, pulled)
+        except OSError as exc:
+            print(f'edge site: its readiness could not be written: {exc}', file=out)
     dns.sync(Path(n.state['root']) / 'current', n.name)
-    edgenode.pull_loop(n, transport, every, out=out, after=ship)
+    edgenode.pull_loop(n, transport, every, out=out, after=ship, mark=mark)
     return 0
 
 
@@ -697,6 +709,44 @@ def status(state: Path) -> dict:
     return out
 
 
+# ── ready: what the host's updater waits for after it restarts the connector ──
+HANDSHAKE_FRESH = 300       # seconds: WireGuard shakes hands again every 2 minutes while traffic flows, and the pulls are traffic
+
+
+def tunnel_up(state: Path, data: dict, now: int | None = None) -> tuple[bool, str]:
+    """Whether the edge network is up: this round's pull reached the controller (over the edge network, once the connector has
+    moved there), and when the set in use has an edge network interface, an exit shook hands on it lately."""
+    now = int(now if now is not None else time.time())
+    if not data.get('pulled'):
+        return False, 'the controller did not answer its last pull'
+    n = edgenode.Node(state)
+    try:
+        iface = json.loads((Path(n.state['root']) / 'current' / edgenet.NET_FILE).read_text()).get('iface')
+    except (OSError, ValueError):
+        iface = None
+    if not iface:
+        return True, 'the controller answered its last pull (no edge network interface in the set in use)'
+    fresh = [h for h in handshakes(iface) if h['at'] and now - h['at'] <= HANDSHAKE_FRESH]
+    if not fresh:
+        return False, f'no exit has shaken hands on {iface} in the last {HANDSHAKE_FRESH} seconds'
+    return True, f'the controller answered its last pull; {len(fresh)} handshake(s) on {iface} lately'
+
+
+def ready(state: Path, out=None) -> int:
+    """`ready`: the connector serves as this release, which docker/update/storageforge-update waits for before it keeps a
+    release: its loop has run since it started and lately, it took the set in use at the start and the newest bundle since,
+    and its tunnel is up. Exit status 1 at the first that does not hold."""
+    n = edgenode.Node(state)
+    every = float(_env('STORAGEFORGE_EDGE_PULL_EVERY', '60'))
+    seen = {}
+
+    def bundle():
+        ok, why, data = edgenode.loop_ready(run_dir(), n, every)
+        seen.update(data)
+        return ok, why
+    return edgenode.ready_cmd([('bundle', bundle), ('tunnel', lambda: tunnel_up(state, seen))], out)
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if 'link' in argv[:3] and argv[:argv.index('link')] in ([], ['--state'] + argv[1:2]):
@@ -716,8 +766,18 @@ def main(argv=None) -> int:
     d = sub.add_parser('render', help='print the firewall and nginx configuration a targets.conf makes')
     d.add_argument('file', nargs='?', help='a targets.conf (default: the set in use\'s)')
     sub.add_parser('status', help='the node and the firewall\'s counters')
+    edgenode.add_release_parser(sub)
+    sub.add_parser('ready', help='whether this connector serves as its release should (for the updater)')
     args = p.parse_args(argv)
     state = state_path(args.state)
+    if args.cmd == 'release':
+        return edgenode.release_cmd(state, args.controller)
+    if args.cmd == 'ready':
+        try:
+            return ready(state)
+        except (edgenode.NodeError, OSError, ValueError, KeyError) as exc:
+            print(f'not ready: {exc}')
+            return 1
     try:
         if args.cmd == 'run':
             return run(state, args.root, args.every)

@@ -5,6 +5,11 @@ What is real: agentview.js, run by node against a small DOM made here (elements,
 from a table, so each test clicks the page's own buttons and looks at the requests it sent and what it showed; the database on SQLite and
 PostgreSQL; the routes through Flask's test client with real accounts and the password window; the command line's own main(); the audit
 chain. What stands in: anything that would reach a host (sfagent.install, lifecycle, remove, agentguard.check)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

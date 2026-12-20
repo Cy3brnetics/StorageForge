@@ -11,7 +11,8 @@ them (edge.deploy), the edge controller's last status (edgeconnection's cache) a
     registrar  for each domain whose nameservers are the exits: the NS records and the glue (ns1.<domain> = the first nameserver
                exit's address, ...; one exit is ns1 and ns2 both), and the DS records once the edge controller reports them
     dns        for a resource whose domain's DNS is kept by hand (or not named in the wizard): its records, to the exits' addresses;
-               and the edge controller's name on the LAN, when its page is published on a LAN address
+               the edge controller's name on the LAN, when its page is published on a LAN address; and what the edge controller
+               reports it cannot write itself (dns_by_hand: an exit's sign-in portal on a domain it does not host)
     page       the edge controller's page: its address, the certificate's SHA-256 to compare, the first admin, and how to read the
                one-time code its second-factor registration asks for (the edge controller's admin API does not give it)
     followup   the plan "Edge: the rest, once the exits have joined"
@@ -158,7 +159,7 @@ def _under(name: str, zone: str) -> bool:
     return name == zone or name.endswith('.' + zone)
 
 
-def _dns_item(answers: dict) -> dict | None:
+def _dns_item(answers: dict, data: dict | None = None) -> dict | None:
     r = answers.get('resource') or None
     doms = answers.get('domains') or []
     ctl = answers.get('controller') or {}
@@ -179,6 +180,14 @@ def _dns_item(answers: dict) -> dict | None:
             ip = None
         if ip is not None and not ip.is_loopback and not ip.is_unspecified:
             records.append(_rr(ctl['domain'], _addr_type(bind), bind, where='public' if ip.is_global else 'lan', of='the edge controller\'s page'))
+    # what the edge controller reports it cannot put in place itself (an exit's sign-in portal whose domain it does not host)
+    seen = {(x['name'], x['type'], x['value']) for x in records}
+    for x in (data or {}).get('dns_by_hand') or []:
+        if isinstance(x, dict) and x.get('name') and x.get('type') in ('A', 'AAAA') and x.get('value'):
+            k = (str(x['name']), x['type'], str(x['value']))
+            if k not in seen:
+                seen.add(k)
+                records.append(_rr(k[0], k[1], k[2], where='public', of=str(x.get('of') or ''), **({'exit': x['exit']} if x.get('exit') else {})))
     if not records:
         return None
     return _item('dns', 'action', 'DNS records to add by hand',
@@ -266,12 +275,12 @@ def status(conn) -> dict:
     main = [p for p in states if p['id'] != setup.get('followup')]
     main_done = all(p['state'] == 'done' for p in main)
     exits = _exits_item(answers, view, bool(main) and main_done)
-    items = [_plans_item(main), exits, _registrar_item(answers, data), _dns_item(answers), _page(conn, answers, row),
+    items = [_plans_item(main), exits, _registrar_item(answers, data), _dns_item(answers, data), _page(conn, answers, row),
              _followup_item(setup, states, main_done and exits['status'] == 'done'), _resource_item(conn, answers, view)]
     items = [i for i in items if i is not None]
     marked = set(setup.get('done') or [])
     for i in items:
-        if i['markable'] and i['id'] in marked and i['status'] != 'done':
+        if i['markable'] and i['id'] in marked and i['status'] != 'done' and _mark_holds(setup, answers, i):
             i.update(status='done', marked=True)
     return {'active': True, 'done': all(i['status'] == 'done' for i in items), 'saved_at': setup.get('saved_at'), 'saved_by': setup.get('saved_by'),
             'status_at': view['status'].get('at'), 'status_ok': view['status'].get('ok'), 'items': items}
@@ -294,6 +303,21 @@ def _marked_what(answers: dict | None, item: str):
         r = a.get('resource') or {}
         return (r.get('name'), r.get('domain'))
     return None
+
+
+def _records_of(item: dict | None) -> list[list[str]]:
+    return [[str(r['name']), str(r['type']), str(r['value'])] for r in (item or {}).get('records') or []]
+
+
+def _mark_holds(setup: dict, answers: dict, item: dict) -> bool:
+    """Whether a person's mark still covers the item: for dns, only the records there were when it was marked (dns_marked; a mark from
+    before that covers the wizard's own records), so a record the edge controller reports later (a sign-in portal) asks again."""
+    if item['id'] != 'dns':
+        return True
+    covered = setup.get('dns_marked')
+    if not isinstance(covered, list):
+        covered = _records_of(_dns_item(answers))
+    return all(r in covered for r in _records_of(item))
 
 
 def kept_marks(conn, new_answers: dict) -> list[str]:
@@ -321,7 +345,12 @@ def mark(conn, item: str, done: bool, actor: str) -> dict:
     if item not in MARKABLE:
         raise edgedeploy.DeployError(f'only {", ".join(MARKABLE)} are marked done by hand: the others follow what this controller sees')
     have = [x for x in setup.get('done') or [] if x != item] + ([item] if done else [])
-    alerts.set_setting(conn, edgeconnection.SETUP_KEY, {**setup, 'done': have}, actor)
+    more = {}
+    if item == 'dns':           # what the person saw: a record that comes later (_mark_holds) is not covered by this mark
+        answers = alerts.get_setting(conn, edgedeploy.DEPLOY_KEY)
+        data = ((edgeconnection.cached(conn) or {}).get('data') or {})
+        more['dns_marked'] = _records_of(_dns_item(answers, data)) if done and isinstance(answers, dict) else None
+    alerts.set_setting(conn, edgeconnection.SETUP_KEY, {**setup, 'done': have, **more}, actor)
     return status(conn)
 
 

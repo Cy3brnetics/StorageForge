@@ -1,4 +1,9 @@
 """VMs from cloud images: the catalog, VM specs, the vm-create step's checks and its script against stand-in libvirt tools."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import json
 import os

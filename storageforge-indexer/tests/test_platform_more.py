@@ -1,5 +1,10 @@
 """Firewall writer, path queries, what-if, designs, and the operator's security policy. The writer runs for real against real nft and
 iptables in a throwaway network namespace, a token's signatures are made with a real key, and evidence is checked with ssh-keygen."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

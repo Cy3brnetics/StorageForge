@@ -1,5 +1,10 @@
 """Random tests of the capacity maths (capacity.py) and of who may call which route (permissions.py). test_capacity_vectors.py pins figures that the
 planner's JavaScript must also reach; these say what must hold for any pool: every byte of raw space is counted once, and never less than nothing is usable."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from props import HAVE, given, st

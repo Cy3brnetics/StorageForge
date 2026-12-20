@@ -95,6 +95,8 @@
       <button id="advshow" class="btn sm" type="button">Show advanced options</button></p>
   </div>
   <div id="toast" role="status" aria-live="polite" hidden></div>
+  <div id="idlewarn" role="alert" popover="manual" hidden><span id="idletext"></span>
+    <button id="idlestay" class="btn sm pri" type="button">Stay signed in</button></div>
 
   <section id="tab-nodes" class="tab-body">
     <div id="summary" class="metrics"></div>
@@ -286,7 +288,7 @@
     <table id="mondns"><thead><tr><th>Exit</th><th>Device</th><th>Questions</th><th>No such name</th><th>Refused</th><th>Failed</th></tr></thead><tbody></tbody></table>
         </div>
 <h2>Exits and sites</h2>
-    <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Last pull</th><th class="adv">Bundle applied / made</th><th class="adv">Tunnel handshakes</th><th>Certificates</th><th class="adv">Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
+    <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Release</th><th>Last pull</th><th class="adv">Bundle applied / made</th><th class="adv">Tunnel handshakes</th><th>Certificates</th><th class="adv">Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
     <div class="card adv">
       <h2>Where alerts go</h2>
       <p class="muted">A webhook gets a JSON post; an email goes through your SMTP server over STARTTLS. The SMTP password and the webhook's
@@ -638,6 +640,11 @@
       difference is shown and waits for you: it is never overwritten silently. An internal domain is answered on private networks only,
       to remote devices by their exit and on the LAN by the controller (or the server it is pushed to).</p></details>
     <table id="domains"><thead><tr><th>Domain</th><th>Kind</th><th>Where its DNS lives</th><th class="adv">Nameservers</th><th>Certificates</th><th>Resources</th><th>State</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="dnsbyhand" class="card" hidden>
+      <h2>DNS records to add by hand</h2>
+      <p class="muted">Their domain's DNS is not kept here, or is kept by hand: add them where it lives.</p>
+      <table id="dnsbyhandlist"><thead><tr><th>Name</th><th>Type</th><th>Value</th><th>For</th></tr></thead><tbody></tbody></table>
+    </div>
 
     <div id="zone" class="card" hidden>
       <h2 id="zonetitle">Records</h2>

@@ -3,6 +3,11 @@
 These run the real wrapper with a real ssh-keygen, through a transport that behaves as a remote one does (signing on, ssh's exit
 codes) but runs sh on this machine, so nothing here needs a second host. A second transport changes a byte on the way, the way
 someone between the hosts would."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess

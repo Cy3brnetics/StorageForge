@@ -2,6 +2,11 @@
 before anything is saved; staging saves a change plan and says nothing ran; a cancelled action or removal dialog sends nothing and does
 not redraw the page; the WireGuard peer manager's action saves a wg-peer step; the custom entry editor checks an entry and shows the
 command that signs it on the operator's own machine."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import threading
 import time

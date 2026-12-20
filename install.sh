@@ -84,7 +84,11 @@ Usage: install.sh [options]
                        The name on your tailnet is not given here: it is added once the stack has joined
   --no-start           clone and configure, but do not build or start
   --auto-update        also install a systemd timer that installs each new signed release of this branch
-                       (main, or the --branch you name), checked against the release key in the repository
+                       (main, or the --branch you name), checked against the release key in the repository. With --edge
+                       or --exit too: an exit or a site never takes a release newer than its edge controller's
+  --update-window HH:MM-HH:MM
+                       with --auto-update: install only between these times (this machine's clock; it may run past
+                       midnight). An exit's default is 03:00-05:00, its quiet hours: installing restarts it
   --features LIST      the features to turn on, separated by commas; the rest are off (default: all on). Also
                        "all" or "none". They are: backups (needs moves), moves, schedule, planner, workloads,
                        toolbox (needs workloads), network, sfnet, hostlogs, agent. Change them later in Admin → Features
@@ -182,7 +186,7 @@ prune_build_cache() {
 main() {
     prune_cache=${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}
     case $prune_cache in 0|1) ;; *) die "STORAGEFORGE_PRUNE_BUILD_CACHE must be 0 or 1" ;; esac
-    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0
+    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; auto=0; update_window=''
     features=''; display_name=''; logo=''; site_name=''; admin_user=''; admin_email=''; admin_pw=''; auth_domain=''; auth_domains=''
     edge=0; bind=''; domain=''; edge_public=0
     exit_node=0; exit_token=''; exit_tokenfile=''; exit_wg=''; exit_dev=''      # --exit: the token is read into exit_token, never argv
@@ -218,6 +222,7 @@ main() {
             --auth-domains) [ $# -ge 2 ] || die "--auth-domains needs a value"; auth_domains=$(domains_check "$2") || exit 1; shift 2 ;;
             --no-start) start=0; shift ;;
             --auto-update) auto=1; shift ;;
+            --update-window) [ $# -ge 2 ] || die "--update-window needs a value"; update_window=$2; shift 2 ;;
             --features) [ $# -ge 2 ] || die "--features needs a value"; features=$(features_check "$2") || exit 1; shift 2 ;;
             --display-name) [ $# -ge 2 ] || die "--display-name needs a value"; display_name=$2; shift 2 ;;
             --logo) [ $# -ge 2 ] || die "--logo needs a value"; logo=$2; shift 2 ;;
@@ -250,6 +255,10 @@ main() {
         esac
     done
     [ -n "$branch" ] && [ -n "$ref" ] && die "give --branch or --ref, not both"
+    if [ -n "$update_window" ]; then
+        [ "$auto" -eq 1 ] || die "--update-window is for --auto-update"
+        window_check "$update_window" || die "$aerr"
+    fi
     lxc_validate
     case $branch in ''|main|mcp|proxy|mcp-proxy|sf-files) ;; *) die "unknown branch '$branch': main, mcp, proxy, mcp-proxy or sf-files" ;; esac
     case $port in ''|*[!0-9]*) [ -z "$port" ] || die "--port takes a number" ;; esac
@@ -257,7 +266,6 @@ main() {
     if [ "$edge" -eq 1 ]; then
         [ "$postgres" -eq 0 ] || die "--postgres is for the StorageForge stack: SF Edge keeps its own SQLite database"
         [ "$localhost" -eq 0 ] || [ -z "$bind" ] || die "give --localhost or --bind, not both"
-        [ "$auto" -eq 0 ] || die "--auto-update is for the StorageForge stack: upgrade SF Edge by running this again with --edge"
         [ -z "$features$display_name$logo$site_name" ] || \
             die "--features, --display-name, --logo and --site-name are for the StorageForge stack"
         [ -z "$ts_keyfile$ts_host" ] && [ "$ts_yes" -eq 0 ] || \
@@ -770,10 +778,13 @@ install_edge() {
 
     compose="$DOCKER compose -f docker-compose.edge.yml"
     sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
+    auto_note=''
+    [ "${auto:-0}" -eq 0 ] || auto_update edge
 
     if [ "$start" -eq 0 ]; then
         say "Ready in $app. Start it with: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml up -d --build"
         [ -z "${admin_user:-}" ] || say "Then make its first admin: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml exec edge storageforge-edge authelia user add $admin_user --role admin"
+        [ "${auto:-0}" -eq 0 ] || say "Then turn on automatic updates with: ${SUDO:+$SUDO }systemctl enable --now storageforge-edge-update.timer"
         return 0
     fi
 
@@ -815,6 +826,9 @@ $second"
    Its page is published on this machine only. For a browser elsewhere, run this installer again with
    --edge --bind <this machine's LAN or Tailscale address>."
 
+    upgrade=${auto_note#?}         # the note starts with a new line
+    [ -n "$upgrade" ] || upgrade="To upgrade later, run this installer again with --edge, or with --edge --auto-update to have it done each
+hour. Update the controller first, then its exits and sites: they never take a release newer than the controller runs."
     prune_build_cache
     cat <<EOF
 
@@ -836,7 +850,7 @@ $admin
 
 5. Enrol each site the same way (a token, then its container on the site), then publish a resource (Resources).
 
-To upgrade later, run this installer again with --edge.
+$upgrade
 
 SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
@@ -873,7 +887,7 @@ exit_validate() {
         return 0
     fi
     [ "$edge" -eq 0 ] || die "give --edge or --exit, not both: each is installed on its own"
-    [ "$postgres$localhost$auto" = 000 ] || die "--postgres, --localhost and --auto-update are for the StorageForge stack, not an exit"
+    [ "$postgres$localhost" = 00 ] || die "--postgres and --localhost are for the StorageForge stack, not an exit"
     [ -z "$port" ] || die "--port is for the StorageForge stack: an exit publishes 80 and 443"
     [ -z "$features$display_name$logo$site_name$admin_user$admin_email$auth_domain$auth_domains" ] || \
         die "--features, --display-name, --logo, --site-name, --admin-user, --admin-email and --auth-domain are for the StorageForge stack, not an exit"
@@ -949,8 +963,11 @@ install_exit() {
     fi
     sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
     run="cd $ed && ${sudo_prefix}docker compose $* --env-file .env"
+    auto_note=''
+    [ "${auto:-0}" -eq 0 ] || auto_update exit
     if [ "$start" -eq 0 ]; then
         say "Ready in $ed. Start it with: $run up -d --build"
+        [ "${auto:-0}" -eq 0 ] || say "Then turn on automatic updates with: ${SUDO:+$SUDO }systemctl enable --now storageforge-exit-update.timer"
         return 0
     fi
     say "Building and starting the exit (the first build takes a while: nginx, ModSecurity and the rest are built from source)"
@@ -966,6 +983,9 @@ install_exit() {
     done
     udp="$exit_wg/udp${exit_dev:+, $exit_dev/udp}, $EXIT_RELAY_FIRST-$((EXIT_RELAY_FIRST + EXIT_RELAY_PORTS - 1))/udp"
     tcp='80/tcp, 443/tcp'; [ "$exit_ns" != yes ] || tcp='80/tcp, 443/tcp, 53/tcp, 53/udp'
+    upgrade=${auto_note#?}
+    [ -n "$upgrade" ] || upgrade="To upgrade later, run this installer again with --exit, or with --exit --auto-update to have it done in its
+quiet hours (03:00-05:00, or --update-window)."
     prune_build_cache
     cat <<EOF
 
@@ -978,7 +998,7 @@ and nothing else. Its token is in $tokf, which only root reads, and on no comman
    Its status: $run exec exit storageforge-edge-exit status
 3. Publish a resource on the controller (Resources) and give it this exit (docs/edge-exit.md).
 
-To upgrade later, run this installer again with --exit.
+$upgrade
 SF Edge's exit is not lab-tested on the internet yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
 }
@@ -1126,9 +1146,23 @@ edge_admin() {
     return 1
 }
 
+# window_check HH:MM-HH:MM: an --update-window (why not in $aerr)
+window_check() {
+    aerr=''
+    printf '%s' "$1" | grep -Eqx '([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]' && return 0
+    aerr="--update-window is HH:MM-HH:MM, such as 03:00-05:00, not $1"
+    return 1
+}
+
 # --auto-update: docker/update/storageforge-update as a systemd service and hourly timer, for this folder and channel. It installs
 # only a newer release tag of the channel, signed by a key in docker/update/release_signers (docs/operations.md, "Updates").
+# auto_update [ROLE]: stack (storageforge-update.*), edge (SF Edge's controller, storageforge-edge-update.*) or exit
+# (storageforge-exit-update.*): each its own units, so one host can hold more than one. An exit's window is 03:00-05:00 by default.
 auto_update() {
+    role=${1:-stack}
+    case $role in stack) uname=storageforge-update ;; *) uname=storageforge-$role-update ;; esac
+    update_window=${update_window:-}
+    [ "$role" != exit ] || [ -n "$update_window" ] || update_window=03:00-05:00
     units=${STORAGEFORGE_UNIT_DIR:-/etc/systemd/system}
     command -v systemctl >/dev/null 2>&1 || die "--auto-update needs systemd (systemctl is missing)"
     [ "$DOCKER" = docker ] || die "--auto-update runs Docker as the account that installed it, and yours reaches Docker only through sudo. Add it to the docker group, or run this as root."
@@ -1138,12 +1172,15 @@ auto_update() {
     if [ ! -w "$units" ]; then
         if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; else die "cannot write to $units: run this as root"; fi
     fi
-    say "Installing automatic updates of the $channel releases ($units/storageforge-update.timer)"
+    grep -q STORAGEFORGE_UPDATE_ROLE "$app/docker/update/storageforge-update" || [ "$role" = stack ] || \
+        die "$target's updater cannot update SF Edge's parts: --auto-update with --edge or --exit needs a newer release or branch"
+    label=$channel; [ "$role" = stack ] || label="$channel, SF Edge $role"
+    say "Installing automatic updates of the $channel releases ($units/$uname.timer)"
     unit=$(mktemp)
     cat > "$unit" <<UNIT
 # Installs the newest signed $channel release in $app (install.sh --auto-update). docs/operations.md "Updates".
 [Unit]
-Description=Install the newest release ($channel)
+Description=Install the newest release ($label)
 Wants=network-online.target
 After=network-online.target docker.service
 
@@ -1154,17 +1191,26 @@ Environment=STORAGEFORGE_DIR=$app
 Environment=STORAGEFORGE_UPDATE_CHANNEL=$channel
 Environment=STORAGEFORGE_UPDATE_SIGNERS=$signers
 Environment=STORAGEFORGE_PRUNE_BUILD_CACHE=$prune_cache
-ExecStart=$app/docker/update/storageforge-update apply
 UNIT
-    $SUDO install -m 644 "$unit" "$units/storageforge-update.service"
+    [ "$role" = stack ] || printf 'Environment=STORAGEFORGE_UPDATE_ROLE=%s\n' "$role" >> "$unit"
+    [ -z "$update_window" ] || printf 'Environment=STORAGEFORGE_UPDATE_WINDOW=%s\n' "$update_window" >> "$unit"
+    printf 'ExecStart=%s/docker/update/storageforge-update apply\n' "$app" >> "$unit"
+    $SUDO install -m 644 "$unit" "$units/$uname.service"
     rm -f "$unit"
-    $SUDO install -m 644 "$app/docker/update/storageforge-update.timer" "$units/storageforge-update.timer"
+    $SUDO install -m 644 "$app/docker/update/storageforge-update.timer" "$units/$uname.timer"
     $SUDO systemctl daemon-reload
+    when='each hour'
+    [ -z "$update_window" ] || when="each hour between ${update_window%-*} and ${update_window#*-}"
+    case $role in
+        edge) what="SF Edge's controller takes each newer signed $channel release; its exits and sites follow it, never ahead" ;;
+        exit) what="this exit takes each newer signed $channel release its edge controller runs already, and goes back if it is not healthy" ;;
+        *) what="a newer signed $channel release is installed" ;;
+    esac
     if [ "$start" -eq 1 ]; then
-        $SUDO systemctl enable --now storageforge-update.timer
+        $SUDO systemctl enable --now "$uname.timer"
         auto_note="
-Automatic updates are on: each hour, a newer signed $channel release is installed. Turn them off with:
-  ${SUDO:+$SUDO }systemctl disable --now storageforge-update.timer"
+Automatic updates are on: $when, $what. Turn them off with:
+  ${SUDO:+$SUDO }systemctl disable --now $uname.timer"
     fi
 }
 
@@ -1721,6 +1767,7 @@ lxc_run_inside() {
     case ${auth_domains:-} in '') ;; *) set -- "$@" --auth-domains "$auth_domains" ;; esac
     [ "$start" -eq 1 ] || set -- "$@" --no-start
     [ "$auto" -eq 0 ] || set -- "$@" --auto-update
+    [ -z "${update_window:-}" ] || set -- "$@" --update-window "$update_window"
     [ -z "$features" ] || set -- "$@" --features "$(features_csv "$features")"
     [ -z "$display_name" ] || set -- "$@" --display-name "$display_name"
     if [ -n "$logo" ]; then
@@ -2308,6 +2355,7 @@ answer() {
         localhost) yes_no "$v" || return 1; localhost=$yn ;;
         prune_build_cache) yes_no "$v" || return 1; prune_cache=$yn ;;
         auto_update) yes_no "$v" || return 1; auto=$yn ;;
+        update_window) window_check "$v" || return 1; update_window=$v ;;
         port)
             case $v in ''|*[!0-9]*) aerr="port is a number from 1 to 65535, not $v"; return 1 ;; esac
             if [ "$v" -lt 1 ] || [ "$v" -gt 65535 ]; then aerr="port is a number from 1 to 65535, not $v"; return 1; fi
@@ -2397,6 +2445,7 @@ write_answers() {
         [ -z "$features" ] || printf 'features=%s\n' "$(features_csv "$features")"
         printf 'prune_build_cache=%s\n' "$(word "${prune_cache:-1}")"
         printf 'auto_update=%s\n' "$(word "$auto")"
+        [ -z "${update_window:-}" ] || printf 'update_window=%s\n' "$update_window"
         case $ts in
             join)
                 printf 'tailscale=yes\n'
@@ -2875,6 +2924,7 @@ reproduce() {
     [ -z "$admin_user" ] || printf ' --admin-user %s' "$(q "$admin_user")"
     [ -z "$admin_email" ] || printf ' --admin-email %s' "$(q "$admin_email")"
     [ "$auto" -eq 0 ] || printf ' --auto-update'
+    [ -z "${update_window:-}" ] || printf ' --update-window %s' "$update_window"
     [ -z "$features" ] || printf ' --features %s' "$(features_csv "$features")"
     if [ "$ts" = join ]; then
         [ -z "$ts_keyfile" ] || printf ' --tailscale-authkey-file %s' "$(q "$ts_keyfile")"

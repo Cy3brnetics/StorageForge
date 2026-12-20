@@ -13,6 +13,11 @@ with his factor, he adds another with no code. No warm-up: the app finds the pro
 
     STORAGEFORGE_TEST_SETUP_DOCKER=1 PYTHONPATH=$PWD:$PWD/tests python -m unittest test_setup_docker"""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime
 import json

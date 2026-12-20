@@ -3,6 +3,11 @@ choice of 2026-11-20), each path kept there under its whole path and the date. O
 it is copied there and only then gone from where it was, and not moved at all when the trash has no room. A report changes
 nothing. A path counts as already trashed only when that very path is in the trash, however deep it was and whether or not the
 folder it was in is still there; a file of the same name trashed from another folder is not it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

@@ -8,6 +8,11 @@ host itself whichever address carries the connection, so another machine answeri
 RealSsh makes real connections: the network's range is put in 127.0.0.0/8, where every address is this machine, a real sshd
 listens on the host's network address only, and the host's normal address is one nothing answers at.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import getpass
 import json
 import os

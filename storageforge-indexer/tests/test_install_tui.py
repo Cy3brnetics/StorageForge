@@ -5,6 +5,11 @@ pseudo-terminal as a person would; the install location checks; and the command 
 
 Nothing here reaches the real home, Docker or systemd: every run has a temporary HOME, a stand-in docker, df, hostname and systemctl
 on its PATH, and clones a repository made in a temporary folder."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import atexit
 import json
 import os
@@ -298,7 +303,7 @@ class Options(Base):
                           (('--edge', '--tailscale-hostname', 'lab'), 'no Tailscale container'),
                           (('--edge', '--admin-user', 'bad name'), 'account name'),
                           (('--edge', '--features', 'moves'), 'for the StorageForge stack'),
-                          (('--edge', '--auto-update'), '--auto-update is for the StorageForge stack'),
+                          (('--edge', '--update-window', '03:00-05:00'), '--update-window is for --auto-update'),
                           (('--edge', '--bind', '8.8.8.8'), 'never on the internet by default'),
                           (('--edge', '--bind', '0.0.0.0'), 'every address of this machine'),
                           (('--edge', '--bind', '2001:db8::1'), '--edge-public'),
@@ -350,6 +355,23 @@ class Options(Base):
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('sh') and os.uname().sysname == 'Linux', 'needs git, sh and Linux')
 class NonInteractive(Base):
+    def test_the_edge_controller_alone_updates_itself_with_its_own_timer(self):
+        """issue #20: --edge --auto-update, the same signed-release updater as the stack's, as SF Edge's controller"""
+        (self.upstream / 'storageforge-indexer' / 'docker-compose.edge.yml').write_text('services: {}\n')
+        git(self.upstream, 'add', '-A')
+        git(self.upstream, 'commit', '-q', '-m', 'edge')
+        got = self.install('--dir', str(self.dir), '--edge', '--branch', 'main', '--domain', 'edge.example.net', '--auto-update', '--no-start')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        app = self.dir / 'storageforge-indexer'
+        service = (self.units / 'storageforge-edge-update.service').read_text().splitlines()
+        for line in (f'Environment=STORAGEFORGE_DIR={app}', 'Environment=STORAGEFORGE_UPDATE_CHANNEL=main', 'Environment=STORAGEFORGE_UPDATE_ROLE=edge',
+                     f'ExecStart={app}/docker/update/storageforge-update apply'):
+            self.assertIn(line, service)
+        self.assertFalse([line for line in service if 'WINDOW' in line], 'the controller has no quiet window unless one is given')
+        self.assertTrue((self.units / 'storageforge-edge-update.timer').is_file())
+        self.assertEqual([c for c in self.calls() if c.startswith('systemctl')], ['systemctl daemon-reload'])
+        self.assertIn('systemctl enable --now storageforge-edge-update.timer', got.stdout)
+
     def test_without_the_new_options_nothing_new_is_done(self):
         got = self.install('--dir', str(self.dir))
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)

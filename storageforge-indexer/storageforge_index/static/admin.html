@@ -22,6 +22,7 @@
       <button type="button" data-sec="enclave">Enclave, Agent &amp; CA</button>
       <button type="button" data-sec="secrets">Secrets</button>
       <button type="button" data-sec="users">Users &amp; Roles</button>
+      <button type="button" data-sec="hostusers">Host Users</button>
       <span class="sf-group" data-group="audit">Controller</span>
       <button type="button" data-sec="audit">Audit Log &amp; Backups</button>
       <button type="button" data-sec="maintenance">Controller maintenance</button>
@@ -174,6 +175,20 @@
         </div>
       </section>
 
+      <section id="ad-sec-hostusers" class="stack" hidden>
+        <div class="card stack">
+          <h3>Accounts on the hosts</h3>
+          <p class="muted small">Linux accounts, and their Samba passwords, kept the same on every host set up for deploys. Each change is a signed deploy. New passwords download once as a CSV and are kept nowhere else: not on this server, in the deploy output or in the audit log. Only an account made from here is ever deleted, and a system account is never touched.</p>
+          <p id="hunohosts" class="st-warn small" hidden>No host is set up for deploys yet: accounts are saved, and made once a host is (<a href="/admin#/connections">Connections</a>).</p>
+          <div id="hutools" class="pve-toolbar"></div>
+          <p id="humsg" class="muted" role="status" hidden></p>
+          <div id="hucsv" class="linkbox" role="status" hidden></div>
+          <div id="hurun" class="stack" aria-live="polite" hidden></div>
+          <ol id="hulist" class="list"></ol>
+          <details id="huremoved" hidden></details>
+        </div>
+      </section>
+
       <section id="ad-sec-audit" class="stack" hidden>
         <div class="card stack">
           <div class="row wrap"><button id="verify" type="button" class="btn">Verify chain</button><span id="verified" class="muted"></span></div>
@@ -214,6 +229,7 @@
 <script src="/agentview.js"></script>
 <script src="/sshcaview.js"></script>
 <script src="/secretsview.js"></script>
+<script src="/hostusersview.js"></script>
 <script src="/apiconnview.js"></script>
 <script src="/deployaccess.js"></script>
 <script src="/pqsshview.js"></script>

@@ -952,11 +952,14 @@ def stage(conn, answers: dict | None, actor: str, remove: bool = False, db=None)
     if made['stage'] == 'deploy':
         from . import edgesetup
         kept = edgesetup.kept_marks(conn, made['answers'])        # read before the new answers replace the old
+        was = alerts.get_setting(conn, edgeconnection.SETUP_KEY)
+        dns_marked = was.get('dns_marked') if 'dns' in kept and isinstance(was, dict) else None
         alerts.set_setting(conn, DEPLOY_KEY, made['answers'], actor)
     plans = [{'id': changes.stage(conn, name, ts, actor), 'name': name} for name, ts in made['plans']]
     if made['stage'] == 'deploy':
         import time
         alerts.set_setting(conn, edgeconnection.SETUP_KEY, {'plans': plans, 'followup': next((p['id'] for p in plans if p['name'] == FOLLOWUP), None),
-                                                           'saved_at': int(time.time()), 'saved_by': actor, 'done': kept}, actor)
+                                                           'saved_at': int(time.time()), 'saved_by': actor, 'done': kept,
+                                                           **({'dns_marked': dns_marked} if dns_marked is not None else {})}, actor)
     return {'plan_id': plans[0]['id'], 'followup_id': plans[-1]['id'] if len(plans) > 1 else None, 'plans': plans, 'stage': made['stage'],
             'tasks': len(made['tasks']), 'notes': made['notes'], 'password_stored': stored}

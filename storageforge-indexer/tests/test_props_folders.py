@@ -1,5 +1,10 @@
 """Random tests of the folder analysis (folders.py). _noise decides which folders the file map and the folder views leave out; it became one
 regular expression for speed (tests/stress/hammer.py found it was 3 s of a host's file map), and must say exactly what the rules one by one say."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 from unittest import mock
 

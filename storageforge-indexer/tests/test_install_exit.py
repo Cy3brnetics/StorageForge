@@ -70,6 +70,10 @@ class Options(Base):
         self.refused('--exit', '--admin-user', 'alice', want='not an exit')
         self.refused('--exit', '--exit-token-file', str(self.secret_file('bad', 'sfe1.Secret Part with spaces')), want='not an SF Edge enrolment token')
         self.refused('--exit', '--exit-token-file', str(self.secret_file('open', TOKEN, 0o644)), want='chmod 600')
+        self.refused('--exit', '--postgres', want='not an exit')
+        self.refused('--exit', '--update-window', '03:00-05:00', want='--update-window is for --auto-update')
+        for w in ('3-5', '03:00', '24:00-01:00', '03:00-05:60', '03:00-05:00;id'):
+            self.refused('--exit', '--auto-update', '--update-window', w, want='HH:MM-HH:MM')
 
 
 @unittest.skipUnless(LINUX, 'needs git, sh and Linux')
@@ -114,6 +118,34 @@ class OnThisMachine(Base):
         self.assertEqual(tokf.read_text(), TOKEN + '\n')
         again = dict(x.split('=', 1) for x in envf.read_text().splitlines())
         self.assertEqual(again, env)
+
+    def test_auto_update_installs_the_exit_s_own_timer_in_its_quiet_hours(self):
+        """issue #20: the same signed-release updater as the stack, as SF Edge's exit, never ahead of its controller"""
+        tok = self.secret_file('tok', TOKEN)
+        got = self.install('--exit', '--exit-token-file', str(tok), '--exit-wg-port', '51820', '--branch', 'main', '--auto-update')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        app = self.dir / 'storageforge-indexer'
+        service = (self.units / 'storageforge-exit-update.service').read_text().splitlines()
+        for line in (f'Environment=STORAGEFORGE_DIR={app}', 'Environment=STORAGEFORGE_UPDATE_CHANNEL=main', 'Environment=STORAGEFORGE_UPDATE_ROLE=exit',
+                     'Environment=STORAGEFORGE_UPDATE_WINDOW=03:00-05:00', f'Environment=STORAGEFORGE_UPDATE_SIGNERS={app}/docker/update/release_signers',
+                     f'ExecStart={app}/docker/update/storageforge-update apply'):
+            self.assertIn(line, service)
+        self.assertEqual(service[-1], f'ExecStart={app}/docker/update/storageforge-update apply')
+        self.assertNotIn('STORAGEFORGE_UPDATE_TRUST_REMOTE', '\n'.join(service))
+        self.assertTrue((self.units / 'storageforge-exit-update.timer').is_file())
+        self.assertFalse((self.units / 'storageforge-update.service').exists(), 'the stack\'s units are not the exit\'s')
+        self.assertIn('systemctl enable --now storageforge-exit-update.timer', self.calls())
+        self.assertIn('Automatic updates are on: each hour between 03:00 and 05:00', got.stdout)
+        self.assertNotIn('To upgrade later', got.stdout)
+        got = self.install('--exit', '--branch', 'main', '--auto-update', '--update-window', '23:30-01:00')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('Environment=STORAGEFORGE_UPDATE_WINDOW=23:30-01:00', (self.units / 'storageforge-exit-update.service').read_text())
+
+    def test_without_auto_update_it_says_how_to_turn_it_on(self):
+        got = self.install('--exit', '--exit-token-file', str(self.secret_file('tok', TOKEN)), '--exit-wg-port', '51820', '--branch', 'main')
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('--exit --auto-update', got.stdout)
+        self.assertEqual(list(self.units.iterdir()), [])
 
     @unittest.skipUnless(shutil.which('docker') and subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode == 0,
                          'needs docker compose')

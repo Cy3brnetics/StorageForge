@@ -3,6 +3,11 @@ and offline. Each packaged entry passes the schema with the install method it sa
 publisher's SHA-256, its secrets declared and reaching the container as files; what the engine added for them (a container's command,
 small files it reads, secrets by _FILE paths) is checked here and run through Bash; and each adapter reads what the infrastructure
 reading of a host says, read-only, with its actions staged as plan steps."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import shutil
 import subprocess

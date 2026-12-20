@@ -1,5 +1,10 @@
 """qrsvg.terminal: a QR code a terminal shows with half-block characters, two module rows to a line. Read back character by character,
 it is exactly the module's own matrix (the one svg() draws) inside its quiet zone."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from storageforge_index import qrsvg

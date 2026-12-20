@@ -1,6 +1,11 @@
 """Connections on a scan and on the map (roadmap section 2): the collector's own lines run for real against stand-in tools, what
 they print is read, and the map is built from it. What must hold: each private network's peers are drawn, a scanned host confirmed
 and anything else a placeholder; a tunnel is drawn as public; and a tunnel's credential never leaves the host."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import subprocess
