@@ -29,6 +29,10 @@ Running deploys can be cancelled, with **Force stop** to end running SSH session
 
 **Update all hosts** installs operating system updates on every host set up for deploys, all at once. **Check for updates** shows what is waiting first. One host failing doesn't stop the others, and nothing reboots: hosts waiting for a reboot are marked. See [Deployments](../deployments.md#system-updates).
 
+## Pre-update snapshots
+
+Before a host's packages change, a snapshot of its whole root filesystem: before apt (and the Proxmox web UI's upgrade) and pacman runs, before **System updates**, and before `storageforge-update apply` installs a release. The scan's root filesystem picks how: a ZFS snapshot of the root dataset, a snapper pre/post pair or a read-only snapshot on btrfs, an LVM snapshot, or on plain ext4 and xfs a file-level copy with hard links, which is not atomic and says so. Retention keeps the newest few, a size guard skips (and alerts) when the pool is too full, and each snapshot is recorded with the packages or the release it came before. **Restore steps…** gives the commands to roll back, per backend and with the boot side; nothing rolls back by itself. Host menu, **Pre-update snapshots…**. See [Pre-update snapshots](../preupdate-snapshots.md).
+
 ## Deployed jobs
 
 A deployed move plan step becomes a job, `p<plan>-<step>`, run on its destination by `storageforge-job` from systemd timers. Each job has its own SSH key, limited by a forced command on the source, and its own report token.

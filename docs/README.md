@@ -31,6 +31,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 | [Planner](planner.md) | The design tool at `/planner`: devices, mounts, links, RAID, protection, export |
 | [Scanning and search](scanning-and-search.md) | What a scan reads, guardrails, incremental sync, read-only access, git and Docker discovery, search patterns |
 | [Plans and scripts](plans-and-scripts.md) | Staged changes, data moves, NFS/SMB shares and block-built storage tasks, and the scripts they produce |
+| [Pre-update snapshots](preupdate-snapshots.md) | A snapshot of a host's whole root before every system update, on ZFS, btrfs, LVM or plain ext4 and xfs, with retention, records, the Health line and the steps to roll back |
 | [Backup jobs](backup-jobs.md) | Snapshots of a folder in a restic, Borg or Kopia repository (a folder of the host, another StorageForge host, or a storage service with credentials from the vault), with retention as deleting, the repository key kept on the host or released at each run, snapshots, browse and restore, backups set up by hand found, imported and taken over, and restore tests. Built, not lab-tested |
 | [The Workloads page](workloads-page.md) | Every container and VM as one tree, how to read it, actions and the create wizard as plans, and the Proxmox VE steps. Built, not lab-tested |
 | [Cloud-init templates](cloud-init-templates.md) | What a new VM gets at first boot beyond its login account (users, packages, files, commands, the network), made once and named in a VM step on libvirt, Proxmox VE, Incus, the OS install, Xen Orchestra or TrueNAS: the fields, versions and the pin, what each system carries, secrets from the vault, and the checks. Built, not lab-tested |
@@ -38,6 +39,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 | [Platform connections](api-connections.md) | Proxmox VE, Backup Server and Datacenter Manager read through their APIs: the least each token needs, the read-back, the pinned certificate, and what a taken-over web app can do with a token |
 | [Secrets for plan steps](secrets.md) | The secret store: secrets made, shown once, brought to a step on the runner's stdin, rotated and removed, and what the web app can get from it |
 | [Privacy and personal data](privacy.md) | What StorageForge stores that can identify people (accounts, the audit log, file names, host logs, console recordings, share activity), how long each is kept, what to decide before turning monitoring on, and how to answer a rights request |
+| [Host users](host-users.md) | Linux and Samba accounts kept the same across every host: add, change, remove, and new passwords for everyone at once as a one-time CSV. Unit-tested, not lab-tested |
 | [Deployments](deployments.md) | Deploy access, the signed runner, deployed jobs, alerts and drift |
 | [Remote nodes](remote-nodes.md) | Hosts behind NAT that dial in through a locked-down tunnel |
 | [The agent](agent.md) | The optional agent, switched on per host: its two programs, accounts and one sudoers line, runtimes, signed plugins and manifest, and what it can and cannot do. Built, not lab-tested |

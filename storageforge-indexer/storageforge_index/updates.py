@@ -4,7 +4,8 @@
     --apply ──► install it, keeping local config files, then say what is left and whether a reboot is waiting
 
 A deploy of kind 'updates', so it is signed, audited, cancellable and retried like any other. Hosts run side by side and
-one failing stops none of the others: they don't depend on each other's packages. It never reboots: that stays a
+one failing stops none of the others: they don't depend on each other's packages. Where the host's pre-update snapshots are set up
+(preupdate.py), it takes one of the root before installing anything. It never reboots: that stays a
 decision for whoever knows what the host is doing, so the Deploy panel only shows which hosts wait for one.
 Appliances are left out: TrueNAS, XCP-ng and XenServer update through their own tools, and this would break them.
 """
@@ -126,6 +127,12 @@ elif ((!APPLY)); then
   fi
 else
   doing "install ${COUNT/unknown/all} update(s) with $m"
+  # a snapshot of the root first, where the host's pre-update snapshots are set up (preupdate.py): dnf and zypper have no hook of
+  # their own here, and apt's and pacman's see that this one is moments old. It fails only when the host is set to stop then
+  if [[ -x /usr/local/sbin/sf-preupdate ]]; then
+    if /usr/local/sbin/sf-preupdate pre updates; then ok 'pre-update snapshot: see the line above'
+    else conflict 'no pre-update snapshot, and this host is set to stop the update then: nothing was changed'; result "$COUNT"; exit 1; fi
+  fi
   upgrade_command
   if ! upgrade; then
     conflict "$m stopped with an error: read the lines above. Local config files were left as they were"
