@@ -12,8 +12,12 @@ home, someone's old data, a mount point) is never deleted, and neither is one th
 on a network file system. The groups, Samba entry and lock it added are listed too; a Samba entry only when its smbpasswd -a made it.
 An account that was there before StorageForge is a conflict and is not changed at all (password, Samba password, groups, shell, full
 name, lock): only adopting it, a separate action that takes hosts.command and is audited, lets a host take it over (`adopted UID` in
-its mark), and an adopted account is still never deleted. A group already named like a new account is a conflict too (useradd would
-make it the account's own group), and a system account (UID under 1000) or a reserved name is never touched. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
+its mark), and an adopted account is still never deleted. An adoption is of the UID the row had then, on the hosts it was on then
+(adopt_uid, adopt_hosts): a row moved to another UID or other hosts adopts nothing new until it is adopted again, and someone without
+hosts.command who moves it undoes the adoption. Once adopted on a host, the account is StorageForge's there like one it made: whoever
+may change an unprivileged account may change it (password included). A group already named like a new account is a conflict too
+(useradd would make it the account's own group), and a system account (UID under 1000) or a reserved name is never touched: the
+script refuses reserved names itself, whatever row it is given. A UID is kept the same on every host, so files on shared folders belong to the same person everywhere: a host where that
 UID is taken, or where the account has another UID, says so and skips that account.
 
 Privilege is judged on the host, on the account as the list asks for it: unless the last person to change a row (or set its password)
@@ -77,7 +81,7 @@ RESERVED = frozenset({
 
 
 def reserved(name: str) -> bool:
-    return name in RESERVED or name in PRIVILEGED_GROUPS or name.startswith(('_', 'systemd-'))
+    return name in RESERVED or name in PRIVILEGED_GROUPS or name.startswith(('_', 'systemd-', 'storageforge'))
 
 
 class HostUserError(ValueError):
@@ -89,7 +93,8 @@ def _row(r: dict) -> dict:
     return {'username': r['username'], 'uid': r['uid'], 'full_name': r['full_name'], 'shell': r['shell'],
             'groups': json.loads(r['groups_json'] or '[]'), 'hosts': json.loads(r['hosts_json'] or '[]'),
             'samba': bool(r['samba']), 'locked': bool(r['locked']), 'remove_home': bool(r['remove_home']),
-            'host_command': bool(r['host_command']), 'adopt': bool(r.get('adopt') or 0),
+            'host_command': bool(r['host_command']), 'adopt': bool(r.get('adopt') or 0), 'adopt_uid': r.get('adopt_uid'),
+            'adopt_hosts': json.loads(r.get('adopt_hosts_json') or '[]'),
             'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_by': r['updated_by'], 'updated_at': r['updated_at'],
             'password_changed_at': r['password_changed_at'], 'removed_at': r['removed_at']}
 
@@ -219,7 +224,7 @@ def create(conn: Conn, body: dict, by: str, host_command: bool = False) -> dict:
               'lk': int(f.get('locked', False)), 'hc': int(bool(host_command)), 'by': by, 't': now}
     if old:      # made again after it was removed: the row comes back as new
         conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                        locked = :lk, remove_home = 0, host_command = :hc, adopt = 0, created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
+                        locked = :lk, remove_home = 0, host_command = :hc, adopt = 0, adopt_uid = NULL, adopt_hosts_json = '[]', created_by = :by, created_at = :t, updated_by = :by, updated_at = :t,
                         password_changed_at = NULL, removed_at = NULL WHERE username = :u""", params)
     else:
         conn.execute("""INSERT INTO host_users (username, uid, full_name, shell, groups_json, hosts_json, samba, locked, host_command,
@@ -235,11 +240,15 @@ def update(conn: Conn, name: str, body: dict, by: str, host_command: bool = Fals
     if 'uid' in f:
         _uid_clash(conn, f['uid'], name)
     merged = {**cur, **f}
+    # an adoption is of one UID on the hosts it was made for; who moves the row to another UID or other hosts without hosts.command
+    # undoes it, so a later run (whoever starts it) cannot take over someone else's account for them
+    moved = merged['uid'] != cur['uid'] or set(merged['hosts']) != set(cur['hosts'])
+    keep_adopt = cur['adopt'] and (host_command or not moved)
     conn.execute("""UPDATE host_users SET uid = :i, full_name = :fn, shell = :sh, groups_json = :g, hosts_json = :h, samba = :sm,
-                    locked = :lk, host_command = :hc, updated_by = :by, updated_at = :t WHERE username = :u""",
+                    locked = :lk, host_command = :hc, adopt = :ad, updated_by = :by, updated_at = :t WHERE username = :u""",
                  {'u': name, 'i': merged['uid'], 'fn': merged['full_name'], 'sh': merged['shell'], 'g': json.dumps(merged['groups']),
                   'h': json.dumps(merged['hosts']), 'sm': int(merged['samba']), 'lk': int(merged['locked']),
-                  'hc': int(bool(host_command)), 'by': by,
+                  'hc': int(bool(host_command)), 'ad': int(bool(keep_adopt)), 'by': by,
                   't': int(time.time())})
     return get(conn, name)
 
@@ -248,10 +257,18 @@ def adopt(conn: Conn, name: str, by: str) -> dict:
     """Accounts of this name that were on a host before StorageForge (same name, same UID) are taken over by the next run: their
     password, groups, shell, full name, lock and Samba entry are then StorageForge's to set. The caller has checked hosts.command and
     audits it. An adopted account is still never deleted from here."""
-    get(conn, name)
-    conn.execute('UPDATE host_users SET adopt = 1, host_command = 1, updated_by = :by, updated_at = :t WHERE username = :u',
-                 {'u': name, 'by': by, 't': int(time.time())})
+    cur = get(conn, name)
+    if cur['uid'] is None:
+        raise HostUserError(f'{name} has no UID: an account is adopted by its name and UID')
+    hosts = targets(conn, [cur]).get(name, [])
+    conn.execute("""UPDATE host_users SET adopt = 1, adopt_uid = :i, adopt_hosts_json = :h, host_command = 1, updated_by = :by,
+                    updated_at = :t WHERE username = :u""", {'u': name, 'i': cur['uid'], 'h': json.dumps(hosts), 'by': by, 't': int(time.time())})
     return get(conn, name)
+
+
+def adopts_on(r: dict, host: str) -> bool:
+    """Whether host may adopt the row's account: adopted with this very UID, for this very host."""
+    return bool(r.get('adopt')) and r.get('uid') is not None and r.get('adopt_uid') == r['uid'] and host in (r.get('adopt_hosts') or [])
 
 
 def remove(conn: Conn, name: str, remove_home: bool, by: str, host_command: bool = False) -> None:
@@ -543,6 +560,11 @@ for i in "${!U_NAME[@]}"; do
   u=${U_NAME[$i]} uid=${U_UID[$i]} gecos=${U_GECOS[$i]} sh=${U_SHELL[$i]} groups=${U_GROUPS[$i]} smb=${U_SAMBA[$i]}
   lock=${U_LOCKED[$i]} want=${U_STATE[$i]} rmhome=${U_RMHOME[$i]} hostcmd=${U_HOSTCMD[$i]} adopt=${U_ADOPT[$i]:-0}
   section "$u ($want)"
+  # the API refuses these names; a row that came in some other way (a restored backup) is refused here too: the deploy user, the
+  # system's, a package's, a system group's
+  if [[ " $RESERVED_NAMES $PRIV_GROUPS " == *" $u "* || $u == _* || $u == systemd-* || $u == storageforge* ]]; then
+    conflict "$u is a reserved name (system, package or StorageForge): not touched"; continue
+  fi
   [[ $sh == /usr/sbin/nologin ]] && sh=$nologin
   if id "$u" >/dev/null 2>&1; then cur_uid=$(id -u "$u"); else cur_uid=; fi
   if [[ -n $cur_uid ]] && ((cur_uid < 1000)); then conflict "$u is a system account here (UID $cur_uid): not touched"; continue; fi
@@ -720,12 +742,13 @@ def sync_script(conn: Conn, host: str, rows: list[dict] | None = None) -> str:
         for k, v in (('NAME', r['username']), ('UID', r['uid'] or ''), ('GECOS', r['full_name']), ('SHELL', r['shell']),
                      ('GROUPS', ','.join(r['groups'])), ('SAMBA', int(r['samba'])), ('LOCKED', int(r['locked'])),
                      ('STATE', 'present' if present else 'absent'), ('RMHOME', int(r['remove_home'])),
-                     ('HOSTCMD', int(r['host_command'])), ('ADOPT', int(r.get('adopt', False)))):
+                     ('HOSTCMD', int(r['host_command'])), ('ADOPT', int(adopts_on(r, host)))):
             cols[k].append(q(str(v)))
     header = ('#!/usr/bin/env bash\n'
               '# Written by StorageForge: the host accounts list (hostusers.py). Passwords come on stdin, never in this script.\n'
               'set -u\nexport LC_ALL=C\n'
               f'PRIV_GROUPS={q(" ".join(sorted(PRIVILEGED_GROUPS)))}\n'
+              f'RESERVED_NAMES={q(" ".join(sorted(RESERVED)))}\n'
               + ''.join(f'U_{k}=({" ".join(v)})\n' for k, v in cols.items()))
     return header + SYNC_BODY
 

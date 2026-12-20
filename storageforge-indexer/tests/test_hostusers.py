@@ -15,6 +15,7 @@ from unittest import mock
 import dbfactory
 from signin import sign_in
 
+from storageforge_index import db as dbmod
 from storageforge_index import deploy, hostusers, server, users
 
 PW = 'a long enough password'
@@ -304,6 +305,40 @@ class Routes(Base):
         self.assertEqual(admin.delete('/api/hostusers/ops', json={}).status_code, 200)
 
 
+    # T31 round 2, R2-M1: someone without hosts.command who moves an adopted row to another UID or other hosts undoes the adoption,
+    # so a later run started by someone with it cannot take over another account for them
+    def test_a_lesser_edit_of_uid_or_hosts_undoes_an_adoption(self):
+        admin = self.client()
+        admin.post('/api/roles', json={'name': 'helpdesk', 'permissions': ['hostusers.manage', 'deploy.apply', 'deploy.report', 'deploy.view']})
+        c = self.client('hd', 'helpdesk')
+        for name, change in (('alice', {'uid': 1005}), ('bob', {'hosts': ['pc']})):
+            with self.subTest(change=change):
+                admin.post('/api/hostusers', json={'username': name, 'uid': 1001 if name == 'alice' else 1002, 'hosts': ['nas']})
+                self.assertEqual(admin.post(f'/api/hostusers/{name}/adopt', json={}).status_code, 200)
+                self.assertEqual(c.put(f'/api/hostusers/{name}', json=change).status_code, 200)
+                self.assertFalse(hostusers.get(self.conn, name)['adopt'])
+                self.assertEqual(admin.post('/api/hostusers/sync', json={'mode': 'apply'}).status_code, 200)
+                for it in self.started[-1][0]:
+                    self.assertIn('U_ADOPT=(0 0)' if name == 'bob' else 'U_ADOPT=(0)', it['script'], it['host'])
+
+    def test_an_adoption_holds_only_for_the_uid_and_hosts_it_was_made_for(self):
+        admin = self.client()
+        admin.post('/api/hostusers', json={'username': 'alice', 'uid': 1001, 'hosts': ['nas']})
+        admin.post('/api/hostusers/alice/adopt', json={})
+        u = hostusers.get(self.conn, 'alice')
+        self.assertEqual((u['adopt_uid'], u['adopt_hosts']), (1001, ['nas']))
+        by_host = {it['host']: it['script'] for it in self.started[-1][0]}
+        self.assertIn('U_ADOPT=(1)', by_host['nas'])
+        self.assertIn('U_ADOPT=(0)', by_host['pc'])
+        # even someone with hosts.command who moves it adopts nothing new until they adopt again
+        admin.put('/api/hostusers/alice', json={'uid': 1005, 'hosts': ['nas', 'pc']})
+        self.assertTrue(all('U_ADOPT=(0)' in it['script'] for it in self.started[-1][0]))
+        admin.post('/api/hostusers/alice/adopt', json={})
+        by_host = {it['host']: it['script'] for it in self.started[-1][0]}
+        self.assertIn('U_ADOPT=(1)', by_host['pc'])
+        self.assertIn('U_ADOPT=(0)', by_host['web'])
+
+
 class Script(Base):
     """The sync script in bash, as the runner would run it, against fake account tools and a fake Samba."""
 
@@ -339,7 +374,8 @@ class Script(Base):
 
     def adopted(self, name):
         """As if someone with hosts.command adopted it, and someone without it saved it last."""
-        self.conn.execute('UPDATE host_users SET adopt = 1, host_command = 0 WHERE username = :u', {'u': name})
+        self.conn.execute("""UPDATE host_users SET adopt = 1, adopt_uid = uid, adopt_hosts_json = '["nas", "pc", "web"]', host_command = 0
+                             WHERE username = :u""", {'u': name})
 
     def run_sync(self, mode='apply', passwords=None, host_command=True):
         """Always unprivileged: run as root (a dev box, a container), the script is run as nobody, so a tool the stand-ins lack fails
@@ -666,7 +702,7 @@ class Script(Base):
         hostusers.create(self.conn, {'username': 'bob', 'uid': 1000}, 't')
         rc, out = self.run_sync('apply')
         self.assertEqual(rc, 1)
-        self.assertIn('daemon is a system account here (UID 1): not touched', out)
+        self.assertIn('daemon is a reserved name (system, package or StorageForge): not touched', out)
         self.assertIn('UID 1000 is already archie here: bob not made', out)
         self.assertNotIn('bob', self.read()['users'])
 
@@ -815,6 +851,72 @@ class Script(Base):
         rc, out = self.run_sync('apply')
         self.assertEqual(rc, 0, out)
         self.assertNotIn('alice', self.read()['users'])
+
+    # T31 round 2, R2-M1 at the host: an adopted row moved to another UID or other hosts adopts nothing there
+    def test_a_moved_adoption_takes_over_nothing(self):
+        st = self.read()
+        st['users']['alice'] = {'uid': 1005, 'group': 'archie', 'shell': '/bin/bash', 'gecos': '', 'status': 'P', 'expired': False}
+        self.write(st)
+        hostusers.create(self.conn, {'username': 'alice', 'uid': 1001}, 't')
+        hostusers.adopt(self.conn, 'alice', 't')
+        self.conn.execute("UPDATE host_users SET uid = 1005, host_command = 0 WHERE username = 'alice'")   # moved, the flag left as it was
+        hostusers.create(self.conn, {'username': 'archie', 'uid': 1000, 'hosts': ['pc']}, 't')
+        hostusers.adopt(self.conn, 'archie', 't')
+        self.conn.execute("UPDATE host_users SET hosts_json = '[]', host_command = 0 WHERE username = 'archie'")
+        rc, out = self.run_sync('apply', {'alice': 'Fake-Test-Pw-1', 'archie': 'Fake-Test-Pw-2'})
+        self.assertEqual(rc, 1, out)
+        self.assertIn('alice was here before StorageForge (UID 1005): not changed', out)
+        self.assertIn('archie was here before StorageForge (UID 1000): not changed', out)
+        self.assertNotIn('adopted', out)
+        self.assertFalse(Path(str(self.state) + '.stdin').exists(), 'no password was set')
+        self.assertFalse((self.marks / 'alice').exists())
+
+    # T31 round 2, R2-L1: the script itself refuses reserved names, whatever row it is given (a restored backup, say)
+    def test_the_script_refuses_reserved_names_even_adopted(self):
+        st = self.read()
+        st['users']['storageforge-deploy'] = {'uid': 1500, 'group': 'archie', 'shell': '/bin/bash', 'gecos': '', 'status': 'P', 'expired': False}
+        self.write(st)
+        for name, uid in (('storageforge-deploy', 1500), ('postgres', 3100), ('_apt', 3101)):
+            self.conn.execute('INSERT INTO host_users (username, uid, shell, locked, host_command, created_at, updated_at) '
+                              "VALUES (:u, :i, '/usr/sbin/nologin', 1, 1, 0, 0)", {'u': name, 'i': uid})
+        hostusers.adopt(self.conn, 'storageforge-deploy', 't')
+        rc, out = self.run_sync('apply', {'storageforge-deploy': 'Fake-Test-Pw-1'})
+        self.assertEqual(rc, 1, out)
+        for name in ('storageforge-deploy', 'postgres', '_apt'):
+            self.assertIn(f'{name} is a reserved name', self.section(out, name))
+        st = self.read()
+        self.assertEqual((st['users']['storageforge-deploy']['status'], st['users']['storageforge-deploy']['shell']), ('P', '/bin/bash'))
+        self.assertNotIn('postgres', st['users'])
+        log = Path(str(self.state) + '.log').read_text() if Path(str(self.state) + '.log').exists() else ''
+        for cmd in ('useradd', 'usermod', 'chpasswd'):
+            self.assertNotIn(cmd, log)
+
+
+class Migration(unittest.TestCase):
+    """T31 round 2, R2-L2: a database that already ran 110 as it was first shipped gets the adoption columns from 111."""
+
+    def test_a_database_at_110_upgrades(self):
+        tmp = tempfile.mkdtemp(prefix='sfhu-mig-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        db = dbfactory.make(self, f'{tmp}/m.db', empty=True)
+        conn = db.connect()
+        self.addCleanup(conn.close)
+        upto = Path(tmp) / 'migrations'
+        for d in ('sqlite', 'postgres'):
+            (upto / d).mkdir(parents=True)
+            for f in (dbmod.MIGRATIONS / d).glob('*.sql'):
+                if int(f.name.split('_')[0]) <= 110:
+                    shutil.copy(f, upto / d / f.name)
+        with mock.patch.object(dbmod, 'MIGRATIONS', upto):
+            db.migrate(conn)
+        cols = lambda: {r[1] for r in conn.all("PRAGMA table_info(host_users)")} if db.dialect == 'sqlite' else {
+            r[0] for r in conn.all("SELECT column_name FROM information_schema.columns WHERE table_name = 'host_users'")}
+        self.assertNotIn('adopt', cols(), '110 is as shipped: the adoption columns come in a migration of their own')
+        db.migrate(conn)
+        self.assertLessEqual({'adopt', 'adopt_uid', 'adopt_hosts_json'}, cols())
+        for d in ('sqlite', 'postgres'):
+            self.assertTrue((dbmod.MIGRATIONS / d / '111_host_users_adopt.sql').exists(), d)
+
 
 if __name__ == '__main__':
     unittest.main()
