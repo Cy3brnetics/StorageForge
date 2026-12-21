@@ -1,0 +1,13 @@
+[Unit]
+Description=Look for a StorageForge release every hour (an SF Edge controller, exit or site)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+# Longer than the stack's 10 minutes, so SF Edge's nodes do not all ask their controller and the remote at once; an exit or a site
+# with a window also waits for its own place in it (docker/update/storageforge-update, issue #35)
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -51,6 +51,19 @@
 # may be (two and a half pull intervals): the settling lasts longer than that whatever STORAGEFORGE_UPDATE_SETTLE says, and a
 # newer round must be seen during it, so a loop that finished a round and then hung is taken back, not kept.
 #
+#
+# An exit or a site with a window does not restart at its start like every other: it takes its own place in it, minutes after the
+# start that come from its name (STORAGEFORGE_UPDATE_NODE, or the host's name) through a checksum, anywhere in the window but its last
+# half hour, which the build and the settling need. When apply runs before that place it waits for it, so exits on the same window
+# are not all restarted together and a release that is broken in service does not reach every exit in the same minutes (issue
+# #35). STORAGEFORGE_UPDATE_OFFSET (minutes) sets the place by hand, 0 the window's start. Giving each exit a window of its own
+# (install.sh --update-window) keeps them further apart still.
+#
+# A release that was started and then did not become ready (or could not be started) is taken back, and its tag is written to
+# the clone's .git/storageforge-update.failed with the time and why: apply does not try that same release again, every hour of
+# every window, but waits for a newer one (check shows it). Removing the file tries it again. A release that could not be built
+# is not written there: nothing was restarted, and the cause (a download) is often gone the next hour.
+#
 # The web application has no part in this and cannot start it. docs/operations.md "Updates".
 set -euo pipefail
 
@@ -60,6 +73,7 @@ remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
 role=${STORAGEFORGE_UPDATE_ROLE:-stack}
 window=${STORAGEFORGE_UPDATE_WINDOW:-}
+offset=${STORAGEFORGE_UPDATE_OFFSET:-}
 case $role in stack) settle=${STORAGEFORGE_UPDATE_SETTLE:-0} ;; edge) settle=${STORAGEFORGE_UPDATE_SETTLE:-60} ;; *) settle=${STORAGEFORGE_UPDATE_SETTLE:-180} ;; esac
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
 tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
@@ -112,6 +126,7 @@ if [ -n "$window" ] && ! [[ $window =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]
   die "STORAGEFORGE_UPDATE_WINDOW is $window: it is HH:MM-HH:MM, such as 03:00-05:00"
 fi
 [[ $settle =~ ^[0-9]{1,4}$ ]] || die "STORAGEFORGE_UPDATE_SETTLE is $settle: it is a number of seconds"
+[ -z "$offset" ] || [[ $offset =~ ^[0-9]{1,4}$ ]] || die "STORAGEFORGE_UPDATE_OFFSET is $offset: it is a number of minutes"
 # The readiness an exit or a site says (`ready`): an exit that publishes 53 is asked about its nameserver too
 ready_args=''
 case $files in *docker/edge-exit/compose.nameserver.yml*) ready_args='--nameserver' ;; esac
@@ -199,6 +214,15 @@ refused_file="$gitdir/storageforge-update.refused"
 if [ -s "$refused_file" ] && [ "$mode" = check ]; then
   say "the last apply refused it: $(cat "$refused_file")"
 fi
+# A release that was started here and did not become ready is not tried again: its tag is the file's first line, then when and why
+failed_file="$gitdir/storageforge-update.failed"
+failed_tag=''
+[ ! -s "$failed_file" ] || failed_tag=$(head -n 1 "$failed_file" | tr -d '[:space:]')
+if [ -n "$failed_tag" ] && [ "$failed_tag" = "$newest" ]; then
+  say "${newest#v} was installed here and taken back ($(sed -n 2p "$failed_file")): it is not tried again until a newer release comes, or $failed_file is removed"
+  [ "$mode" = check ] && exit 10
+  exit 0
+fi
 [ "$mode" = apply ] || exit 10
 
 # The quiet window: an exit serves the public, and installing restarts it. Asked here and again just before the restart
@@ -216,6 +240,30 @@ inside() {      # true when there is no window, or now is in it; now is set eith
 if ! inside; then
   say "${newest#v} waits for the quiet window $window (STORAGEFORGE_UPDATE_WINDOW; it is ${now:0:2}:${now:2} here): nothing installed"
   exit 0
+fi
+
+# This node's place in the window (an exit or a site): minutes after its start from a checksum of its name, before the last half
+# hour. Before that place apply waits for it, so the exits of one window are not restarted together
+minutes() { local t=${1/:/}; printf '%d' $(( 10#${t:0:2} * 60 + 10#${t:2:2} )); }
+if [ -n "$window" ] && [ -n "$service" ]; then
+  start=$(minutes "${window%-*}")
+  span=$(( ($(minutes "${window#*-}") - start + 1440) % 1440 ))
+  [ "$span" -gt 0 ] || span=1440
+  node=${STORAGEFORGE_UPDATE_NODE:-$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)}
+  if [ -z "$offset" ]; then
+    room=$(( span - 30 ))
+    if [ "$room" -gt 0 ]; then offset=$(( $(printf '%s' "$node" | cksum | cut -d' ' -f1) % room )); else offset=0; fi
+  fi
+  [ "$offset" -lt "$span" ] || die "STORAGEFORGE_UPDATE_OFFSET is $offset minutes, past the end of the window $window"
+  slot=$(( (start + offset) % 1440 ))
+  slot_name=$(printf '%02d:%02d' $((slot / 60)) $((slot % 60)))
+  in_window=$(( ($(minutes "$now") - start + 1440) % 1440 ))
+  if [ "$in_window" -lt "$offset" ]; then
+    say "${newest#v} waits for this $role's place in the window, $slot_name (${node:-this host}, $offset minutes after ${window%-*}): $(( offset - in_window )) minutes"
+    sleep $(( (offset - in_window) * 60 ))
+  else
+    say "this $role's place in the window is $slot_name (${node:-this host}): it has come"
+  fi
 fi
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "files of this clone were changed by hand (git status): not installing over them"
@@ -386,6 +434,7 @@ if $compose build --quiet; then
   if $compose up -d --remove-orphans --quiet-pull; then
     if settled; then
       say "installed ${newest#v}"
+      rm -f "$failed_file"
       if [ "${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}" = 1 ]; then
         say "Removing dangling build cache on this Docker host"
         docker builder prune -f || say "warning: Docker could not prune the build cache"
@@ -400,6 +449,11 @@ fi
 # they are gone). It is kept when it is running and healthy: the release before may be older than `ready`. The data is not
 # touched either way; a release that changes the database's layout says so in its changelog, and backs it up first.
 say "$failed: going back to ${this#v}" >&2
+case $failed in
+  *'could not be built') ;;                 # nothing was restarted, and the cause (a download) is often gone in an hour
+  *) printf '%s\n%s %s\n' "$newest" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$failed" > "$failed_file"
+     command -v logger >/dev/null 2>&1 && logger -t storageforge-update -p user.err -- "$failed: it is not tried again until a newer release comes, or $failed_file is removed" 2>/dev/null || true ;;
+esac
 git checkout --quiet --detach "$before"
 back() {
   $compose up -d --remove-orphans --no-build || { $compose build --quiet && $compose up -d --remove-orphans --quiet-pull; } || return 1

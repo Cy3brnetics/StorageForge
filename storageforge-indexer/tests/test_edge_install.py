@@ -134,7 +134,8 @@ class InstallEdge(unittest.TestCase):
         """issue #20: the site connector updates itself with the stack's signed-release updater, as the role site. It runs from a
         copy of the files it uses in a git clone of its own, so it does not depend on the checkout the tests run in being one."""
         app = self.root / 'clone' / 'storageforge-indexer'
-        for name in ('docker/edge-site/install.sh', 'docker/update/storageforge-update', 'docker/update/storageforge-update.timer'):
+        for name in ('docker/edge-site/install.sh', 'docker/update/storageforge-update', 'docker/update/storageforge-update.timer',
+                     'docker/update/storageforge-edge-update.timer'):
             (app / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO / 'storageforge-indexer' / name, app / name)
         script = app / 'docker/edge-site/install.sh'
@@ -164,7 +165,9 @@ class InstallEdge(unittest.TestCase):
                      f'ExecStart={app}/docker/update/storageforge-update apply'):
             self.assertIn(line, service)
         self.assertFalse([line for line in service if 'CHANNEL' in line], 'it follows the branch or release tag the clone has')
-        self.assertEqual((units / 'storageforge-site-update.timer').read_text(), (app / 'docker/update/storageforge-update.timer').read_text())
+        timer = (units / 'storageforge-site-update.timer').read_text()
+        self.assertEqual(timer, (app / 'docker/update/storageforge-edge-update.timer').read_text())
+        self.assertIn('RandomizedDelaySec=20min', timer, 'issue #35: SF Edge\'s nodes wait longer at random than the stack')
         self.assertIn('Automatic updates are on', got.stdout)
         for args, why in ((['--update-window', '02:00-04:00'], 'is for --auto-update'), (['--auto-update', '--update-window', '2-4'], 'HH:MM-HH:MM'),
                           (['--auto-update', '-f', '../../docker-compose.yml'], 'beside this one')):

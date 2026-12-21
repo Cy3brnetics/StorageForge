@@ -349,16 +349,49 @@ the release waits and changes nothing. The window is checked again after the bui
 (after the controller has answered, since that question can take a while): a build or an answer that ran past the window is
 not started, and the next window starts it. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
 
+**Each exit at its own time.** Exits on the same window are not all restarted at its start. Each takes its own place in the
+window, a number of minutes after its start that comes from a checksum of the machine's host name (or
+`STORAGEFORGE_UPDATE_NODE`), anywhere but the window's last half hour, which the build and the settling need: between 03:00
+and 04:30 in the default window. A run before that place waits for it (it says how long), so a release that passes `ready` but is
+broken in service does not reach every exit in the same minutes. `STORAGEFORGE_UPDATE_OFFSET` (minutes) sets the place by hand
+(`0`: the window's start; for a run by hand, `STORAGEFORGE_UPDATE_OFFSET=0 storageforge-update apply`). Exits with the same host
+name take the same place. **To keep exits well apart, give each its own window**, so that one has settled, and you can see it
+working, before the next starts:
+
+    sh install.sh --exit --auto-update --update-window 02:00-04:00        # exit A
+    sh install.sh --exit --auto-update --update-window 04:00-06:00        # exit B
+
+SF Edge's timers also wait up to 20 minutes at random (the stack's 10), so the nodes do not all ask their controller and the
+remote at once. There is no lease from the controller yet that lets only one exit update at a time.
+
+**A release taken back is not tried again.** When a release was started and did not become ready (or could not be started), the
+updater takes it back and writes its tag, the time and why to `.git/storageforge-update.failed` in the clone, and to the system
+log (`journalctl -t storageforge-update`). It does not install that same release again every hour of every window. It installs the
+next newer release when one comes, and `storageforge-update check` shows what failed. To have it tried again, remove the file.
+A release that could not be built is not written there: nothing was restarted, and the cause (a download) is often gone by the
+next run.
+
 **Ready, not only running.** After the restart the updater waits for the new release to be ready, then for it to stay ready
 for `STORAGEFORGE_UPDATE_SETTLE` seconds (three minutes for an exit or a site, one for the controller). If it isn't, the
 release before comes back. The controller must pass its health check. An exit is asked with `storageforge-edge-exit ready`: its loop has run under the new release, it took the set
-in use and the newest bundle, nginx answers on port 80, and when the exit is a nameserver (`--exit-nameserver`) NSD answers with
-authority on port 5300 for a domain it serves. A site is asked with `storageforge-edge-site ready`: its loop took the bundle,
+in use and the newest bundle, nginx answers on port 80, ModSecurity blocks a test request, CrowdSec's bouncer works, and when
+the exit is a nameserver (`--exit-nameserver`) NSD answers with authority on port 5300 for a domain it serves. For ModSecurity,
+the exit writes a server of its own into every set it renders (`http/_ready.conf`, on 127.0.0.1:9475 only): a request with the
+header `X-SFE-Ready: waf` is refused by its one ModSecurity rule with 403, which nginx without ModSecurity, or with its engine off,
+does not give. For CrowdSec, the bouncer's key must be there, the firewall must have the `crowdsec_v4` and `crowdsec_v6` sets, and
+CrowdSec must have answered the bouncer since the exit started, within the last minute. CrowdSec installs its collections when it
+starts, so a new release can take a minute or two to be ready; the updater waits up to five (`STORAGEFORGE_UPDATE_WAIT`). A site is asked with `storageforge-edge-site ready`: its loop took the bundle,
 the controller answered its last pull, and an exit has shaken hands on its edge network interface in the last five minutes.
 A loop that hangs is not ready: its last round may be at most two and a half pull intervals old (150 seconds at the default
 `STORAGEFORGE_EDGE_PULL_EVERY` of 60), `ready` says when that round was, and the updater settles for longer than that, whatever
 `STORAGEFORGE_UPDATE_SETTLE` says, and wants a newer round meanwhile. So a loop that finishes one round under the new release
 and then hangs goes stale before the settling ends, and the release before comes back.
+
+**A node that is down cannot update itself.** The updater asks the running exit or site which release its controller runs
+(`docker compose exec`). When the node's container is not running, it cannot ask, and installs nothing: not even the release that
+would fix it. That is on purpose: without the node there is no signed answer from the controller, and nothing newer than this
+release is taken without one. Bring the node back with the release it has, or install the newer one by hand (`sh install.sh
+--exit` again, or the site connector's `install.sh`), and the timer goes on from there.
 
 **Behind.** Every node says its release in its status. The controller's Monitoring tab shows it beside each exit and site, and
 the `node-behind` alert opens for one that runs an older release than the controller.

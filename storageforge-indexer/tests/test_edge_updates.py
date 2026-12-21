@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_edge import exit as edgeexit, keys, logship, monitor, node as edgenode, site as edgesite
+from storageforge_edge import compile_nginx as cn, exit as edgeexit, keys, logship, monitor, node as edgenode, site as edgesite
 from storageforge_edge.app import create_app
 from storageforge_index import __version__
 
@@ -201,7 +201,7 @@ class Ready(unittest.TestCase):
         ok, why, _ = self.loop()
         self.assertEqual((ok, why), (False, f'the set in use is not bundle {self.node.state["last_applied"]}'))
 
-    def http_server(self, answer: bytes):
+    def http_server(self, answer: bytes, asked: list | None = None):
         srv = socket.socket()
         srv.bind(('127.0.0.1', 0))
         srv.listen()
@@ -209,7 +209,9 @@ class Ready(unittest.TestCase):
 
         def serve():
             with srv.accept()[0] as c:
-                c.recv(1024)
+                got = c.recv(1024)
+                if asked is not None:
+                    asked.append(got)
                 c.sendall(answer)
         threading.Thread(target=serve, daemon=True).start()
         return srv.getsockname()[1]
@@ -225,6 +227,66 @@ class Ready(unittest.TestCase):
         port = free.getsockname()[1]
         free.close()
         self.assertFalse(edgeexit.nginx_answers(port, timeout=2)[0], 'nothing listens')
+
+    def test_modsecurity_must_block_its_test_request(self):
+        """issue #35, L2: nginx answering is not enough; the exit's own probe server must have ModSecurity block its test request"""
+        asked = []
+        port = self.http_server(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n', asked)
+        ok, why = edgeexit.waf_answers(port, timeout=5)
+        self.assertEqual((ok, why), (True, 'ModSecurity blocks its test request (HTTP/1.1 403 Forbidden)'))
+        self.assertIn(b'\r\nX-SFE-Ready: waf\r\n', asked[0], 'the header its one rule matches')
+        port = self.http_server(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n')    # nginx without ModSecurity, or its engine off
+        ok, why = edgeexit.waf_answers(port, timeout=5)
+        self.assertEqual((ok, why), (False, 'ModSecurity did not block its test request (HTTP/1.1 404 Not Found): the WAF is not loaded or not on'))
+        self.assertFalse(edgeexit.waf_answers(self.http_server(b''), timeout=5)[0], 'closed without an answer')
+        free = socket.socket()
+        free.bind(('127.0.0.1', 0))
+        port = free.getsockname()[1]
+        free.close()
+        ok, why = edgeexit.waf_answers(port, timeout=2)
+        self.assertEqual((ok, why.startswith(f'its ModSecurity probe does not answer on port {port}')), (False, True), why)
+
+    def test_the_exit_writes_its_modsecurity_probe_into_every_set_it_renders(self):
+        """The probe is the exit's own, not the controller's: it is in the set whatever controller compiled it"""
+        state = self.e.root / 'render-state'
+        state.mkdir()
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_EDGE_EXIT_RUN': str(self.run), 'STORAGEFORGE_EDGE_EXIT_LOGS': str(self.e.root / 'logs')}):
+            edgeexit.render(edgeexit.empty_set(), self.e.root / 'out', state)
+        conf = (self.e.root / 'out' / 'http' / '_ready.conf').read_text()
+        self.assertIn(f'listen 127.0.0.1:{cn.WAF_READY_PORT};', conf, 'loopback only')
+        for line in ('modsecurity on;', 'SecRuleEngine On', 'SecAuditEngine Off', 'access_log off;',
+                     'SecRule REQUEST_HEADERS:X-SFE-Ready "@streq waf" "id:9475001,phase:1,deny,status:403,nolog,noauditlog"',
+                     'location / { try_files /.sfe-none =404; }'):
+            self.assertIn(line, conf)
+        self.assertIn('include @CONF@/http/*.conf;', cn.main_conf(), 'nginx reads it with the resources\' servers')
+        self.assertIn(cn.WAF_READY_PORT, cn.RESERVED_PORTS, 'no resource may listen there')
+
+    def test_the_crowdsec_bouncer_must_have_been_answered_since_the_exit_started(self):
+        """issue #35, L2: a release whose exit runs without CrowdSec's bouncer is not kept"""
+        key = self.e.root / 'bouncer.key'
+        env = {'STORAGEFORGE_EDGE_EXIT_RUN': str(self.run), 'STORAGEFORGE_EDGE_EXIT_NFT': 'no-nft-in-these-tests'}
+        with mock.patch.dict(os.environ, env):
+            os.environ.pop('STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE', None)
+            ok, why = edgeexit.bouncer_answers()
+            self.assertEqual((ok, 'the bouncer is off' in why), (False, True), why)
+            os.environ['STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE'] = str(key)
+            self.assertEqual(edgeexit.bouncer_answers(), (False, f'the CrowdSec bouncer key {key} is missing: the bouncer is off'))
+            key.write_text('k\n')
+            self.assertEqual(edgeexit.bouncer_answers(), (False, 'CrowdSec has not answered the bouncer since the exit started'))
+            self.assertEqual(edgeexit.crowdsec_once(fetch=lambda u: b'{"new": null}' if 'stream' in u else b'null', state=self.node.path),
+                             'CrowdSec: 0 change(s)')
+            self.assertTrue((self.run / edgeexit.CROWDSEC_ANSWERED).is_file(), 'each poll it answered says so')
+            ok, why = edgeexit.bouncer_answers()
+            self.assertTrue(ok, why)
+            ok, why = edgeexit.bouncer_answers(now=time.time() + 6 * edgeexit.CROWDSEC_EVERY + 5)
+            self.assertEqual((ok, why.startswith('CrowdSec has not answered the bouncer for ')), (False, True), why)
+            with mock.patch.object(edgeexit, '_tool', return_value='/usr/sbin/nft'), \
+                    mock.patch.object(edgeexit, '_call', return_value=(1, 'Error: No such file or directory')) as call:
+                ok, why = edgeexit.bouncer_answers()
+            self.assertEqual((ok, why), (False, "the firewall has no set crowdsec_v4 for CrowdSec's bans: Error: No such file or directory"))
+            self.assertEqual(call.call_args[0][0], ['/usr/sbin/nft', 'list', 'set', 'inet', cn.TABLE, 'crowdsec_v4'])
+            with mock.patch.object(edgeexit, '_tool', return_value='/usr/sbin/nft'), mock.patch.object(edgeexit, '_call', return_value=(0, '')):
+                self.assertTrue(edgeexit.bouncer_answers()[0], 'both sets are there')
 
     def dns_server(self, flags: bytes | None):
         srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -260,6 +322,12 @@ class Ready(unittest.TestCase):
     def test_the_exits_ready_command(self):
         self.apply()
         self.loop()
+        waf = mock.patch.object(edgeexit, 'waf_answers', return_value=(True, 'ModSecurity blocks its test request'))
+        bouncer = mock.patch.object(edgeexit, 'bouncer_answers', return_value=(True, 'the CrowdSec bouncer was answered'))
+        waf.start()
+        bouncer.start()
+        self.addCleanup(waf.stop)
+        self.addCleanup(bouncer.stop)
         with mock.patch.object(edgeexit, 'run_dir', return_value=self.run), \
                 mock.patch.object(edgeexit, 'nginx_answers', return_value=(True, 'nginx answers')), \
                 mock.patch.object(edgeexit, 'nameserver_answers', return_value=(False, 'NSD does not answer')) as ns:
@@ -277,6 +345,16 @@ class Ready(unittest.TestCase):
             with mock.patch('sys.stdout', out):
                 self.assertEqual(edgeexit.main(['--state', str(self.node.path), 'ready']), 1)
             self.assertIn('nginx: not ready: nothing answers on port 80', out.getvalue())
+        # issue #35, L2: nginx answers, but without ModSecurity, or without CrowdSec's bouncer: not ready
+        for name, said in (('waf_answers', 'waf: not ready: ModSecurity did not block its test request'),
+                           ('bouncer_answers', 'crowdsec: not ready: CrowdSec has not answered the bouncer since the exit started')):
+            with mock.patch.object(edgeexit, 'run_dir', return_value=self.run), \
+                    mock.patch.object(edgeexit, 'nginx_answers', return_value=(True, 'nginx answers')), \
+                    mock.patch.object(edgeexit, name, return_value=(False, said.split(': not ready: ')[1])):
+                out = io.StringIO()
+                with mock.patch('sys.stdout', out):
+                    self.assertEqual(edgeexit.main(['--state', str(self.node.path), 'ready']), 1, name)
+                self.assertIn(said, out.getvalue())
 
     def test_the_sites_ready_command_wants_its_tunnel_up(self):
         site = self.e.join('site1', 'site')
