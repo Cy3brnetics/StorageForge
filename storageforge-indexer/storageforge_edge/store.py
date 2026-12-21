@@ -601,6 +601,27 @@ MIGRATIONS: list[str] = [
         updated_by TEXT
     );
     """,
+    # 17: the exits' update turns (updatelease.py, issue #44): who holds the turn to install a release, and the rollouts halted
+    """
+    CREATE TABLE edge_update_leases (
+        release TEXT NOT NULL,
+        node TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('held', 'healthy', 'failed', 'returned', 'expired')),
+        granted_at INTEGER NOT NULL,
+        until INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (release, node)
+    );
+    CREATE TABLE edge_update_halts (
+        release TEXT PRIMARY KEY,
+        node TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        resumed_at INTEGER,
+        resumed_by TEXT
+    );
+    """,
 ]
 
 

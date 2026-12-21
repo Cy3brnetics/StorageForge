@@ -18,6 +18,11 @@ answers from outside" is nginx's and the listeners' refusal, not nft's; WireGuar
 publishing on the public address; a certificate from ACME (the exit's own authority only); a real phone, Windows or Apple device.
 """
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

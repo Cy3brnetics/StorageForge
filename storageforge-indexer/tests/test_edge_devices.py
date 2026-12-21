@@ -2,6 +2,11 @@
 a device and what they keep and audit, the exit's bundle and its side (the client interface, the DNS), device and user rules, the
 firewall that lets a device reach the proxy only, monitoring, the crypto inventory, and that nothing a device sees names a product."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import ipaddress
 import json

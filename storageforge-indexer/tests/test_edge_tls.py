@@ -1,6 +1,11 @@
 """TLS for the edge controller: a real server on loopback, a node that pins its certificate through the controller's signed
 statement, a renewed certificate pinned again only on that signature, an impostor refused before anything is sent, TLS 1.2 refused,
 and the guard that every classical primitive the edge controller names has a row of its crypto inventory."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import fnmatch
 import os
 import re

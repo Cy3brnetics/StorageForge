@@ -1,5 +1,10 @@
 """Per-resource PIN/password auth, layered edge rules (master, exit/entrance node, site node),
 resource defaults, and entrance/site routing permissions."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import concurrent.futures
 import http.client
 import json
@@ -378,7 +383,9 @@ class PolicyPlansAndCompilation(unittest.TestCase):
         state = tmp / 'state'
         state.mkdir()
         env = {'STORAGEFORGE_EDGE_EXIT_RUN': str(tmp / 'run'), 'STORAGEFORGE_EDGE_EXIT_LOGS': str(tmp / 'logs')}
-        with mock.patch.dict('os.environ', env):
+        # no nginx: the machine's own has no ModSecurity (the exit image's build runs its nginx -t on the sample set)
+        tool = edgeexit._tool
+        with mock.patch.dict('os.environ', env), mock.patch.object(edgeexit, '_tool', lambda n: None if n == 'nginx' else tool(n)):
             ok, said = edgeexit.check(bundle, state, firewall_rights=False)
             self.assertTrue(ok, said)
             self.assertIn('pin auth: 1 resource(s)', said)

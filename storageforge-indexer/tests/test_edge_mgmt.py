@@ -2,6 +2,11 @@
 edge network through its link (link.py), calls out to every exit with a keepalive, and every node enrols and pulls at the
 controller's edge network address only; a token (sfe2) carries what a node needs to enrol over the network, with no URL; the
 management ports are never forwarded; and the nodes' firewalls let the controller's API out on the edge interface alone."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil

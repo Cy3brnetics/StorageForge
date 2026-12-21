@@ -2,6 +2,11 @@
 gives each host its files (a setup script with the node's one-time token, a compose file, and for an exit in a guest behind a
 Proxmox VE host's one public address the nftables lines); nothing is made before it is applied; the plan's record keeps no token; the
 prose names no product (identifiers such as image and variable names are not prose); and the command line gives the same files."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

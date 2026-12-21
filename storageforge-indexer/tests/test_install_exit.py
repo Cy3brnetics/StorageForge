@@ -7,6 +7,11 @@ the private bridge, the table ip storageforge_edge_dnat word for word as storage
 rules, the Proxmox VE firewall's rules only when that firewall is on, a re-run that changes nothing, a nameserver exit's 53 kept by
 a re-run until --no-exit-nameserver; the management ports never
 forwarded; the relay ports the same as the exit's compose file publishes; and nft -c on the tables, for real, in a namespace."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re
@@ -132,10 +137,10 @@ class OnThisMachine(Base):
             self.assertIn(line, service)
         self.assertEqual(service[-1], f'ExecStart={app}/docker/update/storageforge-update apply')
         self.assertNotIn('STORAGEFORGE_UPDATE_TRUST_REMOTE', '\n'.join(service))
-        self.assertTrue((self.units / 'storageforge-exit-update.timer').is_file())
+        self.assertIn('RandomizedDelaySec=20min', (self.units / 'storageforge-exit-update.timer').read_text(), 'issue #35: the edge timer')
         self.assertFalse((self.units / 'storageforge-update.service').exists(), 'the stack\'s units are not the exit\'s')
         self.assertIn('systemctl enable --now storageforge-exit-update.timer', self.calls())
-        self.assertIn('Automatic updates are on: each hour between 03:00 and 05:00', got.stdout)
+        self.assertIn('Automatic updates are on: each hour between 03:00 and 05:00, at this exit\'s own place in that window', got.stdout)
         self.assertNotIn('To upgrade later', got.stdout)
         got = self.install('--exit', '--branch', 'main', '--auto-update', '--update-window', '23:30-01:00')
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)

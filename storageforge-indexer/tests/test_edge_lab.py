@@ -1,6 +1,11 @@
 """The half of lab tier 30 (tests/lab/tiers_edge.py) that runs without hardware: the tier loads, is registered the way the others are,
 has a check for each thing phase 8 of the spec asks the lab to show, and with no edge-hardware.json skips every check with the reason
 instead of passing any. Whether the edge does what the tier asks on real hardware is the lab's part, and that part has not run."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import sys
 import tempfile

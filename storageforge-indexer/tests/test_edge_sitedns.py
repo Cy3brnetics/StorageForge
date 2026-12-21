@@ -7,6 +7,11 @@ name, the certificate an exit has signed for the connector's request, stale with
 the compose files (nothing published without the override), the host's step, and white-label. The image's own listeners, a real
 kdig and curl --doh-url, and nftables dropping an outside source are test_edge_site_dns_image.py's (the heavy block)."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime as dt
 import hmac

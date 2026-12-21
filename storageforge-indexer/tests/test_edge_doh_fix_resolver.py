@@ -1,5 +1,10 @@
 """The devices' resolver: a truncated upstream reply asked again over TCP, UDP replies cut to the asker's buffer, and stop() freeing
 its port."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import socket
 import struct
 import threading

@@ -80,7 +80,9 @@ UNIT
 printf 'ExecStart=%s/docker/update/storageforge-update apply\n' "$app" >> "$unit"
 $SUDO install -m 644 "$unit" "$units/storageforge-site-update.service"
 rm -f "$unit"
-$SUDO install -m 644 "$app/docker/update/storageforge-update.timer" "$units/storageforge-site-update.timer"
+timer=$app/docker/update/storageforge-edge-update.timer
+[ -r "$timer" ] || timer=$app/docker/update/storageforge-update.timer
+$SUDO install -m 644 "$timer" "$units/storageforge-site-update.timer"
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable --now storageforge-site-update.timer
 echo "Automatic updates are on: each hour${window:+ between ${window%-*} and ${window#*-}}, a newer signed release this site's edge controller runs already. Turn them off with:"

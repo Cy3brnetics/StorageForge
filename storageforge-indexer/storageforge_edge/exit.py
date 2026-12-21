@@ -76,6 +76,8 @@ DBIP = 'https://download.db-ip.com/free/dbip-{kind}-lite-{month}.mmdb.gz'
 MMDB_MARKER = b'\xab\xcd\xefMaxMind.com'
 CROWDSEC_LAPI = 'http://127.0.0.1:8080'
 AUDIT_PORT = 9471                   # 127.0.0.1 only: where ModSecurity posts its audit entries (AuditSink)
+CROWDSEC_ANSWERED = 'crowdsec.answered'     # in run_dir: touched each time CrowdSec answered and its bans are in the firewall
+CROWDSEC_EVERY = 10                         # seconds between the bouncer's polls (Loop: due('crowdsec', ...))
 
 
 class ExitError(RuntimeError):
@@ -106,6 +108,10 @@ def logs_dir() -> Path:
 
 def audit_port() -> int:
     return int(_env('STORAGEFORGE_EDGE_EXIT_AUDIT_PORT', str(AUDIT_PORT)))
+
+
+def waf_ready_port() -> int:
+    return int(_env('STORAGEFORGE_EDGE_EXIT_WAF_READY_PORT', str(cn.WAF_READY_PORT)))
 
 
 def _tool(name: str) -> str | None:
@@ -352,6 +358,7 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
     _write(out / 'geoip.conf', cn.geoip_conf(country, asn), 0o600)
     _write(out / 'geoip-stream.conf', cn.geoip_conf(country, asn, stream=True), 0o600)
     _write(out / 'clock.conf', cn.clock_conf(today or dt.date.today()), 0o600)
+    _write(out / 'http' / '_ready.conf', cn.waf_ready_conf(waf_ready_port()), 0o600)     # ready's ModSecurity probe: the exit's own
     # the tree is root's: nginx's master reads it as root, and its workers open only the error pages, at request time
     for d in (out, *out.rglob('*')):
         if d.is_dir():
@@ -459,6 +466,9 @@ def signin_users(login: dict, state: Path, name: str | None = None) -> bytes:
     return text
 
 
+SIGNIN_REMEMBER = '1M'      # how long an exit portal remembers a visitor who ticked "remember me" (Authelia's default)
+
+
 def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
     """Authelia's configuration on the exit: its portal on 127.0.0.1 over TLS (nginx publishes it on the portal's domain), the
     users file the controller sent (read only: no password reset here), the access_control compiled for this exit, a session cookie
@@ -478,8 +488,9 @@ def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', 'iterations': 3, 'memory': 65536,
                                                                    'parallelism': 4, 'key_length': 32, 'salt_length': 16}}}},
         'access_control': access,
-        # remember_me off: a remembered session lasts a month and is never ended for inactivity, which would undo both limits here
-        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h', 'remember_me': -1,
+        # remember_me on (the owner's decision, 2026-12-21): a visitor who ticks "remember me" keeps the session for SIGNIN_REMEMBER,
+        # and that session is not ended after the 1 h without use until it expires. The controller's own sign-in keeps it off.
+        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h', 'remember_me': SIGNIN_REMEMBER,
                     'cookies': [{'domain': cn._domain(login['cookie_domain']), 'authelia_url': f'https://{portal}/'}]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': {'local': {'path': f'{keep}/db.sqlite3'}},
@@ -1275,6 +1286,7 @@ def crowdsec_once(fetch=None, state: Path | None = None) -> str | None:
     save_bans(state, answer, whole)
     if not kept:
         synced.touch()
+    (run_dir() / CROWDSEC_ANSWERED).touch()          # never removed in between, unlike synced: `ready` reads it (bouncer_answers)
     return f'CrowdSec: {len(_new_bans(answer.get("new"))) + len(_ended(answer.get("deleted")))} change(s){kept}'
 
 
@@ -1662,7 +1674,7 @@ class Upkeep:
         now = now if now is not None else time.time()
         said = []
         try:
-            if self.due('crowdsec', 10, now):
+            if self.due('crowdsec', CROWDSEC_EVERY, now):
                 said.append(crowdsec_once(state=self.state))
             if dt.date.today() != self.day:
                 self.day = dt.date.today()
@@ -1727,6 +1739,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     n.on_switched = lambda: print(f'edge exit: the controller is reached over the edge network only now; {reload(state, Path(n.state["root"]))[1]}',
                                   file=out)
     edgenode.clear_ready(run_dir())
+    (run_dir() / CROWDSEC_ANSWERED).unlink(missing_ok=True)      # what the bouncer of an earlier start did is not this one's
     failed_before = edgenode.failed_serial(n)
     started = reload(state, Path(n.state['root']))
     print(f'edge exit: {started[1]}', file=out)
@@ -1994,6 +2007,47 @@ def nginx_answers(port: int = 80, timeout: float = 15) -> tuple[bool, str]:
     return True, f'nginx answers on port {port} ({line})'
 
 
+def waf_answers(port: int | None = None, timeout: float = 15) -> tuple[bool, str]:
+    """Whether ModSecurity is loaded in the nginx that runs, and blocks: the exit's own probe server (http/_ready.conf, written at
+    render) must answer its test request with 403, which only ModSecurity's rule gives (anything else there is 404). nginx without the module, or with the engine
+    off, answers otherwise or not at all (issue #35)."""
+    port = port or waf_ready_port()
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout) as s:
+            s.sendall(f'GET /sfe-ready HTTP/1.0\r\nHost: sfe-ready.invalid\r\n{cn.WAF_READY_HEADER}: waf\r\n\r\n'.encode())
+            first = s.recv(64)
+    except OSError as exc:
+        return False, f'its ModSecurity probe does not answer on port {port}: {exc}'
+    line = first.split(b'\r\n')[0].decode('ascii', 'replace')[:40]
+    if not re.match(rf'HTTP/1\.[01] {cn.WAF_READY_STATUS}\b', line):
+        return False, f'ModSecurity did not block its test request ({line or "no answer"}): the WAF is not loaded or not on'
+    return True, f'ModSecurity blocks its test request ({line})'
+
+
+def bouncer_answers(now: float | None = None) -> tuple[bool, str]:
+    """Whether CrowdSec's bouncer works in this start of the exit: it has its key, the firewall has CrowdSec's sets, and since the
+    loop started CrowdSec answered lately and its bans went into the firewall (CROWDSEC_ANSWERED, at most six polls old). An exit
+    whose bouncer does not run would serve without CrowdSec's bans (issue #35)."""
+    key_file = os.environ.get('STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE')
+    if not key_file:
+        return False, 'no CrowdSec bouncer key is given (STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE): the bouncer is off'
+    if _crowdsec_key() is None:
+        return False, f'the CrowdSec bouncer key {key_file} is missing: the bouncer is off'
+    nft = _tool('nft')
+    if nft and not os.environ.get('STORAGEFORGE_EDGE_EXIT_NO_FIREWALL'):
+        for v in (4, 6):
+            code, out = _call([nft, 'list', 'set', 'inet', cn.TABLE, f'crowdsec_v{v}'], timeout=15)
+            if code:
+                return False, f'the firewall has no set crowdsec_v{v} for CrowdSec\'s bans: {out.strip()[:120]}'
+    try:
+        age = (time.time() if now is None else now) - (run_dir() / CROWDSEC_ANSWERED).stat().st_mtime
+    except FileNotFoundError:
+        return False, 'CrowdSec has not answered the bouncer since the exit started'
+    if age > 6 * CROWDSEC_EVERY:
+        return False, f'CrowdSec has not answered the bouncer for {int(age)} seconds'
+    return True, f'the CrowdSec bouncer was answered {int(max(age, 0))} seconds ago'
+
+
 def soa_query(zone: str, qid: int) -> bytes:
     labels = [part.encode('idna') for part in zone.rstrip('.').split('.') if part]
     return (qid.to_bytes(2, 'big') + b'\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00'
@@ -2034,14 +2088,20 @@ def nameserver_answers(state: Path, port: int = exitdns.PORT, timeout: float = 5
 def ready(state: Path, nameserver: bool, out=None) -> int:
     """`ready`: the exit is serving as this release, which docker/update/storageforge-update waits for before it keeps a release:
     its loop has run since it started and lately, it took the set in use at the start and the newest bundle since, nginx
-    answers, and with --nameserver (the exit publishes 53: compose.nameserver.yml) NSD answers for its domains. Exit status 1
+    answers, ModSecurity blocks its test request (waf_answers), CrowdSec's bouncer works (bouncer_answers), and with --nameserver (the exit publishes 53: compose.nameserver.yml) NSD answers for its domains. Exit status 1
     at the first that does not hold."""
     n = edgenode.Node(state)
     every = float(_env('STORAGEFORGE_EDGE_PULL_EVERY', '60'))
-    checks = [('bundle', lambda: edgenode.loop_ready(run_dir(), n, every)[:2]), ('nginx', nginx_answers)]
+    seen = {}
+
+    def bundle():
+        ok, why, data = edgenode.loop_ready(run_dir(), n, every)
+        seen.update(data)
+        return ok, why
+    checks = [('bundle', bundle), ('nginx', nginx_answers), ('waf', waf_answers), ('crowdsec', bouncer_answers)]
     if nameserver:
         checks.append(('nameserver', lambda: nameserver_answers(state)))
-    return edgenode.ready_cmd(checks, out)
+    return edgenode.ready_cmd(checks, out, (seen, every))
 
 
 def main(argv=None) -> int:
@@ -2074,7 +2134,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     state = state_path(args.state)
     if args.cmd == 'release':
-        return edgenode.release_cmd(state, args.controller)
+        return edgenode.release_args(state, args)
     if args.cmd == 'ready':
         try:
             return ready(state, args.nameserver)

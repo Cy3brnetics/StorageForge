@@ -2,6 +2,11 @@
 and their diffs, removals shown, secrets sealed and never shown again, managed records labelled, pinned and overridden, drift never
 overwritten unasked, the hidden primary's zones, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped PowerDNS-compatible
 API and its refusals, the LAN push, import and export."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import tempfile

@@ -1,6 +1,11 @@
 """Several exits in a real browser: a resource's exits picked with their roles and its records pinned, planned and applied; the
 Exits view with each exit's health, its role per resource and its traffic, an exit drained and undrained; the settings of the
 records that follow the exits. Every change goes through a plan and the second factor; the page names no product."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import threading

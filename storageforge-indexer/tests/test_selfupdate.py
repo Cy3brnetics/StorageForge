@@ -8,6 +8,7 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests import rootguard
 rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
+import json
 import os
 import shutil
 import subprocess
@@ -600,23 +601,46 @@ class EdgeRoles(unittest.TestCase):
         self.on('v0.5.4-proxy')
         # The stand-in docker reads the compose files it was given (-f) aside, answers `release --controller` from ./controller (as
         # the node does: asked each time, nothing kept), and `ready` as ./notready says for the release running (ready_left: ready
-        # that many more times, then not). A build may change the controller's answer (./controller_after_build) or the clock
-        # (./clock_after_build) while it runs.
+        # that many more times, then not). A ready node ends with the round its loop is at, a new one each time it is asked unless
+        # ./round_frozen holds one (fresh 0: as old as the stand-in's round may be). ./ready_cmd, when there, answers `ready`
+        # instead (the real readiness). A build may change the controller's answer (./controller_after_build) or the clock
+        # (./clock_after_build) while it runs, and each question to the controller may move the clock (./clock_on_ask: its
+        # first line goes to ./clock).
+        # An exit's question for its update turn (issue #44) is written to ./leased; it is granted unless ./lease_answers has
+        # lines (one taken each question), and ./lease_rc makes the exit's command fail with that status (2: it knows no turns).
         (self.bin / 'docker').write_text(f'''#!/bin/sh
 version=$(sed -n "s/^__version__ = '\\(.*\\)'$/\\1/p" storageforge_index/__init__.py 2>/dev/null)
 echo "$version: $*" >> {self.tmp}/calls
 args=$(echo "$*" | sed 's/ -f [^ ]*//g')
 case "$args" in
-  "compose exec -T "*" release --controller") echo "$*" >> {self.tmp}/asked; [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
+  "compose exec -T "*" release --controller --lease "*)
+    echo "$*" | sed 's/.* release --controller //' >> {self.tmp}/leased
+    [ -s {self.tmp}/controller ] || exit 3
+    [ ! -e {self.tmp}/lease_rc ] || exit "$(cat {self.tmp}/lease_rc)"
+    cat {self.tmp}/controller
+    case "$*" in
+      *--healthy*) echo "lease done - healthy" ;;
+      *--failed*) echo "lease halted - halted" ;;
+      *--give-back*) echo "lease returned - given back" ;;
+      *) if [ -s {self.tmp}/lease_answers ]; then head -n 1 {self.tmp}/lease_answers; sed -i 1d {self.tmp}/lease_answers
+         else echo "lease granted 4102444800 exit1 holds the turn"; fi ;;
+    esac ;;
+  "compose exec -T "*" release --controller")
+    echo "$*" >> {self.tmp}/asked
+    if [ -s {self.tmp}/clock_on_ask ]; then head -n 1 {self.tmp}/clock_on_ask > {self.tmp}/clock; sed -i 1d {self.tmp}/clock_on_ask; fi
+    [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
   "compose exec -T "*" ready"*)
     echo "$*" >> {self.tmp}/ready_asked
+    [ ! -x {self.tmp}/ready_cmd ] || exec {self.tmp}/ready_cmd
     if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/notready 2>/dev/null; then echo "nginx: not ready: nothing answers on port 80"; exit 1; fi
     if [ -f {self.tmp}/ready_left ]; then
       left=$(cat {self.tmp}/ready_left)
       [ "$left" -gt 0 ] || {{ echo "bundle: not ready: its loop has not finished a round lately"; exit 1; }}
       echo $((left - 1)) > {self.tmp}/ready_left
     fi
-    echo "bundle: ready" ;;
+    echo "bundle: ready"
+    if [ -s {self.tmp}/round_frozen ]; then n=$(cat {self.tmp}/round_frozen); else n=$(cat {self.tmp}/round 2>/dev/null || echo 1000); echo $((n + 1)) > {self.tmp}/round; fi
+    echo "round $n fresh 0" ;;
   "compose build"*)
     [ ! -e {self.tmp}/controller_after_build ] || mv {self.tmp}/controller_after_build {self.tmp}/controller
     [ ! -e {self.tmp}/clock_after_build ] || mv {self.tmp}/clock_after_build {self.tmp}/clock
@@ -628,14 +652,25 @@ case "$args" in
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
-        # The host's clock, as ./clock says it (HHMM) once a test sets one
+        # The host's clock, as ./clock says it (HHMM) once a test sets one; ./epoch, once a test sets one, is `date +%s`, and
+        # moves one second on with each read
         (self.bin / 'date').write_text(f'''#!/bin/sh
-if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else exec /usr/bin/date "$@"; fi
+if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock
+elif [ "$1" = +%s ] && [ -s {self.tmp}/epoch ]; then n=$(cat {self.tmp}/epoch); echo $((n + 1)) > {self.tmp}/epoch; echo "$n"
+else exec /usr/bin/date "$@"; fi
 ''')
         (self.bin / 'date').chmod(0o755)
 
     def run_it(self, mode, **env):
-        return Installer.run_it(self, mode, **{'STORAGEFORGE_UPDATE_SETTLE': '0', **env})
+        # each node's place in its window is its own test (test_each_exit_waits_for_its_own_place_in_the_window): 0 here
+        env = {'STORAGEFORGE_UPDATE_SETTLE': '0', 'STORAGEFORGE_UPDATE_OFFSET': '0', **env}
+        return Installer.run_it(self, mode, **{k: v for k, v in env.items() if v is not None})      # None: not set at all
+
+    def forget_failed(self):
+        """What an operator does to have a release that was taken back tried again (issue #35, L1)"""
+        failed = self.clone / '.git' / 'storageforge-update.failed'
+        self.assertTrue(failed.is_file(), 'the release taken back is written down')
+        failed.unlink()
 
     def calls(self):
         return [c for c in Installer.calls(self) if 'release --controller' not in c and ' ready' not in c]
@@ -782,6 +817,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('its loop has not finished a round lately', got.stderr)
         (self.tmp / 'ready_left').unlink()
+        self.forget_failed()
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
         self.assertGreater(len((self.tmp / 'ready_asked').read_text().splitlines()), 3, 'asked again and again while it settles')
@@ -810,6 +846,7 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('the controller does not pass its health check', got.stderr)
         (self.tmp / 'nohealthcheck').unlink()
+        self.forget_failed()
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
@@ -847,6 +884,300 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         (self.tmp / 'clock').write_text('0400\n')
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_a_slow_controller_answer_that_crosses_the_window_end_holds_the_restart(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'clock').write_text('0458\n')
+        (self.tmp / 'clock_on_ask').write_text('0459\n0501\n')    # the question before the restart takes 04:59 to 05:01
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual(len((self.tmp / 'asked').read_text().splitlines()), 2, 'asked when choosing, and again after the build')
+        self.assertIn('the quiet window 03:00-05:00 has closed (it is 05:01 here): 0.5.5-proxy is built but not started', got.stdout)
+        self.assertEqual([c for c in self.calls() if ' up ' in c], [], 'the window is looked at after the controller answered')
+        (self.tmp / 'clock').write_text('0458\n')
+        (self.tmp / 'clock_on_ask').write_text('0459\n0459\n')     # the same, still inside the window when it answers
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    @staticmethod
+    def place(name, room=90):
+        """Minutes after the window's start that the updater gives a node of this name: cksum's checksum of it, within the window
+        but its last half hour"""
+        return int(subprocess.run(['cksum'], input=name, capture_output=True, text=True, check=True).stdout.split()[0]) % room
+
+    def test_each_exit_waits_for_its_own_place_in_the_window(self):
+        """issue #35, M1: exits on the same window are not all restarted in the same minutes"""
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'sleep').write_text(f'#!/bin/sh\necho "$1" >> {self.tmp}/slept\nexec /usr/bin/sleep 0.2\n')
+        names = [n for n in (f'exit-{i}' for i in range(40)) if self.place(n) > 0][:4]
+        places = [self.place(n) for n in names]
+        self.assertGreater(len(set(places)), 1, 'names give places across the window')
+        self.assertTrue(all(0 < p < 90 for p in places), 'never in its last half hour (03:00-05:00 leaves 90 minutes)')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')      # each run stops after its wait: nothing is installed, or written as failed
+        (self.tmp / 'clock').write_text('0300\n')
+        for name, at in zip(names, places):
+            (self.tmp / 'slept').unlink(missing_ok=True)
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00',
+                              STORAGEFORGE_UPDATE_OFFSET=None, STORAGEFORGE_UPDATE_NODE=name)
+            slot = f'{3 + at // 60:02d}:{at % 60:02d}'
+            self.assertIn(f"0.5.5-proxy waits for this exit's place in the window, {slot} ({name}, {at} minutes after 03:00): {at} minutes",
+                          got.stdout, got.stderr)
+            self.assertEqual((self.tmp / 'slept').read_text().splitlines()[0], str(at * 60), 'it sleeps until its place')
+            self.assertIn('0.5.5-proxy could not be built', got.stderr)
+        self.assertFalse((self.clone / '.git' / 'storageforge-update.failed').exists(), 'a build that failed restarted nothing: tried again')
+        name, at = names[0], places[0]
+        (self.tmp / 'clock').write_text(f'{3 + at // 60:02d}{at % 60:02d}\n')        # its place has come: no wait
+        (self.tmp / 'unbuildable').unlink()
+        (self.tmp / 'slept').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00',
+                          STORAGEFORGE_UPDATE_OFFSET=None, STORAGEFORGE_UPDATE_NODE=name)
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn(f"this exit's place in the window is {3 + at // 60:02d}:{at % 60:02d} ({name}): it has come", got.stdout)
+        self.assertNotIn(str(at * 60), (self.tmp / 'slept').read_text().splitlines() if (self.tmp / 'slept').exists() else [])
+
+    def test_the_place_in_the_window_can_be_set_and_must_be_inside_it(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'clock').write_text('2310\n')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET='70')
+        self.assertIn("waits for this exit's place in the window, 00:10 (", got.stdout, 'past midnight too')
+        self.assertIn('70 minutes after 23:00): 60 minutes', got.stdout)
+        for bad, why in (('120', 'past the end of the window 23:00-01:00'), ('soon', 'it is a number of minutes')):
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET=bad)
+            self.assertEqual(got.returncode, 1, bad)
+            self.assertIn(why, got.stderr)
+        before = len(self.calls())
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='edge', STORAGEFORGE_UPDATE_WINDOW='23:00-01:00', STORAGEFORGE_UPDATE_OFFSET=None)
+        self.assertNotIn('place in the window', got.stdout, 'the controller is one: it has no place to take')
+        self.assertGreaterEqual(len(self.calls()), before)
+
+    def test_a_release_taken_back_is_not_tried_again_until_a_newer_one(self):
+        """issue #35, L1: a release that never becomes ready is not installed and taken back every hour of every window"""
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        failed = self.clone / '.git' / 'storageforge-update.failed'
+        tag, why = failed.read_text().splitlines()
+        self.assertEqual(tag, 'v0.5.5-proxy')
+        self.assertRegex(why, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ 0\.5\.5-proxy did not become ready within 1 seconds')
+        self.assertIn('it is not tried again until a newer release comes', (self.tmp / 'syslog').read_text())
+        calls = self.calls()
+        for _ in range(2):                                                   # the next hours of the window
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+            self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+            self.assertIn('0.5.5-proxy was installed here and taken back (', got.stdout)
+        self.assertEqual(self.calls(), calls, 'neither built nor restarted again')
+        got = self.run_it('check', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual(got.returncode, 10)
+        self.assertIn(f'0.5.5-proxy was installed here and taken back ({why}): it is not tried again until a newer release comes, '
+                      f'or {failed} is removed', got.stdout)
+        self.proxy('0.5.6')                                                 # the fixed release
+        self.controller('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertFalse(failed.exists(), 'a release installed clears it')
+
+    def test_a_release_that_could_not_be_started_is_written_down_too(self):
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'docker').write_text((self.bin / 'docker').read_text().replace(
+            '"compose up"*) echo "$version" > ', '"compose up"*) [ "$version" != 0.5.5 ] || exit 1; echo "$version" > '))
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual((self.clone / '.git' / 'storageforge-update.failed').read_text().splitlines()[0], 'v0.5.5-proxy')
+        self.assertIn('0.5.5-proxy could not be started', (self.clone / '.git' / 'storageforge-update.failed').read_text())
+
+    # ── an exit's update turn (issue #44) ──
+    def leased(self):
+        f = self.tmp / 'leased'
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_an_exit_installs_in_its_turn_renews_it_before_the_restart_and_hands_it_on_healthy(self):
+        self.exit_ready_for('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5', '--lease 0.5.5 --healthy'],
+                         'asked, renewed just before the restart, and handed on once it stayed ready: for the release without its channel')
+        self.assertIn('this exit has the turn to install 0.5.5', got.stdout)
+        self.assertIn('the next exit may take its turn', got.stdout)
+
+    def test_an_exit_waits_for_its_turn_while_another_holds_it(self):
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'sleep').write_text(f'#!/bin/sh\necho "$1" >> {self.tmp}/slept\n')
+        (self.tmp / 'lease_answers').write_text('lease wait - exit2 holds the turn for 0.5.5\n' * 3)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_LEASE_POLL='30', STORAGEFORGE_UPDATE_LEASE_WAIT='60')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('0.5.5-proxy waits for this exit\'s turn (exit2 holds the turn for 0.5.5): asked again in 30 seconds', got.stdout)
+        self.assertIn('nothing installed this run', got.stdout)
+        self.assertEqual(self.leased(), ['--lease 0.5.5'] * 3, 'asked again until its wait ran out; nothing to give back')
+        self.assertEqual((self.tmp / 'slept').read_text().split(), ['30', '30'])
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'lease_answers').write_text('lease wait - exit2 holds the turn for 0.5.5\n')      # exit2 handed it on meanwhile
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_LEASE_POLL='30')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased()[:2], ['--lease 0.5.5', '--lease 0.5.5'])
+
+    def test_a_halted_rollout_installs_nothing(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease halted - the rollout of 0.5.5 is halted: exit2 reported it failed (nginx)\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the rollout of 0.5.5 is halted: exit2 reported it failed (nginx): 0.5.5-proxy is not installed here', got.stdout)
+        self.assertIn('is halted', (self.tmp / 'syslog').read_text())
+
+    def test_an_exit_whose_release_failed_reports_it_and_halts_the_rollout(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        last = self.leased()[-1]
+        self.assertTrue(last.startswith('--lease 0.5.5 --failed 0.5.5-proxy did not become ready within 1 seconds'), self.leased())
+        self.assertIn('the rollout to the other exits is halted', got.stdout)
+
+    def test_a_turn_not_used_is_given_back(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5 --give-back'], 'a build that failed restarted nothing: no halt')
+        (self.tmp / 'unbuildable').unlink()
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'controller_after_build').write_text('0.5.4\n')           # rolled back during the build: not started
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5 --give-back'])
+        (self.tmp / 'leased').unlink()
+        self.controller('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease granted 4102444800 exit1 holds the turn\nlease wait - exit2 holds the turn\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')       # its turn ran out during the build, and exit2 has it now
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('this exit no longer has its turn for 0.5.5 (exit2 holds the turn)', got.stdout)
+
+    def test_an_exit_whose_controller_or_container_knows_no_turns_goes_by_its_window(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease none - the controller hands out no update turns (it is older than them)\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn('no update turns (the controller hands out no update turns (it is older than them)): this exit goes by its window alone',
+                      got.stdout)
+        self.assertEqual(self.leased(), ['--lease 0.5.5'], 'no turn held: nothing renewed or reported')
+        self.proxy('0.5.6')
+        self.controller('0.5.6')
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'lease_rc').write_text('2\n')                          # the running exit's command has no --lease
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertIn("this exit's running release cannot ask for a turn", got.stdout)
+        (self.tmp / 'lease_rc').write_text('3\n')                          # the controller cannot be reached: nothing taken
+        self.proxy('0.5.7')
+        self.controller('0.5.7')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.calls()[-1].split(':')[0], self.here()), (0, '0.5.6', '0.5.6'), got.stdout + got.stderr)
+        self.assertIn('whether this exit may take its turn for 0.5.7: nothing installed', got.stdout)
+
+    def test_a_site_and_the_controller_take_no_turn(self):
+        (self.clone / 'docker/edge-site/.env').write_text('')
+        self.proxy('0.5.5')
+        self.controller('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='site')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), [])
+
+    def test_settling_wants_a_new_round_of_the_loop(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')                  # ready each time, but the loop never finishes another round
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='2', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        self.forget_failed()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_a_second_passing_between_two_looks_at_the_clock_does_not_keep_a_frozen_round(self):
+        # The clock moves a second on each time it is read, so every second boundary falls inside settled(): it must read the
+        # clock once per look. Read twice, "no newer round" saw 1 second of the 2 to settle and "settled" saw 2, and kept it
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        self.forget_failed()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_going_back_looks_at_the_release_before_at_least_once(self):
+        # A second passes between each two reads of the clock: the release before is still looked at before its wait is over
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_a_ready_answer_without_its_round_is_not_ready(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'ready_cmd').write_text('#!/bin/sh\necho "bundle: ready"\n')
+        (self.tmp / 'ready_cmd').chmod(0o755)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the exit does not say when its loop last finished a round', got.stderr)
+
+    def real_ready(self):
+        """The stand-in answers `ready` with the exit's own readiness (storageforge_edge.exit.ready and node.loop_ready) for a
+        joined exit with a bundle applied, whose loop pulls every second (fresh for 3 seconds); nginx is said to answer.
+        Returns a function that marks a round of its loop, as the loop does."""
+        import sys
+
+        from edgefake import Edge
+        from storageforge_edge import node as edgenode
+        e = Edge()
+        self.addCleanup(e.close)
+        n = e.join('exit1')
+        e.bundle('exit1', [('exit/a.conf', 0o644, 'a\n')])
+        self.assertTrue(n.pull_once(e.transport, run=lambda argv, cwd, env: (0, ''))['ok'])
+        run = e.root / 'run'
+        run.mkdir()
+        code = ('import sys; from storageforge_edge import exit as x; x.nginx_answers = lambda: (True, "nginx answers"); '
+                'x.waf_answers = lambda: (True, "ModSecurity blocks"); x.bouncer_answers = lambda: (True, "bouncer answered"); '
+                f'sys.exit(x.main(["--state", {json.dumps(str(n.path))}, "ready"]))')
+        (self.tmp / 'ready_cmd').write_text(f'#!/bin/sh\nexport PYTHONPATH={HERE} STORAGEFORGE_EDGE_EXIT_RUN={run} '
+                                            f'STORAGEFORGE_EDGE_PULL_EVERY=1\ncd {HERE}\nexec {sys.executable} -c \'{code}\'\n')
+        (self.tmp / 'ready_cmd').chmod(0o755)
+        self.assertEqual(edgenode.ready_fresh(1), 3)
+        return lambda: edgenode.mark_ready(run, n, (True, 'the set in use is taken'), None, True)
+
+    def test_a_loop_that_finished_one_round_and_hung_is_not_kept(self):
+        self.exit_ready_for('0.5.5')
+        mark = self.real_ready()
+        mark()                                                            # one round, then the loop hangs: the marker stays as it is
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'),
+                         got.stdout + got.stderr)
+        # Taken back either way: the round goes stale (ready says no), or settling ends first with no newer round. Which comes
+        # first depends on where the second boundaries fall, and both are right
+        self.assertRegex(got.stderr, r'bundle: not ready: its loop has not finished a round lately|its loop has finished no round since \d+')
+        self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_a_loop_that_goes_on_is_kept_after_settling_longer_than_its_rounds_may_be_old(self):
+        self.exit_ready_for('0.5.5')
+        mark = self.real_ready()
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                mark()
+                stop.wait(0.5)
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        started = time.monotonic()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='5', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 3, 'a settle of 1 is stretched past the 3 seconds a round may be old')
 
     @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
     def test_signatures_are_checked_for_a_node_as_for_the_stack(self):

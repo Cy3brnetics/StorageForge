@@ -1,6 +1,11 @@
 """dnsproviders.py against fakes of each host's documented API (dnsfakes.py): the same rrsets go in and come out of each, a removal
 removes, a token never shows in an error, and what a host cannot take is refused before anything is sent. PowerDNS and RFC 2136 are
 tested against a real PowerDNS too (test_edge_dns_live)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 import dnsfakes

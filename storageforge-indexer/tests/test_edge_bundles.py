@@ -1,5 +1,10 @@
 """SF Edge's signed bundles: what a node refuses before it writes a byte, and how it applies one, keeping the old files when the
 check or the reload fails."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import tempfile
 import unittest

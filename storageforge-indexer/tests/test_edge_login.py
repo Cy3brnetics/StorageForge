@@ -5,6 +5,11 @@ never set and a target gets only when its resource asks; and Authelia's own chec
 The Docker test of all of it (unauthenticated is a redirect to the portal, a signed-in user reaches the target, a user of another
 group gets 403, a spoofed Remote-User never arrives) is test_edge_exit_smoke.Smoke."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import io
 import json

@@ -5,6 +5,11 @@ exposure rows and crypto inventory rows made from it; and the certificate pin, a
 
 What must hold above all: no token or passphrase is kept anywhere but the vault's ciphertext, nothing is sent to a certificate that
 is not the pinned one, and nothing a person reads names a product."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import io
 import json

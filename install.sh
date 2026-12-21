@@ -88,7 +88,9 @@ Usage: install.sh [options]
                        or --exit too: an exit or a site never takes a release newer than its edge controller's
   --update-window HH:MM-HH:MM
                        with --auto-update: install only between these times (this machine's clock; it may run past
-                       midnight). An exit's default is 03:00-05:00, its quiet hours: installing restarts it
+                       midnight). An exit's default is 03:00-05:00, its quiet hours: installing restarts it. Each
+                       exit restarts at its own place in the window (from its host name); give each exit its own
+                       window to keep them further apart
   --features LIST      the features to turn on, separated by commas; the rest are off (default: all on). Also
                        "all" or "none". They are: backups (needs moves), moves, schedule, planner, workloads,
                        toolbox (needs workloads), network, sfnet, hostlogs, agent. Change them later in Admin → Features
@@ -1197,10 +1199,14 @@ UNIT
     printf 'ExecStart=%s/docker/update/storageforge-update apply\n' "$app" >> "$unit"
     $SUDO install -m 644 "$unit" "$units/$uname.service"
     rm -f "$unit"
-    $SUDO install -m 644 "$app/docker/update/storageforge-update.timer" "$units/$uname.timer"
+    timer=$app/docker/update/storageforge-update.timer
+    # SF Edge's parts wait longer at random (an older release has only the stack's timer)
+    [ "$role" = stack ] || [ ! -r "$app/docker/update/storageforge-edge-update.timer" ] || timer=$app/docker/update/storageforge-edge-update.timer
+    $SUDO install -m 644 "$timer" "$units/$uname.timer"
     $SUDO systemctl daemon-reload
     when='each hour'
     [ -z "$update_window" ] || when="each hour between ${update_window%-*} and ${update_window#*-}"
+    [ "$role" != exit ] || [ -z "$update_window" ] || when="$when, at this exit's own place in that window (give each exit its own --update-window to keep them further apart)"
     case $role in
         edge) what="SF Edge's controller takes each newer signed $channel release; its exits and sites follow it, never ahead" ;;
         exit) what="this exit takes each newer signed $channel release its edge controller runs already, and goes back if it is not healthy" ;;

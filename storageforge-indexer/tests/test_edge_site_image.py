@@ -6,6 +6,11 @@ volumes) is removed after; the two images are the caller's, built before:
     STORAGEFORGE_TEST_EDGE_IMAGE=edge-test:1 STORAGEFORGE_TEST_EDGESITE_IMAGE=edgesite-test:1 python -m unittest test_edge_site_image
 
 Needs WireGuard and nf_tables in the Docker host's kernel."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import secrets

@@ -3,6 +3,11 @@ configuration from its net.json, the node and the controller agreeing on who pro
 would-be relays from the nodes' statuses, the probe run as a child process, the firewall lines that let its pings through, and the
 images carrying bash and a ping that needs no capability."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import io
 import json

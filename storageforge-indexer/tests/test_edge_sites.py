@@ -1,6 +1,11 @@
 """Sites and the site connector (the SF Edge design, phase 3): sites, their allow lists and targets as plans; targets.conf as each
 site's bundle has it; the firewall made from it, deny by default both ways, with counters and rate-limited logs, checked by the
 kernel's nft where it can be; the connector's check and reload; and the edge-site plan step against a stand-in docker."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

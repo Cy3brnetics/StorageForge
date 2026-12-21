@@ -42,6 +42,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -59,6 +60,8 @@ DEFAULT_STATE = '/var/lib/storageforge-edge-node'
 # A release as the controller says it (its storageforge_index.__version__): 0.6.16, or 0.6.15.8
 RELEASE = re.compile(r'[0-9]{1,5}(\.[0-9]{1,5}){2,3}')
 RELEASE_FRESH = 120         # seconds a controller's release statement is taken for, either side of now
+# What the controller may answer to each lease request (an exit's update turn: controller side in updatelease.py)
+LEASE_STATES = {'ask': ('granted', 'wait', 'halted', 'none'), 'healthy': ('done',), 'failed': ('halted',), 'give-back': ('returned',)}
 READY_FILE = 'ready.json'   # in the exit's or the site's run folder: what its loop last did, for `ready` (the updater's readiness)
 DEFAULT_ROOT = '/etc/storageforge-edge'
 COMMAND_TIMEOUT = 120
@@ -67,6 +70,10 @@ OUTPUT_TAIL = 1500
 
 class NodeError(RuntimeError):
     pass
+
+
+class _NoLease(Exception):
+    """The controller refused a release request's lease field (400): it is older than update turns."""
 
 
 # ── the transport ───────────────────────────────────────────────────
@@ -434,9 +441,29 @@ class Node:
         node, over the nonce of this request and a time no more than RELEASE_FRESH seconds from now. Nothing is kept: a controller
         that went back to an older release says the older one, and one that cannot be reached says none (NodeError). The host's
         updater (docker/update/storageforge-update, `release --controller`) installs no release newer than this."""
+        return self._release_statement(transport, None, now)[0]
+
+    def controller_lease(self, transport, release: str, do: str = 'ask', reason: str = '', now: int | None = None) -> tuple[str, dict | None]:
+        """(the release the controller runs, its answer about this exit's update turn for release: {'release', 'state', 'until',
+        'why'}; controller/updatelease.py). do: ask (or renew), healthy, failed or give-back. The answer is in the same signed
+        statement as the release, so it is taken only as controller_release takes that. A controller that knows no turns (it
+        refuses the request's lease field with 400) is asked again without it, and the turn is None: the updater
+        then goes by its window alone."""
+        if not isinstance(release, str) or not RELEASE.fullmatch(release):
+            raise NodeError('a turn is asked for a release: X.Y.Z or X.Y.Z.N')
+        if do not in LEASE_STATES:
+            raise NodeError(f'a turn is asked for, or reported {", ".join(LEASE_STATES)}')
+        try:
+            return self._release_statement(transport, {'release': release, 'do': do, 'reason': str(reason)[:2000]}, now)
+        except _NoLease:
+            return self._release_statement(transport, None, now)[0], None
+
+    def _release_statement(self, transport, lease: dict | None, now: int | None) -> tuple[str, dict | None]:
         now = int(now if now is not None else time.time())
-        envelope = self.signed('release', now)
+        envelope = self.signed('release', now, **({'lease': lease} if lease is not None else {}))
         status, answer = transport('/api/v1/release', envelope)
+        if status == 400 and lease is not None:
+            raise _NoLease
         if status != 200:
             raise NodeError(f'the controller answered {status}: {str(answer.get("error", ""))[:200]}')
         if not isinstance(answer, dict) or set(answer) != {'statement', 'signature'} or not isinstance(answer['statement'], dict):
@@ -446,8 +473,9 @@ class Node:
             keys.verify(self.state['controller_public'], keys.NS_RELEASE, keys.canonical(st), answer['signature'])
         except (keys.EdgeSignError, ValueError) as exc:
             raise NodeError(f'the release statement is not signed by the pinned controller key: {exc}') from None
-        if set(st) != {'purpose', 'release', 'node', 'nonce', 'ts', 'controller'} or st['purpose'] != 'release':
-            raise NodeError('the release statement has not exactly purpose, release, node, nonce, ts and controller')
+        fields = {'purpose', 'release', 'node', 'nonce', 'ts', 'controller'} | ({'lease'} if lease is not None else set())
+        if set(st) != fields or st['purpose'] != 'release':
+            raise NodeError(f'the release statement has not exactly {", ".join(sorted(fields))}')
         if st['node'] != self.name or st['nonce'] != envelope['request']['nonce'] \
                 or st['controller'] != self.state['controller_fingerprint']:
             raise NodeError('the release statement answers another question (another node, nonce or controller): a replay')
@@ -455,7 +483,16 @@ class Node:
             raise NodeError(f'the release statement is more than {RELEASE_FRESH} seconds old or ahead: check the clocks')
         if not isinstance(st['release'], str) or not RELEASE.fullmatch(st['release']):
             raise NodeError('the release statement names no release')
-        return st['release']
+        if lease is None:
+            return st['release'], None
+        got = st['lease']
+        if not isinstance(got, dict) or set(got) != {'release', 'state', 'until', 'why'} or got['release'] != lease['release'] \
+                or got['state'] not in LEASE_STATES[lease['do']] or not (got['until'] is None or type(got['until']) is int) \
+                or not isinstance(got['why'], str):
+            raise NodeError('the release statement\'s turn does not answer the turn asked for')
+        if got['state'] == 'granted' and got['until'] is None:
+            raise NodeError('the release statement grants a turn without an end')
+        return st['release'], got
 
     def take(self, bundle, run=run_command) -> dict | None:
         """A bundle the controller gave (a pull's answer, or the enrolment's), verified and applied. None when it is the one in use
@@ -641,22 +678,34 @@ def ask_transport(node: Node):
     return call
 
 
-def release_cmd(state, controller: bool, out=None, transport=None) -> int:
+def release_cmd(state, controller: bool, out=None, transport=None, lease: str | None = None, do: str = 'ask', reason: str = '') -> int:
     """`release`: this node's release; with --controller, the release its controller runs, asked now and taken only signed by
     the pinned controller key and fresh (Node.controller_release), or exit status 3 when it cannot be had: a controller that is
     not reached, is older than 0.6.16 (it has no /api/v1/release) or answers anything else. Nothing kept from before is ever
-    used. docker/update/storageforge-update reads it just before it chooses a release and again just before it restarts."""
+    used. docker/update/storageforge-update reads it just before it chooses a release and again just before it restarts.
+
+    With --lease X.Y.Z (an exit's updater, issue #44) a second line says the update turn for that release, from the same signed
+    statement (Node.controller_lease): `lease <state> <until, or -> <why>`, where state is granted, wait, halted or none (asked
+    with --healthy, --failed or --give-back: done, halted or returned). A controller that knows no turns says `lease none - ...`."""
     out = out or sys.stdout
     if not controller:
         print(this_release(), file=out)
         return 0
     try:
         n = Node(state)
-        got = n.controller_release(transport or ask_transport(n))
+        if lease is None:
+            got, turn = n.controller_release(transport or ask_transport(n)), None
+        else:
+            got, turn = n.controller_lease(transport or ask_transport(n), lease, do, reason)
     except (NodeError, OSError, ValueError, KeyError) as exc:
         print(f'the controller\'s release could not be had now: {exc}', file=sys.stderr)
         return 3
     print(got, file=out)
+    if lease is not None:
+        if turn is None:
+            turn = {'state': 'none', 'until': None, 'why': 'the controller hands out no update turns (it is older than them)'}
+        why = ' '.join(turn['why'].split()) or '-'
+        print(f'lease {turn["state"]} {turn["until"] if turn["until"] is not None else "-"} {why}', file=out)
     return 0
 
 
@@ -685,9 +734,17 @@ def failed_serial(node: Node):
     return failed.get('serial') if isinstance(failed, dict) and type(failed.get('serial')) is int else None
 
 
+def ready_fresh(every: float) -> int:
+    """How old, in seconds, the loop's last round may be for `ready`: two and a half rounds (150 s at the default 60), so a round
+    that waited on an unreachable controller still counts, and a loop that hangs is not ready soon after. The updater settles
+    for longer than this and wants a newer round meanwhile (docker/update/storageforge-update), so a loop that finished one
+    round and then hung is not kept."""
+    return max(1, math.ceil(2.5 * every))
+
+
 def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[bool, str, dict]:
-    """(ready, why, what the loop said): the loop of this release has run since it started, ran lately, took the set in use at
-    its start, and applied the newest bundle it was given since, or was given none."""
+    """(ready, why, what the loop said): the loop of this release has run since it started, ran lately (ready_fresh), took the set
+    in use at its start, and applied the newest bundle it was given since, or was given none."""
     now = int(now if now is not None else time.time())
     try:
         data = json.loads((Path(run) / READY_FILE).read_text())
@@ -699,7 +756,7 @@ def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[b
         return False, f'{READY_FILE} cannot be read', {}
     if data.get('release') != this_release():
         return False, f'its loop runs {data.get("release")}, not {this_release()}', data
-    if type(data.get('at')) is not int or now - data['at'] > max(180, 3 * every):
+    if type(data.get('at')) is not int or now - data['at'] > ready_fresh(every):
         return False, 'its loop has not finished a round lately: it is stuck or stopped', data
     if not data.get('started'):
         return False, f'the set in use was not taken at the start: {data.get("started_said")}', data
@@ -716,8 +773,10 @@ def loop_ready(run, node: Node, every: float, now: int | None = None) -> tuple[b
     return True, f'bundle {last} applied', data
 
 
-def ready_cmd(checks, out=None) -> int:
-    """`ready`: each (name, check) in turn, check() -> (ok, why); exit status 0 when every one passes, 1 at the first that does not."""
+def ready_cmd(checks, out=None, loop: tuple[dict, float] | None = None) -> int:
+    """`ready`: each (name, check) in turn, check() -> (ok, why); exit status 0 when every one passes, 1 at the first that does not.
+    loop: (what the loop said, filled in by the checks; its pull interval): when every check passes, the last line is
+    `round <when the loop last finished a round> fresh <ready_fresh>`, which the updater reads to see the loop go on."""
     out = out or sys.stdout
     for name, check in checks:
         try:
@@ -727,12 +786,31 @@ def ready_cmd(checks, out=None) -> int:
         print(f'{name}: {"ready" if ok else "not ready"}: {why}', file=out)
         if not ok:
             return 1
+    if loop is not None:
+        print(f'round {int(loop[0]["at"])} fresh {ready_fresh(loop[1])}', file=out)
     return 0
 
 
 def add_release_parser(sub) -> None:
     r = sub.add_parser('release', help='this node\'s release; --controller: the one its controller runs (for the updater)')
     r.add_argument('--controller', action='store_true', help='the release the controller last said it runs')
+    r.add_argument('--lease', metavar='X.Y.Z', help='with --controller: ask for this exit\'s update turn for that release (the updater)')
+    how = r.add_mutually_exclusive_group()
+    how.add_argument('--healthy', action='store_true', help='with --lease: that release is installed here and stayed ready')
+    how.add_argument('--failed', metavar='REASON', help='with --lease: that release did not become ready here, and was taken back')
+    how.add_argument('--give-back', action='store_true', help='with --lease: the turn is given back unused')
+
+
+def release_args(state, args, out=None) -> int:
+    """`release` as the exit's, the site's and the node's commands run it."""
+    if args.lease is not None and not args.controller:
+        print('--lease is asked of the controller: add --controller', file=sys.stderr)
+        return 2
+    if args.lease is None and (args.healthy or args.failed is not None or args.give_back):
+        print('--healthy, --failed and --give-back say what became of a turn: add --lease', file=sys.stderr)
+        return 2
+    do = 'healthy' if args.healthy else 'failed' if args.failed is not None else 'give-back' if args.give_back else 'ask'
+    return release_cmd(state, args.controller, out, lease=args.lease, do=do, reason=args.failed or '')
 
 
 # ── the command ─────────────────────────────────────────────────────
@@ -751,7 +829,7 @@ def main(argv=None) -> int:
     add_release_parser(sub)
     args = p.parse_args(argv)
     if args.cmd == 'release':
-        return release_cmd(state_dir(args.state), args.controller)
+        return release_args(state_dir(args.state), args)
     try:
         if args.cmd == 'join':
             token = sys.stdin.readline().strip() if args.token == '-' else args.token

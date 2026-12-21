@@ -1,6 +1,11 @@
 """Who may do what on the edge controller's page and API: Authelia's identity through the trusted proxy only, roles from groups,
 default deny on every route, the same-site rule, and the fresh second factor a plan's apply needs (owner's decision of
 2026-12-12: Authelia is the sign-in for everything)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import unittest

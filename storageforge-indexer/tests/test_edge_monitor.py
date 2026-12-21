@@ -1,5 +1,10 @@
 """Monitoring on the edge controller (phase 5): a node's logs shipped in signed, bounded batches and counted once; visitors with
 their country and network; the 14-day retention; bans as plans that reach every exit; the alerts and what they send."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import tempfile

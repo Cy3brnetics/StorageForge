@@ -257,6 +257,11 @@ one-time code Authelia sends by mail; there is no mail server on the exit, so it
     docker compose -f compose.yml exec exit storageforge-edge-exit login codes
     docker compose -f compose.yml exec exit storageforge-edge-exit login totp alice    # or make a TOTP secret for someone here
 
+**How long a portal sign-in lasts.** 8 hours at most, and 1 hour without use. The portal offers "remember me" (the owner's decision
+of 2026-12-21): a visitor who ticks it stays signed in for a month, and a remembered session skips the 1-hour inactivity limit and the
+8-hour limit until that month is up. Signing out on the portal ends it sooner. The edge controller's own sign-in has no "remember me"
+([Standalone controller](edge-standalone.md)).
+
 **Identity to targets.** `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a visitor are always removed. A resource
 can opt in (Resources: Identity, or `plan new resource-change --set name=files --set forward_identity=true`) to pass the signed-in person's to its targets;
 otherwise they get none. The access log names the user.
@@ -339,21 +344,90 @@ controller runs. The updater on the node's machine asks the node (`docker compos
 --controller`, or `site storageforge-edge-site` on a site), and the node asks the controller then and there: the answer counts
 only when it is signed by the controller's pinned key, names this node and this question, and is at most two minutes old.
 Nothing is kept from an earlier answer, so a controller that went back to an older release holds its nodes at that one. It is
-asked when the updater chooses a release and again just before the restart. A controller that cannot be reached, or is older
+asked when the updater chooses a release and again after the build. A controller that cannot be reached, or is older
 than 0.6.16 and cannot say, means nothing is installed. Update the controller by hand or let its timer do it; its exits and
 sites follow within the hour (an exit in its window).
 
 **An exit's quiet window.** An exit serves the public, and installing restarts it, so it installs only between the times of
 `--update-window` (03:00 to 05:00 by default, this machine's clock; a window may run past midnight). Outside it the updater says
-the release waits and changes nothing. The window is checked again after the build, just before the restart: a build that ran
-past the window is not started, and the next window starts it. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
+the release waits and changes nothing. The window is checked again after the build, as the last thing before the restart
+(after the controller has answered, since that question can take a while): a build or an answer that ran past the window is
+not started, and the next window starts it. `STORAGEFORGE_UPDATE_WINDOW` in the service sets it for any part.
+
+**Each exit at its own time.** Exits on the same window are not all restarted at its start. Each takes its own place in the
+window, a number of minutes after its start that comes from a checksum of the machine's host name (or
+`STORAGEFORGE_UPDATE_NODE`), anywhere but the window's last half hour, which the build and the settling need: between 03:00
+and 04:30 in the default window. A run before that place waits for it (it says how long), so a release that passes `ready` but is
+broken in service does not reach every exit in the same minutes. `STORAGEFORGE_UPDATE_OFFSET` (minutes) sets the place by hand
+(`0`: the window's start; for a run by hand, `STORAGEFORGE_UPDATE_OFFSET=0 storageforge-update apply`). Exits with the same host
+name take the same place. **To keep exits well apart, give each its own window**, so that one has settled, and you can see it
+working, before the next starts:
+
+    sh install.sh --exit --auto-update --update-window 02:00-04:00        # exit A
+    sh install.sh --exit --auto-update --update-window 04:00-06:00        # exit B
+
+SF Edge's timers also wait up to 20 minutes at random (the stack's 10), so the nodes do not all ask their controller and the
+remote at once.
+
+**One exit at a time: the update turn.** Before an exit installs a release, it asks its controller for the turn to install it
+(`storageforge-edge-exit release --controller --lease X.Y.Z`). The answer is part of the same signed release statement as the
+controller's release (the pinned controller key, this exit, this question, at most two minutes old), so no node can make a turn
+up, and an answer cannot be used twice. The controller gives one exit at a time the turn for a release:
+
+- **Granted.** The exit installs. It renews the turn just before its restart, and once the release stayed ready for the whole
+  settling it tells the controller the release is healthy (`--healthy`). Then the next exit may take the turn. The turn is the
+  release without its channel's suffix (`0.6.17`), and a newer release starts with no holder.
+- **Wait.** Another exit holds the turn. The updater asks again every minute (`STORAGEFORGE_UPDATE_LEASE_POLL`, seconds) while
+  its window is open, for at most 90 minutes (`STORAGEFORGE_UPDATE_LEASE_WAIT`), then installs nothing until its next run.
+- **Halted.** An exit installed the release, it did not become ready, and the exit went back. That exit reports it (`--failed`
+  with the reason), the rollout of that release stops there, and the other exits stay on the release they run. The controller
+  opens the `update-halted` alert (critical), which names the exit and the reason. Ship a fixed release (a newer release has no
+  halt), or once the cause is fixed elsewhere, resume it: `storageforge-edge updates resume X.Y.Z`.
+- **The turn runs out.** A turn lasts 60 minutes, renewed just before the restart. An exit whose host died mid-update says
+  nothing, so its turn runs out and the next exit may take it. The `update-turn-expired` alert names that exit until it runs the
+  release (or a newer one).
+
+An exit whose build failed, or whose window closed or controller went back during the build, gives the turn back unused
+(`--give-back`): nothing was restarted, so nothing is halted.
+
+`storageforge-edge updates show` lists the turns and the halts, and `storageforge-edge updates set --turns N --minutes M` lets
+N exits install at once (1 to 100) or changes how long a turn lasts (10 to 720 minutes). Set `--minutes` longer than the slowest
+exit's build plus about ten minutes for the settling: a turn that runs out during the build is not renewed if another exit has
+taken it, and the exit then installs nothing this run.
+
+The turn comes on top of the window and the place in it. A single exit always gets it at once. A site and the controller take no
+turn. An exit whose controller is older than turns (it refuses the question), or whose own running release is (its command has
+no `--lease`), goes by its window and its place in it, as before. An updater older than turns never asks, and the controller
+answers it as it always did.
+
+**A release taken back is not tried again.** When a release was started and did not become ready (or could not be started), the
+updater takes it back and writes its tag, the time and why to `.git/storageforge-update.failed` in the clone, and to the system
+log (`journalctl -t storageforge-update`). It does not install that same release again every hour of every window. It installs the
+next newer release when one comes, and `storageforge-update check` shows what failed. To have it tried again, remove the file.
+A release that could not be built is not written there: nothing was restarted, and the cause (a download) is often gone by the
+next run.
 
 **Ready, not only running.** After the restart the updater waits for the new release to be ready, then for it to stay ready
-for a minute (`STORAGEFORGE_UPDATE_SETTLE`, in seconds). If it isn't, the release before comes back. The controller must pass
-its health check. An exit is asked with `storageforge-edge-exit ready`: its loop has run under the new release, it took the set
-in use and the newest bundle, nginx answers on port 80, and when the exit is a nameserver (`--exit-nameserver`) NSD answers with
-authority on port 5300 for a domain it serves. A site is asked with `storageforge-edge-site ready`: its loop took the bundle,
+for `STORAGEFORGE_UPDATE_SETTLE` seconds (three minutes for an exit or a site, one for the controller). If it isn't, the
+release before comes back. The controller must pass its health check. An exit is asked with `storageforge-edge-exit ready`: its loop has run under the new release, it took the set
+in use and the newest bundle, nginx answers on port 80, ModSecurity blocks a test request, CrowdSec's bouncer works, and when
+the exit is a nameserver (`--exit-nameserver`) NSD answers with authority on port 5300 for a domain it serves. For ModSecurity,
+the exit writes a server of its own into every set it renders (`http/_ready.conf`, on 127.0.0.1:9475 only): a request with the
+header `X-SFE-Ready: waf` is refused by its one ModSecurity rule with 403, which nginx without ModSecurity, or with its engine off,
+does not give. For CrowdSec, the bouncer's key must be there, the firewall must have the `crowdsec_v4` and `crowdsec_v6` sets, and
+CrowdSec must have answered the bouncer since the exit started, within the last minute. CrowdSec installs its collections when it
+starts, so a new release can take a minute or two to be ready; the updater waits up to five (`STORAGEFORGE_UPDATE_WAIT`). A site is asked with `storageforge-edge-site ready`: its loop took the bundle,
 the controller answered its last pull, and an exit has shaken hands on its edge network interface in the last five minutes.
+A loop that hangs is not ready: its last round may be at most two and a half pull intervals old (150 seconds at the default
+`STORAGEFORGE_EDGE_PULL_EVERY` of 60), `ready` says when that round was, and the updater settles for longer than that, whatever
+`STORAGEFORGE_UPDATE_SETTLE` says, and wants a newer round meanwhile. So a loop that finishes one round under the new release
+and then hangs goes stale before the settling ends, and the release before comes back.
+
+**A node that is down cannot update itself.** The updater asks the running exit or site which release its controller runs
+(`docker compose exec`). When the node's container is not running, it cannot ask, and installs nothing: not even the release that
+would fix it. That is on purpose: without the node there is no signed answer from the controller, and nothing newer than this
+release is taken without one. Bring the node back with the release it has, or install the newer one by hand (`sh install.sh
+--exit` again, or the site connector's `install.sh`), and the timer goes on from there.
 
 **Behind.** Every node says its release in its status. The controller's Monitoring tab shows it beside each exit and site, and
 the `node-behind` alert opens for one that runs an older release than the controller.

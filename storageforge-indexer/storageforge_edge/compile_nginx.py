@@ -110,8 +110,9 @@ AUDIT_PORT = 9471                   # the exit's ModSecurity audit sink (exit.AU
 DNS_DOH_LOCAL = 9472                # the exit's DNS over HTTPS behind nginx: 127.0.0.1 only
 DNS_DOT_LOCAL = 9473                # its DNS over TLS behind nginx's stream (PROXY protocol, then TLS): 127.0.0.1 only
 PIN_AUTH_LOCAL = 9474               # the exit's PIN/password auth service (exitpin.py): 127.0.0.1 only
+WAF_READY_PORT = 9475               # the exit's own ModSecurity probe for `ready` (waf_ready_conf): 127.0.0.1 only
 # no TCP or UDP resource listens on these, or in RELAY_PORTS: a resource's listener takes the port's wildcard
-RESERVED_PORTS = (PEER_ACME_PORT, AUDIT_PORT, DNS_DOH_LOCAL, DNS_DOT_LOCAL, PIN_AUTH_LOCAL)
+RESERVED_PORTS = (PEER_ACME_PORT, AUDIT_PORT, DNS_DOH_LOCAL, DNS_DOT_LOCAL, PIN_AUTH_LOCAL, WAF_READY_PORT)
 
 
 class CompileError(ValueError):
@@ -1097,6 +1098,26 @@ stream {
     include @CONF@/stream/*.conf;
 }
 """
+
+
+WAF_READY_HEADER = 'X-SFE-Ready'
+WAF_READY_STATUS = 403
+
+
+def waf_ready_conf(port: int = WAF_READY_PORT) -> str:
+    """http/_ready.conf: written by the exit itself when it renders a set (exit.render), not compiled here, so it is in every set
+    whatever controller compiled it. A server on 127.0.0.1 only with one rule that ModSecurity must apply: a request with
+    X-SFE-Ready: waf is answered 403 by ModSecurity (phase 1, before anything else), any other 404. `ready` asks it
+    (exit.waf_answers): an nginx that runs without ModSecurity, or with its engine off, does not answer 403, and the release is
+    not kept (issue #35). It logs nothing and posts nothing to the audit sink."""
+    rule = (f'SecRule REQUEST_HEADERS:{WAF_READY_HEADER} "@streq waf" '
+            f'"id:9475001,phase:1,deny,status:{WAF_READY_STATUS},nolog,noauditlog"')
+    return '\n'.join([
+        '# the exit\'s own: `ready` asks it whether ModSecurity is loaded and blocks (exit.waf_answers). 127.0.0.1 only',
+        'server {', f'    listen 127.0.0.1:{port};', '    server_name _;', '    access_log off;',
+        '    set $sfe_resource "";', '    set $sfe_verdict "";', '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";',
+        '    modsecurity on;', "    modsecurity_rules '", '        SecRuleEngine On', '        SecAuditEngine Off', f'        {rule}', "    ';",
+        '    location / { try_files /.sfe-none =404; }', '}', ''])
 
 
 def common_files(peers: bool = False) -> dict[str, str]:

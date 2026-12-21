@@ -1,6 +1,11 @@
 """The devices' encrypted DNS on the exit: nginx's DNS over TLS limits, the firewall gate when it is published, and the local
 ports nothing else may take."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import re

@@ -6,6 +6,11 @@ the probe writes a state the controller takes. The images are the caller's, buil
     STORAGEFORGE_TEST_EDGESITE_IMAGE=edgesite-test:1 STORAGEFORGE_TEST_EDGEEXIT_IMAGE=edgeexit-test:1 python -m unittest test_edge_path_image
 
 Each container is run with --rm, no network but its loopback, read-only and with every capability dropped; nothing is left after."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import secrets

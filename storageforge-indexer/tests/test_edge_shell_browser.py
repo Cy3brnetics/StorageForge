@@ -1,6 +1,11 @@
 """The page's frame in a real browser: the sidebar tree in simple and advanced mode, its groups that fold, the menu sheet on a
 phone (opened by the menu button, closed by the backdrop, Esc or a pick), the account menu, Back and Forward between pages, and the
 pages an account may not open. Nothing opens a dialog and nothing throws."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import threading
 import unittest

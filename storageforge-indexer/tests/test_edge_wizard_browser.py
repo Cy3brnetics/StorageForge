@@ -6,6 +6,11 @@ for), Sites, Domains (an exit as a domain's nameserver), First resource and Revi
 nothing is run. Then the Finish setup list: the plans with their state, the registrar's records with the exit's real address, the
 page and the command that reads the second factor's code; on the Edge tab too. The page names no product (a command a person types
 keeps its program's name, as test_white_label allows)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import re
 import threading
 import unittest

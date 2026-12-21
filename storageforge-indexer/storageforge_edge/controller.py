@@ -299,6 +299,8 @@ class Controller:
         req = envelope['request']
         allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs', 'acme-dns', 'worker-state',
                                                                                           'worker-restore') else set())
+        if purpose == 'release' and 'lease' in req:          # an exit's updater asks for its update turn too (updatelease.py)
+            allowed = allowed | {'lease'}
         if set(req) != allowed or req['purpose'] != purpose:
             raise Refused(400, f'a {purpose} request has exactly {", ".join(sorted(allowed))}')
         if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \
@@ -344,12 +346,26 @@ class Controller:
         """The release this controller runs, for the node that signed envelope (a 'release' request), signed with the controller's
         hybrid key over the node's name and the request's nonce and time: the node's updater installs no release newer than it, and
         takes it only fresh and only from this key (node.Node.controller_release; docker/update/storageforge-update). Nothing is
-        kept on either side: a controller that went back to an older release says the older one at the next question."""
+        kept on either side: a controller that went back to an older release says the older one at the next question.
+
+        A request with a lease (an exit's updater asking for, or handing on, its turn to install a release: updatelease.py) gets
+        the answer in the same signed statement, as its lease field; a request without one gets the statement as before, so a node
+        that does not know turns reads it as it always did."""
         from storageforge_index import __version__
+
+        from . import updatelease
         now = int(now if now is not None else time.time())
         req, node = self.check_request(conn, envelope, 'release', now, via)
+        lease = None
+        if 'lease' in req:
+            try:
+                lease = updatelease.answer(self, conn, node, updatelease.check_request(req['lease']), __version__, now)
+            except updatelease.LeaseError as exc:
+                raise Refused(400, str(exc)) from None
         statement = {'purpose': 'release', 'release': __version__, 'node': node['name'], 'nonce': req['nonce'], 'ts': now,
                      'controller': self.fingerprint}
+        if lease is not None:
+            statement['lease'] = lease
         return {'statement': statement, 'signature': self.key.sign(keys.NS_RELEASE, keys.canonical(statement))}
 
     def take_report(self, conn, envelope, now: int | None = None, via: str | None = None) -> None:

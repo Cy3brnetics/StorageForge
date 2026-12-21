@@ -1,6 +1,11 @@
 """The sign-in service beside the edge controller: init writes Authelia's configuration (deny by default, two factors, file users,
 SQLite), its secrets and the first user; the break-glass CLI edits the users file with argon2id; the controller talks to Authelia
 over TLS that trusts the internal certificate alone. With Docker and the pinned image, Authelia itself checks the configuration."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json
