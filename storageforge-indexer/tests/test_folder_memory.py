@@ -332,7 +332,11 @@ class OutOfMemory(Index):
         self.assertEqual(r.status_code, 507, 'and the same for the twin folders, without a new worker')
         self.assertIsNone(self.worker.pool)
         self.assertNotIn('Retry-After', r.headers, 'not a 503 the page would ask again and again')
-        self.assertEqual(client.get('/api/filemap?min_size=1').status_code, 200, 'the quick file map still loads')
+        until = time.monotonic() + 90          # a new worker starts first: on a slow machine the page gets a 503 and asks again
+        while (r := client.get('/api/filemap?min_size=1')).status_code == 503 and time.monotonic() < until:
+            self.assertIn('Retry-After', r.headers)
+            time.sleep(0.5)
+        self.assertEqual(r.status_code, 200, 'the quick file map still loads')
 
 
 if __name__ == '__main__':

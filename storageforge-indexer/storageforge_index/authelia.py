@@ -365,7 +365,8 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
             *([{'domain': [n for n, _ in names], 'policy': 'one_factor', 'subject': subject,
                 'resources': [f'^{re.escape(p)}$' for p in ONE_FACTOR_PATHS]}] if own_code else []),
             {'domain': [n for n, _ in names], 'policy': 'two_factor', 'subject': subject}]},
-        'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict',
+        # the web UI: no "remember me", which lasts a month and skips the inactivity limit. SF Files (own_code False) keeps Authelia's own
+        'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict', **({'remember_me': -1} if own_code else {}),
                     'cookies': [{'domain': n, 'authelia_url': f'{public_url(n, p)}/authelia', 'default_redirection_url': f'{public_url(n, p)}/'}
                                 for n, p in names]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
@@ -845,6 +846,14 @@ class Elevation:
                 or not all(isinstance(data.get(k), bool) for k in ('has_totp', 'has_webauthn', 'has_duo')):
             return None
         return data
+
+    def logout(self, cookie: str, client: str) -> bool:
+        """Ends the person's session at the sign-in service (its POST /api/logout, as its own sign-out page does): the idle sign-out's,
+        made by the server, so it holds even when no page is open to go to the sign-out. True when the sign-in service said OK."""
+        if not cookie:
+            return False
+        status, answer = self._call('POST', '/api/logout', cookie, client, {})
+        return status == 200 and answer.get('status') == 'OK'
 
     def totp(self, cookie: str, code: str, client: str) -> bool:
         if not cookie or not re.fullmatch(r'\d{6,8}', str(code or '')):

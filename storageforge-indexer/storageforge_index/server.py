@@ -7,6 +7,8 @@ GET  /                              graph UI; without a sign-in, the proxy sends
 GET  /planner                       storage planner UI; likewise
 GET  /manage                        management planner UI: devices, the network language, changes with a rollback; likewise
 POST /api/logout                    end this browser's session here; the answer says where the sign-in service signs out
+POST /api/session/alive             a person is here (input, or "Stay signed in"): the idle sign-out starts counting again (is_use)
+GET|PUT /api/settings/session  {"idle_minutes"}   minutes without use before a web session ends (5 to 480, 30 by default)
 POST /api/reauth  {"method": "totp", "code"} | {"method": "webauthn", "credential"}   confirm it is you before commands run on
                                     hosts: a fresh second factor, checked by the sign-in service (good for REAUTH_WINDOW)
 POST /api/reauth/webauthn           the sign-in service's security key challenge for the confirmation that follows
@@ -272,6 +274,23 @@ INSTALL_LIMIT = '10 per minute'     # each attempt is one password try on the ta
 REAUTH_WINDOW = 300
 SIGN_IN = '/authelia/'              # the sign-in portal, behind the same proxy (docker/nginx-http.conf)
 SIGN_OUT = '/authelia/logout'
+# The idle sign-out (users.idle_minutes): a session that no person has used for that long is ended, here and at the sign-in service.
+# What counts as use is decided here, per request (is_use), and it is only two things: a page the browser opened, and POST STAY, which
+# the page sends after input (mouse, keys, touch, scrolling; at most every 30 seconds, from whichever tab has it: session.js) and when
+# "Stay signed in" is pressed. No other request counts, so polls and auto-refreshes, whatever their path, never keep a session open.
+STAY = '/api/session/alive'
+
+
+def is_use(method: str, path: str, headers) -> bool:
+    """Whether a request is a person using the web UI, so their session's idle time starts again."""
+    if method == 'POST' and path == STAY:
+        return True
+    if method == 'GET' and not path.startswith('/api/'):         # a page the browser opened (its scripts and styles are no-cors)
+        mode = headers.get('Sec-Fetch-Mode')
+        return mode == 'navigate' if mode else 'text/html' in (headers.get('Accept') or '')
+    return False
+
+
 KEY_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 
 
@@ -943,23 +962,59 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except identity.IdentityError as exc:
             g.refused = str(exc)
             return None
-        if session.get('who') != user.username or not users.session_alive(conn(), session.get('sid'), user.user_id):
-            session.clear()           # another person, or a session ended here (rotation.py): no confirmation, no route key
-            session.update(who=user.username, sid=users.start_session(conn(), user.user_id, request.remote_addr), login_at=int(time.time()))
-            conn().execute('UPDATE users SET last_login_at = :t WHERE user_id = :u', {'t': int(time.time()), 'u': user.user_id})
-            core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
-                       {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
-            # past the sign-in service means two factors: an invite whose password was set is spent now (its page then says done)
-            try:                      # bookkeeping: it never stands in the way of a sign-in
-                invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
-            except Exception:
-                errlog.trace()
+        auth = users.auth_hash(request.cookies.get(authelia.COOKIE))
+        use = users.session_use(conn(), session.get('sid'), user.user_id) if session.get('who') == user.username else None
+        if use and auth and use[1] and use[1] != auth:
+            users.end_session(conn(), session.get('sid'))     # another sign-in at the sign-in service (its own sign-out, then in again): a new session
+            use = None
+        if use:
+            if time.time() - use[0] > users.idle_minutes(conn()) * 60:
+                idle_signout(user.username, auth, 'server')
+                session.clear()
+                g.idle_out = users.idle_minutes(conn())
+                return None
+            if is_use(request.method, request.path, request.headers):
+                users.touch_session(conn(), session.get('sid'))
+            return user
+        if users.idled_out(conn(), user.user_id, auth):
+            g.idle_out = users.idle_minutes(conn())     # the sign-in this browser still holds was signed out for being idle: sign in again
+            return None
+        session.clear()           # another person, or a session ended here (rotation.py): no confirmation, no route key
+        session.update(who=user.username, sid=users.start_session(conn(), user.user_id, request.remote_addr, auth), login_at=int(time.time()))
+        conn().execute('UPDATE users SET last_login_at = :t WHERE user_id = :u', {'t': int(time.time()), 'u': user.user_id})
+        core.audit(conn(), f'web:{user.username}', 'web.login', 'ok', None,
+                   {'by': 'sign-in service', 'groups': who['groups'][:20], 'role': user.role, 'tls': f'signed in over {tls_seen()["text"]}'})
+        # past the sign-in service means two factors: an invite whose password was set is spent now (its page then says done)
+        try:                      # bookkeeping: it never stands in the way of a sign-in
+            invites.signed_in(conn(), user.username, audit=lambda a, d: core.audit(conn(), f'web:{user.username}', a, 'ok', None, d))
+        except Exception:
+            errlog.trace()
         return user
+
+    def idle_signout(username: str, auth: str, by: str) -> None:
+        """Ends this browser's session for being idle: here (the row is kept with the sign-in it ends, so that sign-in is refused:
+        users.idled_out) and at the sign-in service, with the cookie this request carries. by: 'server' (signed_in found it idle)
+        or 'page' (the page's own clock ran out first, POST /api/logout {"idle": true})."""
+        minutes = users.idle_minutes(conn())
+        users.end_idle(conn(), session.get('sid'), auth)
+        ended = False
+        cookie = request.cookies.get(authelia.COOKIE, '')
+        if cookie:
+            try:
+                el = elevation()
+                ended = el.logout(cookie, request.remote_addr or '')
+                g.idle_cookies = el.set_cookies
+            except Exception:             # the sign-in service out of reach: the row still refuses this sign-in (users.idled_out)
+                errlog.trace()
+        core.audit(conn(), f'web:{username}', 'web.idle_signout', 'ok', None,
+                   {'idle_minutes': minutes, 'by': by, 'sign_in_service': 'signed out' if ended else 'not reached'})
 
     @login.unauthorized_handler
     def unauthorized():
         if g.get('refused'):
             return jsonify(error=g.refused), 403
+        if g.get('idle_out'):
+            return jsonify(error=f'signed out after {g.idle_out} minutes without use', idle=True, signout=SIGN_OUT), 401
         return jsonify(error='sign in required', signin=SIGN_IN), 401
 
     def fresh() -> bool:
@@ -995,9 +1050,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         return authelia.Elevation(public=public, send=web.config.get('SF_AUTHELIA_SEND'), cafile=ca if ca.exists() else None)
 
     def handed_on(resp, el: authelia.Elevation):
-        """Authelia's new session cookie, to the browser: it gives the session a new id when it takes a second factor."""
+        """Authelia's new session cookie, to the browser: it gives the session a new id when it takes a second factor. This browser's
+        session here follows it (users.set_session_auth), or the next request would read it as another sign-in."""
         for value in el.set_cookies:
             resp.headers.add('Set-Cookie', value)
+            new = value.split(';', 1)[0].split('=', 1)[-1].strip()
+            if new and not breakglass_mode:
+                users.set_session_auth(conn(), session.get('sid'), users.auth_hash(new))
         return resp
 
     def second_factor(body: dict) -> tuple[bool | None, authelia.Elevation, str]:
@@ -1084,6 +1143,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         for k, v in SECURITY_HEADERS.items():
             resp.headers.setdefault(k, v)
         resp.headers['Server'] = 'StorageForge'
+        for value in g.pop('idle_cookies', None) or ():     # the sign-in service's answer to the idle sign-out (idle_signout)
+            resp.headers.add('Set-Cookie', value)
         if ACCESS_LOG == 'all' or (ACCESS_LOG == 'changes' and (request.method not in ('GET', 'HEAD') or resp.status_code >= 500
                                                                   or resp.status_code == 429)):
             errlog.say(f'{request.remote_addr} {request.method} {routes_setup.log_path(request.path)} {resp.status_code}')   # never an invite's token
@@ -1155,6 +1216,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return Response(g.refused, status=403, mimetype='text/plain')
         if breakglass_mode:
             return redirect('/login?' + urlencode({'next': request.full_path.rstrip('?')}))
+        if g.get('idle_out'):             # signed out for being idle: the sign-in service's sign-out, then its sign-in, then back here
+            return redirect(SIGN_OUT + '?' + urlencode({'rd': request.url}))
         return redirect(SIGN_IN + '?' + urlencode({'rd': request.url}))
 
     @web.get('/')
@@ -1317,12 +1380,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         """The TLS group and protocol of this request as the proxy negotiated them; 'unknown' unless it came through the proxy."""
         return pqtls.of_request(request.environ, request.headers)
 
-    # session: signing in and out is the sign-in service's; here, this browser's own confirmation
+    # session: signing in and out is the sign-in service's; here, this browser's own confirmation, and its idle sign-out (idle_signout)
     @web.post('/api/logout')
     def api_logout():
-        """Ends this browser's session here (its confirmation and route key). The sign-in service's session is ended at SIGN_OUT."""
+        """Ends this browser's session here (its confirmation and route key). The sign-in service's session is ended at SIGN_OUT.
+        {"idle": true}: the page's idle clock ran out (session.js), so it ends as the server's own idle sign-out does (idle_signout)."""
+        body = request.get_json(silent=True) if request.is_json else None
         if breakglass_mode:
             bg_sessions.pop(session.get('sid') or '', None)
+        elif isinstance(body, dict) and body.get('idle') is True and session.get('who') and session.get('sid'):
+            idle_signout(session['who'], users.auth_hash(request.cookies.get(authelia.COOKIE)), 'page')
         else:
             users.end_session(conn(), session.get('sid'))
         session.clear()
@@ -1388,9 +1455,17 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                            auth_at=int(time.time()), rc=0)
             return jsonify(username=breakglass.USERNAME, until=until)
 
+    def idle_state() -> dict:
+        """The idle sign-out, for the page: its minutes, and when this session ends unless a person uses it (epoch seconds)."""
+        if breakglass_mode:
+            return {'idle_minutes': None, 'idle_ends': None}
+        minutes = users.idle_minutes(conn())
+        use = users.session_use(conn(), session.get('sid'), current_user.user_id) if current_user.is_authenticated else None
+        return {'idle_minutes': minutes, 'idle_ends': (use[0] + minutes * 60) if use else None}
+
     def me():
         bg = breakglass.is_breakglass(current_user)
-        return dict(site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions),
+        return dict(**idle_state(), site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions),
                     session_ends=session.get('bg_until') if bg else None, breakglass=bg, signout='/login' if breakglass_mode else SIGN_OUT,
                     confirmed_until=(session.get('auth_at', 0) + REAUTH_WINDOW) if fresh() and not bg else None, tls=tls_seen(), features_off=sorted(features.off(conn())))
 
@@ -1398,6 +1473,34 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_me():
         return jsonify(me())
+
+    @web.post(STAY)
+    @login_required
+    def api_session_alive():
+        """A person is here (input on the page, or "Stay signed in"), so this session's idle time starts again. signed_in has counted
+        it already (is_use); again here without the write limit, so the page's clock and this one start from the same moment."""
+        users.touch_session(conn(), session.get('sid'), every=0)
+        return jsonify(ok=True, **idle_state())
+
+    # the idle sign-out's length: an admin's setting, changed with a fresh second factor and audited
+    @web.get('/api/settings/session')
+    @login_required
+    def api_session_settings():
+        return jsonify(idle_minutes=users.idle_minutes(conn()), default=users.IDLE_MINUTES, range=list(users.IDLE_RANGE))
+
+    @web.put('/api/settings/session')
+    @login_required
+    @password_confirmed
+    def api_session_settings_save():
+        wanted = json_body().get('idle_minutes')
+        was = users.idle_minutes(conn())
+        try:
+            got = users.set_idle_minutes(conn(), wanted, actor())
+        except users.UserError as exc:
+            core.audit(conn(), actor(), 'settings.session', 'denied', None, {'idle_minutes': wanted if isinstance(wanted, int) else None, 'why': str(exc)})
+            return jsonify(error=str(exc)), 400
+        core.audit(conn(), actor(), 'settings.session', 'ok', None, {'idle_minutes': got, 'was': was})
+        return jsonify(idle_minutes=got, default=users.IDLE_MINUTES, range=list(users.IDLE_RANGE))
 
     @web.get('/api/version')
     @login_required

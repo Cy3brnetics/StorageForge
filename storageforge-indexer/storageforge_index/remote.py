@@ -610,6 +610,8 @@ echo '@@packages'; (PATH="$PATH:/usr/sbin:/sbin"; for m in apt-get dnf yum zyppe
   echo 'probed 1'; if [ -d /run/systemd/system ]; then echo 'init systemd'; else echo 'init other'; fi
   v=$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9]*\.[0-9]*\).*/\1/p'); [ -n "$v" ] && echo "openssh $v"
   @@PLATFORM@@; [ -n "$platform" ] && echo "platform $platform"
+  c=$(systemd-detect-virt -c 2>/dev/null); case "$c" in ''|none) c=$(head -c 40 /run/systemd/container 2>/dev/null) ;; esac
+  case "$c" in ''|none) ;; *) echo "container $c" | tr -cd 'A-Za-z0-9 _.-\n' ;; esac
   @@PVE_ENTERPRISE@@ && echo 'pve_enterprise yes')
 echo '@@pkglist'; (PATH="$PATH:/usr/sbin:/sbin"; . /etc/os-release 2>/dev/null; printf 'distro\t%s\t%s\t%s\n' "${ID:-}" "${VERSION_ID:-}" "${ID_LIKE:-}"
   # how packages get on: an image with layers (rpm-ostree, bootc), transactional (a read-only root, changed by snapshot), read-only (the vendor's image)

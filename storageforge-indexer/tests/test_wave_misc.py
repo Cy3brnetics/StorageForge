@@ -379,8 +379,8 @@ class WebKeyRotation(_BaseWeb):
         for k in pk['keys']:
             self.assertEqual(k['hosts'], [])
             self.assertEqual(k['elsewhere'], [])
-        self.assertNotIn('nas', json.dumps(pk['keys']))
-        self.assertNotIn('pc', json.dumps(pk['keys']))
+        self.assertNotIn('"nas"', json.dumps(pk['keys']))
+        self.assertNotIn('"pc"', json.dumps(pk['keys']))          # quoted: a fingerprint's letters can spell a host's name
 
         ca = self._login('admin')
         ra = ca.get('/api/keys/rotation')

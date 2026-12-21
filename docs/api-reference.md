@@ -47,7 +47,10 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 
 | Method | Path | Body | |
 | :--- | :--- | :--- | :--- |
-| POST | `/api/logout` | | end this session, server-side too; the page then signs out at `/authelia/logout` |
+| POST | `/api/logout` | `{"idle": true}`? | end this session, server-side too; the page then signs out at `/authelia/logout`. With `idle`, the page's idle clock ran out: the server ends it as its own [idle sign-out](security.md#idle-sign-out) does (at the sign-in service too, and that sign-in is refused afterwards) |
+| POST | `/api/session/alive` | | a person is here (the page sends it after input, at most every 30 s, and for **Stay signed in**): the idle sign-out counts again from now. Returns `idle_minutes`, `idle_ends`. The only API request that counts as use |
+| GET | `/api/settings/session` | | `{"idle_minutes", "default", "range"}`: minutes without use before a browser is signed out (`settings.manage`) |
+| PUT 🔑 | `/api/settings/session` | `{"idle_minutes"}` | 5–480, 30 by default (`settings.manage`, audited as `settings.session`, refusals too) |
 | POST | `/api/reauth` | `{"method": "totp", "code"}` or `{"method": "webauthn", "credential"}`, `"route_code"?` | a fresh second factor, checked by the sign-in service, for 5 minutes; returns `until`, `username`, `role` (and `route_key`, `now` with `route_code`). 5 a minute per person |
 | POST | `/api/reauth/webauthn` | | the sign-in service's security-key challenge for the `/api/reauth` that follows |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
@@ -57,7 +60,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/branding/logo`, `/branding/favicon` | | no session needed: the image, with a CSP that runs nothing; 404 when not set |
 | PUT | `/api/settings/branding` | `{"name"?, "logo"?, "favicon"?}`: an image is `{"type": "image/svg+xml"\|"image/png", "data": base64}`, null removes it, a field left out is kept | `settings.manage`, audited; up to 1 MiB of body |
 | GET | `/api/licences` | | the Apache licence and the third-party notices as text, without the product name (the About dialog) |
-| GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
+| GET | `/api/me` | | user, session length, when it ends; `idle_minutes` and `idle_ends` (epoch seconds: when this session is signed out unless a person uses it; polling `/api/me` does not move it); `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 
 ## Index, graph and search

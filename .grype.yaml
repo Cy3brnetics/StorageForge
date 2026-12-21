@@ -32,20 +32,11 @@ ignore:
   - vulnerability: CVE-2023-3640
     package:
       name: linux-kernel
-  # Three glibc findings published 2026-12-17, none fixed in any glibc release or Wolfi build (2.44-r35, the newest, still matches).
-  # Checked in the runtime image: it has no setuid or setgid file, no gconv module (so no CP1255 conversion), only the C.utf8
-  # locale, no program in /usr/bin or /usr/sbin that calls catopen, and the app runs as uid 10001. CVE-2026-136270 needs an
-  # AT_SECURE (setuid) program to pass OUTPUT_CHARSET to; CVE-2026-146838 needs the CP1255 charset; CVE-2026-146837 needs an
-  # attacker who sets LANG in the process's environment, who can then run what they like there anyway. Remove these entries when
-  # Wolfi's glibc-2.44 is marked fixed, and decide them again if the image gains a setuid program or gconv modules.
-  - vulnerability: CVE-2026-136270
-    package:
-      name: glibc-2.44
-      type: apk
-  - vulnerability: CVE-2026-146838
-    package:
-      name: glibc-2.44
-      type: apk
+  # A glibc finding published 2026-12-17, not fixed in any Wolfi build (2.44-r38, the newest, still matches; the two published with it
+  # are fixed there). It needs an attacker who sets LANG in the process's environment, who can then run what they like there anyway;
+  # checked in the runtime image: it has only the C.utf8 locale, no program in /usr/bin or /usr/sbin that calls catopen, no setuid or
+  # setgid file, and the app runs as uid 10001. Remove this entry when Wolfi's glibc-2.44 is marked fixed, and decide it again if the
+  # image gains a setuid program.
   - vulnerability: CVE-2026-146837
     package:
       name: glibc-2.44
