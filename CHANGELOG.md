@@ -10,6 +10,7 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
   - **The limit:** the server now ends a session nobody used for 30 minutes. That ends it here and at the sign-in service, and the same sign-in is refused afterwards even if the sign-in service could not be reached. Set it in **Admin → Features → Sign-out after inactivity** (5 to 480 minutes); changing it takes a fresh second factor and is audited.
   - **What counts as use:** only opening a page, and the page's own `POST /api/session/alive`, which it sends after mouse, keyboard, touch or scroll input. A poll never counts.
   - **The page** warns two minutes ahead with **Stay signed in**. Input in one tab keeps the browser's other tabs signed in, and a sign-out in one tab signs out the others.
+  - **"Remember me" is off** on the web UI's sign-in: a remembered sign-in lasted a month and skipped the sign-in service's own inactivity limit. A sign-in now lasts 8 hours at most. SF Files' own sign-in is unchanged.
   - **Not affected:** tokens (host reports, agents, SF Files, the API's bearer tokens) are not sessions and are never signed out for being idle.
   - The database gains three columns on `web_sessions` (schema v113). [Idle sign-out](docs/security.md#idle-sign-out)
 - **Pre-update snapshots: the follow-ups from the review of #30** ([#34](https://git.oddlyfuntional.us/Gabe/StorageForge/issues/34)).

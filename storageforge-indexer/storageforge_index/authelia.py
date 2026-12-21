@@ -365,7 +365,8 @@ def config(domain: str, port: int, groups, display_name: str = '', storage: str 
             *([{'domain': [n for n, _ in names], 'policy': 'one_factor', 'subject': subject,
                 'resources': [f'^{re.escape(p)}$' for p in ONE_FACTOR_PATHS]}] if own_code else []),
             {'domain': [n for n, _ in names], 'policy': 'two_factor', 'subject': subject}]},
-        'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict',
+        # the web UI: no "remember me", which lasts a month and skips the inactivity limit. SF Files (own_code False) keeps Authelia's own
+        'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m', 'same_site': 'strict', **({'remember_me': -1} if own_code else {}),
                     'cookies': [{'domain': n, 'authelia_url': f'{public_url(n, p)}/authelia', 'default_redirection_url': f'{public_url(n, p)}/'}
                                 for n, p in names]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
