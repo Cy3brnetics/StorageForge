@@ -37,6 +37,8 @@ LVS_THICK = json.dumps({'report': [{'lv': [{'vg_name': 'my-vg', 'lv_name': 'root
 def inv(fstype, source, *, options='', packages='pm apt-get', snapshots=None, lvs='', mode='normal', extra=()):
     mounts = [{'target': '/', 'source': source, 'fstype': fstype, 'options': options}, *extra]
     return {'mounts': mounts, 'packages': packages, 'snapshots': snapshots or {}, 'lvs': lvs, 'pkglist': {'mode': mode}}
+# seconds a run gets where a test hangs one step: enough for a loaded CI machine to reach that step first, far less than the hang (30 s)
+SLOW = 10
 
 
 class Detect(unittest.TestCase):
@@ -780,7 +782,7 @@ class Tool(Stand):
         self.assertEqual(self.records()[-1]['status'], 'ok')
 
     def test_a_hung_snapshot_is_stopped_at_the_deadline_and_the_update_goes_on(self):
-        self.write_conf(extra='SF_DEADLINE=2\n')
+        self.write_conf(extra=f'SF_DEADLINE={SLOW}\n')
         self.hang('zfs', match='zfs snapshot')
         started = time.monotonic()
         got = self.run_it('pre', 'apt')
@@ -792,7 +794,7 @@ class Tool(Stand):
         self.assertEqual(list((self.state / 'snaps').iterdir()), [])
 
     def test_a_hung_snapshot_stops_the_update_when_one_is_required(self):
-        self.write_conf(extra='SF_DEADLINE=2\n', block=True)
+        self.write_conf(extra=f'SF_DEADLINE={SLOW}\n', block=True)
         self.hang('zfs', match='zfs snapshot')
         started = time.monotonic()
         got = self.run_it('pre', 'apt')
@@ -801,7 +803,7 @@ class Tool(Stand):
         self.assertIn('timed out', self.records()[0]['reason'])
         self.write_conf(extra='SF_DEADLINE=600\n')
         self.hang('zfs', match='zfs snapshot')
-        got = self.run_it('pre', 'manual', '--require', '--deadline', '2')
+        got = self.run_it('pre', 'manual', '--require', '--deadline', str(SLOW))
         self.assertEqual((got.returncode, self.records()[-1]['status']), (1, 'failed'), '--deadline overrides the policy')
 
     def test_a_held_lock_ends_at_the_deadline(self):
@@ -883,7 +885,7 @@ class ToolLvm(Stand):
         self.assertIn('could not read how full', self.records()[-1]['reason'])
 
     def test_a_hung_lvcreate_is_stopped_and_what_it_made_removed(self):
-        self.write_conf(extra='SF_DEADLINE=2\n')
+        self.write_conf(extra=f'SF_DEADLINE={SLOW}\n')
         self.hang('lvcreate')
         got = self.run_it('pre', 'apt')
         self.assertEqual(got.returncode, 0)
@@ -1163,7 +1165,7 @@ class ToolRsync(Stand):
         self.assertEqual([p.name for p in dest.iterdir()], [], 'removed at once: no sleep needed')
 
     def test_quiesced_services_start_again_when_the_copy_runs_out_of_time(self):
-        self.write_conf(copy_dest=str(self.root / 'srv/sysbackup'), quiesce=['postgresql.service'], extra='SF_DEADLINE=3\n')
+        self.write_conf(copy_dest=str(self.root / 'srv/sysbackup'), quiesce=['postgresql.service'], extra=f'SF_DEADLINE={SLOW}\n')
         self.answer(f'mountpoint -q {self.root}/boot', rc=1)
         self.stub('df', '#!/bin/bash\nprintf "Filesystem 1-blocks Used Available Capacity Mounted on\\n/dev/x 1000000 1000 999000 1%% /\\n"\n')
         self.stub('rsync', '#!/bin/bash\n[[ " $* " == *" --dry-run "* ]] && { echo "Number of files: 3"; echo "Total transferred file size: 10 bytes"; exit 0; }\n'
@@ -1183,7 +1185,7 @@ class ToolRsync(Stand):
             self.assertEqual([p.name for p in (self.root / 'srv/sysbackup').iterdir() if p.name.endswith(('.part', '.cut'))], [], 'the partial copy is gone')
 
     def test_a_service_that_will_not_stop_in_time_is_started_again_and_no_copy_is_taken(self):
-        self.write_conf(copy_dest=str(self.root / 'srv/sysbackup'), quiesce=['postgresql.service'], extra='SF_DEADLINE=2\n')
+        self.write_conf(copy_dest=str(self.root / 'srv/sysbackup'), quiesce=['postgresql.service'], extra=f'SF_DEADLINE={SLOW}\n')
         self.stub('df', '#!/bin/bash\nprintf "Filesystem 1-blocks Used Available Capacity Mounted on\\n/dev/x 1000000 1000 999000 1%% /\\n"\n')
         self.stub('systemctl', f'#!/bin/bash\nprintf "systemctl %s\\n" "$*" >>{self.d}/calls\n[[ $1 == stop ]] && exec sleep 30\nexit 0\n')
         got = self.run_it('pre', 'apt')
