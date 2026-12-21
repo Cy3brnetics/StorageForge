@@ -126,6 +126,7 @@ MEDIUM = {
     'test_files_editor.EngineInNode',   # the editor engine's buffer and tokenizer in node (skips without it)
     'test_files_controller.FilesIndex',  # a real local scan per test, read through the controller's files-index routes
     'test_files_controller.WriteBack',   # a real local scan per test, corrected through the controller's write-back route
+    'test_hostusers.Script',            # the host accounts sync script, in bash, against stand-in account tools
     'test_wave_pqinventory.Guard',      # reads every source file of the app, the Rust crates and the image scripts
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys
@@ -324,6 +325,12 @@ MEDIUM = {
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',
+    'test_preupdate.Tool',              # bash running sf-preupdate against stand-in zfs, zpool and findmnt
+    'test_preupdate.ToolLvm',           # the same against stand-in lvs, vgs and lvcreate
+    'test_preupdate.ToolBtrfs',         # the same against stand-in btrfs and snapper
+    'test_preupdate.ToolRsync',         # a real file-level copy of a throwaway tree, and its restore
+    'test_preupdate.RestoreRuns',       # the restore steps run against stand-ins, btrfs on a throwaway tree
+    'test_preupdate.OtherHooks',        # hand-made hooks found, disabled and put back on a throwaway /etc
     # longer API walks
     'test_audit_2026_11_03.EveryWayToAHold',
     'test_consistency.EgressFirewall',

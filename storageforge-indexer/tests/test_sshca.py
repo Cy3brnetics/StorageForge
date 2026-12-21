@@ -1,6 +1,11 @@
 """The SSH CA (roadmap section 2): certificates built in sshca.py and signed by a key this test holds, as the enclave will. What must
 hold: OpenSSH itself reads and accepts them; a certificate is never wider than asked (principals, an end, no extensions by default);
 and the builder refuses each thing that would make it so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import shutil
 import struct

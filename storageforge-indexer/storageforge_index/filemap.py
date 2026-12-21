@@ -33,17 +33,16 @@ def file_groups(conn: Conn, host: str | None, min_size: int, ignore: dict, syste
     links (copies.syncs): a file a deployed sync holds at its destination is that sync's copy of its source, not a duplicate of it."""
     mine = 'AND sum(CASE WHEN h.hostname = :host OR h.ip_address = :host THEN 1 ELSE 0 END) > 0' if host else ''
     found: dict[str, dict] = {}
-    cur = conn.execute(f"""SELECT f.checksum_hash, h.hostname, m.mount_point, d.path, f.filename, f.file_size_bytes, f.modified_at
-                           FROM file_records f JOIN directories d ON d.dir_id = f.dir_id
-                           JOIN mounts m ON m.mount_id = f.mount_id JOIN hosts h ON h.host_id = m.host_id
-                           WHERE f.checksum_hash IS NOT NULL AND f.file_size_bytes >= :min AND NOT f.is_directory AND NOT f.is_symlink
-                             AND f.checksum_hash IN (SELECT x.checksum_hash FROM file_records x JOIN mounts xm ON xm.mount_id = x.mount_id
-                                                     JOIN hosts h ON h.host_id = xm.host_id
-                                                     WHERE x.checksum_hash IS NOT NULL AND x.file_size_bytes >= :min
-                                                       AND NOT x.is_directory AND NOT x.is_symlink
-                                                     GROUP BY x.checksum_hash HAVING count(*) > 1 {mine})""",
-                       {'min': min_size, 'host': host})
-    while rows := cur.fetchmany(50_000):
+    for rows in conn.stream(f"""SELECT f.checksum_hash, h.hostname, m.mount_point, d.path, f.filename, f.file_size_bytes, f.modified_at
+                                FROM file_records f JOIN directories d ON d.dir_id = f.dir_id
+                                JOIN mounts m ON m.mount_id = f.mount_id JOIN hosts h ON h.host_id = m.host_id
+                                WHERE f.checksum_hash IS NOT NULL AND f.file_size_bytes >= :min AND NOT f.is_directory AND NOT f.is_symlink
+                                  AND f.checksum_hash IN (SELECT x.checksum_hash FROM file_records x JOIN mounts xm ON xm.mount_id = x.mount_id
+                                                          JOIN hosts h ON h.host_id = xm.host_id
+                                                          WHERE x.checksum_hash IS NOT NULL AND x.file_size_bytes >= :min
+                                                            AND NOT x.is_directory AND NOT x.is_symlink
+                                                          GROUP BY x.checksum_hash HAVING count(*) > 1 {mine})""",
+                            {'min': min_size, 'host': host}):
         for sha, hn, mount, parent, name, size, mtime in rows:
             g = found.setdefault(sha, {'sha256': sha, 'size': size, 'copies': [], 'hidden': 0})
             path = join_path(parent, name)

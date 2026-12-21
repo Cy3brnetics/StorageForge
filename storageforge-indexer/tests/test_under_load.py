@@ -1,6 +1,11 @@
 """What the server does when it is asked for more than it can do at once, as tests/stress/hammer.py found it should. Each behaviour here was a
 break under load before: eight people opening the file map built it eight times over; requests waiting for an analysis held every thread, so
 a list of hosts took seconds; and each request's connection held 256 MiB of SQLite cache."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import sqlite3
 import tempfile

@@ -1,6 +1,11 @@
 """Admin Connections, in a real browser against a real TLS platform on 127.0.0.1 (apifake.py): the guide comes first, then the
 token, then the certificate; a cancelled certificate dialog sends nothing and does not redraw the page; a test reads the token back; the
 token is never on the page after it is sent; the connection is removed."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import threading
 import unittest
 from unittest import mock

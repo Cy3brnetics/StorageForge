@@ -7,6 +7,11 @@ Unix socket and nothing on a network; the portal shows the operator's logo and n
 here, Authelia itself checks the configuration; STORAGEFORGE_TEST_LIVE_AUTH=1 also runs the stack's proxy, Authelia and the app together
 on a throwaway network (it builds the proxy image), with three names to sign in by."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import base64
 import contextlib

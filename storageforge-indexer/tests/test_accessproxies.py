@@ -3,6 +3,11 @@
 None of the four is installed on the machine these tests run on, so each sample is what the tool's own source or documentation
 prints, and says which. What must hold: each target is named with where it is reached, a route anyone may use without a sign-in
 is marked public, no credential and no person is in anything that comes back, and no reader raises."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import subprocess
 import unittest

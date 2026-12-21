@@ -1,6 +1,11 @@
 """The desktop steps (steps_desktop.py) and the profiles kept on the server. What must hold: Dux's installer runs only as the
 script the step names by hash, and only as the desktop's user; a profile is written as one file and one line, a configuration
 the compositor refuses is taken out again, and nothing outside the user's own folder is written."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import getpass
 import hashlib

@@ -1,6 +1,11 @@
 """Managing libvirt (steps_kvm.py, the VM task blocks, the vm receive tool): what a reading says of VMs, snapshots, networks
 and pools; the checks of each step; the plan a VM copy is; the receive of a disk on one host; net_sig on the XML libvirt
 writes; and the VM blocks of a task against a stand-in virsh. Real libvirt runs in the lab (tier 18)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

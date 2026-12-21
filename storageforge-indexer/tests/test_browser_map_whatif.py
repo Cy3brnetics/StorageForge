@@ -1,6 +1,11 @@
 """The map's what-if in plain words, its zoom controls and its legend, in a real browser under the CSP (roadmap A4 phase 4, UX-27, UX-26).
 Needs Playwright and its Chromium, like test_browser_smoke.py, whose seed this repeats in small. Waits are on selectors: the CSP blocks
 wait_for_function with a string."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import threading

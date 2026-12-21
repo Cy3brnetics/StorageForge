@@ -2,6 +2,11 @@
 port and agent forwarding, into accounts that were in docker and wheel. What must hold: every line StorageForge writes is
 restricted, with from= where the operator named the controller's addresses; sshd's own parser accepts it; and a scan that finds a
 StorageForge key unrestricted, or in an account that is root in effect, says so."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import subprocess

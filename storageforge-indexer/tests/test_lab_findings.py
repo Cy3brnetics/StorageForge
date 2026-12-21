@@ -1,4 +1,9 @@
 """Bugs the KVM lab found: each script is run against stand-ins for the commands it calls."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

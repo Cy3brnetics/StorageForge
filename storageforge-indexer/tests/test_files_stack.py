@@ -1,5 +1,10 @@
 """SF Files' compose stack as text: the virus scanner runs apart from the web app (the security review of phase 2, H1). clamd parses
 whatever an upload holds; were it taken over, it must not hold what the web app holds (the SSH CA key that logs into every host)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 from pathlib import Path
 

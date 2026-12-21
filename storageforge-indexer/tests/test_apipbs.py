@@ -10,6 +10,11 @@ each answer's fields and types (no whole example answers), so each sample is bui
     /admin/verify, /admin/prune          id, store, schedule, ignore-verified, outdated-after, keep-*, last-run-state, last-run-endtime,
                                          last-run-upid, next-run
     /access/permissions                  the map of ACL path to privilege to propagate bit"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 

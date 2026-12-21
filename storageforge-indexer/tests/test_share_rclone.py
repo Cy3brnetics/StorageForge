@@ -1,5 +1,10 @@
 """rclone serve shares through the share wizard's code (netshares.py, share_rclone.py): saved and checked like the others, the script
 holds only vault secret names, an apply brings each side exactly its secrets, and the report runs on both sides."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import subprocess
 import tempfile

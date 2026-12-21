@@ -8,6 +8,11 @@ text are in no audit row, output or other table; the plan's script carries no li
 Where the shapes come from: Xen Orchestra's REST API (xo-server rest-api) runs a pool's create_vm action as POST
 /rest/v0/pools/POOL/actions/create_vm with name_label, template, boot, cloud_config and network_config, and answers the new VM's id with
 ?sync=true. CT-13 proves it against sf-xcp."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 import unittest

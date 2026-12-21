@@ -1,5 +1,10 @@
 """storageforge_common: what StorageForge's own web services share (the audit chain, private files, white-label, TLS). Adapted from
 SF Edge's tests of the modules these were written from (test_edge_controller's AuditChain and key files, test_edge_brand, test_edge_tls)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import socket
 import sqlite3

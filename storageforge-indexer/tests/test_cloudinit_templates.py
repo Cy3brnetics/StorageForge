@@ -4,6 +4,11 @@ the extra block with its refusals, the vendored known keys, and render with a te
 Pure functions: nothing here touches a database or a host, and nothing in the product calls them yet (CT-02 stores templates, CT-05
 delivers them). The secrets a template names are tested in test_cloudinit_secrets (CT-04).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import unittest
 

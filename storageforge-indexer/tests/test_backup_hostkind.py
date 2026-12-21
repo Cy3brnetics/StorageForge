@@ -5,6 +5,11 @@ and the step's routes. On the repository host the key's forced command serves ex
 and never sourced: rclone serve restic --stdio for restic, rclone serve sftp --stdio for Kopia, borg serve kept to the folder for Borg,
 whatever the client asks. sshd_config is never touched. With append-only, the job's key cannot delete, and retention runs on the
 repository host as a second job, ID-retain, which holds the repository key too."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

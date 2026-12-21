@@ -5,6 +5,11 @@ reading, the admin self rule, move steps over the storage network, an API connec
 its name and pinned certificate unchanged, and the step itself with storageforge-fwrules and the real nft of a network namespace:
 armed under sf-lock-rollback, a reboot without the confirm takes it back, a confirmed one comes back with boot.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import datetime
 import hashlib

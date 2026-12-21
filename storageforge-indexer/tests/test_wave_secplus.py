@@ -1,5 +1,10 @@
 """Security plus, finished end to end: every account's own hardware keys, the fields a playbook reads from an event, the drift
 alert's re-converge, what a re-converge can fix, custom profiles, and the off-hours reads card."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import hashlib
 import json
 import shutil

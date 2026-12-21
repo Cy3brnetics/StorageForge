@@ -5,6 +5,11 @@ table, audit row, log line or batch, and one audit row per host. The SSH side is
 single install: hostkeys.offered (what a server presents), keyinstall.install_public_key (ssh-copy-id) and keyinstall.key_login_works; the
 rest (the routes, the vault, known_hosts, the bindings, the audit log, the batch thread) is the app's own."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import base64
 import hashlib

@@ -1154,6 +1154,7 @@ body.searchpage.sf-shell { display: grid; }
 .fmstat b { color: var(--fg); font-weight: 600; }
 .fmstat i.k { display: inline-block; width: 18px; border-top: 2px solid var(--local-only); vertical-align: middle; margin-right: 5px; }
 .fmstat i.k.across { border-top: 2px dashed var(--unknown); }
+.fmstat .fmmemory { color: var(--sf-warn); font-weight: 600; flex-basis: 100%; }
 .fmempty { display: grid; place-content: center; text-align: center; gap: 6px; padding: 48px 16px; }
 .fmlist { list-style: none; margin: 0 0 8px; padding: 0; }
 .fmlist li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; align-items: start; padding: 6px 0; border-bottom: 1px solid var(--line); }

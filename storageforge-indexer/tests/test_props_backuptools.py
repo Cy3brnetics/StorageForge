@@ -2,6 +2,11 @@
 backend address and a host name built from every piece of shell syntax test_props_scripts uses. Each value is refused with a ValueError, or
 it reaches the conf and the tool as data: one quoted word in the conf, one word of the tool's command line (a path, never read as an
 option), or a line of the exclude file. The conf and the bk_* kit are checked as text here; HostileInBash runs them in bash."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shlex
 import shutil
 import subprocess

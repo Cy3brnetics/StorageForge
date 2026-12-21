@@ -1,5 +1,10 @@
 """What the page for a second system offers and stages (osoffer.py), and the step that keeps a desktop plan out of the wrong
 system (`os-running`). The disks are lsblk's own JSON: this machine's, and tables written out as lsblk writes them."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

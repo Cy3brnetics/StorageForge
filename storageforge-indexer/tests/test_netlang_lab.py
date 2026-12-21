@@ -1,6 +1,11 @@
 """The half of lab tier 17 (tests/lab/tiers_netlang.py) that runs without a lab: what the firewalld and ufw emitters write for the tier's text, and
 that the words the tier looks for on the host are in it. Whether firewalld and ufw take the output and hold it is the lab's part, and that
 part has not run: it is not lab-tested."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import sys
 import tempfile

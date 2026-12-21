@@ -1,6 +1,11 @@
 """UI phase 5, "Polish and scale", in a real browser: the Ctrl+K palette, per-user preferences, the first-run checklist, colour never alone and
 the tablet header. Needs Playwright and its Chromium, which CI installs; without them this skips and says so. The set-up is a small copy of
 test_browser_smoke.py's (that file's class carries its whole suite, so subclassing it would run every test of it again)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import tempfile
 import threading
 import unittest

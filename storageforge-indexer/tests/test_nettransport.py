@@ -1,5 +1,10 @@
 """Talking to routers: Telnet against a real socket server that negotiates as RFC 854 says, and SSH against a real sshd whose login shell acts like a switch, pager
 included. Real router VMs come with lab tier 12. Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import shutil
 import socket

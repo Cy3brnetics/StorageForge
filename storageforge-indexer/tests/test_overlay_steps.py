@@ -7,6 +7,11 @@ real program would and write down their own command line. Each script runs under
 stand-ins and the plain tools only. Nebula is different: its certificates are checked against the real nebula-cert and nebula
 where they are found (in PATH, or in the folder STORAGEFORGE_TEST_NEBULA names), and against certificates the real nebula-cert
 1.12.0 made, kept below, everywhere."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import datetime as dt

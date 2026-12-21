@@ -1,6 +1,11 @@
 """Cloud-init templates on the Workloads page (design 2026-11-26-cloud-init-templates, CT-11): the JSON the page reads. The list's one
 line and the systems a template fits, Make a template from this VM (POST /api/cloudinit/from-step, a read that saves nothing), and the
 page's own files. The page itself is driven in test_browser_workloads. Runs on PostgreSQL too when STORAGEFORGE_TEST_PG is set."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import tempfile
 import unittest

@@ -2,6 +2,11 @@
 (docker/update/storageforge-update). What must hold: only a release tag newer than this version is ever offered or installed; the
 application's request leaves the way alerts do and says nothing about the installation; and the installer goes back when the new
 release does not become healthy, and installs nothing it was told to verify and could not."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
 import json
 import os
@@ -278,7 +283,9 @@ esac
         trust = {} if 'STORAGEFORGE_UPDATE_SIGNERS' in env or env.pop('trust', True) is False else {'STORAGEFORGE_UPDATE_TRUST_REMOTE': '1'}
         return subprocess.run([str(SCRIPT), mode], capture_output=True, text=True,
                               env={'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.tmp), 'TMPDIR': str(self.tmp), 'STORAGEFORGE_DIR': str(self.clone),
-                                   'STORAGEFORGE_UPDATE_WAIT': '60', **GIT_ENV, **trust, **env})
+                                   'STORAGEFORGE_UPDATE_WAIT': '60',
+                                   # never this machine's own sf-preupdate (through sudo): a test that wants one names its stand-in
+                                   'STORAGEFORGE_PREUPDATE_TOOL': str(self.tmp / 'no-sf-preupdate'), **GIT_ENV, **trust, **env})
 
     def calls(self):
         f = self.tmp / 'calls'
@@ -333,6 +340,29 @@ esac
         self.assertEqual(self.calls(), ['0.5.5: compose build --quiet', '0.5.5: compose up -d --remove-orphans --quiet-pull',
                                         '0.5.4: compose up -d --remove-orphans --no-build'], 'going back is a restart of the images kept, not a build')
         self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_apply_takes_a_pre_update_snapshot_first_when_the_host_has_them(self):
+        tool = self.tmp / 'sf-preupdate'
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/snapshots\n[ ! -e {self.tmp}/snap-fails ]\n')
+        tool.chmod(0o755)
+        (self.bin / 'sudo').write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')      # the account is not root: through sudo -n
+        (self.bin / 'sudo').chmod(0o755)
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stderr)
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines(), ['pre storageforge --release v0.5.5'])
+        self.assertIn('pre-update snapshot of this host taken', got.stdout)
+        release(self.upstream, '0.5.6')
+        (self.tmp / 'snap-fails').write_text('')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'), 'required: nothing installed without one')
+        self.assertEqual((self.tmp / 'snapshots').read_text().splitlines()[-1], 'pre storageforge --release v0.5.6 --require')
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(self.tmp / 'none'), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'))
+        self.assertIn('no pre-update snapshot tool', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), 'try: a failed snapshot does not hold the release back')
+        self.assertIn('could not be taken', got.stdout)
 
     def test_a_release_that_does_not_build_is_never_started(self):
         release(self.upstream, '0.5.5')
@@ -622,9 +652,12 @@ case "$args" in
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
-        # The host's clock, as ./clock says it (HHMM) once a test sets one
+        # The host's clock, as ./clock says it (HHMM) once a test sets one; ./epoch, once a test sets one, is `date +%s`, and
+        # moves one second on with each read
         (self.bin / 'date').write_text(f'''#!/bin/sh
-if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else exec /usr/bin/date "$@"; fi
+if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock
+elif [ "$1" = +%s ] && [ -s {self.tmp}/epoch ]; then n=$(cat {self.tmp}/epoch); echo $((n + 1)) > {self.tmp}/epoch; echo "$n"
+else exec /usr/bin/date "$@"; fi
 ''')
         (self.bin / 'date').chmod(0o755)
 
@@ -723,6 +756,43 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
         self.assertEqual(self.calls()[-1], '0.5.4: compose -f docker/edge-exit/compose.yml up -d --remove-orphans --no-build')
         self.assertNotIn('builder prune', ' '.join(self.calls()), 'nothing is pruned when it did not go through')
+
+    def test_every_role_takes_the_pre_update_snapshot_just_before_it_installs(self):
+        """before_install (issue #20) is where #22's pre-update snapshot is taken, in an exit as in the stack: through sudo -n with the
+        release it comes before, only when a release is going in, nothing when the host has no sf-preupdate, and a failed one stops
+        the update only when STORAGEFORGE_UPDATE_SNAPSHOT=required (sf-preupdate's own --require)."""
+        tool = self.tmp / 'sf-preupdate'
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/snapshots\n[ ! -e {self.tmp}/snap-fails ]\n')
+        tool.chmod(0o755)
+        (self.bin / 'sudo').write_text(f'#!/bin/sh\n[ "$1" = -n ] || exit 1\nshift\necho sudo >> {self.tmp}/snapshots\nexec "$@"\n')
+        (self.bin / 'sudo').chmod(0o755)
+        snaps = lambda: (self.tmp / 'snapshots').read_text().splitlines() if (self.tmp / 'snapshots').exists() else []
+        (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
+        self.proxy('0.5.5')
+        self.proxy('0.5.6')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here(), snaps()), (0, '0.5.4', []), 'the controller said nothing: nothing goes in, no snapshot')
+        self.controller('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(snaps(), ['sudo', 'pre storageforge --release v0.5.5-proxy'])
+        self.assertIn('pre-update snapshot of this host taken', got.stdout)
+        self.assertLess(got.stdout.index('pre-update snapshot'), got.stdout.index('building 0.5.5'), 'before anything changes')
+        self.controller('0.5.6')
+        (self.tmp / 'snap-fails').write_text('')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool), STORAGEFORGE_UPDATE_SNAPSHOT='required')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.5'), 'required: nothing installed without one')
+        self.assertEqual(snaps()[-1], 'pre storageforge --release v0.5.6-proxy --require')
+        self.assertNotIn('0.5.6: compose', ' '.join(self.calls()))
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_PREUPDATE_TOOL=str(tool))
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), 'try (the default): a failed snapshot does not hold the release back')
+        self.assertIn('could not be taken: installing v0.5.6-proxy without one', got.stdout)
+        self.proxy('0.5.7')
+        self.controller('0.5.7')
+        n = len(snaps())
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')         # no sf-preupdate on this host
+        self.assertEqual((got.returncode, self.here(), len(snaps())), (0, '0.5.7', n), got.stdout + got.stderr)
+        self.assertIn('pre-update snapshots are not set up on this host', got.stdout)
 
     def exit_ready_for(self, version):
         (self.clone / 'docker/edge-exit/.env').write_text('STORAGEFORGE_EDGE_WG_PORT=53311\n')
@@ -1024,6 +1094,29 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
+    def test_a_second_passing_between_two_looks_at_the_clock_does_not_keep_a_frozen_round(self):
+        # The clock moves a second on each time it is read, so every second boundary falls inside settled(): it must read the
+        # clock once per look. Read twice, "no newer round" saw 1 second of the 2 to settle and "settled" saw 2, and kept it
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        self.forget_failed()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_going_back_looks_at_the_release_before_at_least_once(self):
+        # A second passes between each two reads of the clock: the release before is still looked at before its wait is over
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('0.5.4 is running again', got.stderr)
+
     def test_a_ready_answer_without_its_round_is_not_ready(self):
         self.exit_ready_for('0.5.5')
         (self.tmp / 'ready_cmd').write_text('#!/bin/sh\necho "bundle: ready"\n')
@@ -1063,7 +1156,9 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'),
                          got.stdout + got.stderr)
-        self.assertIn('bundle: not ready: its loop has not finished a round lately', got.stderr)
+        # Taken back either way: the round goes stale (ready says no), or settling ends first with no newer round. Which comes
+        # first depends on where the second boundaries fall, and both are right
+        self.assertRegex(got.stderr, r'bundle: not ready: its loop has not finished a round lately|its loop has finished no round since \d+')
         self.assertIn('0.5.4 is running again', got.stderr)
 
     def test_a_loop_that_goes_on_is_kept_after_settling_longer_than_its_rounds_may_be_old(self):
