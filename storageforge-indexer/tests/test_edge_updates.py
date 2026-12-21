@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_edge import compile_nginx as cn, exit as edgeexit, keys, logship, monitor, node as edgenode, site as edgesite
+from storageforge_edge import compile_nginx as cn, exit as edgeexit, keys, logship, monitor, node as edgenode, site as edgesite, store, updatelease
 from storageforge_edge.app import create_app
 from storageforge_index import __version__
 
@@ -473,3 +473,186 @@ class NodeRelease(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class UpdateTurns(unittest.TestCase):
+    """issue #44 (from #35 M1): the exits install a release one at a time, each in a turn the controller hands out in its signed
+    release statement; a failure halts the rollout, a turn whose holder went silent runs out."""
+
+    def setUp(self):
+        self.e = Edge()
+        self.addCleanup(self.e.close)
+        self.exits = [self.e.join(f'exit{i}') for i in (1, 2, 3)]
+        self.site = self.e.join('site1', 'site')
+
+    def turn(self, node, do='ask', reason='', release=__version__):
+        return node.controller_lease(self.e.transport, release, do, reason)[1]
+
+    def ask(self, node, *extra, transport=None):
+        out, err = io.StringIO(), io.StringIO()
+        args = edgenode.argparse.Namespace(controller=True, lease=__version__, healthy='--healthy' in extra,
+                                           failed=extra[1] if extra[:1] == ('--failed',) else None, give_back='--give-back' in extra)
+        with mock.patch('sys.stderr', err):
+            if transport:
+                do = 'healthy' if args.healthy else 'failed' if args.failed else 'give-back' if args.give_back else 'ask'
+                code = edgenode.release_cmd(node.path, True, out, transport, lease=__version__, do=do, reason=args.failed or '')
+            else:
+                with mock.patch.object(edgenode, 'ask_transport', lambda n: self.e.transport):
+                    code = edgenode.release_args(node.path, args, out)
+        return code, out.getvalue().splitlines(), err.getvalue()
+
+    def alerts(self, now=None):
+        with self.e.ctl.connect() as conn:
+            conn.execute('UPDATE edge_nodes SET last_pull = ?', (int(now or time.time()),))
+            return {a['key']: a for a in monitor.evaluate(conn, now)}
+
+    def test_the_first_exit_is_granted_its_turn_in_the_signed_statement(self):
+        before = int(time.time())
+        got = self.turn(self.exits[0])
+        self.assertEqual((got['release'], got['state']), (__version__, 'granted'))
+        self.assertGreaterEqual(got['until'], before + 3600, 'a turn lasts 60 minutes unless renewed')
+        code, lines, _ = self.ask(self.exits[0])
+        self.assertEqual((code, lines[0]), (0, __version__), 'the release first, as the updater has always read it')
+        self.assertRegex(lines[1], r'^lease granted \d+ exit1 holds the turn for ')
+        self.assertIn(('node:exit1', 'update-turn-granted', 'ok'), self.e.audit())
+
+    def test_another_exit_waits_while_one_holds_the_turn_and_takes_it_once_that_one_is_healthy(self):
+        self.assertEqual(self.turn(self.exits[0])['state'], 'granted')
+        got = self.turn(self.exits[1])
+        self.assertEqual((got['state'], got['until']), ('wait', None))
+        self.assertIn('exit1 holds the turn', got['why'])
+        self.assertEqual(self.turn(self.exits[0])['state'], 'granted', 'the holder renews its turn')
+        self.assertEqual(self.turn(self.exits[0], 'healthy')['state'], 'done')
+        self.assertEqual(self.turn(self.exits[1])['state'], 'granted', 'handed on')
+        self.assertEqual(self.turn(self.exits[2])['state'], 'wait')
+        self.assertEqual(self.turn(self.exits[1], 'give-back')['state'], 'returned')
+        self.assertEqual(self.turn(self.exits[2])['state'], 'granted', 'a turn given back unused goes on too')
+
+    def test_more_turns_at_once_when_set(self):
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            updatelease.set_settings(conn, turns=2)
+        self.assertEqual([self.turn(n)['state'] for n in self.exits], ['granted', 'granted', 'wait'])
+        with self.e.ctl.connect() as conn, store.tx(conn), self.assertRaises(updatelease.LeaseError):
+            updatelease.set_settings(conn, turns=0)
+
+    def test_a_turn_runs_out_when_its_holder_goes_silent(self):
+        self.assertEqual(self.turn(self.exits[0])['state'], 'granted')
+        self.assertEqual(self.turn(self.exits[1])['state'], 'wait')
+        later = int(time.time()) + 3601
+        self.assertIn(f'update-turn-expired:exit1/{__version__}', self.alerts(later), 'the holder said nothing in its turn')
+        with mock.patch('time.time', return_value=later):
+            got = self.turn(self.exits[1])
+        self.assertEqual(got['state'], 'granted', 'the next exit takes the turn that ran out')
+        self.assertIn(('system', 'update-turn-expired', 'expired'), self.e.audit())
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM edge_update_leases WHERE node = 'exit1'").fetchone()[0], 'expired')
+        alerts = self.alerts(later)
+        self.assertEqual(alerts[f'update-turn-expired:exit1/{__version__}']['level'], 'warn')
+        with mock.patch('time.time', return_value=later):        # once exit1 runs the release, it is not alerted any more
+            batch = {'seq': 1, 'at': later, 'lines': {}, 'skipped': {}, 'status': {'release': __version__}}
+            self.assertEqual(self.e.transport('/api/v1/logs', self.exits[0].signed('logs', later, logs=batch))[0], 200)
+        self.assertNotIn(f'update-turn-expired:exit1/{__version__}', self.alerts(later))
+
+    def test_a_failure_halts_the_rollout_alerts_and_can_be_resumed(self):
+        self.assertEqual(self.turn(self.exits[0])['state'], 'granted')
+        code, lines, _ = self.ask(self.exits[0], '--failed', 'nginx: not ready: nothing answers on port 80')
+        self.assertEqual((code, lines[1].split()[:3]), (0, ['lease', 'halted', '-']))
+        for n in self.exits[1:]:
+            got = self.turn(n)
+            self.assertEqual(got['state'], 'halted', 'the other exits stay on their release')
+            self.assertIn('exit1 reported it failed (nginx: not ready: nothing answers on port 80)', got['why'])
+        alert = self.alerts()[f'update-halted:{__version__}']
+        self.assertEqual(alert['level'], 'crit')
+        self.assertIn(f'storageforge-edge updates resume {__version__}', alert['text'])
+        self.assertIn(('node:exit1', 'update-halted', 'failed'), self.e.audit())
+        from storageforge_edge import cli
+        out = io.StringIO()
+        with mock.patch('sys.stdout', out):
+            self.assertEqual(cli.main(['--data', str(self.e.ctl.path), 'updates', 'show']), 0)
+            self.assertIn(f'HALTED {__version__}: exit1 reported it failed', out.getvalue())
+            self.assertEqual(cli.main(['--data', str(self.e.ctl.path), 'updates', 'resume', __version__]), 0)
+            self.assertEqual(cli.main(['--data', str(self.e.ctl.path), 'updates', 'resume', __version__]), 1, 'not halted any more')
+        self.assertNotIn(f'update-halted:{__version__}', self.alerts())
+        self.assertEqual(self.turn(self.exits[1])['state'], 'granted')
+
+    def test_a_site_takes_no_turn_and_a_node_that_asks_none_gets_the_statement_as_before(self):
+        got = self.turn(self.site)
+        self.assertEqual((got['state'], got['until']), ('none', None))
+        status, answer = self.e.transport('/api/v1/release', self.exits[0].signed('release'))
+        self.assertEqual((status, set(answer['statement'])), (200, {'purpose', 'release', 'node', 'nonce', 'ts', 'controller'}),
+                         'an updater that knows no turns reads the answer it always did')
+        self.assertEqual(self.exits[0].controller_release(self.e.transport), __version__)
+
+    def test_a_controller_older_than_turns_is_asked_again_without_one(self):
+        asked = []
+
+        def old_controller(path, payload):
+            asked.append(set(payload['request']))
+            if 'lease' in payload['request']:          # what check_request of a controller before turns says
+                return 400, {'error': 'a release request has exactly controller, node, nonce, purpose, ts'}
+            return self.e.transport(path, payload)
+        self.assertEqual(self.exits[0].controller_lease(old_controller, __version__), (__version__, None))
+        self.assertEqual(len(asked), 2)
+        code, lines, _ = self.ask(self.exits[0], transport=old_controller)
+        self.assertEqual((code, lines[0], lines[1].split()[:3]), (0, __version__, ['lease', 'none', '-']))
+
+    def crafted(self, key=None, statement=None, **lease):
+        """A transport that answers a lease request with a statement signed by key (the controller's own by default)."""
+        key = key or self.e.ctl.key
+
+        def call(path, payload):
+            req = payload['request']
+            st = {'purpose': 'release', 'release': __version__, 'node': req['node'], 'nonce': req['nonce'], 'ts': req['ts'],
+                  'controller': self.e.ctl.fingerprint,
+                  'lease': {'release': req['lease']['release'], 'state': 'granted', 'until': req['ts'] + 3600, 'why': 'yours', **lease}}
+            st = {k: v for k, v in {**st, **(statement or {})}.items() if v is not None}
+            return 200, {'statement': st, 'signature': key.sign(keys.NS_RELEASE, keys.canonical(st))}
+        return call
+
+    def test_a_forged_unsigned_or_mismatched_turn_is_refused(self):
+        self.assertEqual(self.ask(self.exits[0], transport=self.crafted())[0], 0)
+        with tempfile.TemporaryDirectory() as d:
+            other = keys.generate(Path(d) / 'k')
+            refused = {'another key (a node\'s own)': self.crafted(other), 'another release': self.crafted(release='9.9.9'),
+                       'not a state': self.crafted(state='mine'), 'granted with no end': self.crafted(until=None),
+                       'a done answer to an ask': self.crafted(state='done'), 'no lease at all': self.crafted(statement={'lease': None}),
+                       'more fields': self.crafted(holder='exit1'), 'another node': self.crafted(statement={'node': 'exit2'})}
+            for why, transport in refused.items():
+                self.assertEqual(self.ask(self.exits[0], transport=transport)[:2], (3, []), why)
+
+        def unsigned(path, payload):
+            st = self.crafted()(path, payload)[1]['statement']
+            return 200, {'statement': st, 'signature': {}}
+
+        def bare(path, payload):
+            return 200, {'release': __version__, 'lease': {'release': __version__, 'state': 'granted', 'until': 2**40, 'why': ''}}
+        for why, transport in (('unsigned', unsigned), ('not a statement', bare)):
+            self.assertEqual(self.ask(self.exits[0], transport=transport)[:2], (3, []), why)
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.assertEqual(edgenode.release_args(self.exits[0].path, edgenode.argparse.Namespace(
+                controller=False, lease=__version__, healthy=False, failed=None, give_back=False)), 2)
+
+    def test_the_controller_refuses_a_lease_request_it_cannot_read(self):
+        for lease in ({'release': 'latest', 'do': 'ask', 'reason': ''}, {'release': __version__, 'do': 'take', 'reason': ''},
+                      {'release': __version__, 'do': 'ask'}, 'ask'):
+            status, _ = self.e.transport('/api/v1/release', self.exits[0].signed('release', lease=lease))
+            self.assertEqual(status, 400, lease)
+        status, answer = self.e.transport('/api/v1/release', self.exits[0].signed('bundle', lease={}))
+        self.assertEqual(status, 400, 'only a release request carries a lease')
+
+    def test_no_turn_for_a_release_newer_than_the_controllers(self):
+        got = self.turn(self.exits[0], release='99.0.0')
+        self.assertEqual(got['state'], 'wait')
+        self.assertIn('older than 99.0.0', got['why'])
+
+    def test_the_exit_and_site_commands_ask_for_a_turn(self):
+        out = io.StringIO()
+        with mock.patch('sys.stdout', out), mock.patch.object(edgenode, 'ask_transport', lambda n: self.e.transport):
+            self.assertEqual(edgeexit.main(['--state', str(self.exits[0].path), 'release', '--controller', '--lease', __version__]), 0)
+            self.assertEqual(edgesite.main(['--state', str(self.site.path), 'release', '--controller', '--lease', __version__]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(lines[1].startswith('lease granted '), lines)
+        self.assertTrue(lines[3].startswith('lease none - '), lines)
+        with mock.patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as exc:
+            edgeexit.main(['--state', str(self.exits[0].path), 'release', '--controller', '--lease', __version__, '--healthy', '--give-back'])
+        self.assertEqual(exc.exception.code, 2)

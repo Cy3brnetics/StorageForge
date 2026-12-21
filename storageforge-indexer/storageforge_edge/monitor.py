@@ -510,7 +510,9 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                 key = accessrules.rule_key(rules[f['rule'] - 1])
                 out.append(_alert('no-login-wide', f'{name}/{key}', 'warn', f'Rule {f["rule"]} of {name} skips the sign-in widely',
                                   f'{f["text"]}: {edgeexits.rule_text(rules[f["rule"] - 1])}'))
-    from . import edgedns, exithealth
+    from . import edgedns, exithealth, updatelease
+    for kind, subject, level, title, text in updatelease.alerts(conn, {n['name']: n['release'] for n in nodes}, now):
+        out.append(_alert(kind, subject, level, title, text))
     for kind, subject, level, title, text in edgedns.alerts(conn, now):
         out.append(_alert(kind, subject, level, title, text))
     for kind, subject, level, title, text in exithealth.alerts(conn, now):
@@ -567,6 +569,7 @@ def _title_of(kind: str, subject: str) -> str:
             'device-egress': f'Exit {subject}: its remote devices send only what they should again',
             'node-public-url': f'{subject} calls the controller over the edge network only',
             'mgmt-public': 'The controller\'s page is no longer published on the internet',
+            'update-halted': f'The rollout of {subject} is no longer halted', 'update-turn-expired': f'Exit {subject.split("/")[0]} runs the release of its update turn',
             'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
             'dns-signatures': f'DNSSEC signatures of {subject} are fresh again',
             'cert-failed': f'Certificate {subject} was issued', 'node-behind': f'{subject} runs the controller\'s release',

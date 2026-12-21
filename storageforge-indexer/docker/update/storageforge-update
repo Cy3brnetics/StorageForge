@@ -58,6 +58,17 @@
 # #35). STORAGEFORGE_UPDATE_OFFSET (minutes) sets the place by hand, 0 the window's start. Giving each exit a window of its own
 # (install.sh --update-window) keeps them further apart still.
 #
+# An exit also waits for its turn (issue #44). Before it installs, it asks its controller for the turn to install that release
+# (`release --controller --lease X.Y.Z`); the answer is in the controller's signed release statement, so no node can make one up.
+# The controller gives at most one exit a turn for a release at a time (storageforge-edge updates set --turns says more): an exit
+# that does not get it asks again every STORAGEFORGE_UPDATE_LEASE_POLL seconds (60) while its window is open, for at most
+# STORAGEFORGE_UPDATE_LEASE_WAIT seconds (5400), and then installs nothing this run. It renews the turn just before its restart,
+# hands it on once the release stayed ready (--healthy), gives it back when it did not start (the build failed, the window
+# closed), and reports a release that was taken back (--failed): that halts the rollout, the other exits stay on their release,
+# and the controller alerts until it is resumed or a newer release comes. A turn that is never handed on runs out (60 minutes
+# unless renewed). A controller (or an exit's container) older than turns has none to give: the exit then goes by its window and
+# its place in it, as before. A site and the controller take no turn.
+#
 # A release that was started and then did not become ready (or could not be started) is taken back, and its tag is written to
 # the clone's .git/storageforge-update.failed with the time and why: apply does not try that same release again, every hour of
 # every window, but waits for a newer one (check shows it). Removing the file tries it again. A release that could not be built
@@ -73,6 +84,8 @@ wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
 role=${STORAGEFORGE_UPDATE_ROLE:-stack}
 window=${STORAGEFORGE_UPDATE_WINDOW:-}
 offset=${STORAGEFORGE_UPDATE_OFFSET:-}
+lease_poll=${STORAGEFORGE_UPDATE_LEASE_POLL:-60}
+lease_wait=${STORAGEFORGE_UPDATE_LEASE_WAIT:-5400}
 case $role in stack) settle=${STORAGEFORGE_UPDATE_SETTLE:-0} ;; edge) settle=${STORAGEFORGE_UPDATE_SETTLE:-60} ;; *) settle=${STORAGEFORGE_UPDATE_SETTLE:-180} ;; esac
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
 tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
@@ -126,6 +139,8 @@ if [ -n "$window" ] && ! [[ $window =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]
 fi
 [[ $settle =~ ^[0-9]{1,4}$ ]] || die "STORAGEFORGE_UPDATE_SETTLE is $settle: it is a number of seconds"
 [ -z "$offset" ] || [[ $offset =~ ^[0-9]{1,4}$ ]] || die "STORAGEFORGE_UPDATE_OFFSET is $offset: it is a number of minutes"
+[[ $lease_poll =~ ^[0-9]{1,5}$ ]] && [ "$lease_poll" -gt 0 ] || die "STORAGEFORGE_UPDATE_LEASE_POLL is $lease_poll: it is a number of seconds"
+[[ $lease_wait =~ ^[0-9]{1,6}$ ]] || die "STORAGEFORGE_UPDATE_LEASE_WAIT is $lease_wait: it is a number of seconds"
 # The readiness an exit or a site says (`ready`): an exit that publishes 53 is asked about its nameserver too
 ready_args=''
 case $files in *docker/edge-exit/compose.nameserver.yml*) ready_args='--nameserver' ;; esac
@@ -265,6 +280,75 @@ if [ -n "$window" ] && [ -n "$service" ]; then
   fi
 fi
 
+# An exit's turn (issue #44): asked of the controller, in its signed release statement, for the release without its channel's suffix
+lease_v=${newest#v}; lease_v=${lease_v%%-*}
+lease_state='' lease_until='' lease_why='' lease_held=''
+ask_lease() {   # $@: nothing (ask, or renew), --healthy, --failed REASON or --give-back. Sets lease_state, lease_until and lease_why;
+                # 1 when the controller could not say (not reached, or not signed and fresh)
+  local got rc=0 line
+  got=$($compose exec -T "$service" "storageforge-edge-$role" release --controller --lease "$lease_v" "$@" 2>/dev/null) || rc=$?
+  if [ "$rc" = 2 ]; then                    # the exit's container is older than turns: it cannot ask for one
+    lease_state=none lease_until=- lease_why="this exit's running release cannot ask for a turn"
+    return 0
+  fi
+  [ "$rc" = 0 ] || return 1
+  line=$(printf '%s\n' "$got" | tr -d '\r' | grep '^lease ' | tail -n 1) || true
+  [[ $line =~ ^lease\ (granted|wait|halted|none|done|returned)\ ([0-9]{1,12}|-)\ (.*)$ ]] || return 1
+  lease_state=${BASH_REMATCH[1]} lease_until=${BASH_REMATCH[2]} lease_why=${BASH_REMATCH[3]}
+}
+at_time() { if [[ $1 =~ ^[0-9]+$ ]]; then date -d "@$1" '+%H:%M' 2>/dev/null || printf '%s' "$1"; else printf '%s' "$1"; fi; }
+# shellcheck disable=SC2329  # the EXIT trap runs it
+give_back() {   # on the way out: a turn still held was not used, and the next exit may have it
+  [ -n "$lease_held" ] || return 0
+  lease_held=''
+  if ask_lease --give-back; then say "the turn for $lease_v is given back"; else say "the turn for $lease_v could not be given back: it runs out by itself"; fi
+}
+report_turn() { # $1: what became of the release (the reason it failed, or nothing when it is healthy)
+  [ -n "$lease_held" ] || return 0
+  lease_held=''
+  if [ -z "$1" ]; then
+    if ask_lease --healthy; then say "the controller was told $lease_v is healthy here: the next exit may take its turn"
+    else say "the controller could not be told $lease_v is healthy here: the turn runs out by itself, and the next exit takes it then"; fi
+  elif [[ $1 == *'could not be built' ]]; then  # nothing was restarted: the turn is given back, not the release refused
+    if ask_lease --give-back; then say "the turn for $lease_v is given back"; fi
+  else
+    if ask_lease --failed "$1"; then say "the controller was told $lease_v failed here: the rollout to the other exits is halted"
+    else say "the controller could not be told $lease_v failed here: the turn runs out by itself" >&2; fi
+  fi
+}
+if [ "$role" = exit ]; then
+  tries=0
+  while :; do
+    if ! ask_lease; then
+      say "the controller could not say now, signed and fresh, whether this exit may take its turn for $lease_v: nothing installed"
+      exit 0
+    fi
+    case $lease_state in
+      granted)
+        lease_held=1
+        say "this exit has the turn to install $lease_v, until $(at_time "$lease_until")"
+        break ;;
+      none)
+        say "no update turns ($lease_why): this exit goes by its window alone"
+        break ;;
+      halted)
+        say "$lease_why: ${newest#v} is not installed here"
+        command -v logger >/dev/null 2>&1 && logger -t storageforge-update -p user.warning -- "$lease_why: ${newest#v} is not installed" 2>/dev/null || true
+        exit 0 ;;
+      wait)
+        tries=$((tries + 1))
+        if [ $(( tries * lease_poll )) -gt "$lease_wait" ] || ! inside; then
+          say "${newest#v} waits for this exit's turn ($lease_why): nothing installed this run"
+          exit 0
+        fi
+        say "${newest#v} waits for this exit's turn ($lease_why): asked again in $lease_poll seconds"
+        sleep "$lease_poll" ;;
+      *) say "the controller answered the turn for $lease_v with $lease_state: nothing installed"; exit 0 ;;
+    esac
+  done
+fi
+trap give_back EXIT
+
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "files of this clone were changed by hand (git status): not installing over them"
 before=$(git rev-parse HEAD)
 git fetch --quiet --force "$remote" "refs/tags/$newest:refs/tags/$newest" || die "could not fetch $newest"
@@ -358,6 +442,15 @@ not_now() {     # why the release just built may not be started now, or nothing:
       return
     fi
   fi
+  if [ -n "$lease_held" ]; then              # the turn is renewed, and must still be this exit's
+    if ! ask_lease; then
+      printf 'the controller could not say now, signed and fresh, whether this exit still has its turn'
+      return
+    elif [ "$lease_state" != granted ]; then
+      printf 'this exit no longer has its turn for %s (%s)' "$lease_v" "$lease_why"
+      return
+    fi
+  fi
   if ! inside; then
     printf 'the quiet window %s has closed (it is %s:%s here)' "$window" "${now:0:2}" "${now:2}"
   fi
@@ -409,6 +502,7 @@ if $compose build --quiet; then
     if settled; then
       say "installed ${newest#v}"
       rm -f "$failed_file"
+      report_turn ''
       if [ "${STORAGEFORGE_PRUNE_BUILD_CACHE:-1}" = 1 ]; then
         say "Removing dangling build cache on this Docker host"
         docker builder prune -f || say "warning: Docker could not prune the build cache"
@@ -439,6 +533,8 @@ back() {
   return 1
 }
 if back; then
+  report_turn "$failed"                     # from the release before, running again: the new one may not answer
   die "${this#v} is running again. ${newest#v} was not installed: see '$compose logs'"
 fi
+report_turn "$failed"
 die "${this#v} did not come back either: the installation is down. See '$compose logs' in $dir"

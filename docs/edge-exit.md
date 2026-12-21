@@ -362,7 +362,38 @@ working, before the next starts:
     sh install.sh --exit --auto-update --update-window 04:00-06:00        # exit B
 
 SF Edge's timers also wait up to 20 minutes at random (the stack's 10), so the nodes do not all ask their controller and the
-remote at once. There is no lease from the controller yet that lets only one exit update at a time.
+remote at once.
+
+**One exit at a time: the update turn.** Before an exit installs a release, it asks its controller for the turn to install it
+(`storageforge-edge-exit release --controller --lease X.Y.Z`). The answer is part of the same signed release statement as the
+controller's release (the pinned controller key, this exit, this question, at most two minutes old), so no node can make a turn
+up, and an answer cannot be used twice. The controller gives one exit at a time the turn for a release:
+
+- **Granted.** The exit installs. It renews the turn just before its restart, and once the release stayed ready for the whole
+  settling it tells the controller the release is healthy (`--healthy`). Then the next exit may take the turn. The turn is the
+  release without its channel's suffix (`0.6.17`), and a newer release starts with no holder.
+- **Wait.** Another exit holds the turn. The updater asks again every minute (`STORAGEFORGE_UPDATE_LEASE_POLL`, seconds) while
+  its window is open, for at most 90 minutes (`STORAGEFORGE_UPDATE_LEASE_WAIT`), then installs nothing until its next run.
+- **Halted.** An exit installed the release, it did not become ready, and the exit went back. That exit reports it (`--failed`
+  with the reason), the rollout of that release stops there, and the other exits stay on the release they run. The controller
+  opens the `update-halted` alert (critical), which names the exit and the reason. Ship a fixed release (a newer release has no
+  halt), or once the cause is fixed elsewhere, resume it: `storageforge-edge updates resume X.Y.Z`.
+- **The turn runs out.** A turn lasts 60 minutes, renewed just before the restart. An exit whose host died mid-update says
+  nothing, so its turn runs out and the next exit may take it. The `update-turn-expired` alert names that exit until it runs the
+  release (or a newer one).
+
+An exit whose build failed, or whose window closed or controller went back during the build, gives the turn back unused
+(`--give-back`): nothing was restarted, so nothing is halted.
+
+`storageforge-edge updates show` lists the turns and the halts, and `storageforge-edge updates set --turns N --minutes M` lets
+N exits install at once (1 to 100) or changes how long a turn lasts (10 to 720 minutes). Set `--minutes` longer than the slowest
+exit's build plus about ten minutes for the settling: a turn that runs out during the build is not renewed if another exit has
+taken it, and the exit then installs nothing this run.
+
+The turn comes on top of the window and the place in it. A single exit always gets it at once. A site and the controller take no
+turn. An exit whose controller is older than turns (it refuses the question), or whose own running release is (its command has
+no `--lease`), goes by its window and its place in it, as before. An updater older than turns never asks, and the controller
+answers it as it always did.
 
 **A release taken back is not tried again.** When a release was started and did not become ready (or could not be started), the
 updater takes it back and writes its tag, the time and why to `.git/storageforge-update.failed` in the clone, and to the system
