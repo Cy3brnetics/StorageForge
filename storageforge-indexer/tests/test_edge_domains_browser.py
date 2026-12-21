@@ -1,6 +1,11 @@
 """The Domains page in a real browser (edge-dns): a domain added and applied, the zone editor's draft planned and applied, a
 managed record labelled, drift shown and waiting for a choice, a key for the PowerDNS-compatible API shown once, and the zone file
 exported. Every change goes through a plan and the second factor; the page names no product."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import threading

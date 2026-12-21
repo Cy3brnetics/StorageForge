@@ -18,6 +18,11 @@ controller's link. The image is the caller's, built before:
 Needs the kernel's WireGuard module. Everything it makes is named ring-p3-* (four containers and one network) and removed by name
 afterwards, also when it fails. About a minute."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

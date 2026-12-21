@@ -2,6 +2,11 @@
 default deny, nftables, the WAF's settings, Authelia's access_control, white-label error pages. Real requests through real nginx are
 in test_edge_exit_image.py; nft -c on the ruleset is in test_edge_exit.NftCheck."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime as dt
 import fnmatch

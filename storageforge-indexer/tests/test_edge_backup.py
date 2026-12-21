@@ -1,6 +1,11 @@
 """Backup and restore of the edge controller: one age file holding its database, keys, certificates and the sign-in service's
 configuration, users and database; a wrong passphrase or a changed byte refused; another controller's backup refused unless forced;
 classical recipients refused unless recorded as an exception."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import io
 import json
 import sqlite3

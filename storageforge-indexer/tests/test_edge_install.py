@@ -1,5 +1,10 @@
 """install.sh --edge: its options checked before anything is cloned, and install_edge run against a stand-in for Docker: the
 settings it writes, the URL, the certificate's fingerprint and the first-admin steps it prints."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import atexit
 import os
 import re

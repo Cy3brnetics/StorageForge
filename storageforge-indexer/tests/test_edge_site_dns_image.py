@@ -21,6 +21,11 @@ Not here: compose.dns.yml publishing on the host (docker compose config is check
 signed (test_edge_sitedns, with a stand-in acme.sh), the controller (the set is written by the test), a real phone or laptop.
 """
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

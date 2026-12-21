@@ -3,6 +3,11 @@ the bundle they publish to an exit; the exit's own work on a set (rendering it, 
 DB-IP, CrowdSec's bans, 14 days of logs). No test here loads a firewall on this machine: nft is only run as `unshare -rn nft`, in a
 network namespace of the test's own."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime as dt
 import gzip

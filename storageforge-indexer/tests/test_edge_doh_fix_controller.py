@@ -2,6 +2,11 @@
 is told to trust it, no second listener on 853, nothing placed under dns.<zone> once the devices' DNS answers it, the published
 name's public records written by the controller, and a removed exit's settings and logs gone with it."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import datetime as dt
 import ipaddress

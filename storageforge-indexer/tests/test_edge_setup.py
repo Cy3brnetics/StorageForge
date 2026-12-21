@@ -4,6 +4,11 @@ needs to say which host it runs on, answered from the same rule the save uses; t
 service (its password into the vault only, made by the edge-controller step once, on stdin, against a stand-in docker); and the
 Finish setup checklist and its routes. Nothing here runs install.sh, docker, SSH or a firewall on this machine, or reaches the
 internet."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil

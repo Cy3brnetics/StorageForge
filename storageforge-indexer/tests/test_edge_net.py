@@ -2,6 +2,11 @@
 trusts only its exits' /32, an exit only its resources' sites'); a preshared key on every pair, sealed to both ends with X25519 +
 ML-KEM-1024 and never kept in the clear; the node setting its interface up from a bundle and putting the old one back when a step
 fails; and the same, for real, with the kernel's WireGuard in a network namespace of the test's own."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

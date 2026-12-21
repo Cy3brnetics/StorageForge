@@ -1,5 +1,10 @@
 """sfnetwork.py's helpers take the setting key (the SF Edge design, "The network: sfedge"): the storage network is kept under 'sfnet'
 as before, and the edge network under 'sfedge', each with its own range, interface name and members, neither touching the other."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shutil
 import tempfile
 import unittest

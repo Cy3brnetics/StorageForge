@@ -7,6 +7,11 @@ a spoofed allocation in an unsigned file steering and forwarding nothing; a rela
 caller's egress, as nft text and through nft -c; 9 sites behind one relay exit passing parse_config; the ring-policy plan staging
 ports and the publish that signs them; and the Relays page."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import copy
 import json

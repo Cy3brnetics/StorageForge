@@ -4,6 +4,11 @@ firewall, the Apple profile and the other devices' lines, white-label, the plans
 answering on loopback as nginx would hand them a question. The image's nginx and a real TLS client through it are
 test_edge_doh_image.py's (the heavy block)."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import base64
 import hmac

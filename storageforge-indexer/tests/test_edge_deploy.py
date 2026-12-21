@@ -3,6 +3,11 @@ one ordinary change plan in the order the deploy needs (the edge controller's ho
 the forwards, the exits' addresses and first resource), a Proxmox VE exit in an existing guest or in a new one first, removal from
 where things stand; the edge-controller step's script against a stand-in docker; and the steps run in the controller against a real
 edge controller in this process. Nothing here runs install.sh, docker, SSH or a firewall on this machine."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

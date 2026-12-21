@@ -5,6 +5,11 @@ with the kernel's nft in a network namespace of the test's own; the private page
 stream conf, its client firewall, the controller's link); this controller as a device of an exit, made by the edge controller's
 command line; and its requests sent over that way in, through a byte relay that stands in for the exit and the edge network, with the
 certificate still checked against its pin. Nothing here runs install.sh, docker, SSH or a firewall on this machine."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import datetime
 import hashlib

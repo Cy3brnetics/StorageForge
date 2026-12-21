@@ -4,6 +4,11 @@ polls stop after a few minutes without input, the page warns a minute before its
 and drops what it holds; Authelia's "remember me", which lasts a month and skips the inactivity limit, is off there. The exit
 portals offer it (the owner's decision, 2026-12-21): a remembered visitor session lasts a month. The idle limit is a
 setting (5 to 30 minutes, 15) the page is told in /api/whoami."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

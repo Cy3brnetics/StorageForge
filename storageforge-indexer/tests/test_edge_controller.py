@@ -1,4 +1,9 @@
 """SF Edge's controller on its own: it starts and runs with no main controller, its keys and tokens, and its audit log."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import io
 import json

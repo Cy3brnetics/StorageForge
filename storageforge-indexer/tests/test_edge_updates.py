@@ -4,6 +4,11 @@ than it), and takes the answer only signed by the controller's pinned key, for i
 they are ready (the updater takes a release back otherwise); every node says its own release in its status, and the controller
 shows it and opens node-behind for an exit or a site older than itself. The updater itself is tested in test_selfupdate.EdgeRoles;
 install.sh --edge/--exit --auto-update in test_install_tui."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import io
 import json
 import os

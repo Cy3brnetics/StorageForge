@@ -1,6 +1,11 @@
 """Admin clients of the edge controller (the SF Edge design, phase 7): a main controller trusted by its hybrid public key, pinned by
 the deploy or adopted with a one-time admin token; signed requests refused when the key, the controller, the time or the nonce is
 wrong; what a client may ask (status, an encrypted backup, a plan of a few kinds) and nothing else; all of it in the audit chain."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import io
 import json

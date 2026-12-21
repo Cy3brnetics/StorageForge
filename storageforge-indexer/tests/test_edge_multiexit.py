@@ -3,6 +3,11 @@ health with its hysteresis, the DNS records that follow the healthy exits and ar
 pinning, the audit and the alerts of a change made without a plan, the exits' mesh (peers, certificate tokens, probes), and a
 remote device on any exit reaching every private resource it is allowed, its rules applied at the exit it is on."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import socket

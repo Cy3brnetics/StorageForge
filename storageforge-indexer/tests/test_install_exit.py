@@ -7,6 +7,11 @@ the private bridge, the table ip storageforge_edge_dnat word for word as storage
 rules, the Proxmox VE firewall's rules only when that firewall is on, a re-run that changes nothing, a nameserver exit's 53 kept by
 a re-run until --no-exit-nameserver; the management ports never
 forwarded; the relay ports the same as the exit's compose file publishes; and nft -c on the tables, for real, in a namespace."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

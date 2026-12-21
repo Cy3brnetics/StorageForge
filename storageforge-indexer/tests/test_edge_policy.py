@@ -1,5 +1,10 @@
 """Per-resource PIN/password auth, layered edge rules (master, exit/entrance node, site node),
 resource defaults, and entrance/site routing permissions."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import concurrent.futures
 import http.client
 import json

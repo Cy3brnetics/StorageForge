@@ -1,5 +1,10 @@
 """White-label (the owner's decision of 2026-12-12): what a browser can see of the edge controller, its proxy and its sign-in portal
 names no product, and shows the operator's name and logo only when they are set; with none, no brand slot at all."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil
