@@ -37,7 +37,8 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ### Security
 - **The edge controller's page signs out when left open** (Forgejo #21). Its status poll went through the sign-in check every 30 seconds, which counted as use, so the 30-minute inactivity limit never ran out. Now the page stops polling after 5 minutes without input, warns "signing out in 60 s" after 15 minutes without input, then ends the session at the sign-in service and empties itself. Input in another tab of the page keeps you signed in, and signing out in one tab empties the others. Set the time with `storageforge-edge authelia idle --minutes N` (5 to 30).
-- **"Remember me" is off** on the edge controller's sign-in and on the exit portals. A remembered session lasted a month and skipped the inactivity limit, which overrode the 8-hour limit. The portals no longer offer the option.
+- **"Remember me" is off** on the edge controller's sign-in. A remembered session lasted a month and skipped the inactivity limit, which overrode the 8-hour limit.
+- **The exit portals offer "remember me" again**, by the owner's decision of 2026-12-21 (Forgejo #21). A visitor who ticks it stays signed in to that exit's resources for a month: a remembered portal session skips the 1-hour inactivity limit and the 8-hour limit until it expires. Without the tick, a portal session still lasts 8 hours at most and ends after 1 hour without use. The controller's own sign-in still has no "remember me".
 
 ## 0.6.15.8 — 2026-12-17
 

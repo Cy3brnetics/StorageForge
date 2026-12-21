@@ -257,6 +257,11 @@ one-time code Authelia sends by mail; there is no mail server on the exit, so it
     docker compose -f compose.yml exec exit storageforge-edge-exit login codes
     docker compose -f compose.yml exec exit storageforge-edge-exit login totp alice    # or make a TOTP secret for someone here
 
+**How long a portal sign-in lasts.** 8 hours at most, and 1 hour without use. The portal offers "remember me" (the owner's decision
+of 2026-12-21): a visitor who ticks it stays signed in for a month, and a remembered session skips the 1-hour inactivity limit and the
+8-hour limit until that month is up. Signing out on the portal ends it sooner. The edge controller's own sign-in has no "remember me"
+([Standalone controller](edge-standalone.md)).
+
 **Identity to targets.** `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a visitor are always removed. A resource
 can opt in (Resources: Identity, or `plan new resource-change --set name=files --set forward_identity=true`) to pass the signed-in person's to its targets;
 otherwise they get none. The access log names the user.
