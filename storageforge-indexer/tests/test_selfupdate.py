@@ -606,11 +606,25 @@ class EdgeRoles(unittest.TestCase):
         # instead (the real readiness). A build may change the controller's answer (./controller_after_build) or the clock
         # (./clock_after_build) while it runs, and each question to the controller may move the clock (./clock_on_ask: its
         # first line goes to ./clock).
+        # An exit's question for its update turn (issue #44) is written to ./leased; it is granted unless ./lease_answers has
+        # lines (one taken each question), and ./lease_rc makes the exit's command fail with that status (2: it knows no turns).
         (self.bin / 'docker').write_text(f'''#!/bin/sh
 version=$(sed -n "s/^__version__ = '\\(.*\\)'$/\\1/p" storageforge_index/__init__.py 2>/dev/null)
 echo "$version: $*" >> {self.tmp}/calls
 args=$(echo "$*" | sed 's/ -f [^ ]*//g')
 case "$args" in
+  "compose exec -T "*" release --controller --lease "*)
+    echo "$*" | sed 's/.* release --controller //' >> {self.tmp}/leased
+    [ -s {self.tmp}/controller ] || exit 3
+    [ ! -e {self.tmp}/lease_rc ] || exit "$(cat {self.tmp}/lease_rc)"
+    cat {self.tmp}/controller
+    case "$*" in
+      *--healthy*) echo "lease done - healthy" ;;
+      *--failed*) echo "lease halted - halted" ;;
+      *--give-back*) echo "lease returned - given back" ;;
+      *) if [ -s {self.tmp}/lease_answers ]; then head -n 1 {self.tmp}/lease_answers; sed -i 1d {self.tmp}/lease_answers
+         else echo "lease granted 4102444800 exit1 holds the turn"; fi ;;
+    esac ;;
   "compose exec -T "*" release --controller")
     echo "$*" >> {self.tmp}/asked
     if [ -s {self.tmp}/clock_on_ask ]; then head -n 1 {self.tmp}/clock_on_ask > {self.tmp}/clock; sed -i 1d {self.tmp}/clock_on_ask; fi
@@ -972,6 +986,102 @@ else exec /usr/bin/date "$@"; fi
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertEqual((self.clone / '.git' / 'storageforge-update.failed').read_text().splitlines()[0], 'v0.5.5-proxy')
         self.assertIn('0.5.5-proxy could not be started', (self.clone / '.git' / 'storageforge-update.failed').read_text())
+
+    # ── an exit's update turn (issue #44) ──
+    def leased(self):
+        f = self.tmp / 'leased'
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_an_exit_installs_in_its_turn_renews_it_before_the_restart_and_hands_it_on_healthy(self):
+        self.exit_ready_for('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5', '--lease 0.5.5 --healthy'],
+                         'asked, renewed just before the restart, and handed on once it stayed ready: for the release without its channel')
+        self.assertIn('this exit has the turn to install 0.5.5', got.stdout)
+        self.assertIn('the next exit may take its turn', got.stdout)
+
+    def test_an_exit_waits_for_its_turn_while_another_holds_it(self):
+        self.exit_ready_for('0.5.5')
+        (self.bin / 'sleep').write_text(f'#!/bin/sh\necho "$1" >> {self.tmp}/slept\n')
+        (self.tmp / 'lease_answers').write_text('lease wait - exit2 holds the turn for 0.5.5\n' * 3)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_LEASE_POLL='30', STORAGEFORGE_UPDATE_LEASE_WAIT='60')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('0.5.5-proxy waits for this exit\'s turn (exit2 holds the turn for 0.5.5): asked again in 30 seconds', got.stdout)
+        self.assertIn('nothing installed this run', got.stdout)
+        self.assertEqual(self.leased(), ['--lease 0.5.5'] * 3, 'asked again until its wait ran out; nothing to give back')
+        self.assertEqual((self.tmp / 'slept').read_text().split(), ['30', '30'])
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'lease_answers').write_text('lease wait - exit2 holds the turn for 0.5.5\n')      # exit2 handed it on meanwhile
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_LEASE_POLL='30')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased()[:2], ['--lease 0.5.5', '--lease 0.5.5'])
+
+    def test_a_halted_rollout_installs_nothing(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease halted - the rollout of 0.5.5 is halted: exit2 reported it failed (nginx)\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the rollout of 0.5.5 is halted: exit2 reported it failed (nginx): 0.5.5-proxy is not installed here', got.stdout)
+        self.assertIn('is halted', (self.tmp / 'syslog').read_text())
+
+    def test_an_exit_whose_release_failed_reports_it_and_halts_the_rollout(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        last = self.leased()[-1]
+        self.assertTrue(last.startswith('--lease 0.5.5 --failed 0.5.5-proxy did not become ready within 1 seconds'), self.leased())
+        self.assertIn('the rollout to the other exits is halted', got.stdout)
+
+    def test_a_turn_not_used_is_given_back(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'unbuildable').write_text('0.5.5\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5 --give-back'], 'a build that failed restarted nothing: no halt')
+        (self.tmp / 'unbuildable').unlink()
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'controller_after_build').write_text('0.5.4\n')           # rolled back during the build: not started
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), ['--lease 0.5.5', '--lease 0.5.5 --give-back'])
+        (self.tmp / 'leased').unlink()
+        self.controller('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease granted 4102444800 exit1 holds the turn\nlease wait - exit2 holds the turn\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')       # its turn ran out during the build, and exit2 has it now
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('this exit no longer has its turn for 0.5.5 (exit2 holds the turn)', got.stdout)
+
+    def test_an_exit_whose_controller_or_container_knows_no_turns_goes_by_its_window(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'lease_answers').write_text('lease none - the controller hands out no update turns (it is older than them)\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertIn('no update turns (the controller hands out no update turns (it is older than them)): this exit goes by its window alone',
+                      got.stdout)
+        self.assertEqual(self.leased(), ['--lease 0.5.5'], 'no turn held: nothing renewed or reported')
+        self.proxy('0.5.6')
+        self.controller('0.5.6')
+        (self.tmp / 'leased').unlink()
+        (self.tmp / 'lease_rc').write_text('2\n')                          # the running exit's command has no --lease
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.6'), got.stdout + got.stderr)
+        self.assertIn("this exit's running release cannot ask for a turn", got.stdout)
+        (self.tmp / 'lease_rc').write_text('3\n')                          # the controller cannot be reached: nothing taken
+        self.proxy('0.5.7')
+        self.controller('0.5.7')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit')
+        self.assertEqual((got.returncode, self.calls()[-1].split(':')[0], self.here()), (0, '0.5.6', '0.5.6'), got.stdout + got.stderr)
+        self.assertIn('whether this exit may take its turn for 0.5.7: nothing installed', got.stdout)
+
+    def test_a_site_and_the_controller_take_no_turn(self):
+        (self.clone / 'docker/edge-site/.env').write_text('')
+        self.proxy('0.5.5')
+        self.controller('0.5.5')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='site')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertEqual(self.leased(), [])
 
     def test_settling_wants_a_new_round_of_the_loop(self):
         self.exit_ready_for('0.5.5')

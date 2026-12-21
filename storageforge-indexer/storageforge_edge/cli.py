@@ -444,6 +444,35 @@ def _nodes(args, ctl: Controller) -> int:
     return 0
 
 
+def _updates(args, ctl: Controller) -> int:
+    """The exits' update turns (updatelease.py): show them, resume a halted rollout, set how many turns at once and how long."""
+    from . import updatelease
+    with ctl.connect() as conn:
+        if args.sub == 'resume':
+            if not updatelease.resume(ctl, conn, args.release, 'cli'):
+                print(f'the rollout of {args.release} is not halted')
+                return 1
+            print(f'the rollout of {args.release} is resumed: the exits take turns for it again')
+            return 0
+        if args.sub == 'set':
+            with store.tx(conn):
+                now = updatelease.set_settings(conn, args.turns, args.minutes)
+                ctl.audit(conn, 'cli', 'update-turns-set', 'ok', None, now)
+            print(f'{now["turns"]} exit(s) at a time, each turn lasting {now["minutes"]} minutes unless renewed')
+            return 0
+        got = updatelease.show(conn)
+    if args.json:
+        print(json.dumps(got, indent=1))
+        return 0
+    print(f'{got["settings"]["turns"]} exit(s) at a time, each turn lasting {got["settings"]["minutes"]} minutes unless renewed')
+    for h in got['halts']:
+        print(f'HALTED {h["release"]}: {h["node"]} reported it failed ({h["reason"]}); storageforge-edge updates resume {h["release"]}')
+    for t in got['turns']:
+        at = time.strftime('%Y-%m-%d %H:%M', time.localtime(t['updated_at']))
+        print(f'{t["release"]:<12} {t["node"]:<24} {t["state"]:<9} {at}' + (f'  {t["reason"]}' if t['reason'] else ''))
+    return 0
+
+
 def _file_arg(text: str) -> tuple[str, int, str]:
     dest, _, src = text.partition('=')
     src, _, mode = src.partition(':')
@@ -1205,6 +1234,12 @@ def build_parser() -> argparse.ArgumentParser:
     kit = sub.add_parser('kit', help='the wizard without a main controller: compose files with tokens, and a Proxmox host\'s nftables lines')
     kit.add_argument('--answers', required=True, help='the answers, as JSON (docs/edge-standalone.md)')
     kit.add_argument('--apply', action='store_true', help='apply the plan at once and print the files (shown once)')
+    upd = sub.add_parser('updates', help='the exits\' update turns: one exit at a time installs a new release').add_subparsers(dest='sub', required=True)
+    upd.add_parser('show', help='the turns of each release and the rollouts halted').add_argument('--json', action='store_true')
+    upd.add_parser('resume', help='resume the halted rollout of a release').add_argument('release', help='X.Y.Z, as show says it')
+    ups = upd.add_parser('set', help='how many exits may install at once, and how long a turn lasts unless renewed')
+    ups.add_argument('--turns', type=int, help='exits at once (default 1)')
+    ups.add_argument('--minutes', type=int, help='minutes a turn lasts (default 60): an exit that dies mid-update holds it no longer')
     nodes = sub.add_parser('nodes', help='enrolled nodes').add_subparsers(dest='sub', required=True)
     nodes.add_parser('list', help='list them').add_argument('--json', action='store_true')
     bun = sub.add_parser('bundle', help='config bundles').add_subparsers(dest='sub', required=True)
@@ -1386,7 +1421,7 @@ def main(argv=None) -> int:
         if args.cmd == 'restore':
             return _restore(args)
         ctl = Controller(args.data)
-        return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
+        return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'updates': _updates, 'bundle': _bundle, 'audit': _audit,
                 'plan': _plan_cmd, 'worker': _worker, 'dns-client': _dns_client, 'site-dns': _site_dns, 'net': _net, 'site': _site, 'exits': _exits, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,

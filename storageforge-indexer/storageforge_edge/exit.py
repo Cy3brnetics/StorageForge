@@ -2130,7 +2130,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     state = state_path(args.state)
     if args.cmd == 'release':
-        return edgenode.release_cmd(state, args.controller)
+        return edgenode.release_args(state, args)
     if args.cmd == 'ready':
         try:
             return ready(state, args.nameserver)
