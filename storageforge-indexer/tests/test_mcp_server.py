@@ -1,6 +1,11 @@
 """The MCP server (mcp_server.py, docs/mcp.md): which tools there are and that none changes a host, that each one asks the permission of its
 web route, that answers carry no secrets, that bearer tokens are web sessions and end with them, and the streamable HTTP endpoint end to
 end through the MCP SDK when it is installed. No host is reached: the one tool that would scan is given a stand-in scanner."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import importlib
 import io
 import json

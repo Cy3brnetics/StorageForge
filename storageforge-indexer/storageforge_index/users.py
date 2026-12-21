@@ -166,18 +166,19 @@ def _sid_hash(sid: str) -> str:
     return hashlib.sha256(sid.encode()).hexdigest()
 
 
-def start_session(conn: Conn, user_id: int, client: str | None) -> str:
-    """A new session; returns the id that goes into the (signed) cookie. Only its hash is stored."""
+def start_session(conn: Conn, user_id: int, client: str | None, auth_hash: str = '') -> str:
+    """A new session; returns the id that goes into the (signed) cookie. Only its hash is stored. auth_hash: the sign-in service's
+    cookie it began with (auth_hash()), so an idle sign-out can refuse that sign-in again (idled_out)."""
     now = int(time.time())
     conn.execute('DELETE FROM web_sessions WHERE created_at < :t', {'t': now - MAX_SESSION_MINUTES * 60})
     sid = secrets.token_urlsafe(32)
-    conn.execute('INSERT INTO web_sessions (sid_hash, user_id, created_at, client) VALUES (:h, :u, :t, :c)',
-                 {'h': _sid_hash(sid), 'u': user_id, 't': now, 'c': (client or '')[:64]})
+    conn.execute('INSERT INTO web_sessions (sid_hash, user_id, created_at, client, last_seen_at, auth_hash) VALUES (:h, :u, :t, :c, :t, :a)',
+                 {'h': _sid_hash(sid), 'u': user_id, 't': now, 'c': (client or '')[:64], 'a': auth_hash or ''})
     return sid
 
 
 def session_alive(conn: Conn, sid: str | None, user_id: int) -> bool:
-    return bool(sid) and bool(conn.scalar('SELECT 1 FROM web_sessions WHERE sid_hash = :h AND user_id = :u',
+    return bool(sid) and bool(conn.scalar('SELECT 1 FROM web_sessions WHERE sid_hash = :h AND user_id = :u AND idle_ended_at IS NULL',
                                           {'h': _sid_hash(sid), 'u': user_id}))
 
 
@@ -247,6 +248,82 @@ def end_all_sessions(conn: Conn, username: str) -> int:
     if uid is None:
         raise UserError(f'no user {username!r}')
     return conn.execute('DELETE FROM web_sessions WHERE user_id = :u', {'u': uid}).rowcount
+
+
+# ── the idle sign-out ───────────────────────────────────────────────
+# A session that no person has used for idle_minutes() is ended here and at the sign-in service (server.py, signed_in). Use is what
+# the server counts as use (server.is_use): a page load, or the page's POST /api/session/alive after input; background polls are not.
+# The sign-in service counts every request through the proxy, polls too, so its own inactivity limit never runs out while a page is open.
+IDLE_SETTING = 'web_idle_minutes'
+IDLE_MINUTES = 30
+IDLE_RANGE = (5, MAX_SESSION_MINUTES)
+SEEN_EVERY = 15          # seconds: last_seen_at is written at most this often, so a burst of requests is one write
+
+
+def auth_hash(cookie: str | None) -> str:
+    """What a session keeps of the sign-in service's cookie: its SHA-256, or '' when there is none."""
+    return hashlib.sha256(cookie.encode()).hexdigest() if cookie else ''
+
+
+def idle_minutes(conn: Conn) -> int:
+    """The minutes without use after which a web session ends (IDLE_MINUTES unless set; never outside IDLE_RANGE)."""
+    raw = conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': IDLE_SETTING})
+    try:
+        n = int(json.loads(raw)) if raw else IDLE_MINUTES
+    except (TypeError, ValueError):
+        n = IDLE_MINUTES
+    return min(max(n, IDLE_RANGE[0]), IDLE_RANGE[1])
+
+
+def set_idle_minutes(conn: Conn, minutes, actor: str) -> int:
+    lo, hi = IDLE_RANGE
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not lo <= minutes <= hi:
+        raise UserError(f'the idle sign-out is a whole number of minutes from {lo} to {hi}')
+    conn.execute('DELETE FROM settings WHERE key = :k', {'k': IDLE_SETTING})
+    conn.execute('INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (:k, :v, :t, :a)',
+                 {'k': IDLE_SETTING, 'v': json.dumps(minutes), 't': int(time.time()), 'a': actor})
+    return minutes
+
+
+def session_use(conn: Conn, sid: str | None, user_id: int) -> tuple[int, str] | None:
+    """(when a person last used this session, the sign-in it belongs to (auth_hash)) for a session of this person that is open, else
+    None. A row from before the idle sign-out counts from its start."""
+    if not sid:
+        return None
+    rows = conn.all('SELECT last_seen_at, created_at, auth_hash FROM web_sessions WHERE sid_hash = :h AND user_id = :u AND idle_ended_at IS NULL',
+                    {'h': _sid_hash(sid), 'u': user_id})
+    return (int(rows[0][0] or rows[0][1]), rows[0][2] or '') if rows else None
+
+
+def set_session_auth(conn: Conn, sid: str | None, auth: str) -> None:
+    """The sign-in service gave this browser's sign-in a new cookie (it does when it takes a second factor): the session follows it."""
+    if sid and auth:
+        conn.execute('UPDATE web_sessions SET auth_hash = :a WHERE sid_hash = :h AND idle_ended_at IS NULL', {'a': auth, 'h': _sid_hash(sid)})
+
+
+def touch_session(conn: Conn, sid: str | None, now: int | None = None, every: int = SEEN_EVERY) -> None:
+    """A person used the session now (at most one write each `every` seconds)."""
+    if sid:
+        now = int(now if now is not None else time.time())
+        conn.execute('UPDATE web_sessions SET last_seen_at = :t WHERE sid_hash = :h AND idle_ended_at IS NULL '
+                     'AND (last_seen_at IS NULL OR last_seen_at <= :e)', {'t': now, 'h': _sid_hash(sid), 'e': now - every})
+
+
+def end_idle(conn: Conn, sid: str | None, auth: str = '') -> None:
+    """Ends a session for being idle, keeping its row until it is 8 hours old: see idled_out. auth: the sign-in service's cookie the
+    browser holds now (auth_hash), kept in place of the one the session began with, as the sign-in service gives the cookie a new
+    value when a second factor is taken (a confirmation)."""
+    if sid:
+        conn.execute('UPDATE web_sessions SET idle_ended_at = :t' + (', auth_hash = :a' if auth else '') + ' WHERE sid_hash = :h',
+                     {'t': int(time.time()), 'h': _sid_hash(sid), **({'a': auth} if auth else {})})
+
+
+def idled_out(conn: Conn, user_id: int, auth: str) -> bool:
+    """Whether a session of this person that began with this sign-in (auth_hash) was ended for being idle. The sign-in service gives a
+    new cookie at each sign-in, so signing in again makes a new session; a request with the old one is refused, even when the sign-in
+    service was not reached to end it."""
+    return bool(auth) and bool(conn.scalar('SELECT 1 FROM web_sessions WHERE user_id = :u AND auth_hash = :a AND idle_ended_at IS NOT NULL',
+                                           {'u': user_id, 'a': auth}))
 
 
 def remove(conn: Conn, username: str) -> None:

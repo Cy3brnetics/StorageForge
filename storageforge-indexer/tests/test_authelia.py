@@ -565,6 +565,11 @@ class OwnCodeRule(Base):
         # the reset-password secret still comes from its file, through the environment, as before
         self.assertEqual(authelia.env_for_container()['AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE'], '/config/secrets/jwt')
 
+    def test_the_web_ui_sign_in_cannot_be_remembered_and_sf_files_is_unchanged(self):
+        s = authelia.config('sf.home.lan', 8443, {'admins': 'admin'})['session']
+        self.assertEqual((s['expiration'], s['inactivity'], s['remember_me']), ('8h', '30m', -1))
+        self.assertNotIn('remember_me', authelia.config('sf.home.lan', 8443, {'admins': 'admin'}, own_code=False)['session'])
+
     def test_the_written_configuration_has_both_rules(self):
         self.init()
         rules = yaml.safe_load((self.where / 'configuration.yml').read_text())['access_control']['rules']
