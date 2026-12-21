@@ -8,6 +8,7 @@ except ImportError:      # run as tests.test_x from the project folder
     from tests import rootguard
 rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import http.server
+import json
 import os
 import shutil
 import subprocess
@@ -600,23 +601,32 @@ class EdgeRoles(unittest.TestCase):
         self.on('v0.5.4-proxy')
         # The stand-in docker reads the compose files it was given (-f) aside, answers `release --controller` from ./controller (as
         # the node does: asked each time, nothing kept), and `ready` as ./notready says for the release running (ready_left: ready
-        # that many more times, then not). A build may change the controller's answer (./controller_after_build) or the clock
-        # (./clock_after_build) while it runs.
+        # that many more times, then not). A ready node ends with the round its loop is at, a new one each time it is asked unless
+        # ./round_frozen holds one (fresh 0: as old as the stand-in's round may be). ./ready_cmd, when there, answers `ready`
+        # instead (the real readiness). A build may change the controller's answer (./controller_after_build) or the clock
+        # (./clock_after_build) while it runs, and each question to the controller may move the clock (./clock_on_ask: its
+        # first line goes to ./clock).
         (self.bin / 'docker').write_text(f'''#!/bin/sh
 version=$(sed -n "s/^__version__ = '\\(.*\\)'$/\\1/p" storageforge_index/__init__.py 2>/dev/null)
 echo "$version: $*" >> {self.tmp}/calls
 args=$(echo "$*" | sed 's/ -f [^ ]*//g')
 case "$args" in
-  "compose exec -T "*" release --controller") echo "$*" >> {self.tmp}/asked; [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
+  "compose exec -T "*" release --controller")
+    echo "$*" >> {self.tmp}/asked
+    if [ -s {self.tmp}/clock_on_ask ]; then head -n 1 {self.tmp}/clock_on_ask > {self.tmp}/clock; sed -i 1d {self.tmp}/clock_on_ask; fi
+    [ -s {self.tmp}/controller ] || exit 3; cat {self.tmp}/controller ;;
   "compose exec -T "*" ready"*)
     echo "$*" >> {self.tmp}/ready_asked
+    [ ! -x {self.tmp}/ready_cmd ] || exec {self.tmp}/ready_cmd
     if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/notready 2>/dev/null; then echo "nginx: not ready: nothing answers on port 80"; exit 1; fi
     if [ -f {self.tmp}/ready_left ]; then
       left=$(cat {self.tmp}/ready_left)
       [ "$left" -gt 0 ] || {{ echo "bundle: not ready: its loop has not finished a round lately"; exit 1; }}
       echo $((left - 1)) > {self.tmp}/ready_left
     fi
-    echo "bundle: ready" ;;
+    echo "bundle: ready"
+    if [ -s {self.tmp}/round_frozen ]; then n=$(cat {self.tmp}/round_frozen); else n=$(cat {self.tmp}/round 2>/dev/null || echo 1000); echo $((n + 1)) > {self.tmp}/round; fi
+    echo "round $n fresh 0" ;;
   "compose build"*)
     [ ! -e {self.tmp}/controller_after_build ] || mv {self.tmp}/controller_after_build {self.tmp}/controller
     [ ! -e {self.tmp}/clock_after_build ] || mv {self.tmp}/clock_after_build {self.tmp}/clock
@@ -628,9 +638,12 @@ case "$args" in
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
-        # The host's clock, as ./clock says it (HHMM) once a test sets one
+        # The host's clock, as ./clock says it (HHMM) once a test sets one; ./epoch, once a test sets one, is `date +%s`, and
+        # moves one second on with each read
         (self.bin / 'date').write_text(f'''#!/bin/sh
-if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else exec /usr/bin/date "$@"; fi
+if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock
+elif [ "$1" = +%s ] && [ -s {self.tmp}/epoch ]; then n=$(cat {self.tmp}/epoch); echo $((n + 1)) > {self.tmp}/epoch; echo "$n"
+else exec /usr/bin/date "$@"; fi
 ''')
         (self.bin / 'date').chmod(0o755)
 
@@ -847,6 +860,113 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         (self.tmp / 'clock').write_text('0400\n')
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_a_slow_controller_answer_that_crosses_the_window_end_holds_the_restart(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'clock').write_text('0458\n')
+        (self.tmp / 'clock_on_ask').write_text('0459\n0501\n')    # the question before the restart takes 04:59 to 05:01
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stdout + got.stderr)
+        self.assertEqual(len((self.tmp / 'asked').read_text().splitlines()), 2, 'asked when choosing, and again after the build')
+        self.assertIn('the quiet window 03:00-05:00 has closed (it is 05:01 here): 0.5.5-proxy is built but not started', got.stdout)
+        self.assertEqual([c for c in self.calls() if ' up ' in c], [], 'the window is looked at after the controller answered')
+        (self.tmp / 'clock').write_text('0458\n')
+        (self.tmp / 'clock_on_ask').write_text('0459\n0459\n')     # the same, still inside the window when it answers
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WINDOW='03:00-05:00')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_settling_wants_a_new_round_of_the_loop(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')                  # ready each time, but the loop never finishes another round
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='2', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_a_second_passing_between_two_looks_at_the_clock_does_not_keep_a_frozen_round(self):
+        # The clock moves a second on each time it is read, so every second boundary falls inside settled(): it must read the
+        # clock once per look. Read twice, "no newer round" saw 1 second of the 2 to settle and "settled" saw 2, and kept it
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
+    def test_going_back_looks_at_the_release_before_at_least_once(self):
+        # A second passes between each two reads of the clock: the release before is still looked at before its wait is over
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_a_ready_answer_without_its_round_is_not_ready(self):
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'ready_cmd').write_text('#!/bin/sh\necho "bundle: ready"\n')
+        (self.tmp / 'ready_cmd').chmod(0o755)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the exit does not say when its loop last finished a round', got.stderr)
+
+    def real_ready(self):
+        """The stand-in answers `ready` with the exit's own readiness (storageforge_edge.exit.ready and node.loop_ready) for a
+        joined exit with a bundle applied, whose loop pulls every second (fresh for 3 seconds); nginx is said to answer.
+        Returns a function that marks a round of its loop, as the loop does."""
+        import sys
+
+        from edgefake import Edge
+        from storageforge_edge import node as edgenode
+        e = Edge()
+        self.addCleanup(e.close)
+        n = e.join('exit1')
+        e.bundle('exit1', [('exit/a.conf', 0o644, 'a\n')])
+        self.assertTrue(n.pull_once(e.transport, run=lambda argv, cwd, env: (0, ''))['ok'])
+        run = e.root / 'run'
+        run.mkdir()
+        code = ('import sys; from storageforge_edge import exit as x; x.nginx_answers = lambda: (True, "nginx answers"); '
+                f'sys.exit(x.main(["--state", {json.dumps(str(n.path))}, "ready"]))')
+        (self.tmp / 'ready_cmd').write_text(f'#!/bin/sh\nexport PYTHONPATH={HERE} STORAGEFORGE_EDGE_EXIT_RUN={run} '
+                                            f'STORAGEFORGE_EDGE_PULL_EVERY=1\ncd {HERE}\nexec {sys.executable} -c \'{code}\'\n')
+        (self.tmp / 'ready_cmd').chmod(0o755)
+        self.assertEqual(edgenode.ready_fresh(1), 3)
+        return lambda: edgenode.mark_ready(run, n, (True, 'the set in use is taken'), None, True)
+
+    def test_a_loop_that_finished_one_round_and_hung_is_not_kept(self):
+        self.exit_ready_for('0.5.5')
+        mark = self.real_ready()
+        mark()                                                            # one round, then the loop hangs: the marker stays as it is
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'),
+                         got.stdout + got.stderr)
+        # Taken back either way: the round goes stale (ready says no), or settling ends first with no newer round. Which comes
+        # first depends on where the second boundaries fall, and both are right
+        self.assertRegex(got.stderr, r'bundle: not ready: its loop has not finished a round lately|its loop has finished no round since \d+')
+        self.assertIn('0.5.4 is running again', got.stderr)
+
+    def test_a_loop_that_goes_on_is_kept_after_settling_longer_than_its_rounds_may_be_old(self):
+        self.exit_ready_for('0.5.5')
+        mark = self.real_ready()
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                mark()
+                stop.wait(0.5)
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        started = time.monotonic()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='5', STORAGEFORGE_UPDATE_SETTLE='1')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 3, 'a settle of 1 is stretched past the 3 seconds a round may be old')
 
     @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
     def test_signatures_are_checked_for_a_node_as_for_the_stack(self):

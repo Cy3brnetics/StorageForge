@@ -131,9 +131,13 @@ class InstallEdge(unittest.TestCase):
                 self.assertEqual('builder prune -f' in calls, status == '0' and prune == '1')
 
     def test_site_auto_update_installs_its_own_timer_for_the_compose_files_it_was_given(self):
-        """issue #20: the site connector updates itself with the stack's signed-release updater, as the role site"""
-        script = REPO / 'storageforge-indexer/docker/edge-site/install.sh'
-        app = REPO / 'storageforge-indexer'
+        """issue #20: the site connector updates itself with the stack's signed-release updater, as the role site. It runs from a
+        copy of the files it uses in a git clone of its own, so it does not depend on the checkout the tests run in being one."""
+        app = self.root / 'clone' / 'storageforge-indexer'
+        for name in ('docker/edge-site/install.sh', 'docker/update/storageforge-update', 'docker/update/storageforge-update.timer'):
+            (app / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / 'storageforge-indexer' / name, app / name)
+        script = app / 'docker/edge-site/install.sh'
         self.docker.write_text(FAKE_DOCKER.replace('case "$*" in', 'case "$*" in\n  *"site status") exit 0 ;;'))
         units = self.root / 'units'
         units.mkdir()
@@ -141,8 +145,14 @@ class InstallEdge(unittest.TestCase):
             (self.root / name).write_text(body)
             (self.root / name).chmod(0o755)
         env = {'PATH': f'{self.root}:/usr/bin:/bin', 'LOG': str(self.log), 'STORAGEFORGE_UNIT_DIR': str(units)}
-        got = subprocess.run(['sh', str(script), '--auto-update', '--update-window', '02:00-04:00', '-f', 'compose.dns.yml'], env=env,
-                             capture_output=True, text=True, timeout=10)
+        args = ['sh', str(script), '--auto-update', '--update-window', '02:00-04:00', '-f', 'compose.dns.yml']
+        got = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(got.returncode, 1, 'not a git clone')
+        self.assertIn('--auto-update needs the git clone this was started from', got.stderr)
+        self.assertEqual(list(units.iterdir()), [], 'no timer for a folder there is nothing to update from')
+        subprocess.run(['git', 'init', '-q', str(self.root / 'clone')], check=True, capture_output=True, env={**env, 'HOME': str(self.root)})
+        self.log.write_text('')
+        got = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(got.returncode, 0, got.stderr)
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls[0], 'compose -f compose.yml -f compose.dns.yml up -d --build --wait', 'its own options are not Compose\'s')

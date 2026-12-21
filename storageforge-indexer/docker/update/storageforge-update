@@ -37,15 +37,19 @@
 # it is updated first and its nodes follow. The node asks the controller which release it runs (`release --controller`) each
 # time, and takes the answer only when it is signed by the controller's pinned key, for this node and this question, and no more
 # than two minutes old; nothing is kept from an earlier answer. The newest release taken here is the newest of the channel that
-# is no newer than that one, and the controller is asked again just before the restart: a controller that went back to an older
+# is no newer than that one, and the controller is asked again after the build: a controller that went back to an older
 # release, or cannot be reached, or is older than 0.6.16 (it cannot say), means nothing is installed. STORAGEFORGE_UPDATE_WINDOW
 # (HH:MM-HH:MM, the host's local time; it may run past midnight) is when apply may restart what it updates, for an exit the
 # quiet hours install.sh --exit gives it (03:00-05:00 unless --update-window says otherwise): outside it apply says so and
-# installs nothing, and a build that ends after the window closed is not started. In every role a release that does not become
+# installs nothing, and it is looked at again last, after the controller answered and immediately before the restart, so
+# neither a long build nor a slow controller carries the restart past the window. In every role a release that does not become
 # ready is taken back, and the images of the one before are kept until then, so going back is a restart, not a build. Ready is
 # more than running: the controller (edge) passes its health check; an exit says `ready` (its loop took the set in use and the
 # newest bundle, nginx answers, and NSD answers for its domains when it publishes 53); a site says `ready` (the same for its
-# bundle, and its tunnel is up). It must stay ready for STORAGEFORGE_UPDATE_SETTLE seconds (60 for these roles, 0 for the stack).
+# bundle, and its tunnel is up). It must stay ready for STORAGEFORGE_UPDATE_SETTLE seconds (180 for an exit or a site, 0 for
+# the stack and 60 for the controller). An exit or a site also says when its loop last finished a round, and how old that round
+# may be (two and a half pull intervals): the settling lasts longer than that whatever STORAGEFORGE_UPDATE_SETTLE says, and a
+# newer round must be seen during it, so a loop that finished a round and then hung is taken back, not kept.
 #
 # The web application has no part in this and cannot start it. docs/operations.md "Updates".
 set -euo pipefail
@@ -56,7 +60,7 @@ remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
 role=${STORAGEFORGE_UPDATE_ROLE:-stack}
 window=${STORAGEFORGE_UPDATE_WINDOW:-}
-case $role in stack) settle=${STORAGEFORGE_UPDATE_SETTLE:-0} ;; *) settle=${STORAGEFORGE_UPDATE_SETTLE:-60} ;; esac
+case $role in stack) settle=${STORAGEFORGE_UPDATE_SETTLE:-0} ;; edge) settle=${STORAGEFORGE_UPDATE_SETTLE:-60} ;; *) settle=${STORAGEFORGE_UPDATE_SETTLE:-180} ;; esac
 version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
 tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy|sf-files))?$'
 channels='main mcp proxy mcp-proxy sf-files'
@@ -244,8 +248,11 @@ healthy() {     # every container of the installation is running, and those with
 }
 
 why_not=''
-ready() {       # healthy, and what the role says it is: running alone is not ready (why_not says what is not)
-  local id
+round='' fresh=''
+ready() {       # healthy, and what the role says it is: running alone is not ready (why_not says what is not). An exit or a site
+                # also says when its loop last finished a round, and how old that may be: round and fresh
+  local id said
+  round='' fresh=''
   healthy || { why_not='not every container is running and healthy'; return 1; }
   case $role in
     edge)       # the controller has a health check (its image's), and it must pass it: none is not healthy
@@ -254,19 +261,36 @@ ready() {       # healthy, and what the role says it is: running alone is not re
         || { why_not='the controller does not pass its health check'; return 1; } ;;
     exit|site)
       # shellcheck disable=SC2086  # ready_args is one word or none
-      why_not=$($compose exec -T "$service" "storageforge-edge-$role" ready $ready_args 2>&1 | tr -d '\r' | tail -n 1) \
-        || { why_not=${why_not:-the $role does not say it is ready}; return 1; } ;;
+      said=$($compose exec -T "$service" "storageforge-edge-$role" ready $ready_args 2>&1 | tr -d '\r' | tail -n 1) \
+        || { why_not=${said:-the $role does not say it is ready}; return 1; }
+      if [[ $said =~ ^round\ ([0-9]{1,12})\ fresh\ ([0-9]{1,6})$ ]]; then
+        round=${BASH_REMATCH[1]} fresh=${BASH_REMATCH[2]}
+      else
+        why_not="the $role does not say when its loop last finished a round"; return 1
+      fi ;;
   esac
   why_not=''
 }
 
-settled() {     # ready within wait_seconds, and ready all the way through settle seconds after that
-  local until since=''
+settled() {     # ready within wait_seconds, and ready all the way through settle seconds after that. For an exit or a site, that
+                # is longer than its last round may be old (fresh), and its loop must finish a newer round than the first one seen
+                # meanwhile: a loop that finished one round and then hung goes stale before the settling ends, and is not kept.
+                # The clock is read once per look (now): read twice, a second could pass between the "no newer round" test and
+                # the "settled" one, and a hung loop's release was kept
+  local until since='' first='' need now
   until=$(( $(date +%s) + wait_seconds ))
   while :; do
     if ready; then
-      [ -n "$since" ] || since=$(date +%s)
-      [ $(( $(date +%s) - since )) -lt "$settle" ] || return 0
+      now=$(date +%s)
+      [ -n "$since" ] || { since=$now; first=$round; }
+      need=$settle
+      [ -z "$fresh" ] || [ "$need" -gt "$fresh" ] || need=$((fresh + 1))
+      if [ $(( now - since )) -ge "$need" ]; then
+        { [ -z "$service" ] || [ "$round" -gt "$first" ]; } && return 0
+        why_not="its loop has finished no round since $first, $need seconds ago"
+        since=''
+        [ "$now" -lt "$until" ] || return 1
+      fi
     else
       since=''
       [ "$(date +%s)" -lt "$until" ] || return 1
@@ -275,20 +299,22 @@ settled() {     # ready within wait_seconds, and ready all the way through settl
   done
 }
 
-not_now() {     # why the release just built may not be started now, or nothing: the window has closed, or the controller now runs
-                # an older release than it (it went back), or cannot say
-  if ! inside; then
-    printf 'the quiet window %s has closed (it is %s:%s here)' "$window" "${now:0:2}" "${now:2}"
-    return
-  fi
+not_now() {     # why the release just built may not be started now, or nothing: the controller now runs an older release than it
+                # (it went back) or cannot say, or the window has closed. The window is looked at last, after the controller's
+                # answer, which can take a while: nothing that waits comes between it and the restart
   if [ -n "$service" ]; then
     local c
     c=$(ask_ceiling)
     if [ -z "$c" ]; then
       printf 'the controller could not say now, signed and fresh, which release it runs'
+      return
     elif [ "$(key "$newest")" \> "$(key "$c")" ]; then
       printf 'the controller runs %s now, older than %s' "${c#v}" "${newest#v}"
+      return
     fi
+  fi
+  if ! inside; then
+    printf 'the quiet window %s has closed (it is %s:%s here)' "$window" "${now:0:2}" "${now:2}"
   fi
 }
 
@@ -348,7 +374,7 @@ git checkout --quiet --detach "$newest" || die "could not check out $newest"
 say "building ${newest#v}"
 failed="${newest#v} could not be built"
 if $compose build --quiet; then
-  # The build can take long: the window and the controller's release are asked again just before the restart
+  # The build can take long: the controller's release is asked again, and then the window, immediately before the restart
   why=$(not_now)
   if [ -n "$why" ]; then
     git checkout --quiet --detach "$before"
@@ -378,11 +404,11 @@ git checkout --quiet --detach "$before"
 back() {
   $compose up -d --remove-orphans --no-build || { $compose build --quiet && $compose up -d --remove-orphans --quiet-pull; } || return 1
   local until=$(( $(date +%s) + wait_seconds ))
-  while [ "$(date +%s)" -lt "$until" ]; do
+  while :; do           # looked at once at least: a second passing before the first look is not "did not come back"
     healthy && return 0
+    [ "$(date +%s)" -lt "$until" ] || return 1
     sleep 5
   done
-  return 1
 }
 if back; then
   die "${this#v} is running again. ${newest#v} was not installed: see '$compose logs'"

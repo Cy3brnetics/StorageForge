@@ -744,7 +744,7 @@ def ready(state: Path, out=None) -> int:
         ok, why, data = edgenode.loop_ready(run_dir(), n, every)
         seen.update(data)
         return ok, why
-    return edgenode.ready_cmd([('bundle', bundle), ('tunnel', lambda: tunnel_up(state, seen))], out)
+    return edgenode.ready_cmd([('bundle', bundle), ('tunnel', lambda: tunnel_up(state, seen))], out, (seen, every))
 
 
 def main(argv=None) -> int:
