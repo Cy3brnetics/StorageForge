@@ -638,9 +638,12 @@ case "$args" in
   inspect*) if grep -qx "$(cat {self.tmp}/running)" {self.tmp}/unhealthy 2>/dev/null; then echo "running unhealthy"; else echo "running healthy"; fi ;;
 esac
 ''')
-        # The host's clock, as ./clock says it (HHMM) once a test sets one
+        # The host's clock, as ./clock says it (HHMM) once a test sets one; ./epoch, once a test sets one, is `date +%s`, and
+        # moves one second on with each read
         (self.bin / 'date').write_text(f'''#!/bin/sh
-if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else exec /usr/bin/date "$@"; fi
+if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock
+elif [ "$1" = +%s ] && [ -s {self.tmp}/epoch ]; then n=$(cat {self.tmp}/epoch); echo $((n + 1)) > {self.tmp}/epoch; echo "$n"
+else exec /usr/bin/date "$@"; fi
 ''')
         (self.bin / 'date').chmod(0o755)
 
@@ -882,6 +885,19 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
+    def test_a_second_passing_between_two_looks_at_the_clock_does_not_keep_a_frozen_round(self):
+        # The clock moves a second on each time it is read, so every second boundary falls inside settled(): it must read the
+        # clock once per look. Read twice, "no newer round" saw 1 second of the 2 to settle and "settled" saw 2, and kept it
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'round_frozen').write_text('1000\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('its loop has finished no round since 1000', got.stderr)
+        (self.tmp / 'round_frozen').unlink()
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
+
     def test_a_ready_answer_without_its_round_is_not_ready(self):
         self.exit_ready_for('0.5.5')
         (self.tmp / 'ready_cmd').write_text('#!/bin/sh\necho "bundle: ready"\n')
@@ -920,7 +936,9 @@ if [ "$1" = +%H%M ] && [ -s {self.tmp}/clock ]; then cat {self.tmp}/clock; else 
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1', STORAGEFORGE_UPDATE_SETTLE='1')
         self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'),
                          got.stdout + got.stderr)
-        self.assertIn('bundle: not ready: its loop has not finished a round lately', got.stderr)
+        # Taken back either way: the round goes stale (ready says no), or settling ends first with no newer round. Which comes
+        # first depends on where the second boundaries fall, and both are right
+        self.assertRegex(got.stderr, r'bundle: not ready: its loop has not finished a round lately|its loop has finished no round since \d+')
         self.assertIn('0.5.4 is running again', got.stderr)
 
     def test_a_loop_that_goes_on_is_kept_after_settling_longer_than_its_rounds_may_be_old(self):

@@ -274,20 +274,22 @@ ready() {       # healthy, and what the role says it is: running alone is not re
 
 settled() {     # ready within wait_seconds, and ready all the way through settle seconds after that. For an exit or a site, that
                 # is longer than its last round may be old (fresh), and its loop must finish a newer round than the first one seen
-                # meanwhile: a loop that finished one round and then hung goes stale before the settling ends, and is not kept
-  local until since='' first='' need
+                # meanwhile: a loop that finished one round and then hung goes stale before the settling ends, and is not kept.
+                # The clock is read once per look (now): read twice, a second could pass between the "no newer round" test and
+                # the "settled" one, and a hung loop's release was kept
+  local until since='' first='' need now
   until=$(( $(date +%s) + wait_seconds ))
   while :; do
     if ready; then
-      [ -n "$since" ] || { since=$(date +%s); first=$round; }
+      now=$(date +%s)
+      [ -n "$since" ] || { since=$now; first=$round; }
       need=$settle
       [ -z "$fresh" ] || [ "$need" -gt "$fresh" ] || need=$((fresh + 1))
-      if [ $(( $(date +%s) - since )) -ge "$need" ] && [ "$round" = "$first" ] && [ -n "$service" ]; then
+      if [ $(( now - since )) -ge "$need" ]; then
+        { [ -z "$service" ] || [ "$round" -gt "$first" ]; } && return 0
         why_not="its loop has finished no round since $first, $need seconds ago"
         since=''
-        [ "$(date +%s)" -lt "$until" ] || return 1
-      elif [ $(( $(date +%s) - since )) -ge "$need" ]; then
-        return 0
+        [ "$now" -lt "$until" ] || return 1
       fi
     else
       since=''
