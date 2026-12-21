@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.16 — 2026-12-21
 
 ### Added
 - **SF Edge updates itself** (issue #20). `install.sh --edge --auto-update` and `install.sh --exit --auto-update` install the same hourly, signed-release updater as the stack (`docker/update/storageforge-update`, now with `STORAGEFORGE_UPDATE_ROLE` = `edge`, `exit` or `site`), as their own units (`storageforge-edge-update`, `storageforge-exit-update`), following the branch of the installed release. The site connector's `docker/edge-site/install.sh --auto-update` does the same (`storageforge-site-update`) for the compose files it was given. Signatures are checked exactly as for the stack.
@@ -59,6 +59,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 - **The edge controller's page signs out when left open** (Forgejo #21). Its status poll went through the sign-in check every 30 seconds, which counted as use, so the 30-minute inactivity limit never ran out. Now the page stops polling after 5 minutes without input, warns "signing out in 60 s" after 15 minutes without input, then ends the session at the sign-in service and empties itself. Input in another tab of the page keeps you signed in, and signing out in one tab empties the others. Set the time with `storageforge-edge authelia idle --minutes N` (5 to 30).
 - **"Remember me" is off** on the edge controller's sign-in. A remembered session lasted a month and skipped the inactivity limit, which overrode the 8-hour limit.
 - **The exit portals offer "remember me" again**, by the owner's decision of 2026-12-21 (Forgejo #21). A visitor who ticks it stays signed in to that exit's resources for a month: a remembered portal session skips the 1-hour inactivity limit and the 8-hour limit until it expires. Without the tick, a portal session still lasts 8 hours at most and ends after 1 hour without use. The controller's own sign-in still has no "remember me".
+
+### Security
+- **A new base image** with glibc 2.44-r38, which fixes CVE-2026-136270 and CVE-2026-146838 (neither was reachable in the image).
 
 ## 0.6.15.8 — 2026-12-17
 
