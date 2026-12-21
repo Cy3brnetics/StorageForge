@@ -898,6 +898,15 @@ else exec /usr/bin/date "$@"; fi
         got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='8', STORAGEFORGE_UPDATE_SETTLE='2')
         self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stdout + got.stderr)
 
+    def test_going_back_looks_at_the_release_before_at_least_once(self):
+        # A second passes between each two reads of the clock: the release before is still looked at before its wait is over
+        self.exit_ready_for('0.5.5')
+        (self.tmp / 'notready').write_text('0.5.5\n')
+        (self.tmp / 'epoch').write_text('1800000000\n')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_ROLE='exit', STORAGEFORGE_UPDATE_WAIT='1')
+        self.assertEqual((got.returncode, self.here(), (self.tmp / 'running').read_text().strip()), (1, '0.5.4', '0.5.4'), got.stderr)
+        self.assertIn('0.5.4 is running again', got.stderr)
+
     def test_a_ready_answer_without_its_round_is_not_ready(self):
         self.exit_ready_for('0.5.5')
         (self.tmp / 'ready_cmd').write_text('#!/bin/sh\necho "bundle: ready"\n')

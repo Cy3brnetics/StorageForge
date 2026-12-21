@@ -404,11 +404,11 @@ git checkout --quiet --detach "$before"
 back() {
   $compose up -d --remove-orphans --no-build || { $compose build --quiet && $compose up -d --remove-orphans --quiet-pull; } || return 1
   local until=$(( $(date +%s) + wait_seconds ))
-  while [ "$(date +%s)" -lt "$until" ]; do
+  while :; do           # looked at once at least: a second passing before the first look is not "did not come back"
     healthy && return 0
+    [ "$(date +%s)" -lt "$until" ] || return 1
     sleep 5
   done
-  return 1
 }
 if back; then
   die "${this#v} is running again. ${newest#v} was not installed: see '$compose logs'"
