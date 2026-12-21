@@ -112,3 +112,46 @@ function ftReview() {
     msg, sfNode('div', { class: 'sf-actions' }, back, confirm));
   heading.focus();
 }
+
+/* Admin → Features, under the switches: how long a web session may go unused before it is signed out (users.idle_minutes on the server,
+   session.js on every page). Saving asks for a fresh second factor (a 403 with reauth, kernel.js) and is audited. */
+async function loadIdleSetting() {
+  const box = $('#ad-idle');
+  if (!box) return;
+  let cur;
+  try {
+    cur = await getJSON('/api/settings/session');
+  } catch (err) {
+    box.replaceChildren(sfNode('p', { class: 'sf-err', role: 'alert' }, err.message || String(err)));
+    return;
+  }
+  const [lo, hi] = cur.range;
+  const input = sfNode('input', { type: 'number', id: 'idle-minutes', min: lo, max: hi, step: 1, value: cur.idle_minutes, required: true,
+                                  inputmode: 'numeric', 'aria-describedby': 'idle-about' });
+  const msg = sfNode('p', { class: 'small', role: 'status' });
+  const save = sfNode('button', { type: 'button', class: 'sf-btn pri', id: 'idle-save' }, t('idle.setting.save'));
+  save.addEventListener('click', async () => {
+    const n = Number(input.value);
+    msg.className = 'small';
+    if (!Number.isInteger(n) || n < lo || n > hi) {
+      msg.className = 'small sf-err';
+      msg.textContent = t('idle.setting.range', { lo, hi });
+      input.focus();
+      return;
+    }
+    try {
+      const got = await (await api('/api/settings/session', { method: 'PUT', busy: save, headers: { 'Content-Type': 'application/json' },
+                                                             body: JSON.stringify({ idle_minutes: n }) })).json();
+      input.value = got.idle_minutes;
+      msg.textContent = t('idle.setting.saved', { n: got.idle_minutes });
+    } catch (err) {
+      msg.className = 'small sf-err';
+      msg.textContent = err.message || String(err);
+    }
+  });
+  box.replaceChildren(
+    sfNode('h3', {}, t('idle.setting.title')),
+    sfNode('p', { id: 'idle-about', class: 'muted small' }, t('idle.setting.about', { lo, hi, def: cur.default })),
+    sfNode('div', { class: 'row' }, sfNode('label', { for: 'idle-minutes' }, t('idle.setting.label')), input, save),
+    msg);
+}

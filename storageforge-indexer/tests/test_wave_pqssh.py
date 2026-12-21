@@ -470,6 +470,7 @@ class SiteGuard(unittest.TestCase):
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection
         'gitrepos.py': [r'"\$sfssh/ssh"', r'GIT_SSH_COMMAND="\$sfssh/ssh"'],                    # its own wrapper: sf_kex_opt for each remote
         'hostkeys.py': [r"\['ssh', .*\*kex"],
+        'hostusers.py': [r"'polkitd', 'ssh', 'sshd'"],                                          # a Linux group's name
         'infragraph.py': [r"\('ssh', link\.get\('ssh'\)"],
         'jobs.py': [r'ssh -G'],                                                                 # reads ssh's config, connects nowhere
         'jobscript.py': [r'"\$\{SSHO\[@\]\}"', r'\$\{SSHO\[\*\]\}', r'"\$\{COMP_SSHO\[@\]\}"',  # both start with kex_for's word
@@ -511,7 +512,8 @@ class SiteGuard(unittest.TestCase):
         'steps_restoretest.py': [r'export BORG_RSH=\$rsh',                                     # only when rsh is set: sf_kex_rsh's ssh word
                                  r'over SSH \(restic sftp:, Borg ssh://', r"placeholder='/srv/backup/restic or sftp:"],   # a docstring; a placeholder
         'steps_tailscale.py': [r"'accept_routes', 'ssh', 'state'", r"F\('ssh', 'bool', 'Tailscale SSH'\)"],   # Tailscale's ssh option
-        'preupdate.py': [r'rsync -aHAXx --numeric-ids --delete \$\{prev:'],                  # a copy of / to a local folder: no remote end
+        'preupdate.py': [r'rsync -aHAXx --numeric-ids --delete \$\{prev:',                  # a copy of / to a local folder: no remote end
+                         r'rsync -aHx --numeric-ids --dry-run --stats \$\{prev:'],           # its estimate, local too
         'tasks.py': [r'"ssh \$kex -p '],
         'tbadapters.py': [r"f'ssh -L "], 'toolbox.py': [r'\(ssh -L '],                         # text shown to a person
     }

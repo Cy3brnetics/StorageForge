@@ -130,6 +130,9 @@ def detect(inv: dict) -> dict:
         return {**base, 'why': f'this system changes by image ({mode}): it already keeps the previous one to boot back into'}
     if not root:
         return {**base, 'why': 'the last scan found no root filesystem: scan the host again'}
+    container = (words.get('container') or '').split()
+    if container:              # systemd-detect-virt -c (remote.py): an LXC on LVM-thin or a directory is refused as one on ZFS is
+        return {**base, 'why': f'this is a container ({container[0][:20]}): its root is its host\'s storage, snapshot it from its host instead'}
     fs, src = base['fstype'].lower(), base['source']
     if fs == 'zfs':
         if re.search(r'/subvol-\d+-disk-\d+$', src):
@@ -272,7 +275,8 @@ def digest(conn: Conn, host: str) -> str:
     p = plan(conn, host)
     keep = {k: v for k, v in p['policy'].items() if k not in ('updated_at', 'updated_by', 'saved')}
     det = {k: v for k, v in p['detected'].items() if k != 'notes'}
-    return hashlib.sha256(json.dumps([keep, det, p['backend'], p['hooks'], hashlib.sha256(TOOL.encode()).hexdigest()], sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([keep, det, p['backend'], p['hooks'], sorted(p['others']), hashlib.sha256(TOOL.encode()).hexdigest()],
+                                     sort_keys=True).encode()).hexdigest()
 
 
 # ── what goes on the host ───────────────────────────────────────────
@@ -378,6 +382,10 @@ check_root() {
   return 0
 }
 free_pct() { t df -P -- "$1" 2>/dev/null | awk 'NR == 2 {sub(/%/, "", $5); print 100 - $5}'; }
+on_root() { # dir: 0 when dir is on the root filesystem (the same mount as /)
+  local m; m=$(findmnt -no TARGET --target "$1" 2>/dev/null); m=${m#"$ROOT"}
+  [[ -z $m || $m == / ]]
+}
 room() { # sets WHY and fails when the snapshot would leave less than SF_MIN_FREE_PCT free, or when a size cannot be read
   local size free used pct pool data meta vgfree vgsize lvsize need dest
   case $SF_BACKEND in
@@ -416,6 +424,21 @@ room() { # sets WHY and fails when the snapshot would leave less than SF_MIN_FRE
 
 # ── taking one ──
 NAME= DETAIL= BYTES=null LAYOUT=
+exists() { # id: 0 when a snapshot of this name is already there (an earlier run's, after the clock stepped back, or anyone's), 1 when
+  # it is not, 2 (with WHY) when that could not be told. A run never takes, and so never cleans up after, a name that was there before it
+  local id=$1 rc
+  [[ -e $SNAPS/$id ]] && return 0
+  case $SF_BACKEND in
+    zfs) t zfs list -H -o name -t snapshot -- "$SF_ZFS_DATASET@$id" >/dev/null 2>&1; rc=$? ;;
+    lvm) t lvs --noheadings -o lv_name -- "$SF_LVM_VG/$id" >/dev/null 2>&1; rc=$? ;;
+    btrfs) [[ -e $ROOT/.sf-preupdate/$id || -L $ROOT/.sf-preupdate/$id ]] && return 0; return 1 ;;
+    rsync) [[ -e $SF_COPY_DEST/$id || -e $SF_COPY_DEST/$id.part || -e $SF_COPY_DEST/$id.cut ]] && return 0; return 1 ;;
+    *) return 1 ;;                                       # snapper numbers its own snapshots
+  esac
+  ((rc == 0)) && return 0
+  ((rc == 124 || rc == 137)) && { WHY="could not tell within the deadline whether a snapshot named $id is already there"; return 2; }
+  return 1
+}
 take_zfs() { t zfs snapshot -- "$SF_ZFS_DATASET@$1" && NAME=$SF_ZFS_DATASET@$1; }
 take_snapper() {
   local n
@@ -448,6 +471,26 @@ mounts_under() { # dir: the mountpoints of other filesystems below dir, one a li
     [[ $d == / || $m == "$d"/* ]] && printf '%s\n' "$m"
   done | sort -u
 }
+copy_fits() { # id dest prev rsync-excludes...: sets WHY and fails when the copy would not leave SF_MIN_FREE_PCT free in dest
+  local id=$1 dest=$2 prev=$3 est n size avail rc stats; shift 3
+  # without -A and -X: a dry run with --link-dest reads ACLs and xattrs of a copy that does not exist yet, and fails (exit 23)
+  stats=$(t rsync -aHx --numeric-ids --dry-run --stats ${prev:+--link-dest="$prev"} "$@" "$ROOT/" "$dest/$id.part/" 2>/dev/null); rc=$?
+  if ! ((rc == 0 || rc == 24)); then
+    if ((rc == 124 || rc == 137)); then WHY="the estimate of the copy was not done within the deadline"; else WHY="rsync could not estimate the copy (exit $rc)"; fi
+    return 1
+  fi
+  est=$(printf '%s\n' "$stats" | sed -n 's/^Total transferred file size: \([0-9,.]*\).*/\1/p' | tr -d ',.' | head -n 1)
+  n=$(printf '%s\n' "$stats" | sed -n 's/^Number of files: \([0-9,.]*\).*/\1/p' | tr -d ',.' | head -n 1)
+  [[ $est =~ ^[0-9]+$ ]] || { WHY="rsync's estimate of the copy could not be read: a copy is not started on a guess"; return 1; }
+  est=$((est + $(num "${n:-0}") * 4096))                 # and a block for each file, folder and link it makes
+  read -r size avail < <(t df -P -B1 -- "$dest" 2>/dev/null | awk 'NR == 2 {print $2, $4}')
+  size=$(num "${size:-}") avail=$(num "${avail:-}")
+  ((size)) || { WHY="could not read the size of the filesystem $dest is on"; return 1; }
+  if ((avail < est || (avail - est) * 100 / size < SF_MIN_FREE_PCT)); then
+    WHY="this copy adds about $est bytes to $dest, which has $avail free: less than the $SF_MIN_FREE_PCT% the policy keeps free would be left"; return 1
+  fi
+  return 0
+}
 take_rsync() {
   local id=$1 dest=$SF_COPY_DEST prev= e u m rc fs skip boot=false dmount
   local exc=() bexc=() subs=() ex=() bex=()
@@ -479,6 +522,9 @@ take_rsync() {
     LAYOUT+=",\"boot_dev\":$(js "$(findmnt -no SOURCE /boot 2>/dev/null)"),\"boot_uuid\":$(js "$(findmnt -no UUID /boot 2>/dev/null)"),\"boot_fstype\":$(js "$(findmnt -no FSTYPE /boot 2>/dev/null)")"
   fi
   LAYOUT+=",\"excludes\":$(jarr "${exc[@]}"),\"boot_excludes\":$(jarr ${bexc[@]+"${bexc[@]}"}),\"submounts\":$(jarr ${subs[@]+"${subs[@]}"})}"
+  # what this copy will add, before anything is stopped: rsync's dry run, with the same exclusions and hard links to the copy before.
+  # A copy that would leave less than SF_MIN_FREE_PCT free where it goes is refused, never started to fill the disk
+  if ! copy_fits "$id" "$dest" "$prev" "${ex[@]}"; then return 3; fi
   for u in ${SF_QUIESCE[@]+"${SF_QUIESCE[@]}"}; do
     t systemctl is-active --quiet -- "$u" || continue
     QUIESCED+=("$u")                                  # started again after, whatever the stop did
@@ -497,15 +543,23 @@ take_rsync() {
   fi
   mv -- "$dest/$id.part" "$dest/$id" && NAME=$dest/$id && printf '%s\n' "$LAYOUT" >"$dest/$id.layout.json"
 }
-undo_partial() { # id: what a snapshot that failed or ran out of time left. Each step has its own short limit: the deadline is spent
+undo_partial() { # id: what a snapshot that failed or ran out of time left. Each step has its own short limit: the deadline is spent.
+  # Only called for a name exists() said was not there before this run: it never takes away a snapshot this run did not make
   local id=$1
   case $SF_BACKEND in
     zfs) timeout 60 zfs list -H -o name -t snapshot -- "$SF_ZFS_DATASET@$id" >/dev/null 2>&1 && timeout 120 zfs destroy -- "$SF_ZFS_DATASET@$id" ;;
     btrfs) [[ -d $ROOT/.sf-preupdate/$id ]] && timeout 120 btrfs subvolume delete -- "$ROOT/.sf-preupdate/$id" >/dev/null ;;
-    lvm) timeout 60 lvs -- "$SF_LVM_VG/$id" >/dev/null 2>&1 && timeout 120 lvremove -q -y -- "$SF_LVM_VG/$id" ;;
-    rsync) # renamed at once, removed in the background: a large tree must not hold the update any longer
+    lvm) # only an LV with the tag lvcreate gave it: never one that only has the name
+         timeout 60 lvs --noheadings -o lv_tags -- "$SF_LVM_VG/$id" 2>/dev/null | tr ',' '\n' | tr -d ' ' | grep -qx storageforge-preupdate \
+           && timeout 120 lvremove -q -y -- "$SF_LVM_VG/$id" ;;
+    rsync) # renamed at once, removed in the background: a large tree must not hold the update any longer. But when the copies are on
+           # the root filesystem, the space must be back before the package manager goes on: removed before this returns
            if [[ -d $SF_COPY_DEST/$id.part ]] && mv -- "$SF_COPY_DEST/$id.part" "$SF_COPY_DEST/$id.cut"; then
-             setsid rm -rf --one-file-system -- "$SF_COPY_DEST/$id.cut" </dev/null >/dev/null 2>&1 &
+             if on_root "$SF_COPY_DEST"; then
+               timeout 1800 rm -rf --one-file-system -- "${SF_COPY_DEST:?}/${id:?}.cut" || say "could not remove all of $SF_COPY_DEST/$id.cut"
+             else
+               setsid rm -rf --one-file-system -- "${SF_COPY_DEST:?}/${id:?}.cut" </dev/null >/dev/null 2>&1 &
+             fi
            fi ;;
     snapper) say "snapper may have made a snapshot for $id: snapper -c $SF_SNAPPER_CONFIG list shows it with storageforge=$id" ;;
   esac
@@ -513,19 +567,24 @@ undo_partial() { # id: what a snapshot that failed or ran out of time left. Each
 }
 
 cmd_pre() {
-  local trigger=${1:-manual} release= require=$SF_BLOCK id out log pkgs=() cmd= kernel stamp= atomic=true
+  local trigger=${1:-manual} release= require=$SF_BLOCK id out log pkgs=() cmd= kernel stamp= atomic=true deadline= rc f newest=0 a
   shift || true
   while (($#)); do
     case $1 in
       --release) release=${2:-}; shift 2 || shift ;;
       --require) require=1; shift ;;
       --deadline) [[ ${2:-} =~ ^[1-9][0-9]{0,5}$ ]] || { say 'bad deadline'; exit 2; }
-                  SF_DEADLINE=$2 DEADLINE=$(($(date +%s) + $2)); shift 2 ;;
+                  deadline=$2; SF_DEADLINE=$2 DEADLINE=$(($(date +%s) + $2)); shift 2 ;;
       *) say "unknown argument $1"; exit 2 ;;
     esac
   done
   [[ $trigger =~ ^(@TRIGGERS@)$ ]] || { say "unknown trigger $trigger"; exit 2; }
   [[ -z $release || $release =~ ^@RELEASE@$ ]] || { say 'bad release name'; exit 2; }
+  # Through sudo (the sudoers line for storageforge-update), the account may ask for exactly one thing: a snapshot before release R.
+  # sudo cannot pin every argument, so it is checked here too: no other trigger, a release always, and the policy's deadline
+  if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+    [[ $trigger == storageforge && -n $release && -z $deadline ]] || { say 'through sudo only "pre storageforge --release R [--require]" is allowed'; exit 2; }
+  fi
   ((SF_ENABLED)) || exit 0
   exec 8>"$RUNDIR/lock"; flock -w "$(left)" 8 || { say "another snapshot was still being taken when the deadline ($SF_DEADLINE s) ran out"; ((require)) && exit 1; exit 0; }
   if [[ $trigger == apt ]]; then         # apt calls this before each dpkg run: one snapshot per apt run
@@ -535,8 +594,18 @@ cmd_pre() {
   elif [[ $trigger == pacman && ! -t 0 ]]; then
     mapfile -t pkgs < <(head -n 500 | tr -cd 'A-Za-z0-9@._+\n-')
   fi
-  # one taken moments ago covers this update too: the System updates deploy takes one, then apt's hook is called
-  if [[ -n $(find "$SNAPS" -maxdepth 1 -type f -name 'sf-preupdate-*' -mmin "-$SF_DEDUPE_MIN" 2>/dev/null | head -n 1) ]]; then
+  # one snapshot per release: storageforge-update asks once before it installs R. Asking again (by hand, or by whoever has the account)
+  # takes none, so the account cannot pile up snapshots of one release
+  if [[ $trigger == storageforge && -n $release && -r $REC ]] && grep -F "\"trigger\":\"storageforge\",\"release\":\"$release\"," "$REC" | grep -qF '"status":"ok"'; then
+    say "a snapshot was taken before $release already"; exit 0
+  fi
+  # one taken moments ago covers this update too: the System updates deploy takes one, then apt's hook is called. Moments after it was
+  # taken (the time it records), not after the update ended: post rewrites the file
+  for f in "$SNAPS"/sf-preupdate-*; do
+    [[ -f $f ]] || continue
+    a=$(cut -f3 "$f" 2>/dev/null); a=$(num "$a"); ((a > newest)) && newest=$a
+  done
+  if ((newest && $(date +%s) - newest < SF_DEDUPE_MIN * 60)); then
     say "a snapshot from the last $SF_DEDUPE_MIN minutes covers this update"; [[ -n $stamp ]] && : >"$stamp"; exit 0
   fi
   id=sf-preupdate-$(date -u +%Y%m%d-%H%M%S)
@@ -551,9 +620,19 @@ cmd_pre() {
     late && WHY="timed out after $SF_DEADLINE s while checking for room ($WHY)"
     record "$id" skipped "$WHY" "$more"; say "no snapshot: $WHY"; ((require)) && exit 1; exit 0
   fi
+  exists "$id"; rc=$?
+  if ((rc != 1)); then
+    ((rc == 0)) && WHY="a snapshot named $id is already there (the clock went back, or it was made by an earlier run or by hand): it is left alone, and none is taken"
+    record "$id" failed "$WHY" "$more"; say "no snapshot: $WHY"; ((require)) && exit 1; exit 0
+  fi
   say "taking $id of / ($SF_BACKEND) before the update ($trigger)"
   log=$(mktemp "$RUNDIR/take.XXXXXX") || exit 0
-  if ! take_"$SF_BACKEND" "$id" "$trigger" >"$log" 2>&1 || [[ -z $NAME ]]; then     # in this shell: it sets NAME, DETAIL and LAYOUT
+  take_"$SF_BACKEND" "$id" "$trigger" >"$log" 2>&1; rc=$?                             # in this shell: it sets NAME, DETAIL and LAYOUT
+  if ((rc == 3)); then                                    # refused before it started: no room for what it would add
+    rm -f "$log"; late && WHY="timed out after $SF_DEADLINE s while checking for room ($WHY)"
+    record "$id" skipped "$WHY" "$more"; say "no snapshot: $WHY"; ((require)) && exit 1; exit 0
+  fi
+  if ((rc)) || [[ -z $NAME ]]; then
     out=$(tail -n 3 "$log" | tr '\n' ' '); rm -f "$log"
     late && out="timed out: the snapshot was not done $SF_DEADLINE s after the update asked for it, so it was stopped, what it left was removed and stopped services were started again. $out"
     undo_partial "$id"
@@ -565,7 +644,10 @@ cmd_pre() {
   record "$id" ok '' "$more,\"name\":$(js "$NAME"),\"bytes\":$BYTES,\"pre\":$(js "$DETAIL")${LAYOUT:+,\"layout\":$LAYOUT}"
   [[ -n $stamp ]] && : >"$stamp"
   say "took $NAME"
-  if late; then say 'no time left for the retention: the next run applies it'; else cmd_prune; fi
+  # retention only from runs root started (the package manager's hooks, a deploy, root by hand): never from storageforge-update, which
+  # may run as an unprivileged account through sudo. Whoever has that account could otherwise rotate out the snapshot a rollback needs
+  if [[ $trigger == storageforge || ( -n ${SUDO_USER:-} && $SUDO_USER != root ) ]]; then say 'retention runs at the next update root starts'
+  elif late; then say 'no time left for the retention: the next run applies it'; else cmd_prune; fi
   exit 0
 }
 
@@ -746,12 +828,16 @@ disable_hook() { # path: a pre-update snapshot hook StorageForge did not write. 
   fi
   doing "disabled $f (now $to): StorageForge's hook takes the snapshot instead"
 }
-other_hooks() { # what OTHER_HOOKS_SH finds here: one more pre-update snapshot hook would run beside StorageForge's
-  local f
+other_hooks() { # what OTHER_HOOKS_SH finds here: one more pre-update snapshot hook would run beside StorageForge's. Only a hook the plan
+  # named (PLANNED, from the scan the dry run showed) is ever disabled: one found now that the plan did not show is only reported
+  local f p planned
   while IFS= read -r f; do
     [[ -n $f ]] || continue
-    if ((REPLACE)); then
+    planned=0; for p in ${PLANNED[@]+"${PLANNED[@]}"}; do [[ $p == "$f" ]] && planned=1; done
+    if ((REPLACE && planned)); then
       if ((APPLY)); then disable_hook "$f"; else missing "would disable $f, another pre-update snapshot hook (both would run)"; fi
+    elif ((REPLACE)); then
+      skip "$f also takes a snapshot before updates, but the last scan did not show it, so this run leaves it alone: scan the host, then run the deploy again"
     else
       skip "$f also takes a snapshot before updates, and StorageForge did not write it: both will run. The policy's Replace option disables it"
     fi
@@ -803,7 +889,8 @@ info "root: $(findmnt -no FSTYPE,SOURCE / 2>/dev/null | tr -s ' ')"
 def script(p: dict, *, remove: bool = False) -> str:
     """The deploy script for one host: report says what it would write, --apply writes it; --run then takes a snapshot, --verify checks the newest."""
     q = shlex.quote
-    out = [REFUSE_APPLIANCE, HELPERS, f'REPLACE={int(bool(p["policy"].get("replace_hooks")))} REPLACED={q(REPLACED)}\n', BODY]
+    planned = ' '.join(q(o) for o in p.get('others') or [] if _PATH.fullmatch(o))
+    out = [REFUSE_APPLIANCE, HELPERS, f'REPLACE={int(bool(p["policy"].get("replace_hooks")))} REPLACED={q(REPLACED)} PLANNED=({planned})\n', BODY]
     files = [(TOOL_PATH, '0755', TOOL), (CONF_PATH, '0644', conf_text(p))] if not remove else []
     hooks = p['hooks'] if not remove else []
     if 'apt' in hooks:
@@ -827,7 +914,7 @@ def script(p: dict, *, remove: bool = False) -> str:
         if want not in hooks:
             out.append(f'gone {q(path)}\n')
     if sudo_user:
-        line = f'# Written by StorageForge (preupdate.py): storageforge-update apply takes a pre-update snapshot first\n{sudo_user} ALL=(root) NOPASSWD: {TOOL_PATH} pre storageforge *\n'
+        line = f'# Written by StorageForge (preupdate.py): storageforge-update apply takes a pre-update snapshot first\n{sudo_user} ALL=(root) NOPASSWD: {TOOL_PATH} pre storageforge --release *\n'
         out.append(f"""if id -u {q(sudo_user)} >/dev/null 2>&1; then
   if ((APPLY)); then t=$(mktemp) && printf '%s' {q(_b64(line))} | base64 -d >"$t" && visudo -cqf "$t" && install -D -m 0440 -o root -g root "$t" {q(SUDOERS)} && doing {q('let ' + sudo_user + ' take a pre-update snapshot through sudo')}; rm -f "$t"
   else missing {q('would let ' + sudo_user + ' take a pre-update snapshot through sudo (' + SUDOERS + ')')}; fi
@@ -887,6 +974,26 @@ def parse_scan(text: str) -> dict:
     return {'records': list(jsonl_dicts('\n'.join(l for l in lines if l.startswith('{')))), 'have': have, 'others': others}
 
 
+def name_ok(backend: str, name: str, sid: str) -> bool:
+    """Whether a record's snapshot name is one this backend makes for this id: what the restore steps are built from."""
+    if not _SNAP_ID.fullmatch(sid or ''):
+        return False
+    if backend == 'zfs':
+        ds, at, snap = name.partition('@')
+        return bool(at) and snap == sid and bool(_DATASET.fullmatch(ds))
+    if backend == 'snapper':
+        conf, hash_, num = name.partition('#')
+        return bool(hash_) and bool(_SNAPPER.fullmatch(conf)) and num.isdigit() and len(num) < 10
+    if backend == 'btrfs':
+        return name == f'/.sf-preupdate/{sid}'
+    if backend == 'lvm':
+        vg, slash, lv = name.partition('/')
+        return bool(slash) and lv == sid and bool(_LVNAME.fullmatch(vg))
+    if backend == 'rsync':
+        return name.endswith('/' + sid) and bool(_PATH.fullmatch(name)) and '/../' not in name + '/' and '/./' not in name + '/'
+    return False
+
+
 def _txt(v, limit=500) -> str:
     return re.sub(r'[\x00-\x1f\x7f]', ' ', str(v if v is not None else ''))[:limit]
 
@@ -934,13 +1041,18 @@ def ingest(conn: Conn, host: str, text: str) -> int:
             if row:
                 continue
             pk = [str(x)[:100] for x in (r.get('packages') or []) if isinstance(x, str)][:500] if isinstance(r.get('packages'), list) else []
+            backend, name = _txt(r.get('backend'), 20), _txt(r.get('name'), 300)
+            if status == 'ok' and not name_ok(backend, name, sid):
+                # a name no StorageForge snapshot has: kept as a failed attempt, never turned into restore steps
+                status, name, r = 'failed', '', {**r, 'reason': f'the host recorded a snapshot name that is not one {backend or "a backend"} makes for {sid}'}
             conn.execute("""INSERT INTO preupdate_snapshots (host, snap_id, backend, name, trigger_by, created_at, status, reason, packages_json, command,
                                                             before_release, kernel, size_bytes, atomic, detail_json, seen_at)
                             VALUES (:h, :s, :b, :n, :tr, :at, :st, :re, :pk, :c, :rel, :k, :sz, :a, :d, :now)""",
-                         {'h': host, 's': sid, 'b': _txt(r.get('backend'), 20), 'n': _txt(r.get('name'), 300), 'tr': _txt(r.get('trigger'), 20), 'at': at,
+                         {'h': host, 's': sid, 'b': backend, 'n': name, 'tr': _txt(r.get('trigger'), 20), 'at': at,
                           'st': status, 're': _txt(r.get('reason')), 'pk': json.dumps(pk), 'c': _txt(r.get('command'), 300),
                           'rel': _txt(r.get('release'), 60), 'k': _txt(r.get('kernel'), 100), 'sz': _num(r.get('bytes')),
-                          'a': 0 if r.get('atomic') is False else 1, 'd': json.dumps({'pre': _txt(r.get('pre'), 20), **_layout(r.get('layout'))}), 'now': now})
+                          'a': 0 if r.get('atomic') is False else 1, 'd': json.dumps({'pre': _txt(r.get('pre'), 20) if str(r.get('pre') or '').isdigit() else '',
+                                                                         **_layout(r.get('layout'))}), 'now': now})
             n += 1
         elif not row:
             continue
@@ -1096,12 +1208,65 @@ def rsync_restore(rec: dict, det: dict, *, target: str = '/mnt', copy_mount: str
     return out
 
 
+def zfs_restore(rec: dict, *, proxmox: bool, target: str = '/mnt') -> list[tuple[str, str, list[str]]]:
+    """The ways back to a ZFS snapshot. The first renames the snapshot's clone into the root dataset's own name, so every boot setting
+    (bootfs, root=ZFS= on any kernel command line, GRUB's config, proxmox-boot-tool's) stays right with no edit; it needs a rescue system,
+    since the running root cannot be renamed. The second boots a clone under a new name from the running system: then the kernel command
+    line has to name the clone in both roots, the running one (which writes the boot entries now) and the clone's own (which writes them
+    from its first boot on). Debian's GRUB builds root=ZFS= from the root that is mounted, not from bootfs, so for GRUB the clone is named in
+    GRUB_CMDLINE_LINUX, which comes later on the line and wins."""
+    q, sid, name = shlex.quote, rec['id'], rec['name']
+    kernel = rec.get('kernel') or 'the kernel it ran'
+    ds = name.split('@')[0]
+    pool = ds.split('/')[0]
+    day = sid[-15:-7]
+    broken, clone = f'{ds}-broken-{day}', f'{ds}-restore-{day}'
+    mnt = target.rstrip('/') or '/mnt'
+    out = [('Roll back by renaming (from a rescue system: every boot setting stays right)',
+            f'Boot a rescue system with ZFS (a Proxmox or Debian live ISO, or the initramfs shell), and do not mount the root. The broken root '
+            f'is kept as {broken} to look at; a clone of the snapshot takes the name {ds}, so bootfs, root=ZFS= and the boot loader need no change. '
+            'promote makes the clone own the older snapshots, so the broken root can be destroyed later.',
+            [f'zpool import -N -f {q(pool)}', f'zfs rename {q(ds)} {q(broken)}',
+             f'zfs clone -o mountpoint=/ -o canmount=noauto {q(broken + "@" + sid)} {q(ds)}', f'zfs promote {q(ds)}',
+             f'zfs set canmount=noauto {q(broken)}', f'zpool export {q(pool)}', 'reboot'])]
+    sed_k = q(f's|root=ZFS=[^ ]*|root=ZFS={clone}|')
+    sed_g = q(rf's|^\(GRUB_CMDLINE_LINUX="\)\(root=ZFS=[^ "]* *\)*|\1root=ZFS={clone} |')
+    edits = [f'zfs clone -o mountpoint=/ -o canmount=noauto {q(name)} {q(clone)}',
+             f'mkdir -p {q(mnt)}', f'mount -t zfs -o zfsutil {q(clone)} {q(mnt)}']
+    if proxmox:
+        edits += [f'sed -i {sed_k} /etc/kernel/cmdline {q(mnt + "/etc/kernel/cmdline")}',
+                  f'sed -i {sed_g} /etc/default/grub {q(mnt + "/etc/default/grub")}',
+                  f'umount {q(mnt)}', f'zfs set canmount=noauto {q(ds)}', f'zpool set bootfs={q(clone)} {q(pool)}',
+                  'proxmox-boot-tool kernel list', f'proxmox-boot-tool kernel pin {q(rec["kernel"]) if rec.get("kernel") else "<the kernel above>"}',
+                  'proxmox-boot-tool refresh']
+        text = (f'The kernels are on the ESPs, outside the snapshot, and proxmox-boot-tool writes their entries from the root it runs on. So the '
+                f'clone is named in both roots: /etc/kernel/cmdline (systemd-boot) and GRUB_CMDLINE_LINUX in /etc/default/grub (GRUB through '
+                f'proxmox-boot-tool). sed saying it cannot read one of them is fine: a host booted by GRUB has no /etc/kernel/cmdline. Keep the kernel '
+                f'the snapshot ran ({kernel}) as the one booted. After the first boot of the clone, run proxmox-boot-tool refresh once more from it.')
+    else:
+        edits += [f'sed -i {sed_g} /etc/default/grub {q(mnt + "/etc/default/grub")}',
+                  f'umount {q(mnt)}', f'zfs set canmount=noauto {q(ds)}', f'zpool set bootfs={q(clone)} {q(pool)}',
+                  'update-grub || grub-mkconfig -o /boot/grub/grub.cfg']
+        text = (f'GRUB writes root=ZFS= from the root that is mounted when update-grub runs, not from bootfs: the clone is named in '
+                f'GRUB_CMDLINE_LINUX, in the running root and in the clone, so update-grub from either keeps it. Another boot loader: set '
+                f'root=ZFS={clone} on its kernel command line. Boot the kernel the snapshot ran ({kernel}).')
+    out.append(('Or roll back by a clone, from the running system (keeps the broken root to look at)',
+                f'Makes {clone} from the snapshot and boots it, leaving {ds} as it is. ' + text, edits))
+    out.append(('Reboot and check', f'Once {clone} runs well, the old root can be destroyed (after zfs promote), or the clone renamed into its place from a rescue system.',
+                ['reboot', f'# later: zfs promote {q(clone)}; zfs destroy -r {q(ds)}   (only once the clone is known good)']))
+    out.append(('Or roll back in place', 'From a rescue system only, never on the running root. -r destroys every snapshot newer than this one.',
+                [f'zfs rollback -r {q(name)}']))
+    return out
+
+
 def restore_steps(conn: Conn, host: str, sid: str, *, target: str = '/mnt', copy_mount: str = '/copy') -> dict:
     """What a person does to roll this host back to the snapshot, per backend, with the boot side. Nothing here runs anything. target is
     where a rescue system mounts the host's root, copy_mount where it mounts the disk a file-level copy is on (the tests move both)."""
     rec = get_record(conn, host, sid)
     if rec['status'] != 'ok' or rec['removed_at']:
         raise ValueError('only a snapshot that was taken and is still kept can be restored')
+    if not name_ok(rec['backend'], rec['name'] or '', rec['id']):     # rows from before the check on ingest
+        raise ValueError(f'the snapshot name the host recorded ({_txt(rec["name"], 80)!r}) is not one {rec["backend"]} makes: no steps are built from it')
     det = detect(_inventory(conn, host))
     q, name, b = shlex.quote, rec['name'], rec['backend']
     kernel = rec['kernel'] or 'the kernel it ran'
@@ -1114,41 +1279,25 @@ def restore_steps(conn: Conn, host: str, sid: str, *, target: str = '/mnt', copy
          'system) in case it does not come back on the network. A rollback takes the system back, not the data in guest disks or other filesystems.')
     proxmox = det.get('platform', '').startswith('proxmox')
     if b == 'zfs':
-        ds = name.split('@')[0]
-        clone = f'{ds}-restore-{sid[-15:-7]}'
-        step('Roll back by a clone (keeps the broken root to look at)',
-             'Make a new root from the snapshot and boot it, leaving the current root as it is. This can be done from the running system '
-             'if it still starts, or from a rescue system with ZFS after `zpool import -N -R /mnt ' + ds.split('/')[0] + '`.',
-             f'zfs clone -o mountpoint=/ -o canmount=noauto {q(name)} {q(clone)}',
-             f'zfs set canmount=noauto {q(ds)}', f'zpool set bootfs={q(clone)} {q(ds.split("/")[0])}')
-        if proxmox:
-            step('Point the boot entries at it (Proxmox, systemd-boot or GRUB through proxmox-boot-tool)',
-                 f'The kernels are on the ESPs, outside the snapshot. Keep the kernel the snapshot ran ({kernel}) as the one booted.',
-                 "sed -i 's|root=ZFS=[^ ]*|root=ZFS=" + clone + "|' /etc/kernel/cmdline", 'proxmox-boot-tool kernel list',
-                 f'proxmox-boot-tool kernel pin {q(rec["kernel"]) if rec["kernel"] else "<the kernel above>"}', 'proxmox-boot-tool refresh')
-        else:
-            step('Point the boot loader at it', f'Set root=ZFS={clone} on the kernel command line (GRUB: update-grub reads bootfs), and '
-                 f'boot the kernel the snapshot ran ({kernel}).', 'update-grub || grub-mkconfig -o /boot/grub/grub.cfg')
-        step('Reboot and check', 'Once it runs well, the old root can be destroyed, or rolled back in place and the clone promoted.',
-             'reboot', f'# later: zfs destroy -r {q(ds)}   (only once the clone is known good, and after zfs promote {q(clone)})')
-        step('Or roll back in place', 'From a rescue system only, never on the running root. -r destroys every snapshot newer than this one.',
-             f'zfs rollback -r {q(name)}')
+        for title, text, cmds in zfs_restore(rec, proxmox=proxmox, target=target):
+            step(title, text, *cmds)
     elif b == 'snapper':
         conf, _, pre = name.partition('#')
         post = rec['detail'].get('post') or ''
         step('Undo the package changes (the system still runs)',
              'snapper puts back every file the update changed, between the pre snapshot and its post snapshot (or now, without one).',
-             f'snapper -c {q(conf)} list', f'snapper -c {q(conf)} undochange {pre}..{post or "0"}')
+             f'snapper -c {q(conf)} list', f'snapper -c {q(conf)} undochange {q(pre + ".." + (post if post.isdigit() else "0"))}')
         step('Or roll the whole root back (it does not boot properly)',
              'snapper makes a writable copy of the snapshot and makes it the default subvolume, so the next boot uses it. The current root stays as a snapshot to look at.',
-             f'snapper -c {q(conf)} --ambit classic rollback {pre}', 'reboot')
+             f'snapper -c {q(conf)} --ambit classic rollback {q(pre)}', 'reboot')
     elif b == 'btrfs':
-        sub, mnt = det.get('subvol') or '/@', q(target.rstrip('/') or '/mnt')
+        sub, mnt = det.get('subvol') or '/@', target.rstrip('/') or '/mnt'
         dev = det.get('device') or '<the root device>'
+        broken = f'{mnt}{sub}.broken-{sid[-15:-7]}'
         step('Swap the root subvolume (from a rescue system, or a live system with btrfs)',
              'The broken root is kept under a new name to look at.',
-             f'mount -o subvolid=5 {q(dev)} {mnt}', f'mv {mnt}{sub} {mnt}{sub}.broken-{sid[-15:-7]}',
-             f'btrfs subvolume snapshot {mnt}{sub}.broken-{sid[-15:-7]}/.sf-preupdate/{sid} {mnt}{sub}', f'umount {mnt}', 'reboot')
+             f'mount -o subvolid=5 {q(dev)} {q(mnt)}', f'mv {q(mnt + sub)} {q(broken)}',
+             f'btrfs subvolume snapshot {q(broken + "/.sf-preupdate/" + sid)} {q(mnt + sub)}', f'umount {q(mnt)}', 'reboot')
     elif b == 'lvm':
         step('Merge the snapshot back into the root LV', 'A merge into the running root starts at the next activation, so it happens on the reboot. '
              'The snapshot is used up by the merge; the broken state is not kept.', f'lvs {q(name)}', f'lvconvert --merge {q(name)}', 'reboot')
