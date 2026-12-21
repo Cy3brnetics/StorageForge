@@ -4,6 +4,11 @@ enclave image named as one, CI signing the enclave image with both halves, and a
 
 Real crypto throughout: Python's cryptography, the agent's verifier built with cargo (the sigcheck example), the real ssh-keygen and
 openssl (4.1.1 here), and enclave/image/sign.sh as the owner runs it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import contextlib
 import io

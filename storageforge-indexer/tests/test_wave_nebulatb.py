@@ -9,6 +9,11 @@
 - 2.8-cli-agent-consumers: sfnet directory CLI (sign, show, script), shared mirror check, sfnet-roam step with stubbed systemctl
 """
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import base64
 import contextlib

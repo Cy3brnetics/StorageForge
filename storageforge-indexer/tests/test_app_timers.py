@@ -1,6 +1,11 @@
 """The server's timers (scheduler, nightly backup, alerts, security) run under serve() only. A test's App started them too, and they
 outlived the test: two minutes on, the nightly backup made STORAGEFORGE_BACKUP_DIR of whichever test was running then (test_sites, on
 GitHub's CI on 2026-11-13), and the alerts thread kept opening a database whose folder was gone."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import inspect
 import shutil
 import tempfile

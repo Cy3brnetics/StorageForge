@@ -3,6 +3,11 @@ BK-10): storageforge-job lists the job's own snapshots, one folder of one of the
 restores a file or folder into a new folder beside the original, never over anything, then removes device nodes, pipes and sockets and
 clears setuid and setgid before it opens the folder, as unpack does. The controller checks each tool's snapshot id, parses what the tool
 printed, and for a job whose key is released at each run sends the key on the signed run's stdin."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil

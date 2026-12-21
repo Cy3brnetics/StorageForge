@@ -1,6 +1,11 @@
 """Workload exports (wlexport.py): a change plan's workload steps as Terraform or OpenTofu and as Puppet, read back and compared with the
 plan they came from (the round trip), and checked by tofu, terraform and puppet where they are installed (here they are not, and those
 checks skip). The readers below take the subset of HCL and of the Puppet language the exports write, and refuse anything else."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import re
 import shutil

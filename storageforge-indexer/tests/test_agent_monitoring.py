@@ -5,6 +5,11 @@ storageforge-agentctl, and refused, with the reason, everything that acts over S
 What is real: the setup script in bash, storageforge-agentctl and the agent built by cargo, the requests the controller signs, ssh-keygen
 for the host key, the database on SQLite and PostgreSQL, deploy.run's refusal. What stands in: the host's root (a folder) and its
 runtime, as in test_agent."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

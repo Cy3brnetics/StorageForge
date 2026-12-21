@@ -3,6 +3,11 @@ Nebula certificate expiry, the rotation manual, and the SFNet signed directory.
 
 The pages are driven for real without a browser: node loads kernel.js, ui.js and the page's own script against a small DOM, and every
 request the page makes goes through Flask's test client to the real routes, so a body the page builds is the body the route takes."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

@@ -6,6 +6,11 @@
 - The proxy row tells "nothing classical seen" from "cannot see" (pm-inventory-2).
 - The tailscale sidecar never credits a tailnet session with its own group (pm-inventory-3, pm-upgrade-3).
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import os
 import shutil

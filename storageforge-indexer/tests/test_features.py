@@ -2,6 +2,11 @@
 what a feature turned off does (its links hidden, its API refused with 409 and its pages 404, after the permission check and never
 instead of it; its background work not run; its data kept) and that turning it on again brings it back as it was; the rules that keep a
 switch honest (what a feature needs, and what still runs on the hosts); the installer's default; and the command line."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import re

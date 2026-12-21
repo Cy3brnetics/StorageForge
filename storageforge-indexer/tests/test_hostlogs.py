@@ -1,5 +1,10 @@
 """Host logs: what a scan picks up from the journal, what is stored of it, and finding it again.
 The collection script runs for real against a stand-in journalctl. Run with: python3 -m unittest discover -s tests -v"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import contextlib
 import csv
 import io

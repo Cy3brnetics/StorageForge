@@ -9,6 +9,11 @@ through the first NIC, and never confirmed.
 Needs SF_CHR_IMAGE (a CHR raw or qcow2 image, read only: the VM writes to an overlay of its own), qemu-system-x86_64, qemu-img,
 ssh, ssh-keygen and /dev/kvm. About four minutes: a boot, then the router's reboot into its backup.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

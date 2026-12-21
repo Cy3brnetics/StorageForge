@@ -1,6 +1,11 @@
 """Access rules (accessrules.py): first match and default deny, what a rule may match on for each kind of target, shared lists, time
 windows, the nftables table a StorageForge network member loads on sf0 (steps_sfnetrules.py), its counters and drop log read back, the
 tables of migration 099, the routes, and the step that will not run without a rollback timer."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

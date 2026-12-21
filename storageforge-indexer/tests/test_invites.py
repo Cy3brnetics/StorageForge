@@ -2,6 +2,11 @@
 half made; only the hash of a token is stored; the account is locked until the password is set, and of two password requests one wins;
 expired, revoked and replaced links fail alike; an address belongs to one account."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import io
 import contextlib

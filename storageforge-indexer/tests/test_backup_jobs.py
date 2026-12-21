@@ -3,6 +3,11 @@
 root-only file and makes the repository once, never over one, and storageforge-job runs the backup, the retention, the check, the dry
 run and the job test with stand-in restic, Borg and Kopia. Retention needs deploy.destructive to deploy, a backup job turns stale as a
 mirror does, and the key's value is in no plan, conf, script, row or output. Plans without a backup step deploy byte for byte as before."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import json

@@ -1,6 +1,11 @@
 """A KEK rotation rewraps the DEK of every sealed row in one transaction (vault.SEALED_TABLES, BE-62). A table holding a wrapped key that
 the list does not name would stay under a KEK that is gone after the next rotation, and every key in it lost: the migrations are read
 here to see that the list names them all."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

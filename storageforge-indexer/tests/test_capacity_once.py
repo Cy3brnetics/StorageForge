@@ -4,6 +4,11 @@ Reported on a Datacenter page: one disk of rpi01, exported twice over NFS and mo
 total and free three times, and three times in the Largest list. A network mount now counts on the host that holds it; one from a server
 that is not scanned counts once fleet-wide, however many exports, binds and clients show it. Btrfs subvolumes and other mounts of one device
 count once, a ZFS pool's datasets share its free space, and a mergerfs view over a host's own disks adds nothing."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 import unittest

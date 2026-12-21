@@ -5,6 +5,11 @@ pseudo-terminal as a person would; the install location checks; and the command 
 
 Nothing here reaches the real home, Docker or systemd: every run has a temporary HOME, a stand-in docker, df, hostname and systemctl
 on its PATH, and clones a repository made in a temporary folder."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import atexit
 import json
 import os

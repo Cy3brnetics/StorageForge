@@ -1,5 +1,10 @@
 """SF Files: who may do what. Authelia's identity only through the trusted proxy (as the edge controller), roles from groups, a
 route with nothing registered refused, and deny by default: no rule, nothing; the first matching rule decides; the role before any rule."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import ipaddress
 import os
 import re

@@ -1,6 +1,11 @@
 """The permission guide (apiguide.py) and the routes that add a platform connection (routes_apiconn.py): the guide comes first and
 recommends the least that works, never root, an admin key or a full-access role; the token comes in once and goes into the vault; the
 certificate is shown for a person to accept."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import shlex
 import unittest
 from signin import sign_in

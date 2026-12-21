@@ -1,4 +1,9 @@
 """apicollect: the one way every platform reader collects what it read, writes down what it could not, and cuts a list that holds too much."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import unittest
 
 from storageforge_index import apiconn

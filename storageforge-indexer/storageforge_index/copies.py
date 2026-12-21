@@ -356,9 +356,8 @@ def tree_prints(rows, root: str) -> tuple[dict, dict, dict]:
 
 def _rows_under(conn: Conn, mount_id: int, mount_point: str, path: str):
     where, p = _subtree_sql(path, mount_point)
-    cur = conn.execute(f"""SELECT d.path, f.filename, f.file_size_bytes, f.is_directory, f.is_symlink
-                           FROM file_records f JOIN directories d ON d.dir_id = f.dir_id WHERE {where}""", {'m': mount_id, **p})
-    while rows := cur.fetchmany(50_000):
+    for rows in conn.stream(f"""SELECT d.path, f.filename, f.file_size_bytes, f.is_directory, f.is_symlink
+                               FROM file_records f JOIN directories d ON d.dir_id = f.dir_id WHERE {where}""", {'m': mount_id, **p}):
         yield from rows
 
 
@@ -435,8 +434,8 @@ def _file_contents(conn: Conn, roots: list[dict]) -> dict[str, dict]:
     """Every checksum found under the trashed paths, with all its copies: {sha: {'size', 'copies': {(host, path)}}}."""
     found: dict[str, dict] = {}
 
-    def take(cur):
-        while rows := cur.fetchmany(50_000):
+    def take(batches):
+        for rows in batches:
             for sha, hn, parent, name, size in rows:
                 path = f'/{name}' if parent == '/' else f'{parent}/{name}'
                 if not in_trash(path):
@@ -451,11 +450,11 @@ def _file_contents(conn: Conn, roots: list[dict]) -> dict[str, dict]:
             continue
         where, p = _subtree_sql(r['path'], r['mount']['target'])
         inner = where.replace('f.', 'x.')
-        take(conn.execute(f'{select}(SELECT x.checksum_hash FROM file_records x WHERE x.checksum_hash IS NOT NULL AND {inner})', {'m': r['mount']['id'], **p}))
+        take(conn.stream(f'{select}(SELECT x.checksum_hash FROM file_records x WHERE x.checksum_hash IS NOT NULL AND {inner})', {'m': r['mount']['id'], **p}))
     single = sorted({r['sha'] for r in roots if r['sha']} - set(found))
     for at in range(0, len(single), 400):
         part = single[at:at + 400]
-        take(conn.execute(f'{select}({", ".join(f":c{n}" for n in range(len(part)))})', {f'c{n}': sha for n, sha in enumerate(part)}))
+        take(conn.stream(f'{select}({", ".join(f":c{n}" for n in range(len(part)))})', {f'c{n}': sha for n, sha in enumerate(part)}))
     return found
 
 

@@ -1,6 +1,11 @@
 """Wave-2 `designs` behavioral tests: planner blueprint round-trip (3.6-blueprint-fields),
 engine-specific pool levels/Btrfs metadata/calculator (3.6-btrfs-fs-level), pool adoption
 (3.6-adopt-pools), and mapdesign/notifyview contracts."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

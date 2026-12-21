@@ -4,6 +4,11 @@ English is the source: static/locales/en.json holds every key, and the markup an
 English catalog no longer says what the markup says (in English the page is never rewritten, so a drift would only show in another
 language), when a script asks for a key English does not have, when a translation drops or invents a {placeholder}, and when
 static/locales.js was not written again after a catalog changed."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import importlib.util
 import json
 import re

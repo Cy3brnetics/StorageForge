@@ -1,6 +1,11 @@
 """SF Files phase 2, the guarded write path: the helper's write in bash against a folder of the test's own (hash at load, a temporary
 file, owner and mode kept, the old file in the trash, one rename), its refusals (conflict, symlink, FIFO, outside the roots, the deny
 list, a short or too large content), and the web route (CSRF, roles, rules, the managed-file warning, the second factor's hook, audit)."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import hashlib
 import os

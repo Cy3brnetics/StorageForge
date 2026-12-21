@@ -9,6 +9,11 @@ power_state, CPUs.number, memory.size, $pool, $container, tags), host.oa-example
 pool.oa-example.mts (name_label, master), sr.oa-example.mts (name_label, SR_type, size, physical_usage, usage, shared, $pool, $container,
 content_type), backup-job.oa-example.mts (name, mode, type, id) and backup-log.oa-example.mts (id, jobId, jobName, status, start,
 end). The redirect of /users/me to /users/ID is what the RBAC page says ("me is a convenience alias: it is automatically redirected")."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import time
 

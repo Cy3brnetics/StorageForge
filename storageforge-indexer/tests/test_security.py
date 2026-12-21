@@ -1,6 +1,11 @@
 """Ransomware defense. Two things are tested throughout: nothing is reported that was not measured, and nothing is recorded
 that a script on the host did not confirm. So the controller is driven against its scripts really running, with stand-ins
 for what needs root or a pool (zfs, systemctl), and real nft, inotifywait and python where this machine has them."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import json
 import os

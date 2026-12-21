@@ -2,6 +2,11 @@
 with throwaway keys, verifying hybrid Ed25519 + ML-DSA-87 signatures in every namespace, namespace isolation,
 Ed25519-only refusal when signers name mldsa87, and toolbox.packaged() reporting release-signed."""
 from __future__ import annotations
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 
 import json
 import os

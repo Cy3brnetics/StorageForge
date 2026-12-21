@@ -1,5 +1,10 @@
 """Placement advice (placement.py): from what the index holds of a host, its disks, pools, ZFS properties and what protects a path, the
 advice a plan check gives before a workload's data goes somewhere, and the API that gives it to a deploy form."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import tempfile

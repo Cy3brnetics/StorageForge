@@ -4,6 +4,11 @@ When `terraform` is on PATH the export is run through `terraform init -backend=f
 `puppet parser validate`. Neither is ever applied, and nothing here touches a host or a provider's account. A tool that is missing, or a
 `terraform init` that cannot download the providers (no network), is a skip with the reason, never a pass. Without the tools, only the
 checks that need none run: that the quoting holds and the braces balance. Whether a real apply works is not lab-tested."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import os
 import re
 import shutil

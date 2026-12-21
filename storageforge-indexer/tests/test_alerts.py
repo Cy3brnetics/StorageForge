@@ -1,6 +1,11 @@
 """Alert channels (alerts.py): what saving the settings keeps and refuses, what each channel is sent, which channels a route picks, and what
 drift reads from a host's managed files. Nothing is sent anywhere: alerts._post is replaced by a recorder, and the addresses are the
 documentation ranges (192.0.2.0/24, 198.51.100.0/24), which the destination check allows and nothing answers."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import tempfile

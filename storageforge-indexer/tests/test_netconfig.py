@@ -1,5 +1,10 @@
 """What a host's network files say (netconfig.py): netplan, systemd-networkd, NetworkManager and ifupdown, read from the text the scan
 prints, put together under the system that keeps the network, shown on the map beside what the kernel has, and read by the network steps."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import unittest
 

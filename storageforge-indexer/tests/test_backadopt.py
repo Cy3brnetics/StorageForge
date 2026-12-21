@@ -2,6 +2,11 @@
 as jobs, their actions through the host's own setup, pausing a cron line the scan only saw redacted, and retention changed in place with
 a backup of the file and the put-back.
 Run with: python3 -m unittest tests.test_backadopt"""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import datetime as dt
 import json
 import os

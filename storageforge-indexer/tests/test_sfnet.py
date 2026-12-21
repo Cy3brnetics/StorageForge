@@ -1,6 +1,11 @@
 """StorageForge's own network (roadmap section 2.1): the address plan, who peers with whom, and what a scan confirms. No host and no
 database here. What must hold: the range meets nothing in use; an address is one host's for good; a peer is trusted for its own
 address only; a revoked key comes off every member; and a key nobody put on record is seen."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import base64
 import unittest
 

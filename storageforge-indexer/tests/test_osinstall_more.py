@@ -7,6 +7,11 @@ started by BIOS. Run for real where that can be done without a disk or a firmwar
                   at are systemd-boot as this machine has it (unsigned), a shim as a distribution ships it where one is
                   installed, and PE files built here with and without a signature table.
 """
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shlex

@@ -1,6 +1,11 @@
 """Random tests of file search (search.py). A pattern takes one of four roads (an extension, an exact name, a prefix, a glob through the trigram
 index or a regex), and each road has to find exactly what a plain matcher finds in the same names. The names go in through the scanner's own
 write path (stage_insert and apply_diff), so the trigram table is filled the way a scan fills it. Runs on PostgreSQL too, through dbfactory."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import fnmatch
 import itertools
 import shutil

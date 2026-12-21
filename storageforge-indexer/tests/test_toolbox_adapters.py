@@ -2,6 +2,11 @@
 each adapter's detect, status, actions, links and metrics, an action staged as ordinary plan steps (the WireGuard peer manager reuses
 wg-peer and wg-rotate, Cockpit unit-state), a tool read through a platform connection, and an adapter that fails: it says "status
 unavailable", and the reading, the measurement and the other tools go on."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import shutil
 import subprocess

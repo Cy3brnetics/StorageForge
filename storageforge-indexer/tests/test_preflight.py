@@ -1,6 +1,11 @@
 """The check before a deploy (preflight.py): what each fact about a host means, read from a signed probe or the last scan, and which hosts a
 deploy of each kind can't run on. The probe's output is the host's to write, so odd values are read as unknown, never as a crash: a clock of
 'x' took the host check, and every deploy's check of its blockers, down with it."""
+try:
+    import rootguard
+except ImportError:      # run as tests.test_x from the project folder
+    from tests import rootguard
+rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
 import shutil
