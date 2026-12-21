@@ -470,6 +470,7 @@ class SiteGuard(unittest.TestCase):
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection
         'gitrepos.py': [r'"\$sfssh/ssh"', r'GIT_SSH_COMMAND="\$sfssh/ssh"'],                    # its own wrapper: sf_kex_opt for each remote
         'hostkeys.py': [r"\['ssh', .*\*kex"],
+        'hostusers.py': [r"'polkitd', 'ssh', 'sshd'"],                                          # a Linux group's name
         'infragraph.py': [r"\('ssh', link\.get\('ssh'\)"],
         'jobs.py': [r'ssh -G'],                                                                 # reads ssh's config, connects nowhere
         'jobscript.py': [r'"\$\{SSHO\[@\]\}"', r'\$\{SSHO\[\*\]\}', r'"\$\{COMP_SSHO\[@\]\}"',  # both start with kex_for's word
