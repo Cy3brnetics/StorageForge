@@ -64,7 +64,7 @@ function adOpen(sec, push = true) {
   if (sec === 'hostusers') loadHostUsers();
   if (sec === 'audit') loadAudit();
   if (sec === 'maintenance' && typeof loadMaintenance === 'function') loadMaintenance();
-  if (sec === 'features') loadFeatures();
+  if (sec === 'features') { loadFeatures(); loadIdleSetting(); }
   if (sec === 'account' && typeof loadAccountKeys === 'function') loadAccountKeys();
 }
 
