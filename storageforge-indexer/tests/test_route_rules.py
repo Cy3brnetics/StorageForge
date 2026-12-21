@@ -47,6 +47,7 @@ FRESH_PASSWORD = {
     ('POST', '/api/netscan/settings'),
     ('POST', '/api/traffic/settings'),
     ('PUT', '/api/settings/features'),           # which parts of the web UI are on for everyone (features.py); audited
+    ('PUT', '/api/settings/session'),            # how long a browser may go unused before it is signed out (users.idle_minutes); audited
     ('POST', '/api/remote/nodes'),
     ('POST', '/api/remote/nodes/<int:node_id>/adopt'),
     ('DELETE', '/api/remote/nodes/<int:node_id>'),
@@ -263,6 +264,7 @@ UNSIGNED_WRITES = {
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
     ('POST', '/api/files-index/v1/refresh'),     # SF Files' write-back: a bearer token, no session, so no password to ask for
+    ('POST', '/api/session/alive'),              # a person is here: the idle sign-out counts again from now (it only ever ends sooner without it)
     ('POST', '/api/routecode'),                  # this session's route key again: it takes the password in its body, not the fresh-password rule
     ('PUT', '/api/desktop/profiles/<name>'),         # a profile sits in the database; the plan step that writes it to a host is run like any other
     ('DELETE', '/api/desktop/profiles/<name>'),
@@ -456,6 +458,7 @@ NOT_AUDITED = {
     'api_map_whatif': 'reads only: a draft plan against a copy of the facts',
     'api_logout': 'the session simply ends (signed_in audits web.login; the sign-in service has its own log of sign-outs)',
     'api_reauth_webauthn': 'asks the sign-in service for a challenge and changes nothing',
+    'api_session_alive': 'a person is here: input on the page, every 30 s at most; a row each time would bury the log (web.idle_signout is audited)',
     'api_jobs_report': 'recorded as a job run',
     'api_jobs_state': 'a progress line that the next one replaces; the run itself is recorded',
     'api_scheduler_report': 'recorded as a schedule run',

@@ -242,3 +242,11 @@ html[data-off~="agent"] [data-feature~="agent"] { display: none !important; }
 .sf-shell :is(.win-main .card, .mg-card, .pve-kpi) { border-radius: 10px; box-shadow: var(--sf-shadow); }
 .sf-shell button.pve-kpi:hover { border-color: var(--sf-accent); }
 .sf-shell :is(.win-main, .mg-card) a:not([class]) { color: var(--sf-accent); text-underline-offset: 3px; }
+
+/* The idle sign-out's warning (session.js): at the top, above an open dialog (a popover where the browser has them). */
+.sf-idlewarn { position: fixed; inset: var(--sf-s4, 16px) auto auto 50%; margin: 0; z-index: 1000; transform: translateX(-50%);
+  max-width: min(520px, calc(100vw - 32px)); display: flex; align-items: center; gap: var(--sf-s3); padding: var(--sf-s2) var(--sf-s3);
+  background: var(--sf-raise); color: var(--sf-text); border: 1px solid var(--sf-line-2); border-radius: var(--sf-radius);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .35); font: var(--sf-t3)/1.4 var(--sf-sans); }
+.sf-idlewarn[hidden] { display: none; }
+.sf-idlewarn span { flex: 1; overflow-wrap: anywhere; }

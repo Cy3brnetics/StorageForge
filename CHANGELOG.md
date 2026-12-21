@@ -5,6 +5,14 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 ## Unreleased
 
 ### Fixed
+- **The web UI signs a browser out after a time without use** ([#45](https://git.oddlyfuntional.us/Gabe/StorageForge/issues/45)).
+  - **Before:** an open page never signed out. Its polls (the security chip, notifications, `/api/me`, running jobs) went through the proxy's check at the sign-in service, which counted each as use, so its 30 minutes without use never ran out.
+  - **The limit:** the server now ends a session nobody used for 30 minutes. That ends it here and at the sign-in service, and the same sign-in is refused afterwards even if the sign-in service could not be reached. Set it in **Admin → Features → Sign-out after inactivity** (5 to 480 minutes); changing it takes a fresh second factor and is audited.
+  - **What counts as use:** only opening a page, and the page's own `POST /api/session/alive`, which it sends after mouse, keyboard, touch or scroll input. A poll never counts.
+  - **The page** warns two minutes ahead with **Stay signed in**. Input in one tab keeps the browser's other tabs signed in, and a sign-out in one tab signs out the others.
+  - **"Remember me" is off** on the web UI's sign-in: a remembered sign-in lasted a month and skipped the sign-in service's own inactivity limit. A sign-in now lasts 8 hours at most. SF Files' own sign-in is unchanged.
+  - **Not affected:** tokens (host reports, agents, SF Files, the API's bearer tokens) are not sessions and are never signed out for being idle.
+  - The database gains three columns on `web_sessions` (schema v113). [Idle sign-out](docs/security.md#idle-sign-out)
 - **Pre-update snapshots: the follow-ups from the review of #30** ([#34](https://git.oddlyfuntional.us/Gabe/StorageForge/issues/34)).
   - **A failed snapshot's cleanup no longer removes a snapshot that was there before the run.** When `zfs snapshot` or `lvcreate` failed because the name existed (the clock stepped back, or the state file was lost), the cleanup destroyed the existing one. Now a run first checks that its name is free and takes none, recording *failed*, when it is not; the cleanup removes only what the run made, and an LV only with the `storageforge-preupdate` tag.
   - **The account `storageforge-update` runs as can no longer rotate out the snapshot a rollback needs.** Runs from `storageforge-update` never apply the retention, take one snapshot per release, and through sudo accept only `pre storageforge --release R [--require]` (no `--deadline`). The sudoers line now reads `pre storageforge --release *`: deploy the pre-update snapshots again to narrow it on a host.

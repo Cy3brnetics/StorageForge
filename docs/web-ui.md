@@ -2,7 +2,7 @@
 
 For a guided tour of every feature, see the [feature guide](features/README.md).
 
-The main page (`/`) has three views in the header (**Topology**, **Graph** and **Tasks**) and a rail of 11 panels on the right. Every page except `/login` needs a session; an open page clears itself and returns to the sign-in page when the session ends.
+The main page (`/`) has three views in the header (**Topology**, **Graph** and **Tasks**) and a rail of 11 panels on the right. Every page except `/login` needs a session; an open page clears itself and returns to the sign-in page when the session ends. A browser nobody uses for 30 minutes (**Admin → Features → Sign-out after inactivity**, 5 to 480) is signed out. Two minutes before, the page shows a warning with **Stay signed in**. Moving the mouse, typing, touching or scrolling in any tab of the browser counts as use; pages refreshing by themselves do not ([Idle sign-out](security.md#idle-sign-out)).
 
 The header also holds the host filter, file search, the security chip, links to the [Planner](planner.md), [Network](#other-pages), [Security](#other-pages), [Workloads](workloads-page.md), [Logs](#other-pages) and [Admin](#other-pages), **Export .canvas** (in Topology and Graph, the two views it exports), the session length menu and **Sign out**. The chip says in a line where the [security posture](ransomware-defense.md) stands (*Security: nothing wrong found*, *needs a look*, *incident* or *not known*), with the reason under it, and a click opens [Security](#other-pages). Accounts that may not view security do not see it.
 
