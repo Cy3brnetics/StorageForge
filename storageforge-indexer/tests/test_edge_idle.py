@@ -1,7 +1,8 @@
 """The edge controller's page signs out after a spell without input (Forgejo #21). Every request through the proxy's forward-auth
 counts as use at Authelia, the page's status poll too, so Authelia's inactivity limit never ran out while the page was open. Now:
 polls stop after a few minutes without input, the page warns a minute before its idle limit and then ends the session at Authelia
-and drops what it holds; Authelia's "remember me", which lasts a month and skips the inactivity limit, is off. The idle limit is a
+and drops what it holds; Authelia's "remember me", which lasts a month and skips the inactivity limit, is off there. The exit
+portals offer it (the owner's decision, 2026-12-21): a remembered visitor session lasts a month. The idle limit is a
 setting (5 to 30 minutes, 15) the page is told in /api/whoami."""
 import json
 import shutil
@@ -23,10 +24,11 @@ class TheSessionLimits(unittest.TestCase):
         s = authelia.config('edge.example.net', 443, {'edge-admins': 'admin'})['session']
         self.assertEqual((s['expiration'], s['inactivity'], s['remember_me']), ('8h', '30m', -1))
 
-    def test_an_exit_portal_cannot_be_remembered_either(self):
+    def test_an_exit_portal_can_be_remembered_for_a_month(self):
         login = {'cookie_domain': 'example.net', 'portal': 'auth.example.net'}
         s = edgeexit.signin_config(login, {'default_policy': 'deny', 'rules': []}, Path('/c'), Path('/k'))['session']
-        self.assertEqual((s['expiration'], s['inactivity'], s['remember_me']), ('8h', '1h', -1))
+        self.assertEqual((s['expiration'], s['inactivity'], s['remember_me']), ('8h', '1h', '1M'))
+        self.assertEqual(edgeexit.SIGNIN_REMEMBER, '1M')
 
 
 class TheSetting(unittest.TestCase):

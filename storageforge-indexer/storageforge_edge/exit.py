@@ -466,6 +466,9 @@ def signin_users(login: dict, state: Path, name: str | None = None) -> bytes:
     return text
 
 
+SIGNIN_REMEMBER = '1M'      # how long an exit portal remembers a visitor who ticked "remember me" (Authelia's default)
+
+
 def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
     """Authelia's configuration on the exit: its portal on 127.0.0.1 over TLS (nginx publishes it on the portal's domain), the
     users file the controller sent (read only: no password reset here), the access_control compiled for this exit, a session cookie
@@ -485,8 +488,9 @@ def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', 'iterations': 3, 'memory': 65536,
                                                                    'parallelism': 4, 'key_length': 32, 'salt_length': 16}}}},
         'access_control': access,
-        # remember_me off: a remembered session lasts a month and is never ended for inactivity, which would undo both limits here
-        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h', 'remember_me': -1,
+        # remember_me on (the owner's decision, 2026-12-21): a visitor who ticks "remember me" keeps the session for SIGNIN_REMEMBER,
+        # and that session is not ended after the 1 h without use until it expires. The controller's own sign-in keeps it off.
+        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h', 'remember_me': SIGNIN_REMEMBER,
                     'cookies': [{'domain': cn._domain(login['cookie_domain']), 'authelia_url': f'https://{portal}/'}]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': {'local': {'path': f'{keep}/db.sqlite3'}},
