@@ -177,5 +177,9 @@ def sign_in_page(page, base: str, username: str = 'admin', path: str = '/', role
     page.goto(base + path)
     # a network change on this machine (another test's Docker network) makes Chromium drop scripts it is loading; the page sees that and
     # loads itself again (session.js, sfParts), so what the caller gets is the page that has all of them
-    page.wait_for_function('() => document.readyState === "complete" && !document.documentElement.dataset.partsMissing')
+    for _ in range(4):          # its own three tries; asked with selectors, since a script to evaluate can meet the page's CSP while it changes
+        if not page.locator('html[data-parts-missing]').count():
+            break
+        page.wait_for_selector('html:not([data-parts-missing])', state='attached')
+        page.wait_for_load_state('load')
     return page
