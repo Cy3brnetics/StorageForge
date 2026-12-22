@@ -22,6 +22,45 @@ function sfSignedOut(how = '', to = '') {   // how: '' | 'ended' | 'out'; to: wh
   if (to) { location.replace(to); return; }
   location.reload();
 }
+/* A script of the page that did not arrive. The browser drops what it is loading when the network changes under it (a VPN or Wi-Fi switch,
+   a container network made on the same machine), and the page then comes up looking whole with buttons that do nothing. So the page is
+   loaded again, a little later each time and at most TRIES times in a row; after that it says so and leaves it to the person. Only while
+   the page loads: nothing has been typed yet that a reload could lose. */
+const sfParts = {
+  KEY: 'sf.parts.tries', TRIES: 3, WAIT: 500, missing: false, leaving: false, timer: 0,
+  tries() { return Number(sessionStorage.getItem(sfParts.KEY)) || 0; },
+  lost() {
+    if (sfParts.missing || sfParts.leaving || sfSignedOut.gone) return;
+    sfParts.missing = true;
+    document.documentElement.dataset.partsMissing = '1';           // for whatever drives the page (tests/signin.py)
+    let n = sfParts.TRIES;                                          // storage blocked: nothing would count the tries, so none is made
+    try { n = sfParts.tries(); if (n < sfParts.TRIES) sessionStorage.setItem(sfParts.KEY, String(n + 1)); } catch { n = sfParts.TRIES; }
+    if (n < sfParts.TRIES) sfParts.timer = setTimeout(() => { if (!sfSignedOut.gone) location.reload(); }, sfParts.WAIT * (n + 1));
+    else sfParts.say();
+  },
+  loaded() {                                                        // the load event: every script has arrived or failed
+    if (typeof t !== 'function' && document.querySelector('script[src="/i18n.js"]')) sfParts.lost();     // it comes before this file, so its error was not heard
+    if (!sfParts.missing) try { sessionStorage.removeItem(sfParts.KEY); } catch { /* storage blocked */ }
+  },
+  say() {
+    const box = document.createElement('div');
+    box.id = 'sf-partsmissing';
+    box.className = 'sf-idlewarn';
+    box.setAttribute('role', 'alert');
+    const msg = document.createElement('span');
+    msg.textContent = sfIdle.text('parts.missing', {}, 'Part of this page did not load, so some of it will not work.');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sf-btn pri';
+    btn.textContent = sfIdle.text('parts.reload', {}, 'Load it again');
+    btn.addEventListener('click', () => { try { sessionStorage.removeItem(sfParts.KEY); } catch { /* storage blocked */ } location.reload(); });
+    box.append(msg, btn);
+    document.body.append(box);
+  },
+};
+addEventListener('error', (ev) => { if (document.readyState !== 'complete' && ev.target?.tagName === 'SCRIPT') sfParts.lost(); }, true);      // a failed load does not bubble: heard on the way down
+addEventListener('load', () => sfParts.loaded());
+addEventListener('beforeunload', () => { sfParts.leaving = true; clearTimeout(sfParts.timer); });       // going elsewhere: what that cuts off is not missing, and the reload must not bring it back
 let sfTimer = 0;
 function sfSessionEnds(at) {        // epoch seconds, from /api/me (a break-glass session ends; one from the portal ends there)
   clearTimeout(sfTimer);

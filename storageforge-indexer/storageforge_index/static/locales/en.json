@@ -1311,5 +1311,7 @@
   "idle.setting.label": "Minutes without use",
   "idle.setting.save": "Save",
   "idle.setting.range": "Enter a whole number of minutes from {lo} to {hi}.",
-  "idle.setting.saved": "Saved: browsers are signed out after {n} minutes without use."
+  "idle.setting.saved": "Saved: browsers are signed out after {n} minutes without use.",
+  "parts.missing": "Part of this page did not load, so some of it will not work.",
+  "parts.reload": "Load it again"
 }
