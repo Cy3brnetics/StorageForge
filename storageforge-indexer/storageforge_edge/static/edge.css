@@ -107,3 +107,15 @@ body:has(.panel[open]) { overflow: hidden; }
   .jobs svg { flex: none; padding: 4px; }
   #modenote .grow { font-size: 12px; }
 }
+
+/* one form for a new resource: the subdomain and its domain read as one name */
+.hostname { display: flex; align-items: center; gap: 6px; }
+.hostname input { flex: 1 1 40%; min-width: 0; }
+.hostname select { flex: 1 1 60%; min-width: 0; }
+#pubexits { border: 0; margin: 0; padding: 0; }
+#pubexits legend { padding: 0; margin-bottom: 6px; }
+#pubmore summary, #exact summary { cursor: pointer; color: var(--accent-text); font-weight: 500; margin-bottom: var(--s3); }
+@media (min-width: 941px) { .nobreak { white-space: nowrap; } }
+.says { margin: 0; padding-inline-start: 20px; }
+.says li + li { margin-top: var(--s2); }
+.says .warn { color: var(--warn); }

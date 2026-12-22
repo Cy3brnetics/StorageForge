@@ -11,9 +11,9 @@ let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
 // The page title of each section: the header and the browser tab show it.
-const TITLES = { nodes: 'Overview', plans: 'Changes', resources: 'Services', domains: 'Domains', workers: 'Edge functions', policy: 'Policy & defaults',
+const TITLES = { nodes: 'Overview', plans: 'Changes', resources: 'Resources', domains: 'Domains', workers: 'Edge functions', policy: 'Policy & defaults',
   devices: 'Devices', lists: 'Access lists', exits: 'Exits', sites: 'Sites', setup: 'Add a host', network: 'Edge network', relays: 'Relays',
-  tokens: 'Enrolment tokens', monitor: 'Alerts & traffic', visitors: 'Visitors', settings: 'Settings', audit: 'Audit log', crypto: 'Crypto' };
+  tokens: 'Enrolment tokens', monitor: 'Alerts & traffic', visitors: 'Visitors & bans', settings: 'Settings', audit: 'Audit log', crypto: 'Crypto' };
 // What each role may do, in words (the account menu).
 const ROLE_WORDS = { viewer: 'Viewer: can look but not change', operator: 'Operator: can view and make changes',
   admin: 'Admin: can change everything, settings too' };
@@ -151,7 +151,7 @@ async function signedIn(data) {
   if (!Shell.mode.chosen()) $('#modenote').hidden = false;                   // once: the page now opens in simple mode
   Shell.mode.apply();
   $('#summary').replaceChildren(metric('Hosts', '–', 'nodes', 'network', 'hosts'),
-    metric('Services', '–', 'resources', 'globe', 'services'), metric('Open alerts', '–', 'monitor', 'activity', 'openalerts'),
+    metric('Resources', '–', 'resources', 'globe', 'services'), metric('Open alerts', '–', 'monitor', 'activity', 'openalerts'),
     metric('Pending changes', '–', 'plans', 'changes', 'waiting'));
   if (HAS_WINDOW) {
     Shell.idle.start(me.idle_minutes || 15, { warn: idleWarn, clear: idleClear, out: idleSignOut });
@@ -390,6 +390,7 @@ async function plan(kind, params) {
       $('#resourceform').reset();
       serviceFields();
     }
+    if (kind === 'service-publish') $('#publishform').reset();
     if (kind === 'domain-add') for (const secret of $$('#domainform input[type=password]')) secret.value = '';
     review(p);
   } catch (err) { say($(editor && $('#editor').open ? '#editerror' : '#banner'), err.message); }
@@ -430,6 +431,11 @@ function review(p, permitted = true) {
   const pre = $('#diff');
   pre.replaceChildren(...diffText(p.changes).split('\n').map((line) =>
     el('span', { class: line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : '' }, `${line}\n`)));
+  // a plan that says in words what it does (easypublish.py) shows those, and its diff folded under them
+  const says = p.params && p.params.says;
+  $('#says').hidden = !says;
+  $('#says').replaceChildren(...(says || []).map((x) => el('li', {}, x)), ...((p.params && p.params.warn) || []).map((x) => el('li', { class: 'warn' }, x)));
+  $('#exact').open = !says;
   $('#applyform').hidden = p.state !== 'planned' || !permitted;
   $('#applycode').value = '';
   say($('#applymsg'), p.state === 'planned' ? '' : `This plan is ${p.state}.`, p.state === 'applied');
@@ -448,6 +454,11 @@ async function applyWith(confirmation) {
     }
     const done = await api('POST', `/api/plans/${reviewing.id}/apply`, confirmation);
     review(done.plan);
+    if (done.plan.kind === 'service-publish') {
+      const url = done.plan.params.url;
+      $('#applymsg').replaceChildren('Done. It answers at ', url.startsWith('https://') ? el('a', { href: url, target: '_blank', rel: 'noopener' }, url) : url,
+        ' once the exits have the change and its certificate, usually within a few minutes.');
+    }
     if (done.shown_once.token) {
       $('#shownvalue').textContent = done.shown_once.token;
       $('#shown').hidden = false;
@@ -609,6 +620,7 @@ loaders.resources = async () => {
   fill($('#resources'), data.resources.map((r) => {
     const http = r.protocol === 'http' || r.protocol === 'https';
     const acts = el('span', { class: 'row' });
+    if (may('change') && r.targets.length < 2) acts.append(el('button', {class:'btn sm', onclick: () => moveTarget(r)}, r.targets.length ? 'Move…' : 'Set target…'));
     acts.append(el('button', {class:'btn sm', onclick: () => openRules(r.name)}, 'Rules…'));
     if (may('change')) {
       acts.append(el('button', {class:'btn sm', onclick: () => openExits(r.name)}, 'Exits…'));
@@ -632,8 +644,12 @@ loaders.resources = async () => {
       more.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
     const loginText = r.login === 'pin' ? (r.pin_set ? 'pin (set)' : 'pin (not set)') : r.login;
-    return [r.name, r.domain + (r.port ? ` port ${r.port}` : ''), r.protocol, exitsText(r),
-      r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), loginText, r.access, acts];
+    const at = (r['internal name'] || r.domain).split(' ')[0];
+    const runs = r.targets.map((t) => el('div', {}, el('span', { class: 'nobreak' }, `${r.protocol}://${targetText(t).split('/')[0]}`), el('span', { class: 'muted small' }, ` on ${t.site}`)));
+    return [el('span', {}, el('b', { class: 'nobreak' }, http ? el('a', { href: `https://${at}`, target: '_blank', rel: 'noopener' }, at) : at + (r.port ? ` port ${r.port}` : '')),
+      el('span', { class: 'muted small' }, ` ${r.name}`)),
+      runs.length ? el('span', {}, ...runs) : el('span', { class: 'bad' }, 'nowhere yet'), r.access, exitsText(r),
+      r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), loginText, acts];
   }));
 };
 function openPinEditor(name, pin = {}) {
@@ -704,6 +720,110 @@ $('#resourceform').addEventListener('submit', (ev) => {
   if (f.audience.value !== 'public' && f.zone.value) params.zone = f.zone.value;
   plan('resource-add', {...params, ...profileParams(f)});
 });
+
+// ── a resource in one form: a subdomain and where it runs; the rest is worked out by the controller (easypublish.py) ──
+const PUB = { data: null };
+const WHO_PUBLIC = [['authenticated', 'Anyone who signs in'], ['groups', 'Only some groups, after signing in'], ['pin', 'Anyone with a PIN or password'],
+  ['networks', 'Only some addresses, no sign-in'], ['public', 'Everyone, no sign-in'], ['default', 'The defaults (nobody, unless your policy says so)']];
+const WHO_STREAM = [['networks', 'Only some addresses'], ['public', 'Everyone'], ['default', 'The defaults (nobody, unless your policy says so)']];
+const WHO_PRIVATE = [['devices', 'Every VPN device'], ['people', 'Only some people’s VPN devices'], ['default', 'The defaults (nobody, unless your policy says so)']];
+const pubDomain = () => PUB.data.domains.find((d) => d.name === $('#publishform').elements.domain.value)
+  || { name: '', private: false, by_hand: true, signin: true, exits: PUB.data.exits, access: 'authenticated' };
+const need = (field, on) => { field.closest('label').hidden = !on; field.required = on; };
+
+// The protocol: the one chosen, the one typed in front of the address, or by the port, as the controller works it out.
+function pubProtocol(f) {
+  if (f.protocol.value) return f.protocol.value;
+  const typed = f.target.value.trim().match(/^(https?|tcp|udp):\/\//i);
+  if (typed) return typed[1].toLowerCase();
+  const port = f.target.value.trim().match(/:(\d+)\/?$/);
+  return port ? (PUB.data.https_ports.includes(Number(port[1])) ? 'https' : 'http') : '';
+}
+
+function pubShape(domainChanged) {
+  if (!PUB.data) return;
+  const f = $('#publishform').elements, d = pubDomain(), proto = pubProtocol(f);
+  const stream = proto === 'tcp' || proto === 'udp';
+  need(f.other, !f.domain.value);
+  f.subdomain.required = d.private;
+  const who = (d.private ? WHO_PRIVATE : stream ? WHO_STREAM : WHO_PUBLIC).filter(([k]) => d.signin || !['authenticated', 'groups'].includes(k));
+  const was = domainChanged ? '' : f.access.value;
+  f.access.replaceChildren(...who.map(([k, text]) => el('option', { value: k }, text)));
+  f.access.value = [was, d.access, who[0][0]].find((k) => who.some(([w]) => w === k));
+  if (domainChanged) f.groups.value = (d.groups || []).join(', ');
+  need(f.groups, f.access.value === 'groups');
+  need(f.pin, f.access.value === 'pin');
+  need(f.networks, f.access.value === 'networks');
+  need(f.people, f.access.value === 'people');
+  f.port.closest('label').hidden = !stream;
+  if (domainChanged) {
+    $('#pubexits').replaceChildren(el('legend', {}, 'Exits'), ...PUB.data.exits.map((x) => {
+      const box = el('input', { type: 'checkbox', value: x });
+      box.checked = d.exits.includes(x);
+      return el('label', { class: 'check' }, box, x);
+    }));
+    PUB.exits = null;
+  }
+  const exits = PUB.exits || d.exits;
+  const site = f.site.value || (PUB.data.sites.length === 1 ? PUB.data.sites[0].name : '');
+  const parts = [d.private ? 'its name on the VPN' : d.by_hand ? '' : 'the DNS record', stream ? '' : 'the certificate',
+    `the route through ${exits.join(', ') || 'your exits'}${site ? ` to ${site}` : ''}`].filter(Boolean);
+  $('#pubauto').textContent = `Set up for you: ${parts.join(', ').replace(/, ([^,]*)$/, parts.length > 1 ? ' and $1' : ', $1')}.`
+    + (!d.private && d.by_hand ? ' DNS for this domain is kept elsewhere: the review shows the record to add.' : '')
+    + (proto && !stream ? ` The service is reached over ${proto.toUpperCase()}.` : '');
+}
+
+async function openPublish(domain) {
+  if (current !== 'resources') await show('resources', { push: true });
+  if (current !== 'resources' || !may('change') || $('#editor').open) return;
+  try { PUB.data = await api('GET', '/api/publish'); }
+  catch (err) { say($('#banner'), err.message); return; }
+  const form = $('#publishform'), f = form.elements;
+  const missing = !PUB.data.exits.length ? 'an exit' : !PUB.data.sites.length ? 'a site' : '';
+  if (missing) {
+    edit('Add a resource', el('div', { class: 'stack' }, el('p', {}, `Connect ${missing} first: a resource goes from an exit, which visitors reach, to a site, the network it runs on.`),
+      el('button', { class: 'btn pri', onclick: () => { closeEditor(); show('setup', { push: true }); } }, 'Add a host')));
+    return;
+  }
+  const was = domain || f.domain.value;
+  f.domain.replaceChildren(...PUB.data.domains.map((d) => el('option', { value: d.name }, d.name + (d.private ? ' (VPN only)' : ''))),
+    el('option', { value: '' }, 'another domain…'));
+  f.domain.value = PUB.data.domains.some((d) => d.name === was) ? was : (PUB.data.domains.find((d) => !d.private) || { name: '' }).name;
+  f.site.replaceChildren(el('option', { value: '' }, 'Automatic, from the address'), ...PUB.data.sites.map((s) => el('option', { value: s.name }, s.name + (s.state === 'online' ? '' : ` (${s.state})`))));
+  f.site.closest('label').hidden = PUB.data.sites.length < 2;
+  $('#pubexits').hidden = PUB.data.exits.length < 2;
+  $('#pubknown').replaceChildren(...PUB.data.known.map((x) => el('option', { value: x })));
+  $('#pubpeople').replaceChildren(...PUB.data.people.map((x) => el('option', { value: x })));
+  $('#pubmore').open = false;
+  pubShape(true);
+  const anchor = form.previousElementSibling;
+  restoreForm = () => anchor.after(form);
+  edit('Add a resource', form);
+}
+for (const b of $$('[data-publish]')) b.onclick = () => openPublish();
+$('#publishform').addEventListener('change', (ev) => {
+  if (ev.target.type === 'checkbox') PUB.exits = $$('#pubexits input').filter((x) => x.checked).map((x) => x.value);
+  pubShape(ev.target.name === 'domain');
+});
+$('#publishform').addEventListener('input', (ev) => { if (ev.target.name === 'target') pubShape(false); });
+$('#publishform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const params = { subdomain: f.subdomain.value.trim(), domain: f.domain.value || f.other.value.trim(), target: f.target.value.trim(), access: f.access.value };
+  for (const k of ['protocol', 'site', 'name']) if (f[k].value) params[k] = f[k].value;
+  if (f.access.value === 'groups') params.groups = splitList(f.groups.value);
+  if (['pin', 'networks', 'people'].includes(f.access.value)) params[f.access.value] = f[f.access.value].value;
+  if (!f.port.closest('label').hidden && f.port.value) params.port = Number(f.port.value);
+  if (PUB.exits) params.exits = PUB.exits;
+  plan('service-publish', params);
+});
+
+function moveTarget(r) {
+  const t = r.targets[0];
+  fieldsEditor((t ? 'Move · ' : 'Set target · ') + r.name, [
+    ['target', 'Where it runs now', t ? `${r.protocol}://${targetText(t).split('/')[0]}` : '', { required: true, placeholder: '192.168.1.10:8096' }],
+  ], (v) => plan('service-target', { resource: r.name, target: v.target }));
+}
 
 // ── a resource's exits: several, each active, standby or drain ─────
 const ROLE_TEXT = { active: 'active', standby: 'standby', drain: 'drain', '': 'not on it' };
@@ -907,16 +1027,16 @@ async function webSetup(data) {
   if (may('settings')) {
     box.append(el('button', {class:'btn sm', onclick: () => fieldsEditor('Let’s Encrypt · all exits', [
       ['email', 'ACME account email for all exits', acme.email || '', {type:'email', maxlength:200}],
-      ['directory', 'Certificate authority for all services', acme.directory || '', {choices: [
+      ['directory', 'Certificate authority for all resources', acme.directory || '', {choices: [
         ...(acme.directory ? [[acme.directory, 'Keep ' + acme.directory]] : []), ['', 'Let’s Encrypt (default)']]}]
     ], values => plan('acme-set', values))}, 'Set up Let’s Encrypt…'));
   }
-  if (!data.exits.length) box.append(el('p', {}, 'Choose Exits on this service to enable publishing.'));
+  if (!data.exits.length) box.append(el('p', {}, 'Choose Exits on this resource to enable publishing.'));
   for (const exit of data.exits) {
     const portal = settings.portals[exit] || {};
     const covered = portal.cookie_domain && (data.domain === portal.cookie_domain || data.domain.endsWith('.' + portal.cookie_domain));
     const row = el('div', {class:'row'}, el('span', {}, exit + ' · ' + (portal.portal || 'No sign-in portal') +
-      (portal.portal && !covered ? ' (outside this service’s domain)' : '')));
+      (portal.portal && !covered ? ' (outside this resource’s domain)' : '')));
     if (may('settings')) row.append(el('button', {class:'btn sm', onclick: () => fieldsEditor('Sign-in portal · ' + exit,
       [['portal', 'Portal domain for this exit, e.g. auth.example.org', portal.portal || '', {required:true}]],
       values => plan('login-set', {exit, portal:values.portal}))}, 'Set up portal…'));
@@ -977,7 +1097,7 @@ function permSummary(p, kind) {
   const parts = [];
   if (kind === 'exit' && p.allowed_sites && p.allowed_sites.length) parts.push('sites: ' + p.allowed_sites.join(', '));
   if (kind === 'site' && p.allowed_exits && p.allowed_exits.length) parts.push('exits: ' + p.allowed_exits.join(', '));
-  if (p.allowed_resources && p.allowed_resources.length) parts.push('services: ' + p.allowed_resources.join(', '));
+  if (p.allowed_resources && p.allowed_resources.length) parts.push('resources: ' + p.allowed_resources.join(', '));
   return parts.length ? 'Restricted · ' + parts.join('; ') : 'Restricted · blocks all routes';
 }
 function openNodePerms(kind, node, perms) {
@@ -991,7 +1111,7 @@ function openNodePerms(kind, node, perms) {
     isExit
       ? ['allowed_sites', `Permitted sites (comma-separated${availSites ? '; available: ' + availSites : ''})`, (cur.allowed_sites || []).join(', ')]
       : ['allowed_exits', `Permitted exits (comma-separated${availExits ? '; available: ' + availExits : ''})`, (cur.allowed_exits || []).join(', ')],
-    ['allowed_resources', `Permitted services (comma-separated${availRes ? '; available: ' + availRes : ''})`, (cur.allowed_resources || []).join(', ')],
+    ['allowed_resources', `Permitted resources (comma-separated${availRes ? '; available: ' + availRes : ''})`, (cur.allowed_resources || []).join(', ')],
   ];
   fieldsEditor((isExit ? 'Entrance / exit routing permissions · ' : 'Site egress permissions · ') + node, fields, v => {
     const params = { node, kind, mode: v.mode, allowed_resources: splitList(v.allowed_resources) };
@@ -1017,7 +1137,7 @@ function drawPolicyRules() {
     return [String(i + 1), then, from, ruleWhen(m), r.comment || '', acts];
   }));
   const hasAllow = POLICY.draft.some((r) => r.action !== 'deny');
-  const fall = POLICY.scope === 'defaults' ? 'deny (default for new services)' : (hasAllow ? 'deny (unmatched requests dropped)' : 'pass to next layer');
+  const fall = POLICY.scope === 'defaults' ? 'deny (default for new resources)' : (hasAllow ? 'deny (unmatched requests dropped)' : 'pass to next layer');
   $('#policyrules tbody').append(el('tr', {}, el('td', {}, ''), el('td', {}, fall), el('td', { colspan: '4', class: 'muted' }, 'when no rule above matches')));
 }
 function editPolicyRule(i) {
@@ -1042,8 +1162,8 @@ function openPolicyEditor(scope, label, rules) {
   POLICY.draft = (rules || []).map((r) => JSON.parse(JSON.stringify(r)));
   $('#policytitle').textContent = label;
   $('#policyeffect').textContent = scope === 'defaults'
-    ? 'Inherited as initial rules when adding a new service.'
-    : 'Evaluated before service rules. A deny rule blocks matching traffic immediately; adding any allow rule makes this layer default-deny.';
+    ? 'Inherited as initial rules when adding a new resource.'
+    : 'Evaluated before resource rules. A deny rule blocks matching traffic immediately; adding any allow rule makes this layer default-deny.';
   editPolicyRule(null);
   drawPolicyRules();
   $('#policyeditor').hidden = false;
@@ -1566,6 +1686,7 @@ loaders.domains = async () => {
   $('#dnsbadge').textContent = String(waiting);
   fill($('#domains'), domainData.domains.map((d) => {
     const acts = el('span', { class: 'row' });
+    if (may('change')) acts.append(el('button', { class: 'btn sm pri', onclick: () => openPublish(d.name) }, 'Add subdomain'));
     acts.append(el('button', { class: 'btn sm', onclick: () => openZone(d.name) }, 'Records…'));
     if (may('settings')) {
       acts.append(el('button', { class: 'btn sm', onclick: () => changeDomain(d) }, 'Change…'));

@@ -19,6 +19,9 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     site-retire       a site: its targets, its connector's node and its place on the edge network; refused while a resource
                       has its only targets there
     target-add        a target of a resource on a site, from the site's allow list
+    service-publish   a subdomain and where its service runs, as one plan: the resource, its exits, its target (allowed on its site),
+                      who gets in and, when an exit has none yet, its sign-in portal (easypublish.py); the portal needs settings too
+    service-target    a resource's one target moved to another address, the same way
     target-remove     a target
     resource-exit     the exits a resource is served from, in order, each active, standby or drain (resourceexits.py); and whether
                       its DNS records are pinned (left as they are by health and plans alike). exit and standby, as before, are
@@ -94,22 +97,23 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import (brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath, edgepolicy, edgesites,
+from . import (brand, compile_nginx, compile_workers, devicedns, easypublish, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath, edgepolicy, edgesites,
                edgevisitors, edgeworkers, exithealth, exitpin, monitor, resourceexits, sitedns, store, tokens)
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
          'admin-page-set', 'exit-drain', 'failover-set', *edgedns.KINDS, *edgeworkers.KINDS, *devicedns.KINDS, *sitedns.KINDS,
-         *edgepath.KINDS, *edgepolicy.KINDS)
+         *edgepath.KINDS, *edgepolicy.KINDS, *easypublish.KINDS)
 PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set',
-             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES, *devicedns.PUBLISHES, *sitedns.PUBLISHES, *edgepath.PUBLISHES, *edgepolicy.PUBLISHES)
+             'exit-drain', 'failover-set', *edgeworkers.PUBLISHES, *devicedns.PUBLISHES, *sitedns.PUBLISHES, *edgepath.PUBLISHES, *edgepolicy.PUBLISHES,
+             *easypublish.KINDS)
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set', 'failover-set') else 'change')
-              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION | devicedns.PERMISSION | sitedns.PERMISSION | edgepath.PERMISSION | edgepolicy.PERMISSION
+              for k in KINDS} | edgedns.PERMISSION | edgeworkers.PERMISSION | devicedns.PERMISSION | sitedns.PERMISSION | edgepath.PERMISSION | edgepolicy.PERMISSION | easypublish.PERMISSION
 GOOD_FOR = 24 * 3600
 # plans after which each resource's records' exits are worked out again (exithealth.follow), as part of the plan
-FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set')
+FOLLOWS = ('resource-add', 'resource-remove', 'resource-exit', 'exit-drain', 'node-remove', 'exit-endpoint', 'failover-set', *easypublish.KINDS)
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
 AUDIENCES = compile_nginx.AUDIENCES
@@ -130,6 +134,12 @@ class PlanError(ValueError):
 
 
 # ── the state an object is in, as a plan shows it ──────────────────
+# what a change refuses with when it is applied, besides a PlanError
+APPLY_ERRORS = (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
+                edgedns.DnsError, edgeworkers.WorkerPlanError, compile_workers.WorkerError, devicedns.DnsClientError, sitedns.SiteDnsError,
+                edgepolicy.PolicyError, exitpin.PinError, sqlite3.IntegrityError)
+
+
 def current(conn: sqlite3.Connection, obj: str) -> dict | None:
     what, _, name = obj.partition(':')
     if what in ('domain', 'record', 'dnskey', 'drift', 'checks'):
@@ -1024,7 +1034,12 @@ def _row(r) -> dict:
 
 def shown(plan: dict) -> dict:
     """The plan as the API gives it: without a PIN's hash, from which a short PIN is quickly found."""
-    return {**plan, 'params': {k: v for k, v in plan['params'].items() if k not in ('pin_hash', 'pin_version')}}
+    def clean(params: dict) -> dict:
+        out = {k: v for k, v in params.items() if k not in ('pin_hash', 'pin_version')}
+        if 'steps' in out:                                      # a service-publish plan's steps, each with params of its own
+            out['steps'] = [{**s, 'params': clean(s['params'])} for s in out['steps']]
+        return out
+    return {**plan, 'params': clean(plan['params'])}
 
 
 _SELECT = ('SELECT plan_id, kind, params_json, changes_json, summary, state, created_at, created_by, decided_at, decided_by, result_json '
@@ -1082,6 +1097,8 @@ def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, n
                 kept, changes, summary = edgepolicy.plan(conn, kind, params)
             except edgepolicy.PolicyError as exc:
                 raise PlanError(str(exc), exc.status) from None
+        elif kind in easypublish.KINDS:
+            kept, changes, summary = easypublish.plan(ctl, conn, kind, params, actor, permissions, now)
         else:
             kept, changes, summary = _plan(conn, kind, params, now)
         cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1125,6 +1142,8 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             raise PlanError('no such plan', 404)
         if PERMISSION[plan['kind']] not in permissions:
             raise PlanError(f'your account may not apply {plan["kind"]}', 403)
+        if plan['kind'] in easypublish.KINDS and easypublish.may_apply(plan, permissions):
+            raise PlanError(f'your account may not apply {easypublish.may_apply(plan, permissions)}, which this plan needs: ask an admin', 403)
         if plan['state'] != 'planned':
             raise PlanError(f'that plan is {plan["state"]}: make a new one', 409)
         why = None
@@ -1156,9 +1175,7 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
-    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
-            edgedns.DnsError, edgeworkers.WorkerPlanError, compile_workers.WorkerError, devicedns.DnsClientError, sitedns.SiteDnsError,
-            edgepolicy.PolicyError, exitpin.PinError, sqlite3.IntegrityError) as exc:
+    except APPLY_ERRORS as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
@@ -1184,6 +1201,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return edgepath.do(ctl, conn, plan, actor, now, shown)
     if kind in edgepolicy.KINDS:
         return edgepolicy.apply(ctl, conn, plan, actor, now)
+    if kind in easypublish.KINDS:
+        return easypublish.do(ctl, conn, plan, actor, now, shown)
     if kind == 'deploy-kit':
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)

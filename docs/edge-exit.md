@@ -110,7 +110,9 @@ go with `--branch`. The next run without it goes back to the `proxy` branch.
 
 ## Publishing a resource
 
-On the edge controller (Resources): add the resource (its name, domain and the protocol to its targets; a TCP or UDP one has a port
+The short way is **Add a resource** on the edge controller's page: a subdomain and an address, in one plan
+([the edge admin page](edge.md#using-the-edge-admin-page)). It does the steps below together. One by one, on the edge controller
+(Resources, advanced mode): add the resource (its name, domain and the protocol to its targets; a TCP or UDP one has a port
 of its own), give it one exit or several, each with a role (`Exits…`, below), give it targets on its sites (Sites → Targets, with a
 weight, or as a backup that is only used when the others are down), and write its access rules (`Rules…`). Each is a plan, reviewed
 as a diff and applied only after a fresh second factor; each one that changes what an exit serves publishes a new signed bundle to

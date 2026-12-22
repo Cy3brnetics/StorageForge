@@ -149,10 +149,29 @@ relays, enrolment tokens, audit history and crypto details. It also shows extra 
 timers on Exits and API keys on Domains. Your account menu remembers mode and theme in this browser. Switching modes leaves
 your permissions unchanged.
 
-To publish a service, choose **Add a service**, enter its name and audience, and review the proposed change. After applying it,
-choose **Exits** on the service and add an allowed target under **Sites**. New services deny access by default.
+To publish something, choose **Add a resource** (or **Add subdomain** beside a domain) and give two things: the subdomain, and the
+address it runs at, as `192.168.1.10:8096`. One review and one second factor apply all of it, or none of it:
 
-For a public HTTP or HTTPS service, choose an **HTTPS access profile** when adding it or open **Services → Rules**.
+| Set up for you | How it is chosen | To choose it yourself |
+| :--- | :--- | :--- |
+| DNS record | written where the domain's DNS lives; for a domain kept by hand, the review shows the record to add | Domains, Records |
+| Certificate | the exits get and renew it | HTTPS and sign-in setup, below |
+| Exits | those of the newest resource on the same domain, else every exit that is not drained | *Change what is automatic* |
+| Site and its allow list | the site that knows the address or its network, else the only site; the address is added to its allow list | *Change what is automatic* |
+| HTTP or HTTPS to the service | HTTPS on 443, 4443, 5001, 8006, 8007, 8443, 9443 and 10443, else HTTP; `http://`, `https://`, `tcp://` or `udp://` in front of the address decides | *Change what is automatic* |
+| Sign-in portal | `auth.<domain>` on the first exit without one, `auth-<exit>.<domain>` on the next; needs an admin the first time | HTTPS and sign-in setup, below |
+
+**Who gets in** starts at *Anyone who signs in*, or at the sign-in rule of the domain's newest resource. It never starts at
+*Everyone*. An exit has one portal, for one domain: on a second domain, the sign-in choices are offered only when an exit can serve
+them. An internal domain, or `edge.internal`, makes the resource **VPN only**: nothing is on the internet, and every VPN device
+reaches it unless you name whose.
+
+**Move…** on a resource points it at another address in one step. In advanced mode, *Add a resource with every option, step by step*
+makes the resource alone, as before; exits, targets and rules are then plans of their own. On the command line:
+`storageforge-edge plan new service-publish --set subdomain=photos --set domain=example.org --set target=192.168.1.10:8096
+--set access=authenticated`.
+
+For a public HTTP or HTTPS service, choose an **HTTPS access profile** in the step-by-step form or open **Resources → Rules**.
 **Public with auth** requires an Authelia sign-in. Choose **selected groups** to require membership in at least one
 listed group. **Public with PIN / password** requires an arbitrary per-resource PIN or password (4 to 128 characters,
 stored only as a salted `scrypt` hash and verified by the exit's loopback PIN gate behind a signed `HttpOnly` cookie
