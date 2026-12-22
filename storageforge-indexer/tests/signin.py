@@ -175,4 +175,7 @@ def sign_in_page(page, base: str, username: str = 'admin', path: str = '/', role
         if status != 200:
             raise AssertionError(f'sign_in_page: the confirmation for {username} answered {status}')
     page.goto(base + path)
+    # a network change on this machine (another test's Docker network) makes Chromium drop scripts it is loading; the page sees that and
+    # loads itself again (session.js, sfParts), so what the caller gets is the page that has all of them
+    page.wait_for_function('() => document.readyState === "complete" && !document.documentElement.dataset.partsMissing')
     return page

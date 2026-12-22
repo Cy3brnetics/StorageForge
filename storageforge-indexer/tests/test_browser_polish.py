@@ -292,6 +292,40 @@ class BrowserPolish(unittest.TestCase):
         page.wait_for_timeout(1000)
         self.assertEqual(errors, [])
 
+    def test_a_script_that_did_not_arrive_loads_the_page_again(self):
+        # as Chromium does to what it is loading when the network changes: the page came up with tabs that did nothing
+        for lost in ('infraview.js', 'i18n.js'):
+            with self.subTest(lost):
+                page = self.browser.new_page()
+                self.addCleanup(page.close)
+                asked = []
+                page.route(f'**/{lost}', lambda route: route.continue_() if asked.append(1) or len(asked) > 1 else route.abort('connectionaborted'))
+                sign_in_page(page, self.full, 'admin')
+                page.wait_for_selector('html[data-route-ready]', state='attached')
+                self.assertGreaterEqual(len(asked), 2)          # more when the network of this machine really changed meanwhile
+                self.assertEqual(page.locator('#sf-partsmissing').count(), 0)
+                self.assertIsNone(page.evaluate("sessionStorage.getItem('sf.parts.tries')"), 'a page that came whole starts the count again')
+                page.click('#tabbtn-infra')
+                page.wait_for_selector('#infrabox .seg button')
+
+    def test_a_script_that_never_arrives_is_said_and_not_tried_for_ever(self):
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        asked = []
+        sign_in_page(page, self.full, 'admin', path='/healthz')
+        page.route('**/infraview.js', lambda route: asked.append(1) or route.abort('connectionaborted'))
+        page.goto(self.full + '/', wait_until='commit')
+        page.wait_for_selector('#sf-partsmissing', timeout=20000)
+        self.assertIn('Part of this page did not load', page.inner_text('#sf-partsmissing'))
+        page.wait_for_timeout(2500)
+        self.assertEqual(len(asked), 4, 'the page and three more tries')
+        page.unroute('**/infraview.js')
+        page.click('#sf-partsmissing button')
+        page.wait_for_selector('#sf-partsmissing', state='detached')
+        page.wait_for_selector('html[data-route-ready]', state='attached')
+        page.click('#tabbtn-infra')
+        page.wait_for_selector('#infrabox .seg button')
+
     def test_the_theme_really_changes_the_colours_both_ways(self):
         page = self.open(self.full)
         page.wait_for_selector('#lock:has-text("Sign out ")')
