@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Fixed
+- **A page that lost one of its scripts while loading now loads itself again.** A browser drops what it is loading when the network changes under it (a VPN or Wi-Fi switch, a container network made on the same machine). The page then looked whole, but the tabs whose script was lost did nothing: **Infrastructure → Edge** and its setup wizard, for example. The page now reloads by itself, up to three times, then says that part of it did not load and offers **Load it again**.
+
 ## 0.6.16 — 2026-12-21
 
 ### Fixed
