@@ -46,36 +46,36 @@
     <button id="navclose" class="btn ghost icon navclose" type="button" aria-label="Close the menu" data-icon="close"></button>
     <button data-tab="nodes" class="tab" data-icon="overview">Overview</button>
     <button data-tab="plans" class="tab" data-icon="changes">Changes <span id="planbadge" class="badge" hidden></span></button>
-    <div class="navgroup" data-group="publish">
-      <button class="navhead" type="button" aria-expanded="true">Publish</button>
-      <button data-tab="resources" class="tab" data-icon="globe">Services</button>
-      <button data-tab="domains" class="tab" data-icon="at">Domains <span id="dnsbadge" class="badge" hidden></span></button>
-      <button data-tab="workers" class="tab adv" data-icon="code">Edge functions</button>
-    </div>
-    <div class="navgroup" data-group="access">
-      <button class="navhead" type="button" aria-expanded="true">Access</button>
-      <button data-tab="policy" class="tab" data-icon="shield">Policy &amp; defaults</button>
-      <button data-tab="devices" class="tab" data-icon="phone">Devices</button>
-      <button data-tab="lists" class="tab adv" data-icon="list">Access lists</button>
-    </div>
     <div class="navgroup" data-group="hosts">
-      <button class="navhead" type="button" aria-expanded="true">Hosts</button>
+      <button class="navhead" type="button" aria-expanded="true">Network</button>
       <button data-tab="exits" class="tab" data-icon="exit">Exits <span id="exitbadge" class="badge bad" hidden></span></button>
       <button data-tab="sites" class="tab" data-icon="site">Sites</button>
+      <button data-tab="devices" class="tab" data-icon="phone">Devices</button>
       <button data-tab="setup" class="tab" data-need="change" data-icon="plus">Add a host</button>
       <button data-tab="network" class="tab adv" data-icon="network">Edge network</button>
       <button data-tab="relays" class="tab adv" data-icon="relay">Relays</button>
       <button data-tab="tokens" class="tab adv" data-icon="key">Enrolment tokens</button>
     </div>
+    <div class="navgroup" data-group="publish">
+      <button class="navhead" type="button" aria-expanded="true">Publish</button>
+      <button data-tab="domains" class="tab" data-icon="at">Domains <span id="dnsbadge" class="badge" hidden></span></button>
+      <button data-tab="resources" class="tab" data-icon="globe">Resources</button>
+      <button data-tab="workers" class="tab adv" data-icon="code">Edge functions</button>
+    </div>
     <div class="navgroup" data-group="watch">
-      <button class="navhead" type="button" aria-expanded="true">Watch</button>
+      <button class="navhead" type="button" aria-expanded="true">Logs &amp; bans</button>
       <button data-tab="monitor" class="tab" data-icon="activity">Alerts &amp; traffic <span id="alertbadge" class="badge bad" hidden></span></button>
-      <button data-tab="visitors" class="tab" data-icon="map">Visitors</button>
+      <button data-tab="visitors" class="tab" data-icon="map">Visitors &amp; bans</button>
+      <button data-tab="audit" class="tab adv" data-need="audit" data-icon="scroll">Audit log</button>
+    </div>
+    <div class="navgroup" data-group="access">
+      <button class="navhead" type="button" aria-expanded="true">Access</button>
+      <button data-tab="policy" class="tab" data-icon="shield">Policy &amp; defaults</button>
+      <button data-tab="lists" class="tab adv" data-icon="list">Access lists</button>
     </div>
     <div class="navgroup" data-group="admin">
       <button class="navhead" type="button" aria-expanded="true">Admin</button>
       <button data-tab="settings" class="tab" data-icon="gear">Settings</button>
-      <button data-tab="audit" class="tab adv" data-need="audit" data-icon="scroll">Audit log</button>
       <button data-tab="crypto" class="tab adv" data-icon="shield">Crypto</button>
     </div>
     <div class="navfoot">
@@ -103,16 +103,16 @@
     <div id="attention" role="status"></div>
     <p class="msg bad" id="auditwarning" hidden>Audit verification failed. Check the audit log before making changes.</p>
     <div class="row jobs" data-need="change">
-      <button class="btn pri" data-icon="plus" data-add="resourceform">Add a service</button>
+      <button class="btn pri" data-icon="plus" data-publish>Add a resource</button>
       <button class="btn" data-icon="phone" data-add="deviceform">Add a device</button>
       <button class="btn" data-icon="site" data-go="setup">Add a host</button>
       <button class="btn" data-icon="at" data-add="domainform" data-need="settings">Add a domain</button>
     </div>
     <div id="start" class="card" data-need="change" hidden>
-      <h2>Publish your first service</h2>
-      <ol><li>Connect an exit and a site with <b>Add a host</b>.</li>
-        <li>Add a service and choose its exits. New services deny all traffic by default.</li>
-        <li>In Sites, add an allowed target. Then open Rules on the service to grant access.</li></ol>
+      <h2>Publish your first resource</h2>
+      <ol><li><b>Add a host</b>: an exit with a public address, and a site on the network your services run on.</li>
+        <li><b>Add a domain</b>, once.</li>
+        <li><b>Add a resource</b>: a subdomain and the address it runs at. DNS, the certificate and the route are set up for you.</li></ol>
     </div>
     <h2 id="hostlist" tabindex="-1">Hosts</h2>
     <table id="nodes"><thead><tr><th>Name</th><th>Kind</th><th>State</th><th class="adv">Bundle applied / made</th><th>Last pull</th><th class="adv">Last report</th><th></th></tr></thead><tbody></tbody></table>
@@ -136,10 +136,39 @@
   </section>
 
   <section id="tab-resources" class="tab-body" hidden>
-    <button class="btn pri simpleonly" data-icon="plus" data-add="resourceform" data-need="change">Add a service</button>
-    <form id="resourceform" class="adv card row" data-need="change">
-      <b>Add a service</b>
-      <p class="wide muted">After review, choose exits and add a target in Sites. Without a profile, access stays blocked until you add rules.</p>
+    <p class="row"><button class="btn pri" data-icon="plus" data-publish data-need="change">Add a resource</button></p>
+    <div hidden>
+    <span></span>
+    <form id="publishform" class="stack" data-need="change">
+      <div class="field"><label for="pubsub">Address</label>
+        <span class="hostname"><input id="pubsub" name="subdomain" placeholder="photos" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Subdomain"><span aria-hidden="true">.</span><select name="domain" aria-label="Domain"></select></span></div>
+      <label class="field" hidden>Other domain <input name="other" placeholder="example.net" autocapitalize="none" spellcheck="false"></label>
+      <label class="field">Where it runs <input name="target" required placeholder="192.168.1.10:8096" list="pubknown" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      <datalist id="pubknown"></datalist>
+      <label class="field">Who gets in <select name="access"></select></label>
+      <label class="field" hidden>Groups <input name="groups" placeholder="staff, family"></label>
+      <label class="field" hidden>PIN or password <input name="pin" type="password" autocomplete="new-password" minlength="4" maxlength="128" placeholder="4–128 characters"></label>
+      <label class="field" hidden>Addresses or networks <input name="networks" placeholder="203.0.113.0/24, @office"></label>
+      <label class="field" hidden>People <input name="people" placeholder="alex, sam" list="pubpeople"></label>
+      <datalist id="pubpeople"></datalist>
+      <p id="pubauto" class="callout" role="status"></p>
+      <details id="pubmore"><summary>Change what is automatic</summary>
+        <div class="stack">
+          <label class="field">The service speaks <select name="protocol"><option value="">Automatic, from the port</option><option value="http">HTTP</option>
+            <option value="https">HTTPS (TLS)</option><option value="tcp">TCP, not a website</option><option value="udp">UDP</option></select></label>
+          <label class="field" hidden>Port on the exits <input name="port" type="number" min="1" max="65535" placeholder="the same port"></label>
+          <label class="field">Site <select name="site"></select></label>
+          <fieldset id="pubexits" class="field"><legend>Exits</legend></fieldset>
+          <label class="field">Name in this list <input name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="the subdomain"></label>
+        </div>
+      </details>
+      <button class="btn pri">Review</button>
+    </form>
+    </div>
+    <details class="adv guide"><summary>Add a resource with every option, step by step</summary>
+    <form id="resourceform" class="card row" data-need="change">
+      <b>Add a resource</b>
+      <p class="wide muted">Makes the resource only. After it, choose its exits and add a target in Sites. Without a profile, access stays blocked until you add rules.</p>
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
       <label class="field">Domain <input name="domain" placeholder="files.example.org (none when private)"></label>
       <label class="field">Who reaches it <select name="audience"><option value="public">the internet (public)</option>
@@ -161,13 +190,14 @@
       <label class="field">Internal domain for devices <select name="zone"><option value="">none</option></select></label>
       <button class="btn pri">Review change</button>
     </form>
+    </details>
     <details class="guide"><summary>Protocols and access rules</summary><p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
       The protocol is what the exit speaks to the resource's targets: https when a target serves TLS itself, http when it serves
       plain HTTP (an nginx on port 80, say). Visitors reach an HTTP resource over HTTPS with the exit's certificate either way.
       Tune… changes it between http and https, or between tcp and udp, keeping its exits, targets and rules. A private resource
       is never on the internet: remote devices reach it as name.edge.internal (Devices).</p></details>
-    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th class="adv">To its targets</th><th>Exits</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="resources" class="resources"><thead><tr><th>Resource</th><th>Runs at</th><th>Who gets in</th><th>Exits</th><th class="adv">WAF</th><th class="adv">Login</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="exiteditor" class="card" hidden>
       <h2 id="exittitle">Exits</h2>
@@ -353,8 +383,8 @@
   <section id="tab-policy" class="tab-body" hidden>
     <details class="guide"><summary>How layered edge rules and routing permissions work</summary>
       <p class="muted">Every request is checked in order against the <b>Master rule-set</b>, the <b>Entrance / exit node</b> rules, the
-        <b>Site node</b> rules, and finally the <b>Service</b> rules. If a request breaks any layer, the edge network drops it before
-        it reaches the service. Restricted entrance / exit nodes can only route to the sites and services they are explicitly permitted
+        <b>Site node</b> rules, and finally the <b>Resource</b> rules. If a request breaks any layer, the edge network drops it before
+        it reaches the service. Restricted entrance / exit nodes can only route to the sites and resources they are explicitly permitted
         to reach, and sites only accept traffic from permitted exits.</p></details>
 
     <div class="card">
@@ -367,7 +397,7 @@
     <div class="card">
       <div class="row"><h2 class="grow">Resource defaults</h2>
         <button id="defaultrulesedit" class="btn sm" type="button" data-need="settings">Edit default rules…</button></div>
-      <p class="muted small">Applied automatically when adding a new service unless overridden by a profile.</p>
+      <p class="muted small">Applied automatically when adding a new resource unless overridden by a profile.</p>
       <form id="defaultsform" class="row wrap" data-need="settings">
         <label class="field">WAF mode <select name="waf_mode"><option value="block">block</option><option value="detect">detect</option></select></label>
         <label class="field">WAF paranoia <input name="paranoia" type="number" min="1" max="4" value="1"></label>
@@ -387,11 +417,11 @@
     </div>
 
     <h2>Entrance / exit node rules &amp; routing permissions</h2>
-    <p class="muted small">Each public exit node evaluates its own rules for every request entering through it, and when restricted can only route to permitted sites and services.</p>
+    <p class="muted small">Each public exit node evaluates its own rules for every request entering through it, and when restricted can only route to permitted sites and resources.</p>
     <table id="policyexits"><thead><tr><th>Exit node</th><th>Node rules</th><th>Routing permissions</th><th></th></tr></thead><tbody></tbody></table>
 
     <h2>Site node rules &amp; egress permissions</h2>
-    <p class="muted small">Each site node enforces its own rules before traffic leaves the edge network to a local target, and can restrict which exits and services may reach it.</p>
+    <p class="muted small">Each site node enforces its own rules before traffic leaves the edge network to a local target, and can restrict which exits and resources may reach it.</p>
     <table id="policysites"><thead><tr><th>Site node</th><th>Node rules</th><th>Egress permissions</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="policyeditor" class="card" hidden>
@@ -782,8 +812,9 @@
     <dialog id="review" class="panel" aria-labelledby="reviewtitle" hidden>
       <div class="dockhead"><strong>Changes</strong><button id="reviewclose" class="btn">Close</button></div>
       <h2>Review: <span id="reviewtitle"></span></h2>
-      <p id="reviewhint" class="muted">Nothing has changed yet. Read the diff, then confirm it is you with your second factor to apply it.</p>
-      <pre id="diff" class="diff"></pre>
+      <p id="reviewhint" class="muted">Nothing has changed yet. Check it, then confirm it is you with your second factor to apply it.</p>
+      <ul id="says" class="says" hidden></ul>
+      <details id="exact" open><summary>Exact changes</summary><pre id="diff" class="diff"></pre></details>
       <form id="applyform" class="row">
         <label class="field">Code from your authenticator app <input id="applycode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8"></label>
         <button class="btn pri" type="submit">Apply with the code</button>
