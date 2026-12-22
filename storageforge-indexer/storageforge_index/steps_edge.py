@@ -138,7 +138,7 @@ def _check_site(conn, c, h, p, say):
         say('note', 'no edge controller URL: the token has to be one that enrols over the edge network, through the exit it names. Only a '
                     'controller whose link has not joined its network needs the URL')
     if not IMAGE.fullmatch(p['image'] or ''):
-        say('crit', 'the image is the site connector\'s image, built from the Dockerfile\'s edgesite target, such as registry.example.net/storageforge-edgesite:0.6.16')
+        say('crit', 'the image is the site connector\'s image, built from the Dockerfile\'s edgesite target, such as registry.example.net/storageforge-edgesite:0.6.17')
     say('note', f'the enrolment token is read on {h["name"]} from {SECRET_DIR}/{p["secret"]}: before running, storageforge-index vault send-secret {p["secret"]} --host {h["name"]}. '
                 'It is put in a file only root reads and handed to the container as a secret, never on a command line. Its keys are made in its own volume')
     dns_check(conn, h, p, say)
@@ -202,7 +202,7 @@ def _ansible(fn: str, args: tuple):
 changes.register('edge-site', {'group': 'Network', 'label': 'Run an edge site connector (not lab-tested)', 'fields': [
     F('secret', 'name', 'Enrolment token (a vault secret)', required=True, placeholder='edge-site-token'),
     F('url', 'text', 'Edge controller (only for a token that enrols at its URL)', placeholder='https://edge.example.net:8470'),
-    F('image', 'image', 'Image', required=True, placeholder='storageforge-edgesite:0.6.16'),
+    F('image', 'image', 'Image', required=True, placeholder='storageforge-edgesite:0.6.17'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present'),
     F('dns_bind', 'text', 'Publish the site\'s LAN DNS on (a LAN address of this host; empty: none)', added=True, placeholder='192.168.1.5'),
     F('doh_port', 'number', 'DNS over HTTPS port', added=True, placeholder='8853')],
