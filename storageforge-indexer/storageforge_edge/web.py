@@ -31,8 +31,8 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgepath,
-               edgepolicy, edgesites, edgevisitors, edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
+from . import (access, authelia, brand, compile_nginx, compile_workers, devicedns, easypublish, edgedevices, edgedns, edgeexits, edgelogin, edgenet,
+               edgepath, edgepolicy, edgesites, edgevisitors, edgeworkers, exithealth, inventory, monitor, plans, resourceexits, sitedns, store, tls)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -215,6 +215,11 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         return jsonify(resources=out,
                        exits=[n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()],
                        roles=list(resourceexits.ROLES))
+
+    @route('/api/publish', 'view')
+    def api_publish():
+        # what the one form for a new resource starts from (easypublish.py)
+        return jsonify(easypublish.options(ctl, conn(), g.user['permissions']))
 
     @route('/api/exits', 'view')
     def api_exits():
@@ -424,7 +429,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
 
     @route('/api/plans/<int:plan_id>/discard', 'change', ('POST',))
     def api_plan_discard(plan_id: int):
-        return jsonify(plans.discard(ctl, conn(), plan_id, actor(), g.user['permissions']))
+        return jsonify(plans.shown(plans.discard(ctl, conn(), plan_id, actor(), g.user['permissions'])))
 
     def elevation() -> authelia.Elevation:
         return authelia.Elevation(public=ctl.public_url(conn()), send=app.config.get('EDGE_AUTHELIA_SEND'), cafile=ctl.tls_dir / tls.INTERNAL_CERT)
@@ -474,7 +479,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
             plans.deny(ctl, conn(), plan_id, actor(), how)
             return handed_on(jsonify(error='the sign-in service did not take that: the plan was not applied', reconfirm_failed=True), el), 403
         try:
-            return handed_on(jsonify(plans.apply(ctl, conn(), plan_id, actor(), g.user['permissions'], reconfirm=how)), el)
+            done = plans.apply(ctl, conn(), plan_id, actor(), g.user['permissions'], reconfirm=how)
+            return handed_on(jsonify({**done, 'plan': plans.shown(done['plan'])}), el)
         except plans.PlanError as exc:
             return handed_on(jsonify(error=str(exc)), el), exc.status
 

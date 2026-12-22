@@ -2,6 +2,17 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+- **SF Edge: a new subdomain in one form.** *Add a resource*, or *Add subdomain* beside a domain, asks for the subdomain, the address the service runs at and who gets in. The exits, the site and its allow list, the target, the DNS record, the certificate and a missing sign-in portal are worked out, listed in plain words and applied together with one second factor. It was up to five plans, each with its own. New plan kinds: `service-publish` and `service-target` (*Move…*: a resource's target to another address). Every step is checked as it was alone, and all are applied or none. [Using the edge admin page](docs/edge.md#using-the-edge-admin-page)
+
+### Changed
+- **SF Edge: the sidebar's order** is Exits, Sites and Devices, then Domains, then Resources (called Services before), then logs and bans, then policy and settings. The Resources table shows where each one runs.
+
+### Fixed
+- **SF Edge:** the answer to applying or discarding a plan no longer carries a PIN's hash; the list of plans already left it out.
+
 ## 0.6.16 — 2026-12-21
 
 ### Added

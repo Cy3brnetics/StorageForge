@@ -15,9 +15,10 @@ from test_edge_domains_browser import PRODUCT, sync_playwright
 from test_edge_sites import SiteCase
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_edge' / 'static'
-TABS = ['nodes', 'plans', 'resources', 'domains', 'workers', 'policy', 'devices', 'lists', 'exits', 'sites', 'setup', 'network', 'relays', 'tokens',
-        'monitor', 'visitors', 'settings', 'audit', 'crypto']
-SIMPLE = ['nodes', 'plans', 'resources', 'domains', 'policy', 'devices', 'exits', 'sites', 'setup', 'monitor', 'visitors', 'settings']
+# the owner's order: exits, sites and devices, then domains, then resources, then the logs and bans, then the rest
+TABS = ['nodes', 'plans', 'exits', 'sites', 'devices', 'setup', 'network', 'relays', 'tokens', 'domains', 'resources', 'workers',
+        'monitor', 'visitors', 'audit', 'policy', 'lists', 'settings', 'crypto']
+SIMPLE = ['nodes', 'plans', 'exits', 'sites', 'devices', 'setup', 'domains', 'resources', 'monitor', 'visitors', 'policy', 'settings']
 
 
 class TheMarkup(unittest.TestCase):
@@ -96,10 +97,13 @@ class TheFrame(SiteCase):
         self.assertEqual((self.errors, self.dialogs), ([], []))
 
     def test_simple_service_review_queue_and_return(self):
+        self.add_site()
         page = self.open()
-        page.click('#tab-nodes [data-add=resourceform]')
-        page.fill('#editor input[name=name]', 'photos')
-        page.fill('#editor input[name=domain]', 'photos.example.org')
+        page.click('#tab-nodes [data-publish]')
+        page.fill('#editor input[name=subdomain]', 'photos')
+        page.select_option('#editor select[name=domain]', '')
+        page.fill('#editor input[name=other]', 'example.org')
+        page.fill('#editor input[name=target]', '192.168.1.20:8096')
         page.click('#editor button.pri')
         page.wait_for_selector('#review[open]')
         self.assertTrue(page.url.endswith('#tab=resources'))
@@ -122,21 +126,21 @@ class TheFrame(SiteCase):
 
     def test_phone_service_profile_is_optional_and_resets(self):
         page = self.open('/#tab=resources', viewport={'width': 390, 'height': 844})
-        page.click('#tab-resources [data-add=resourceform]')
-        page.fill('#editor input[name=name]', 'photos')
-        page.fill('#editor input[name=domain]', 'photos.example.org')
-        page.select_option('#editor select[name=protocol]', 'tcp')
-        self.assertTrue(page.is_hidden('#editor select[name=profile]'))
-        page.select_option('#editor select[name=protocol]', 'http')
-        page.select_option('#editor select[name=profile]', 'groups')
-        page.fill('#editor input[name=profilegroups]', 'staff')
-        page.click('#editor button.pri')
+        page.evaluate("Shell.mode.set('advanced')")
+        page.click('summary:has-text("step by step")')
+        page.fill('#resourceform input[name=name]', 'photos')
+        page.fill('#resourceform input[name=domain]', 'photos.example.org')
+        page.select_option('#resourceform select[name=protocol]', 'tcp')
+        self.assertTrue(page.is_hidden('#resourceform select[name=profile]'))
+        page.select_option('#resourceform select[name=protocol]', 'http')
+        page.select_option('#resourceform select[name=profile]', 'groups')
+        page.fill('#resourceform input[name=profilegroups]', 'staff')
+        page.click('#resourceform button.pri')
         page.wait_for_selector('#review[open]')
         self.assertIn('staff', page.inner_text('#diff'))
         self.assertIn('authelia', page.inner_text('#diff'))
         page.click('#reviewclose')
-        page.click('#tab-resources [data-add=resourceform]')
-        self.assertEqual(page.input_value('#editor select[name=profile]'), '')
+        self.assertEqual(page.input_value('#resourceform select[name=profile]'), '')
         self.assertEqual(self.errors, [])
 
     def test_web_profiles_and_certificate_setup(self):
@@ -165,14 +169,16 @@ class TheFrame(SiteCase):
         self.plan('site-add', name='home', allowed=['192.168.1.10:443'])
         self.plan('resource-exit', name='files', exit='exit1')
         page = self.open('/#tab=resources')
-        page.click('#tab-resources [data-add=resourceform]')
-        page.fill('#editor input[name=name]', 'secret-app')
-        page.fill('#editor input[name=domain]', 'secret.example.org')
-        page.select_option('#editor select[name=profile]', 'pin')
-        page.fill('#editor input[name=profilepin]', '482910')
-        page.fill('#editor input[name=profilepinlabel]', 'Team PIN')
+        page.click('#tab-resources [data-publish]')
+        page.fill('#editor input[name=subdomain]', 'secret')
+        page.select_option('#editor select[name=domain]', '')
+        page.fill('#editor input[name=other]', 'example.org')
+        page.fill('#editor input[name=target]', '192.168.1.10:443')
+        page.select_option('#editor select[name=access]', 'pin')
+        page.fill('#editor input[name=pin]', '482910')
         page.click('#editor button.pri')
         page.wait_for_selector('#review[open]')
+        page.click('#exact summary')
         diff = page.inner_text('#diff')
         self.assertIn('pin', diff)
         self.assertNotIn('482910', diff, 'plaintext PIN must never appear in plan diff')

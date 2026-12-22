@@ -39,6 +39,7 @@ HEAVY = {
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
     'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's six steps, to one saved plan
+    'test_edge_easypublish.TheForm',  # a subdomain published from the one form: two fields, one review, one code
     'test_edge_exits_browser.ExitsPage',  # the edge controller's Exits view and a resource's several exits: roles, pin, drain, the settings
     'test_edge_domains_browser.DomainsPage',  # the edge controller's Domains page: a domain, the zone editor, drift, a key, the export
     'test_edge_dns_live.HiddenPrimary',  # a real PowerDNS hidden primary and the exit's NSD: TSIG transfer, signed NOTIFY, refusals (docker)
