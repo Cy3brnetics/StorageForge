@@ -265,15 +265,20 @@ class Enclave(Harness):
         self.refused('bad-request', self.e.seal, 'aa' * 16, b'')
         self.e.close()
         self.unlock()
-        codes = []
-        for _ in range(70):
+        codes, started = [], time.time()
+        while 'rate' not in codes and len(codes) < 110:         # under the 120 a minute of one kind of step, which is another limit
             try:
                 self.release('aa' * 16, row)
                 codes.append('ok')
             except enclave.EnclaveError as exc:
                 codes.append(exc.code)
-        self.assertEqual(codes[:55], ['ok'] * 55)
-        self.assertEqual(codes[-1], 'rate', 'sixty a minute for one secret, and the web app cannot raise it')
+                refusal = str(exc)
+        earned = int(time.time() - started) + 1                 # one more every second, and a slow machine takes that long
+        self.assertEqual(codes[:60], ['ok'] * 60)
+        self.assertLessEqual(codes.count('ok'), 60 + earned, 'sixty a minute for one secret, and the web app cannot raise it')
+        if 60 + earned < 110:               # the time taken did not earn every attempt, so one was told to wait
+            self.assertEqual(codes[-1], 'rate')
+            self.assertIn('this secret', refusal)
         self.assertEqual(self.release('ab' * 16, self.e.seal('ab' * 16, b'other')), b'other', 'another secret has its own count')
 
     def test_a_private_key_cannot_be_asked_for_as_a_secret(self):
