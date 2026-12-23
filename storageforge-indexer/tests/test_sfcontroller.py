@@ -261,7 +261,20 @@ class RealLink(Base):
         self.m = wgworld.Machines(self, (('controller', '10.42.0.2'), *self.HOSTS))
         self.program = self.tmp / 'storageforge-sfnet-link'
         self.program.write_text(sfcontroller.LINK)
-        self.secrets = set()
+        self.secrets, self.shared = set(), set()          # the private keys, and the pairs' preshared keys
+
+    def step(self, task):
+        """A plan task as an apply runs it: the preshared key it names is released from the vault and delivered to the host, and
+        what the step says wg took is kept as proof."""
+        name = task['params'].get('psk')
+        value = None
+        if name:
+            with self.open_vault() as v:
+                value = v.credential(name, host=task['host'], step=task['type'])['password']
+            self.shared.add(value)
+        said = self.m.step(task, secrets={name: value} if name else None)
+        if name:
+            self.assertEqual(sfnetwork.record_installs(self.db, task['host'], [name], said), [name], said)
 
     def link(self, how='once', **env):
         ran = self.m.run('controller', f'bash {self.program} {how}', SF_WG_WANT=str(self.want), SF_WG_STATE=str(self.state), **env)
@@ -281,15 +294,16 @@ class RealLink(Base):
         every host. Returns what each round did."""
         rounds = []
         while True:
-            asked = sfnetwork.apply_controller(self.conn, 'gabe')['changed']
+            asked = sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)['changed']
             self.assertEqual(self.link().returncode, 0)
+            sfnetwork._ensure_psk(self.conn, sfnetwork.load(self.conn), 'gabe', self.open_vault)       # the hosts' own pairs, as saving a plan does
             todo = sfnetwork.tasks(self.conn)
             if not todo and not asked:
                 return rounds
             self.assertLess(len(rounds), limit, f'it does not settle: {todo}')
             rounds.append((asked, sorted({(t['type'], t['params'].get('phase') or t['params'].get('state') or 'present') for t in todo})))
             for t in todo:
-                self.m.step(t)
+                self.step(t)
             self.read_all()
 
     def up(self):
@@ -343,17 +357,17 @@ class RealLink(Base):
         new = self.show('controller', 'public-key')
         self.assertNotEqual(new, mine)
         self.assertEqual(sfnet.member(sfnetwork.load(self.conn), NAME)['public_key'], new)
-        self.assertEqual(sorted(f.name for f in self.m.keys('controller').iterdir()), ['sf0.key', 'sf0.storageforge'])
+        self.assertEqual(sorted(f.name for f in self.m.keys('controller').iterdir()), ['sf0.key', 'sf0.psk.refs', 'sf0.storageforge'])
         self.assertNotEqual((self.m.keys('controller') / 'sf0.key').read_text().strip(), old_private, 'the old private key is gone')
         self.assertTrue(self.reaches('controller', self.ON['nas']) and self.reaches('controller', self.ON['pi']))
         self.assertEqual(sfnetwork.problems(self.conn), {})
 
         # the key of a host, rotated: that host does not switch until the controller's link holds the new key too
         sfnetwork.rotate(self.conn, 'nas', 'gabe')
-        self.m.step(sfnetwork.tasks(self.conn)[0])
+        self.step(sfnetwork.tasks(self.conn)[0])
         self.read_all()
         for t in sfnetwork.tasks(self.conn):
-            self.m.step(t)
+            self.step(t)
         self.read_all()
         self.assertEqual(self.row('nas')['rotation'], {'step': 'tell the peers', 'waiting': [NAME]})
         self.assertNotIn('wg-rotate', [t['type'] for t in sfnetwork.tasks(self.conn)])
@@ -362,11 +376,12 @@ class RealLink(Base):
         self.assertIn(self.show('nas', 'public-key'), self.show('controller', 'peers'))
         self.assertTrue(self.reaches('controller', self.ON['nas']))
 
-        # nothing the controller holds or was shown has a private key in it
+        # nothing the controller holds or was shown has a private key or a preshared key in it
         self.assertGreaterEqual(len(self.secrets), 5, 'three first keys and two rotated ones')
         kept = json.dumps(alerts.get_setting(self.conn, sfnetwork.KEY)) + json.dumps([list(r) for r in self.conn.all('SELECT data_json FROM security_measurements')])
         shown = '\n'.join(self.m.said) + self.report() + (self.want / 'sf0.want').read_text()
-        for secret in self.secrets:
+        self.assertGreaterEqual(len(self.shared), 3, 'a preshared key for each pair')
+        for secret in self.secrets | self.shared:
             self.assertNotIn(secret, kept, 'in the index')
             self.assertNotIn(secret, shown, 'in what the link printed or reported, or in what it was asked')
 
@@ -394,7 +409,7 @@ class RealLink(Base):
             'only sf0 can be removed': 'x\teth0',
             'the want file has a line this link does not know': f'PostUp = touch {marker}',
             'the rotation line is not': f'r\tswitch\t$(touch {marker})',
-            'the want file is of a version this link does not know': 'v\t2',
+            'the want file is of a version this link does not know': 'v\t9',
         }
         for want, line in bad.items():
             with self.subTest(line):
