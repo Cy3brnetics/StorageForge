@@ -7,7 +7,7 @@ is wrong, a peer that is missing or an address on the wrong key stops the traffi
     WORKS                      whether this machine can do it at all (the tools, and WireGuard in the kernel)
     Machines(case, hosts)      hosts: [(name, LAN address)]
       .run(name, script)       bash on that machine
-      .step(task)              one plan task on its host: the step function exactly as the plan script has it
+      .step(task)              one plan task on its host: the step function exactly as the plan script has it, with any secrets it is given
       .reading(name)           what a scan's WireGuard lines read there, parsed as a scan parses them
       .ping(name, address)     whether that machine reaches the address
       .private_keys()          every private key any machine holds, to look for where none may be
@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from storageforge_index import changes, inframeasure, steps_infra
+from storageforge_index.secretstore import SECRET_DIR
 
 USERNS = ['unshare', '--user', '--map-root-user']
 PRELUDE = ('ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; info() { echo "info: $*"; }; doing() { echo "changed: $*"; }; missing() { echo "missing: $*"; }\n'
@@ -107,15 +108,30 @@ class Machines:
         self.said.append(ran.stdout + ran.stderr)
         return ran
 
-    def step(self, task, apply=True) -> str:
-        """Run one plan task on its host: the step function as the plan script has it, with the words the plan would give it."""
+    def step(self, task, apply=True, secrets=None) -> str:
+        """Run one plan task on its host: the step function as the plan script has it, with the words the plan would give it.
+        secrets: {name: value} delivered to the host for this step and removed after it, as an apply does."""
         t = changes.normalize({'name': 'p', 'tasks': [task]})['tasks'][0]
         fn = 't_' + t['type'].replace('-', '_')
         body = re.search(rf'^{fn}\(\) \{{.*?^\}}$', steps_infra.BASH, re.M | re.S)[0]
         if fn in ('t_wg_peer', 't_wg_interface'):     # the helpers these steps call, as the plan script has them
             body = changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 'wg_route_sweep') + body
-        call = ' '.join(shlex.quote(str(t['params'].get(a) or '')) for a in changes.ARGS[t['type']])
-        ran = self.run(t['host'], f'set -euo pipefail\nAPPLY={int(apply)}\n{PRELUDE}{body}\n{fn} {call}\n')
+        words = [str(t['params'].get(a) or '') for a in changes.ARGS[t['type']]]
+        if secrets:             # and the names of its secrets, which the plan script adds after them
+            words += changes.EXTRA[t['type']]['args_of'](None, t)
+        call = ' '.join(shlex.quote(w) for w in words)
+        # the step runs as root of its namespace, so it reads the one folder root may read: here that is a folder of the machine's own
+        folder = self.root / t['host'] / 'secrets'
+        if secrets:
+            self.case.assertIn(SECRET_DIR, body, 'the step reads the secrets where an apply puts them')
+            folder.mkdir(mode=0o700, parents=True)
+            for name, value in secrets.items():
+                (folder / name).write_text(value + '\n')
+        try:
+            ran = self.run(t['host'], f'set -euo pipefail\nAPPLY={int(apply)}\n{PRELUDE}{body.replace(SECRET_DIR, str(folder))}\n{fn} {call}\n',
+                           SF_WG_PSK_PROGRAM=str(self.root / t['host'] / 'storageforge-wg-psk'))
+        finally:
+            shutil.rmtree(folder, True)
         self.case.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
         return ran.stdout
 
@@ -129,6 +145,8 @@ class Machines:
         """Every private key on any machine: the key files, and any a configuration file holds."""
         found = set()
         for f in self.root.glob('*/wireguard/*'):
+            if f.is_dir():          # the preshared keys a host keeps for its peers (IFACE.psk)
+                continue
             text = f.read_text()
             found |= {text.strip()} if '.key' in f.name or f.name == 'by-hand' else set(re.findall(r'^PrivateKey\s*=\s*(\S+)', text, re.M))
         return {k for k in found if k}
