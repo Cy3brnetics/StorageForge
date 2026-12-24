@@ -552,6 +552,16 @@ class OwnCodeRule(Base):
             self.assertFalse(any(r.search(path) for r in one), path)
         self.assertEqual(sorted(authelia.ONE_FACTOR_PATHS), ['/account/code', '/api/account/code'])
 
+    def test_the_proxy_and_the_sign_in_service_read_one_path(self):
+        """The sign-in service judges the raw target, with its dots resolved and a # kept; nginx ends the path at a #. So the proxy refuses
+        a #, before it asks, and hands the two one-factor paths to the app by name instead of as the client wrote them."""
+        text = re.sub(r'#[^\n"]*\n', '\n', (DOCKER / 'nginx-signin.conf').read_text())
+        self.assertRegex(text, r'if \(\$request_uri ~ "#"\) \{\s*return 400;\s*\}')
+        self.assertLess(text.index('if ($request_uri ~ "#")'), text.index('location '), 'for the whole server, not one location')
+        for path in authelia.ONE_FACTOR_PATHS:
+            block = text[text.index(f'location = {path} {{'):].split('\n        }', 1)[0]
+            self.assertIn(f'set $app http://storageforge:8080{path}$is_args$args;', block)
+
     def test_an_account_that_has_a_second_factor_elevates_with_it_never_with_a_mailed_code(self):
         """Authelia 4.39 by default confirms anyone who adds a factor with a mailed code alone (require_second_factor: false): with
         /account/code that would let someone holding only a password add their own factor to an account that has one. So: an account
