@@ -109,7 +109,7 @@ print(json.dumps({'out': out, 'code': code}))
 
 # a person's own code: ben and cara each signed in at the portal with one factor, ben adding his second
 OWN_CLIENT = r"""
-import base64, hashlib, hmac, json, os, ssl, struct, time, urllib.error, urllib.request, http.cookiejar
+import base64, hashlib, hmac, http.client, json, os, ssl, struct, time, urllib.error, urllib.parse, urllib.request, http.cookiejar
 BASE = os.environ['BASE']
 ctx = ssl.create_default_context(cafile='/live/proxy.crt')
 
@@ -139,6 +139,20 @@ def call(op, method, path, body=None):
         return r.status, (r.headers.get('Location') or '') if r.status in (301, 302, 303) else raw[:4000].decode(errors='replace')
 
 
+def raw(op, method, target):
+    # the target as it stands: no browser or library sends a # or keeps the /../
+    jar = next(h.cookiejar for h in op.handlers if hasattr(h, 'cookiejar'))
+    at = urllib.parse.urlsplit(BASE)
+    c = http.client.HTTPSConnection(at.hostname, at.port, context=ctx, timeout=20)
+    c.putrequest(method, target)
+    c.putheader('Cookie', '; '.join(f'{k.name}={k.value}' for k in jar))
+    c.putheader('Origin', BASE)
+    c.putheader('Content-Length', '0')
+    c.endheaders()
+    r = c.getresponse()
+    return r.status, r.read()[:4000].decode(errors='replace')
+
+
 def totp(secret, step):
     key = base64.b32decode(secret + '=' * (-len(secret) % 8))
     h = hmac.new(key, struct.pack('>Q', step), hashlib.sha1).digest()
@@ -155,6 +169,9 @@ out['cara_first'] = call(cara, 'POST', '/authelia/api/firstfactor', {'username':
 out['ben_me_one_factor'] = call(ben, 'GET', '/api/me')
 out['ben_hosts_one_factor'] = call(ben, 'GET', '/api/hosts')[0]
 out['ben_ui_one_factor'] = call(ben, 'GET', '/')[0]
+out['ben_hash'] = [raw(ben, m, t) for m, t in (('GET', '/api/me#/../../account/code'), ('GET', '/api/hosts#/../../api/account/code'),
+                                             ('POST', '/api/me#/../../account/code'), ('GET', '/#/../account/code'))]
+out['ben_dots'] = [raw(ben, 'GET', t) for t in ('/api/map/node/../../../account/code', '/api/map/node/%2e%2e/%2e%2e/%2e%2e/account/code')]
 out['ben_page'] = call(ben, 'GET', '/account/code')
 out['ben_page_asset'] = call(ben, 'GET', '/invite/assets/mycode.js')[0]
 out['ben_none_yet'] = call(ben, 'GET', '/api/account/code')
@@ -444,6 +461,11 @@ class CodeReachesTheInvitePage(unittest.TestCase):
         self.assertEqual(out['ben_me_one_factor'][0], 401, 'one factor gets nobody into the web interface' + why)
         self.assertEqual(out['ben_hosts_one_factor'], 401, why)
         self.assertEqual(out['ben_ui_one_factor'], 302, why)
+        # nor does a target the proxy, the sign-in service and the app would each read as another path
+        self.assertEqual([s for s, _ in out['ben_hash']], [400] * 4, why)
+        for status, body in out['ben_dots']:
+            self.assertEqual(status, 200, why)
+            self.assertIn('mycode.lede', body, 'the page the sign-in service judged, not a route the app read out of the dots' + why)
         self.assertEqual(out['ben_page'][0], 200, why)
         self.assertIn('mycode.lede', out['ben_page'][1], why)
         self.assertEqual(out['ben_page_asset'], 200, why)
