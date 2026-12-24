@@ -418,13 +418,15 @@ class EveryLayerCounts(unittest.TestCase):
     def test_a_master_group_and_a_service_group_are_both_required(self):
         res = {'name': 'app', 'domain': 'app.example.org', 'protocol': 'https', 'login': 'none', 'rules': [_group('admins', 'ops')],
                'policy_layers': [{'name': 'master', 'rules': [_group('staff')]}]}
-        rules = cn.authelia_access_control([res], {})['rules']
-        self.assertEqual([r.get('subject') for r in rules if r['policy'] == 'two_factor'],
-                         [[['group:staff', 'group:admins'], ['group:staff', 'group:ops']], [['group:staff']]])
-        self.assertEqual([r['policy'] for r in rules], ['two_factor', 'deny', 'two_factor', 'deny'])
+        rules = cn.authelia_access_control([res])['rules']
+        self.assertEqual([(r['policy'], r.get('subject')) for r in rules],
+                         [('two_factor', [['group:staff', 'group:admins'], ['group:staff', 'group:ops']])])
+        # a rule of the service that asks for no sign-in still asks for the master's
+        rules = cn.authelia_access_control([{**res, 'rules': [*res['rules'], ANYONE]}])['rules']
+        self.assertEqual(sorted(r['subject'] for r in rules), [[['group:staff']], [['group:staff', 'group:admins'], ['group:staff', 'group:ops']]])
         # any signed-in user for the service is still only the master's group
-        rules = cn.authelia_access_control([{**res, 'login': 'authelia', 'rules': [ANYONE]}], {})['rules']
-        self.assertTrue(all(r['policy'] == 'deny' or r['subject'] == [['group:staff']] for r in rules))
+        rules = cn.authelia_access_control([{**res, 'login': 'authelia', 'rules': [ANYONE]}])['rules']
+        self.assertEqual([r['subject'] for r in rules], [[['group:staff']]])
 
     def test_a_layer_names_one_set_of_users_or_groups(self):
         with self.e.ctl.connect() as conn, self.assertRaisesRegex(plans.PlanError, 'different users or groups'):

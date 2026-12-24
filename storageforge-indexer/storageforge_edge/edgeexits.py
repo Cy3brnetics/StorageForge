@@ -362,7 +362,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         try:
             if res['protocol'] in cn.HTTP_PROTOCOLS:
                 if res['signin'] and public:
-                    cn.authelia_access_control([res], lists)       # a sign-in rule Authelia could not tell apart: refused here
+                    cn.authelia_access_control([res])       # policy layers whose sign-ins cannot be asked together: refused here
                 files[f'http/{rname}.conf'] = cn.http_conf(res, lists, now, client)
                 files[f'modsec/{rname}.conf'] = cn.modsec_conf(res, now)
                 if public and res.get('cert', res['domain']) == res['domain']:      # a wildcard's is in dns_certs below
@@ -499,7 +499,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     }
     if pin_resources:
         files[exitpin.FILE] = exitpin.config_text(pin_resources, brand.get(conn)['display_name'] or '')
-    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
+    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,
                                      'devices': len(clients['cfg']['peers']) if clients else 0,
                                      'admin_page': bool(clients and admin),

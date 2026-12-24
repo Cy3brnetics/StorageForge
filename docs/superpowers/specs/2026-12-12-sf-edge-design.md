@@ -477,10 +477,10 @@ Where logging, monitoring and the sign-in depart from the sections below ([docs/
   admins, and their file is sealed (hybrid ML-KEM-1024) to each exit with a portal. Each exit keeps its own second-factor database,
   so a person registers TOTP or a security key on each exit; the one-time codes for that go to a file on the exit
   (`storageforge-edge-exit login codes`), as the exit has no mail server.
-- **Rules into Authelia**: `default_policy: deny`, `two_factor` per rule that needs a sign-in, and a deny after each that names users
-  or groups. A sign-in rule that also matches on what Authelia cannot see (country, ASN, days, hours, hosts, CrowdSec), before a
-  sign-in rule for other people, is refused: the resource is left out of the exit's set and a finding (`signin-blind`) says why,
-  rather than letting Authelia apply the wrong rule. Authelia's path rules see the query string too, so they can only refuse more.
+- **Rules into Authelia**: `default_policy: deny`, and one `two_factor` rule per domain for each set of users and groups its rules ask
+  for. nginx alone picks the rule; it puts a key made from that rule's people last in the URL it asks Authelia about, and Authelia
+  matches on the key only. (Until 2026-12-24 Authelia matched the paths, methods and networks a second time. It reads a path with its
+  query string and saw no country in a list, so it could pick another rule than nginx had, and let that rule's people in.)
 - **Identity headers**: `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a client are always cleared; a resource
   that opts in (`forward_identity`) gets Authelia's. The access log names the user.
 - **White-label**: the portal shows the display name and logo (Authelia's `asset_path`) and no product name; Authelia's own
@@ -1392,7 +1392,7 @@ Every place the code departs from this spec, from the "As built" sections and an
 14. The tunnel-down alert's default is 300 seconds, not 180.
 15. Authelia runs inside the exit's container (a binary copied from the pinned upstream image), not as a container of its own; each
     exit keeps its own second-factor database.
-16. A sign-in rule that also matches on what Authelia cannot see is refused (`signin-blind`) rather than applied wrongly.
+16. A sign-in rule may match on what Authelia cannot see (a country, an hour): Authelia is told which people nginx's rule asks for.
 17. Remote devices: one /20 client network for every exit, IPv4 only; `user` is the device's owner, not a sign-in; private HTTP uses
     the exit's self-signed certificate; the DNS is the exit's own small resolver; a revoked device's row is deleted, with no
     "disabled" state.

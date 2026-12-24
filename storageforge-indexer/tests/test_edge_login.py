@@ -19,6 +19,7 @@ import shutil
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote_plus
 
 from storageforge_edge import authelia, cli, compile_nginx as cn, edgedns, edgelogin, plans
 from storageforge_edge import exit as ex
@@ -128,14 +129,36 @@ class Compile(unittest.TestCase):
         for body in blocks.values():
             self.assertIn('if ($sfp_signin_verdict != allow) { return 403; }', body, 'every location keeps the portal\'s rules')
 
-    def test_a_sign_in_rule_the_sign_in_cannot_tell_from_a_later_one_is_refused(self):
-        rules = [{'action': 'require-group', 'match': {'source': ['any'], 'country': ['DE']}, 'groups': ['de-staff']},
-                 {'action': 'require-group', 'match': {'source': ['any']}, 'groups': ['staff']}]
-        with self.assertRaisesRegex(cn.CompileError, 'rule 1 needs a sign-in and matches by country'):
-            cn.authelia_access_control([res(rules)], {})
-        self.assertIn('signin-blind', [f['code'] for f in cn.findings(res(rules), {})])
-        same = [rules[0], {**rules[1], 'groups': ['de-staff']}]
-        cn.authelia_access_control([res(same)], {})          # the same people either way: nothing to tell apart
+    def test_the_sign_in_asks_for_the_people_of_the_rule_nginx_picked(self):
+        """Authelia never picks a rule itself: it reads a path in its own way (the query string, dots, a #) and sees no country or
+        list, so it could pick an earlier or later rule, for other people. A rule's key is of its people alone."""
+        def group(name, **match):
+            return {'action': 'require-group', 'match': {'source': ['any'], **match}, 'groups': [name]}
+        rules = [group('de-staff', country=['DE']), group('admins', path_regex='^/admin(/|$)'),
+                 {**group('staff'), 'match': {'source': ['@eu']}}, {**group('staff'), 'match': {'source': ['@empty']}}, group('admins')]
+        lists = {'eu': ['country:DE', 'asn:3320', '192.0.2.0/24'], 'empty': []}
+        ac = cn.authelia_access_control([res(rules)])
+        key = {g: cn._ask_key([[f'group:{g}']]) for g in ('de-staff', 'admins', 'staff')}
+        self.assertEqual({r['resources'][0]: r['subject'] for r in ac['rules']},
+                         {rf'\?sfe-rule={k}$': [[f'group:{g}']] for g, k in key.items()})
+        self.assertTrue(all(set(r) == {'domain', 'resources', 'policy', 'subject'} for r in ac['rules']), ac)
+        text = cn.http_conf(res(rules, signin=self.PORTAL), lists, NOW)
+        for i, g in enumerate(('de-staff', 'admins', 'staff', 'staff', 'admins'), 1):
+            self.assertIn(f'    {i} {key[g]};', text)
+        self.assertIn('    set $sfe_ask $sfe_web_ask;', text)
+        self.assertNotIn('signin-blind', [f['code'] for f in cn.findings(res(rules, signin=self.PORTAL), lists)])
+        # the key is last, after anything the visitor sent, so a key in the visitor's own query string is not the one that counts
+        self.assertIn('proxy_set_header X-Original-URL https://$host$request_uri?sfe-rule=$sfe_ask;', cn.common_files()['common/signin-ask.conf'])
+        asked = f'/secret?sfe-rule={key["staff"]}?sfe-rule={key["admins"]}'
+        self.assertEqual([r['subject'] for r in ac['rules'] if re.search(r['resources'][0], asked)], [[['group:admins']]])
+
+    def test_the_way_back_from_the_portal_has_no_key_in_it(self):
+        rx = re.search(r'"~(\^.*sfe-rule.*)" \$sfe_back\$sfe_rest;', cn.main_conf())[1].replace('(?<', '(?P<')
+        for sent in ('/', '/a?b=1&c=2', '/x?sfe-rule=any', '/ü?q=%3F'):
+            for rest in ('', '&rm=GET'):
+                back = 'https://auth.example.test/?rd=' + quote_plus(f'https://web.example.test{sent}')
+                m = re.fullmatch(rx, back + quote_plus('?sfe-rule=0a1b') + rest)
+                self.assertEqual(m['sfe_back'] + (m['sfe_rest'] or ''), back + rest)
 
 
 class Plans(SiteCase):

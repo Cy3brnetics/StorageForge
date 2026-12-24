@@ -425,13 +425,17 @@ class Authelia(unittest.TestCase):
         r = res([{'action': 'allow', 'match': {'source': ['192.0.2.0/24'], 'path': '/api/'}},
                  {'action': 'require-group', 'match': {'source': ['any']}, 'groups': ['admins']},
                  {'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health'}}], login='authelia')
-        ac = cn.authelia_access_control([r], {})
+        ac = cn.authelia_access_control([r])
         self.assertEqual(ac['default_policy'], 'deny')
-        self.assertEqual(ac['rules'][0], {'domain': ['web.example.test'], 'networks': ['192.0.2.0/24'], 'resources': ['^/api/'],
-                                          'policy': 'two_factor'})
-        self.assertEqual(ac['rules'][1], {'domain': ['web.example.test'], 'policy': 'two_factor', 'subject': [['group:admins']]})
-        self.assertEqual(ac['rules'][2], {'domain': ['web.example.test'], 'policy': 'deny'})
-        self.assertEqual(len(ac['rules']), 3, 'an allow-no-login never reaches the sign-in')
+        admins = cn._ask_key([['group:admins']])
+        # by who the rule nginx picked asks for and nothing else: no path, method or network for Authelia to judge in its own way
+        self.assertCountEqual(ac['rules'], [
+            {'domain': ['web.example.test'], 'resources': [r'\?sfe-rule=any$'], 'policy': 'two_factor'},
+            {'domain': ['web.example.test'], 'resources': [rf'\?sfe-rule={admins}$'], 'policy': 'two_factor', 'subject': [['group:admins']]}])
+        text = cn.http_conf({**r, 'signin': {'portal': 'auth.example.test', 'cookie_domain': 'example.test'}}, {}, 1_800_000_000)
+        asked = text[text.index('map $sfe_web_rule $sfe_web_ask {'):].split('}', 1)[0]
+        self.assertEqual(asked.split('{', 1)[1].split('\n')[1:-1], ['    default "";', '    1 any;', f'    2 {admins};'],
+                         'an allow-no-login never reaches the sign-in')
         self.assertEqual(json.loads(cn.authelia_yaml(ac).split('\n', 1)[1])['access_control'], ac)
 
 

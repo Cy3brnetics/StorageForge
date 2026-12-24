@@ -32,11 +32,12 @@ addresses (no any, no country or ASN), the union of them as two more sets: on 44
 is dropped there, since no rule could ever let it through. Port 80 stays open to all: certificates are proved over it (HTTP-01),
 and everything else on it is a redirect to https or a closed connection.
 
-**Users and groups into Authelia** (authelia_access_control): default_policy deny, and per rule that needs a sign-in, a two_factor
-rule for its domain with its addresses, paths and methods, then, when it names users or groups, a deny with the same conditions,
-so a person who is not one of them is refused there instead of falling through to a later rule. Authelia cannot match a country,
-an ASN or a time of day: such a rule is broader in Authelia, but nginx has already checked those, so a request reaches Authelia's
-rule only through nginx's (stricter in Authelia, never looser).
+**Users and groups into Authelia** (authelia_access_control). nginx alone picks the rule. Authelia reads a request's path in its own
+way (with the query string, its dots resolved, past a #) and sees no country, network list or time of day: matching the rule a
+second time there could pick another one, for other people. So nginx tells it who the rule it picked asks for: ${stem}_ask is a key
+made from those users and groups (_ask_key), put at the very end of the URL Authelia is asked about, where nothing the visitor sends
+can follow it. Authelia's rules are one per domain and key, two_factor for those people; default_policy is deny, so a request with
+no key, or one of another set of rules, lets nobody in. The key is taken out of the address the portal sends the visitor back to.
 
 **The sign-in (phase 6).** An exit with a portal (login_conf) serves Authelia's portal on that domain, with its own WAF, rate limit
 and access (the sources of the exit's sign-in rules), and proxies it to the exit's own Authelia on 127.0.0.1 over TLS. A resource
@@ -96,7 +97,7 @@ SIGNIN_PATHS = '"^/api/(firstfactor|secondfactor|reset-password)(/|$)"'
 # Authelia's portal files (4.39): its scripts and styles under /static/, its translations, and the few files at the top
 PORTAL_ASSETS = '"^/(static/|locales/|favicon\\.ico$|logo\\.png$|manifest\\.json$|robots\\.txt$)"'
 IDENTITY = ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email')
-NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec', 'device', 'user')   # what a rule can match that Authelia cannot see
+ASK = 'sfe-rule'                  # the last thing in the URL Authelia is asked about: who the rule nginx picked asks for (_ask_key)
 HTTP_PROTOCOLS = ('http', 'https')
 CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not allowed', 408: 'Too slow', 413: 'Too large',
          414: 'Too long', 429: 'Too many requests', 500: 'Something went wrong', 502: 'Not reachable', 503: 'Not available',
@@ -570,18 +571,22 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
     has_targets = bool(res.get('targets'))
     audience = res['audience']
     public = audience in ('public', 'both')
+    login_mode = res.get('login') or 'none'
+    layer_login = any(_policy_verdict_of(x, stream=False) == 'login'
+                      for layer in (res.get('policy_layers') or []) for x in layer.get('rules') or [])
+    login = layer_login or any(verdict_of(x, login_mode) == 'login' for x in res['rules'])
     out = [f'# resource {name} ({res["protocol"]}://{domain if public else private_name(name)}): written by the edge controller. '
            'Deny by default: what no rule below allows is refused.',
            rule_blocks(stem, res['rules'], lists, res.get('login') or 'none', clients=res.get('clients'),
                        policy_layers=res.get('policy_layers')),
            f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};']
+    signin = public and bool(res.get('signin')) and login
+    if signin:
+        out.append('\n'.join(['# who the rule that decided asks for: what the sign-in is told', f'map ${stem}_rule ${stem}_ask {{', '    default "";',
+                              *(f'    {i} {_ask_key(s)};' for i, s in _asks(res).items()), '}']))
     if has_targets:
         out.append(upstream(stem, res).rstrip('\n'))
     scheme = 'https' if res['protocol'] == 'https' else 'http'
-    login_mode = res.get('login') or 'none'
-    layer_login = any(_policy_verdict_of(x, stream=False) == 'login'
-                      for layer in (res.get('policy_layers') or []) for x in layer.get('rules') or [])
-    login = layer_login or any(verdict_of(x, login_mode) == 'login' for x in res['rules'])
     has_pin = any(verdict_of(x, login_mode) == 'pin' for x in res['rules'])
     pin_on = bool(res.get('pin_configured')) and has_pin
     gate, page = f'{stem}_verdict', pin_page_rules(res['rules'], login_mode, res.get('policy_layers')) if pin_on else None
@@ -626,7 +631,8 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
                 f'    ssl_certificate @CERTS@/{res["cert"]}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{res["cert"]}/key.pem;',
                 f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
                 f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
-        signin = bool(res.get('signin')) and login
+        if signin:
+            out.append(f'    set $sfe_ask ${stem}_ask;')
         if pin_on:
             out += ['    location = /.sfe-pin-check {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
                     '        include @CONF@/common/pin-ask.conf;', '    }',
@@ -1045,6 +1051,12 @@ http {
     map $http_upgrade $sfe_connection { default upgrade; "" ""; }
     # the path asked for, as sent and without the query string: what the logs show (an error page's internal redirect changes $uri)
     map $request_uri $sfe_path { "~^(?<sfe_p>[^?]*)" $sfe_p; default "-"; }
+    # where the sign-in sends a visitor: the portal, with the address to come back to, less the key signin-ask.conf put at its end
+    map $upstream_http_location $sfe_portal {
+        volatile;
+        default $upstream_http_location;
+        "~^(?<sfe_back>.*)%3Fsfe-rule%3D[0-9a-z]*(?<sfe_rest>&.*)?$" $sfe_back$sfe_rest;
+    }
     # one JSON line per request: never the query string, a cookie or an Authorization header; the path is $sfe_path, without the query
     log_format sfe_json escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","method":"$request_method",'
         '"host":"$host","path":"$sfe_path","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
@@ -1155,7 +1167,8 @@ def common_files(peers: bool = False) -> dict[str, str]:
         'common/identity-on.conf': '# the signed-in identity, from the sign-in\'s answer only (a resource that asked for it): what a visitor sent\n'
                                    '# in these headers is never copied\n'
                                    + ''.join(f'proxy_set_header {h} $sfe_{h.split("-")[1].lower()};\n' for h in IDENTITY),
-        'common/signin-ask.conf': '# the question to the exit\'s Authelia (its auth-request endpoint): the request, never its body or credentials\n'
+        'common/signin-ask.conf': '# the question to the exit\'s Authelia (its auth-request endpoint): the request, never its body or credentials.\n'
+                                  '# Last in the URL, after all the visitor sent: who the rule nginx picked asks for (Authelia\'s rules match that alone)\n'
                                   f'proxy_pass https://{SIGNIN}/api/authz/auth-request;\n'
                                   'proxy_pass_request_body off;\n'
                                   'proxy_http_version 1.1;\n'
@@ -1163,7 +1176,7 @@ def common_files(peers: bool = False) -> dict[str, str]:
                                   'proxy_set_header Connection "";\n'
                                   'proxy_set_header Host $host;\n'
                                   'proxy_set_header X-Original-Method $request_method;\n'
-                                  'proxy_set_header X-Original-URL https://$host$request_uri;\n'
+                                  f'proxy_set_header X-Original-URL https://$host$request_uri?{ASK}=$sfe_ask;\n'
                                   'proxy_set_header X-Forwarded-For $remote_addr;\n'
                                   'proxy_set_header X-Forwarded-Proto https;\n'
                                   'proxy_set_header X-Forwarded-Host $host;\n'
@@ -1177,7 +1190,7 @@ def common_files(peers: bool = False) -> dict[str, str]:
                                      'auth_request_set $sfe_groups $upstream_http_remote_groups;\n'
                                      'auth_request_set $sfe_name $upstream_http_remote_name;\n'
                                      'auth_request_set $sfe_email $upstream_http_remote_email;\n'
-                                     'auth_request_set $sfe_signin $upstream_http_location;\n'
+                                     'auth_request_set $sfe_signin $sfe_portal;\n'
                                      'error_page 401 =302 $sfe_signin;\n'
                                      'include @CONF@/common/errors.conf;\n',
         'common/signin-proxy.conf': '# the portal, to the exit\'s Authelia\n'
@@ -1475,55 +1488,41 @@ def lockdown_ruleset(boot: dict | None = None) -> str:
 
 
 # ── Authelia ─────────────────────────────────────────────────────────
-def authelia_access_control(resources: list[dict], lists: dict) -> dict:
-    """Authelia's access_control for the resources' users and groups: default_policy deny, one two_factor rule per rule nginx sends
-    to the sign-in, followed by a deny with the same conditions when it names users or groups."""
+def authelia_access_control(resources: list[dict]) -> dict:
+    """Authelia's access_control for the resources' users and groups: default_policy deny, and per domain one two_factor rule for each
+    set of people its rules ask for, matched by the key nginx puts at the end of the URL (_ask_key) and by nothing else."""
     rules = []
     for res in sorted(resources, key=lambda r: r['name']):
         if res['protocol'] not in HTTP_PROTOCOLS:
             continue
-        login = res.get('login') or 'none'
-        # every layer must be met: its users and groups are asked for together with (and not instead of) the resource's own
-        layer_who = [who for who in (layer_subject(x.get('rules') or [], x.get('name') or 'policy') for x in res.get('policy_layers') or [])
-                     if who is not None]
-        logins = [(i, r) for i, r in enumerate(res.get('rules') or [], 1) if verdict_of(r, login) == 'login']
-        for k, (i, r) in enumerate(logins):
-            blind = [f for f in NGINX_ONLY if (r.get('match') or {}).get(f)]
-            later = [j for j, x in logins[k + 1:] if _subject(x) != _subject(r)]
-            if blind and later:
-                # Authelia would take rule i for requests nginx gave to rule j, and let i's users in where j's should decide
-                raise CompileError(f'{res["name"]}: rule {i} needs a sign-in and matches by {", ".join(blind)}, which the sign-in cannot '
-                                   f'see, and rule {later[0]} after it needs a sign-in for other users or groups: the sign-in would '
-                                   f'use rule {i} for both. Put rule {later[0]} first, or tell them apart by path or address')
-        # what a layer alone sends to the sign-in matches none of the resource's sign-in rules: it comes last
-        for i, r in [*logins, *([(0, {'action': 'allow', 'match': {}})] if layer_who else [])]:
-            m = r.get('match') or {}
-            cond: dict = {'domain': [res['domain']]}
-            src = m.get('source') or []
-            if src and 'any' not in src:
-                nets, _, _ = _source_parts(src, lists)
-                if nets:
-                    cond['networks'] = nets
-            res_rx = []
-            if m.get('path'):
-                res_rx.append('^' + re.escape(m['path']))
-            if m.get('path_exact'):
-                res_rx.append('^' + re.escape(m['path_exact']) + r'(?:\?.*)?$')
-            if m.get('path_regex'):
-                res_rx.append(m['path_regex'])
-            if res_rx:
-                cond['resources'] = res_rx
-            if m.get('methods'):
-                cond['methods'] = list(m['methods'])
-            # Authelia reads the outer list as or, each inner one as and
-            sets = [s for s in (*layer_who, _subjects(r)) if s]
-            subject = [list(dict.fromkeys(x)) for x in itertools.product(*sets)] if sets else []
-            if subject:
-                rules.append({**cond, 'policy': 'two_factor', 'subject': subject})
-                rules.append({**cond, 'policy': 'deny'})
-            else:
-                rules.append({**cond, 'policy': 'two_factor'})
+        for key, subject in sorted({_ask_key(s): s for s in _asks(res).values()}.items()):
+            rules.append({'domain': [res['domain']], 'resources': [rf'\?{ASK}={key}$'], 'policy': 'two_factor',
+                          **({'subject': subject} if subject else {})})
     return {'default_policy': 'deny', 'rules': rules}
+
+
+def _asks(res: dict) -> dict[int, list[list[str]]]:
+    """Per rule (1-based) that can end in a sign-in, its own or a policy layer's: who may pass, as Authelia's subject (the outer list is
+    or, each inner one and); empty is anyone who signed in. Every layer must be met: its users and groups are asked for together with
+    (and not instead of) the resource's own."""
+    login = res.get('login') or 'none'
+    layer_who = [who for who in (layer_subject(x.get('rules') or [], x.get('name') or 'policy') for x in res.get('policy_layers') or [])
+                 if who is not None]
+    out = {}
+    for i, r in enumerate(res.get('rules') or [], 1):
+        verdict = verdict_of(r, login)
+        if verdict == 'login' or (verdict == 'allow' and layer_who):
+            sets = [s for s in (*layer_who, _subjects(r)) if s]
+            out[i] = [list(dict.fromkeys(x)) for x in itertools.product(*sets)] if sets else []
+    return out
+
+
+def _ask_key(subject: list[list[str]]) -> str:
+    """A name for a set of people: the same people give the same key whatever the rule's number, so while a new set of files is swapped
+    in, a key means the same to an nginx and an Authelia that are one set apart, or nothing."""
+    if not subject:
+        return 'any'
+    return hashlib.sha256(json.dumps(sorted(sorted(x) for x in subject)).encode()).hexdigest()[:32]
 
 
 def _subjects(r: dict) -> list[str]:
@@ -1558,13 +1557,13 @@ def authelia_yaml(ac: dict) -> str:
 def findings(res: dict, lists: dict) -> list[dict]:
     """What wants a look on one resource: the shared engine's findings (public to everyone, allow-no-login on more than one path,
     shadowed rules, empty lists), and the exit's: no allow at all, a sign-in with no portal on the exit, GeoIP that fails closed,
-    and a sign-in rule the sign-in cannot tell from a later one."""
+    and policy layers whose sign-ins cannot be asked together."""
     rules = res.get('rules') or []
     out = accessrules.findings(f'edge:{res["name"]}', rules, lists)
     if not any(r['action'] in accessrules.ALLOWS for r in rules):
         out.insert(0, {'level': 'note', 'rule': None, 'code': 'nobody', 'text': 'deny by default: no rule allows anyone, so it serves nobody'})
     try:
-        authelia_access_control([{**res, 'protocol': res.get('protocol') or 'https', 'domain': res.get('domain') or 'x.invalid'}], lists)
+        authelia_access_control([{**res, 'protocol': res.get('protocol') or 'https', 'domain': res.get('domain') or 'x.invalid'}])
     except CompileError as exc:
         out.append({'level': 'warn', 'rule': None, 'code': 'signin-blind', 'text': str(exc).split(': ', 1)[-1]})
     login = res.get('login') or 'none'

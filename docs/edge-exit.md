@@ -196,7 +196,7 @@ allow these groups after sign-in, or deny (a 403, or the connection closed with 
 | shadowed | a rule after one that matches everything |
 | serves nobody | no rule allows anyone |
 | needs a sign-in, no portal | a rule needs a sign-in and the resource's exit has no sign-in portal: it refuses (403) until it has one |
-| the sign-in cannot tell | a rule that needs a sign-in and also matches on a country, network, day, hour, host or CrowdSec comes before a sign-in rule for other people: the sign-in cannot see those, so the exit leaves the resource out of its set |
+| the sign-in cannot tell | two policy layers' sign-in rules cannot be asked for together: the exit leaves the resource out of its set |
 | not under the portal | the resource's domain is not under the portal's cookie domain: its sign-in rules refuse (403) |
 | fails closed | a deny by country or ASN: an address the GeoIP databases do not know is denied by it too |
 
@@ -250,8 +250,10 @@ own Authelia (inside the exit's container, on 127.0.0.1 over TLS, as its own use
         storageforge-edge login user list | passwd alice | remove alice
 
    The users file is sealed (hybrid ML-KEM-1024) to each exit that has a portal, and sent with its next set; each change publishes.
-3. Write the rules: `{"action": "require-group", "groups": ["staff"]}`, or an allow with `"users"` or `"groups"`. They become the
-   portal's `access_control` with `default_policy: deny`, `two_factor` for each rule and a deny after each rule naming people.
+3. Write the rules: `{"action": "require-group", "groups": ["staff"]}`, or an allow with `"users"` or `"groups"`. nginx picks
+   the rule, and tells the exit's Authelia which users and groups that rule asks for; Authelia's `access_control` holds only those sets
+   of people (`two_factor` for each, `default_policy: deny`) and never judges a path, address or country itself. So a rule may match by
+   country, list or hour whatever sign-in rules follow it.
 
 Signing in takes a password and a second factor (TOTP or a security key), registered per exit on its portal. Registering asks for a
 one-time code Authelia sends by mail; there is no mail server on the exit, so it is written to a file the operator reads:

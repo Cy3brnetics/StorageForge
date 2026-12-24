@@ -4,6 +4,8 @@
                     the first rule that matches decides, no rule matching is deny, a close is no answer at all; the WAF blocks; a
                     target that is down is passed over; no log holds a request body; with GeoIP databases, rules by country and
                     network decide, and an address the databases do not know is denied by a deny
+    SignInPicks     the exit's nginx and its Authelia together: people signed in with two factors get what the rule nginx picked gives
+                    them, however the request is written (a query string, dots, a #), and with lists that hold countries or nothing
     AutheliaTakes   the access_control the controller writes for an exit, read by the pinned Authelia's validate-config
     Pebble          acme.sh in the image getting a certificate from Pebble (Let's Encrypt's test authority) over HTTP-01 through
                     the exit's own nginx
@@ -29,6 +31,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from storageforge_edge import compile_nginx as cn
 from storageforge_edge import exit as ex
@@ -132,8 +135,9 @@ class DockerCase(unittest.TestCase):
         self.fail(f'{what} did not happen in {seconds} s')
 
 
-@unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
-class RulesInNginx(DockerCase):
+class ServedCase(DockerCase):
+    SERVE = SERVE
+
     def serve(self, files: dict, databases: dict | None = None) -> str:
         folder = self.tmp / 'set' / 'exit'
         for rel, text in files.items():
@@ -145,7 +149,7 @@ class RulesInNginx(DockerCase):
         name = self.run_container('exit', 2, '--read-only', '--tmpfs', '/tmp', '--tmpfs', '/run/storageforge-edge-exit:mode=0711',
                                   '--tmpfs', '/var/lib/storageforge-edge-exit:mode=0700', '--tmpfs', '/etc/storageforge-edge',
                                   '--tmpfs', '/var/log/storageforge-edge-exit:mode=0755', '-v', f'{self.tmp / "set"}:/set:ro',
-                                  '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', '--entrypoint', PY, IMAGE, '-c', SERVE)
+                                  '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', '--entrypoint', PY, IMAGE, '-c', self.SERVE)
         self.wait_for('the exit\'s nginx listening',
                       lambda: docker('exec', name, 'sh', '-c', 'test -s /run/storageforge-edge-exit/nginx.pid', check=False).returncode == 0
                       or docker('inspect', '-f', '{{.State.Running}}', name, check=False).stdout.strip() == 'false')
@@ -157,6 +161,9 @@ class RulesInNginx(DockerCase):
     def logs(self, name):
         return docker('exec', name, 'sh', '-c', 'cat /var/log/storageforge-edge-exit/*', check=False).stdout
 
+
+@unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class RulesInNginx(ServedCase):
     def test_first_match_default_deny_close_waf_and_failover(self):
         P = self.prefix
         c1, c2, c3, c4, c5 = (f'{P}.{n}' for n in (21, 22, 23, 24, 25))
@@ -249,6 +256,118 @@ class RulesInNginx(DockerCase):
                              {('21', 'DE', '64500', 'Sample One'), ('22', 'RU', '64512', 'Sample Two'), ('23', '', '', '')}, log)
 
 
+# the exit's Authelia, as the exit runs it, with the test's users in place of the ones a controller seals
+SIGNIN = """
+import pathlib
+from storageforge_edge import exit as e
+e.signin_users = lambda *a, **k: pathlib.Path('/set/users.yml').read_bytes()
+""" + SERVE.replace("e.AuditSink()", "e.AuditSink()\nsignin = e.Signin(state)\nprint(signin.sync(files), flush=True)")
+
+# people at a raw client (no browser or curl sends a # or keeps /../): each signs in at the portal, then asks; [status, body or Location]
+PEOPLE = r'''
+import base64, hashlib, hmac, http.client, http.cookies, json, socket, ssl, struct, sys, time
+ip, people = sys.argv[1], json.loads(sys.argv[2])
+ctx = ssl._create_unverified_context()
+def ask(host, method, target, jar, body=None):
+    c = http.client.HTTPSConnection(host, timeout=20, context=ctx)
+    c.sock = ctx.wrap_socket(socket.create_connection((ip, 443), 20), server_hostname=host)
+    data = json.dumps(body).encode() if body else b''
+    c.putrequest(method, target)
+    for k, v in {'Content-Type': 'application/json', 'Content-Length': str(len(data)), 'Accept': 'text/html', 'Origin': f'https://{host}',
+                 **({'Cookie': '; '.join(f'{k}={v}' for k, v in jar.items())} if jar else {})}.items():
+        c.putheader(k, v)
+    c.endheaders(data)
+    r = c.getresponse()
+    for h in r.headers.get_all('Set-Cookie') or []:
+        for m in http.cookies.SimpleCookie(h).values():
+            jar[m.key] = m.value
+    return [r.status, r.headers.get('Location') or r.read()[:300].decode(errors='replace')]
+def totp(secret):
+    h = hmac.new(base64.b32decode(secret + '=' * (-len(secret) % 8)), struct.pack('>Q', int(time.time()) // 30), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return '%06d' % ((struct.unpack('>I', h[o:o + 4])[0] & 0x7fffffff) % 1000000)
+out = {}
+for who, (password, secret, targets) in people.items():
+    jar = {}
+    if secret:
+        for path, body in (('/api/firstfactor', {'username': who, 'password': password, 'keepMeLoggedIn': False}),
+                           ('/api/secondfactor/totp', {'token': totp(secret)})):
+            got = ask('auth.example.test', 'POST', path, jar, body)
+            if got[0] != 200:
+                sys.exit(f'{who} {path}: {got}')
+    out[who] = [ask('web.example.test', 'GET', t, jar) for t in targets]
+print(json.dumps(out))
+'''
+
+
+@unittest.skipUnless(shutil.which('docker') and IMAGE, 'needs docker and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class SignInPicks(ServedCase):
+    SERVE = SIGNIN
+
+    def test_people_get_what_the_rule_nginx_picked_gives_them(self):
+        from storageforge_edge import authelia
+        def group(name, source='any', **match):
+            return {'action': 'require-group', 'match': {'source': [source], **match}, 'groups': [name]}
+        lists = {'eu': ['country:DE'], 'empty': []}
+        portal = {'portal': 'auth.example.test', 'cookie_domain': 'example.test'}
+        now = int(time.time())
+        self.run_container('t1', 10, '--read-only', '--entrypoint', PY, IMAGE, '-c', TARGET, 't1')
+        # the WAF only looks (detect): what is refused here is refused by the rules
+        web = {'name': 'web', 'domain': 'web.example.test', 'protocol': 'http', 'waf_mode': 'detect', 'detect_until': now + 86400,
+               'login': 'authelia', 'rate_limit': '500r/s', 'signin': portal, 'targets': [{'address': f'{self.prefix}.10', 'port': 8080, 'site': 'a'}],
+               'rules': [group('admins', path_regex='^/admin(/|$)'), group('staff', path_regex=r'\.(css|js)$'), group('admins', path='/secret'),
+                         group('staff', path='/pub/', path_regex=r'\.txt$'), group('admins', path='/pub/'),
+                         group('staff', '@eu', path='/geo'), group('admins', path='/geo'),
+                         group('staff', '@empty', path='/none'), group('admins', path='/none'),
+                         {'action': 'allow', 'match': {'source': ['any']}}]}
+        files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages(''),
+                 'http/web.conf': cn.http_conf(web, lists, now), 'modsec/web.conf': cn.modsec_conf(web, now),
+                 'http/_signin.conf': cn.portal_conf(portal, [web], lists), 'modsec/_signin.conf': cn.portal_modsec_conf(portal, now),
+                 'authelia/access_control.yml': cn.authelia_yaml(cn.authelia_access_control([web])),
+                 'authelia/login.json': json.dumps({**portal, 'name': '', 'logo': '', 'favicon': '', 'users': None}),
+                 'certs.json': json.dumps({'domains': [{'domain': 'web.example.test'}, {'domain': 'auth.example.test'}]})}
+        password = 'a long enough password'
+        groups = {'alice': 'admins', 'bob': 'staff'}
+        (self.tmp / 'set').mkdir()
+        (self.tmp / 'set' / 'users.yml').write_text(json.dumps({'users': {
+            who: {'displayname': who, 'email': f'{who}@example.test', 'password': authelia.hash_password(password), 'groups': [g]}
+            for who, g in groups.items()}}))
+        exit_ = self.serve(files)
+        secrets_ = {}
+
+        def ready(who):
+            got = docker('exec', exit_, 'storageforge-edge-exit', 'login', 'totp', who, check=False)
+            if 'secret=' in got.stdout:
+                secrets_[who] = got.stdout.split('secret=')[1].split('&')[0].split("'")[0].strip()
+            return who in secrets_
+        self.wait_for('Authelia answering', lambda: docker('exec', exit_, PY, '-c', "import socket; socket.create_connection(('127.0.0.1', 9091), 2)",
+                                                            check=False).returncode == 0)
+        for who in groups:
+            self.wait_for(f'a TOTP secret for {who}', lambda: ready(who))
+        staff = cn._ask_key([['group:staff']])
+        table = {   # what is asked: who gets it
+            '/admin': 'alice', '/admin?x': 'alice', '/admin/': 'alice', '/admin/.': 'alice', '/admin/x#/../../public': 'alice',
+            '/secret': 'alice', '/secret/x?y=.css': 'alice', f'/secret/x?sfe-rule={staff}': 'alice', '/secret/x?sfe-rule=any': 'alice',
+            '/secret/x#/../../a.css': 'alice', '/site.css': 'bob', '/site.css?v=1': 'bob',
+            '/pub/a': 'alice', '/pub/a?b=.txt': 'alice', '/pub/a.txt': 'bob', '/geo': 'alice', '/none': 'alice',
+            '/': 'both', '/public?a=1&b=2': 'both'}
+        targets = list(table)
+        got = docker('run', '--rm', '--name', f'{self.net}-people', '--network', self.net, '--ip', f'{self.prefix}.21', '--entrypoint', PY, IMAGE,
+                     '-c', PEOPLE, f'{self.prefix}.2', json.dumps({
+                         **{who: [password, secrets_[who], targets] for who in groups}, 'nobody': ['', '', targets]}), check=False)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr + docker('logs', exit_, check=False).stdout[-3000:])
+        got = json.loads(got.stdout.strip().splitlines()[-1])
+        for who in groups:
+            self.assertEqual({t: s for t, (s, _) in zip(targets, got[who])}, {t: 200 if w in (who, 'both') else 403 for t, w in table.items()}, who)
+            for t, (status, body) in zip(targets, got[who]):
+                if status == 200:
+                    self.assertTrue(body.startswith(f'target t1 GET {t} user='), f'the target is sent what was asked: {body}')
+        # nobody signed in: to the portal, which sends them back to what they asked, with nothing of the exit's in it
+        for t, (status, where) in zip(targets, got['nobody']):
+            self.assertEqual(status, 302, t)
+            self.assertEqual(parse_qs(urlsplit(where).query)['rd'], [f'https://web.example.test{t}'.replace('#', '%23')])
+
+
 @unittest.skipUnless(shutil.which('docker'), 'needs docker')
 class AutheliaTakes(unittest.TestCase):
     def test_the_pinned_authelia_takes_the_exit_access_control(self):
@@ -257,14 +376,13 @@ class AutheliaTakes(unittest.TestCase):
         from storageforge_edge import authelia
         if docker('image', 'inspect', AUTHELIA_IMAGE, check=False).returncode != 0:
             self.skipTest('the pinned Authelia image is not here (test_edge_authelia pulls it)')
-        lists = {'office': ['192.0.2.0/24', '2001:db8::/32']}
         res = [{'name': 'web', 'domain': 'web.example.test', 'protocol': 'https', 'login': 'authelia',
                 'rules': [{'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health'}},
                           {'action': 'allow', 'match': {'source': ['@office'], 'path': '/api/', 'methods': ['GET', 'POST']}},
                           {'action': 'require-group', 'match': {'source': ['any'], 'path_regex': '^/admin(/|$)'}, 'groups': ['admins']},
                           {'action': 'allow', 'match': {'source': ['any'], 'users': ['alice'], 'groups': ['staff']}}]},
                {'name': 'none', 'domain': 'none.example.test', 'protocol': 'http', 'rules': []}]
-        ac = cn.authelia_access_control(res, lists)
+        ac = cn.authelia_access_control(res)
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / 'data'
             code, _, err = run_cli('--data', str(data), 'init', '--domain', 'edge.example.test', '--port', '8470', '--admin', 'alice',
