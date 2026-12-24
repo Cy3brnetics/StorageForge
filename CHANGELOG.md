@@ -9,6 +9,7 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
   - **Paths:** with `^/admin(/|$)` for admins before a wider sign-in rule, `/admin?x` let anyone signed in open `/admin`. With `\.css$` for staff before an admins rule, `/secret?x=.css` let staff open any path.
   - **Lists:** a list's countries and networks (ASNs) were left out of Authelia's rule, and an empty list, which matches nobody in nginx, matched everyone there.
   - **Now** nginx alone picks the rule and tells Authelia only which people it asks for. A rule by country, day or hour may come before a sign-in rule for other people, which was refused before. Exits get the fix with the next set the updated controller publishes. [The sign-in](docs/edge-exit.md#the-sign-in)
+- **A password alone no longer gets past the web UI's second factor.** The sign-in service lets one factor through to a person's own confirmation code (`/account/code`) and nowhere else, but the proxy, the sign-in service and the app read a crafted request target as different paths. With someone's password and a raw HTTP client, `/api/hosts#/../../account/code` opened `/api/hosts` with that person's role. What needs a fresh confirmation (consoles, starting deploys, keys, accounts) stayed closed. The proxy now refuses a target with a `#`, and hands the two one-factor paths to the app by name. Since 0.6.14, on every branch; SF Files' own sign-in was not affected.
 
 ## 0.6.17 — 2026-12-21
 
