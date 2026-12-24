@@ -2,6 +2,14 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Security
+- **SF Edge: a signed-in visitor no longer gets past an exit's rules for another group.** nginx picked the access rule and then the exit's Authelia picked one again, reading the request in its own way, so the two could differ. This needed a resource with sign-in rules for different users or groups.
+  - **Paths:** with `^/admin(/|$)` for admins before a wider sign-in rule, `/admin?x` let anyone signed in open `/admin`. With `\.css$` for staff before an admins rule, `/secret?x=.css` let staff open any path.
+  - **Lists:** a list's countries and networks (ASNs) were left out of Authelia's rule, and an empty list, which matches nobody in nginx, matched everyone there.
+  - **Now** nginx alone picks the rule and tells Authelia only which people it asks for. A rule by country, day or hour may come before a sign-in rule for other people, which was refused before. Exits get the fix with the next set the updated controller publishes. [The sign-in](docs/edge-exit.md#the-sign-in)
+
 ## 0.6.17 — 2026-12-21
 
 ### Added

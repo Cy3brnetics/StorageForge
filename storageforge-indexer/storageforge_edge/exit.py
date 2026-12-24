@@ -1921,7 +1921,7 @@ def sample_set(now: int | None = None) -> dict[str, str]:
         'version': 1, 'exit': 'selftest', 'iface': 'sfc-0123abcd', 'address': client['address'], 'prefix': 24, 'port': 51821,
         'range': client['range'], 'names': {'git.edge.internal': client['address'], 'nas.edge.internal': client['address']},
         'peers': []})
-    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([web, app], lists))
+    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([web, app]))
     files['http/_signin.conf'] = cn.portal_conf(portal, [web, app], lists)
     files['modsec/_signin.conf'] = cn.portal_modsec_conf(portal, now)
     files['authelia/login.json'] = json.dumps({'portal': portal['portal'], 'cookie_domain': portal['cookie_domain'], 'name': '',
