@@ -438,6 +438,17 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(self.page.is_visible('#netscanview'))
         self.assertEqual(self.errors, [])
 
+    def test_the_firewall_menu_is_drawn_when_its_script_arrives_after_the_account(self):
+        """/api/me can answer before the scripts after manage.js have loaded; the menu was then left out for good."""
+        def late(route):
+            time.sleep(1)
+            route.continue_()
+        self.page.route('**/winbox.js*', late)
+        self.page.goto(self.base + '/manage')
+        self.page.wait_for_selector('#mgnav button')
+        self.page.wait_for_selector('#wbnav button:has-text("Network Scan")', timeout=5000)
+        self.assertEqual(self.errors, [])
+
     def test_the_planner_and_search_pages_load(self):
         for path in ('/planner', '/search'):
             self.page.goto(self.base + path)

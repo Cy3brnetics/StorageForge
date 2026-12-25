@@ -14,6 +14,8 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 - **The key enclave's kernel is Linux 6.18.71** (from 6.18.68), for kernel vulnerabilities published since, and its VEX is made anew. The one mainline commit it carried is in that release and is no longer applied. The image's hashes change: where `STORAGEFORGE_ENCLAVE_IMAGE` pins the image's digest, pin the new one, and where `STORAGEFORGE_ENCLAVE_SIGNERS` is set, the new image needs its `SHA256SUMS.sig`, or the enclave is not started. Keys and the vault do not change. [Key enclave](docs/security.md#key-enclave)
 
 ### Fixed
+- **The Network page's sidebar keeps its firewall menu on a slow connection.** When the account's details arrived before the page's last scripts, the menu was left out until
+  the page was loaded again.
 - **Installing a key with a password works from a virtualenv that is not activated.** The password helper (`storageforge-askpass`) was looked for on `PATH` only; it is now also found beside the Python that runs StorageForge.
 
 ## 0.6.17 — 2026-12-21
