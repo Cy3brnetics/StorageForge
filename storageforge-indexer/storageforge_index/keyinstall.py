@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -29,9 +30,10 @@ class InstallError(RuntimeError):
 
 
 def askpass_path() -> str:
-    path = shutil.which('storageforge-askpass')
+    beside = Path(sys.executable).parent / 'storageforge-askpass'      # in a virtualenv that is not activated, only there
+    path = shutil.which('storageforge-askpass') or (str(beside) if os.access(beside, os.X_OK) else None)
     if not path:
-        raise InstallError('storageforge-askpass is not on PATH; install the package (pip install .)')
+        raise InstallError('storageforge-askpass is not on PATH or beside this Python; install the package (pip install .)')
     return path
 
 
