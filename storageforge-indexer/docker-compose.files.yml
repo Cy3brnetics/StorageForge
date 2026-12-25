@@ -26,7 +26,7 @@ services:
     build:
       context: .
       target: files
-    image: storageforge-files:0.6.17
+    image: storageforge-files:0.6.17.1
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -67,7 +67,7 @@ services:
     build:
       context: .
       target: filesscan
-    image: storageforge-filesscan:0.6.17
+    image: storageforge-filesscan:0.6.17.1
     restart: unless-stopped
     user: "10005:10004"            # its own user; the group of SF Files' user, so SF Files may use the socket (0660)
     read_only: true
@@ -119,7 +119,7 @@ services:
     build:
       context: .
       target: filesproxy
-    image: storageforge-filesproxy:0.6.17
+    image: storageforge-filesproxy:0.6.17.1
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
