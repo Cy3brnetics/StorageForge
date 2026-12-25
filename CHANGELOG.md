@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.17.1 — 2026-12-24
 
 ### Security
 - **SF Edge: a signed-in visitor no longer gets past an exit's rules for another group.** nginx picked the access rule and then the exit's Authelia picked one again, reading the request in its own way, so the two could differ. This needed a resource with sign-in rules for different users or groups.

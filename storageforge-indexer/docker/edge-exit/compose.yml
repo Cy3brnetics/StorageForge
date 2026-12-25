@@ -31,8 +31,8 @@
 #   STORAGEFORGE_EDGE_WG_PORT       the edge network's UDP port (required)
 #   STORAGEFORGE_EDGE_CROWDSEC_KEY  the CrowdSec bouncer key, 64 hex digits (required; step 2 makes one)
 #   STORAGEFORGE_EDGE_TOKEN_FILE    the token's file on this machine (default ./edge-exit.token)
-#   STORAGEFORGE_EDGE_EXIT_IMAGE    the image (default storageforge-edgeexit:0.6.17, built from this repository's Dockerfile)
-#   STORAGEFORGE_EDGE_WORKER_IMAGE  the edge functions' image (default storageforge-edgeworker:0.6.17, the same Dockerfile)
+#   STORAGEFORGE_EDGE_EXIT_IMAGE    the image (default storageforge-edgeexit:0.6.17.1, built from this repository's Dockerfile)
+#   STORAGEFORGE_EDGE_WORKER_IMAGE  the edge functions' image (default storageforge-edgeworker:0.6.17.1, the same Dockerfile)
 #   TZ                              the time zone access rules with days and hours are read in (default UTC)
 name: edge-exit
 services:
@@ -40,7 +40,7 @@ services:
     build:
       context: ../..
       target: edgeexit
-    image: ${STORAGEFORGE_EDGE_EXIT_IMAGE:-storageforge-edgeexit:0.6.17}
+    image: ${STORAGEFORGE_EDGE_EXIT_IMAGE:-storageforge-edgeexit:0.6.17.1}
     restart: unless-stopped
     read_only: true
     user: "0:0"            # root, with the capabilities below and no others
@@ -108,7 +108,7 @@ services:
     build:
       context: ../..
       target: edgeworker
-    image: ${STORAGEFORGE_EDGE_WORKER_IMAGE:-storageforge-edgeworker:0.6.17}
+    image: ${STORAGEFORGE_EDGE_WORKER_IMAGE:-storageforge-edgeworker:0.6.17.1}
     restart: unless-stopped
     read_only: true
     user: "10007:10007"
