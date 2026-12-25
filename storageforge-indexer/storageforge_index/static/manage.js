@@ -539,6 +539,8 @@ function mgApplyMapQuery(q) {
 // ── start ───────────────────────────────────────────────────────────
 (async function start() {
   MG.me = await call('/api/me');
+  // the scripts after this one (winbox.js, mapview.js, ...) may still be loading when the account arrives, and what follows needs them
+  if (document.readyState === 'loading') await new Promise((done) => document.addEventListener('DOMContentLoaded', done, { once: true }));
   setMe(MG.me);
   const nav = $('#mgnav');
   for (const [id, label] of VIEWS) if (can(WANT[id])) { const b = el('button', { type: 'button', onclick: () => setView(id) }, label); b.dataset.v = id; nav.append(b); }
