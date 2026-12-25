@@ -44,6 +44,8 @@ import shutil
 import time
 import unittest
 
+from storageforge_edge import tls
+
 from test_edge_exit_image import CLIENT, PY, TARGET, docker
 
 # a browser in a few lines: requests to a host at the exit's address with its SNI, a cookie jar, and TOTP codes from a secret
@@ -242,7 +244,8 @@ class Smoke(unittest.TestCase):
         access = [json.loads(line) for line in docker('exec', n['exit'], 'cat', '/var/log/storageforge-edge-exit/access.json').stdout.splitlines()]
         self.assertTrue(any(a['client'] == f'{P}.21' and a['path'] == '/hello' and a['status'] == 200 and a['rule'] == '1' for a in access))
         self.assertTrue(any(a['client'] == f'{P}.22' and a['path'] == '/' and a['status'] == 403 and a['rule'] == 'default' for a in access))
-        self.assertEqual({a['group'] for a in access if a['tls']}, {'X25519MLKEM768'}, 'the hybrid group, first offered, is what curl here takes')
+        groups = {a['group'] for a in access if a['tls']}
+        self.assertTrue(groups and groups <= set(tls.HYBRIDS), f'a hybrid group, whichever curl\'s OpenSSL prefers: {groups}')
         route = docker('exec', n['exit'], 'storageforge-edge-exit', 'route', 'web', check=False)
         self.assertEqual(route.returncode, 0, route.stdout + route.stderr)
         self.assertIn('self-signed, waiting for the authority', route.stdout, 'no ACME authority on this network: the placeholder serves')

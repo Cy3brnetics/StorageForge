@@ -221,8 +221,81 @@ class Health(SiteCase):
                 {'exit': 'exit1', 'resource': 'files', 'path': 'public', 'ok': False, 'detail': 'HTTP 502: its targets do not answer', 'at': T0 + 70},
                 {'exit': 'exit1', 'resource': 'files', 'path': 'mesh', 'ok': True, 'at': T0 + 70}]}, T0 + 70)
             o = exithealth.observe(conn, T0 + 70)[('exit1', 'files')]
-        self.assertFalse(o['ok'], 'the public path has worked: its 502 is believed, though exit1 is heard from')
+        self.assertEqual((o['probes'][0]['path'], o['probes'][0]['ok']), ('public', False), 'the public path has worked: its 502 is believed')
         self.assertIn('502', o['why'])
+
+    def probes(self, prober, ok, at, exit_='exit1', path='public'):
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            exithealth.take_probes(conn, prober, {'probes': [{'exit': exit_, 'resource': 'files', 'path': path, 'ok': ok, 'detail': 'said', 'at': at}]}, at)
+
+    def alerts(self, now):
+        with self.e.ctl.connect() as conn:
+            return {(a[0], a[1]) for a in exithealth.alerts(conn, now)}
+
+    def run_to(self, t, end, **said):
+        """Every 30 seconds from t to end: both exits heard from, and each prober saying what it says of exit1."""
+        while t <= end:
+            self.heard(exit1=t, exit2=t)
+            for prober, ok in said.items():
+                self.probes(prober, ok, t)
+            got = self.step(t)
+            t += 30
+        return got
+
+    def test_one_exits_word_does_not_take_the_other_out_of_the_records(self):
+        self.run_to(T0, T0, exit2=True)
+        s, h = self.run_to(T0 + 15, T0 + 600, exit2=False)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('up', ['exit1', 'exit2']), 'exit2 alone says so, and exit1 is heard from')
+        self.assertIn('no second prober confirms it', h[('exit1', 'files')]['why'])
+        self.assertIn(('exit-disputed', 'exit1/files'), self.alerts(T0 + 600))
+        self.assertNotIn(('exit-disputed', 'exit1/files'), self.alerts(T0 + 30), 'not for a blip')
+        # the controller reaches it: exit2 is outvoted, and nothing is disputed
+        s, h = self.run_to(T0 + 615, T0 + 900, exit2=False, controller=True)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('up', ['exit1', 'exit2']))
+        self.assertNotIn(('exit-disputed', 'exit1/files'), self.alerts(T0 + 900))
+
+    def test_the_controllers_own_probe_confirms_a_dead_public_address_and_keeps_it_out(self):
+        self.run_to(T0, T0, exit2=True, controller=True)
+        s, h = self.run_to(T0 + 15, T0 + 90, exit2=False, controller=False)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('down', ['exit2']), 'still heard from, and two probers say down')
+        # more than a day later neither public path has answered since: the exit does not come back for that
+        late = T0 + 2 * 86400
+        s, h = self.run_to(late, late + 300, exit2=False, controller=False)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('down', ['exit2']))
+        # it answers the controller again: exit2 alone cannot hold it down
+        s, h = self.run_to(late + 315, late + 600, exit2=False, controller=True)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('up', ['exit1', 'exit2']))
+
+    def test_the_controller_alone_does_not_take_an_exit_out_and_a_silent_exit_needs_no_second_word(self):
+        self.run_to(T0, T0, controller=True)
+        s, h = self.run_to(T0 + 15, T0 + 300, controller=False)
+        self.assertEqual(h[('exit1', 'files')]['state'], 'up', 'the controller lost its own way out')
+        for t in range(T0 + 315, T0 + 700, 15):          # exit1 falls silent
+            self.heard(exit2=t)
+            self.probes('exit2', True, t - 10_000)
+            self.probes('controller', False, t)
+            s, h = self.step(t)
+        self.assertEqual((h[('exit1', 'files')]['state'], s['exits']), ('down', ['exit2']))
+
+    def test_what_the_controller_probes_itself(self):
+        asked = []
+
+        def run(address, port, protocol, domain):
+            asked.append((address, port, protocol, domain))
+            return True, 'HTTP 200'
+        with self.e.ctl.connect() as conn:
+            narrow = exithealth.witness_probes(conn)
+        self.assertEqual(narrow, [], 'its rules let some addresses in only: the gate may drop the controller')
+        self.assertEqual(exithealth.witness(self.e.ctl, T0, run), 0)
+        self.plan('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['any']}}])
+        self.assertEqual(exithealth.witness(self.e.ctl, T0, run), 2)
+        self.assertEqual(sorted(asked), [('198.51.100.9', 443, 'https', 'files.example.org'), ('203.0.113.7', 443, 'https', 'files.example.org')])
+        with self.e.ctl.connect() as conn:
+            self.assertEqual([p['prober'] for p in exithealth.observe(conn, T0)[('exit1', 'files')]['probes']], ['controller'])
+        self.plan('resource-exit', name='files', exits=['exit1'])
+        self.assertEqual(exithealth.witness(self.e.ctl, T0 + 30, run), 0, 'one exit only: heard decides, as before')
+        with self.e.ctl.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM edge_probes WHERE prober = 'controller'").fetchone()[0], 0)
 
     def test_the_settings_and_their_limits(self):
         self.refused('failover-set', 'from 60 to 3600', ttl=30)

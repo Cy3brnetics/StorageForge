@@ -62,6 +62,7 @@ Worked out every minute by `serve` (and `storageforge-edge alerts check`):
 | tunnel down | an exit and a site that should be peers have had no WireGuard handshake | `handshake_seconds` (300) |
 | WAF block spike | a resource's WAF blocked many requests in the last hour, and many times its usual | `waf_spike_min` (50), `waf_spike_factor` (5) |
 | egress dropped | a site connector dropped something one of its targets tried to send out | |
+| exit disputed | one prober alone says an exit is down, and the exit still reports: its records are not changed ([health](edge-exit.md)) | `down_after` (60) |
 | rule matched nothing | an access rule has matched nothing for 30 days | |
 | no sign-in on every path | an allow-no-login rule that does not narrow the path | |
 

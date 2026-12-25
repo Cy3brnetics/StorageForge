@@ -12,6 +12,13 @@
                  the one the gate opens to, a NAT that does not reflect) is a fact about the prober, and its mesh probe stands in.
                  The probes that are fresh (within PROBE_FRESH probe rounds) decide when there are any: down when more than half
                  of the probers say down. With none (one exit only, a UDP resource), heard decides alone.
+    the witness  the controller probes the public address itself (witness), as one more prober: of each resource on two exits or
+                 more that anyone may reach (its rules name no address the gate could keep the controller out by).
+
+**One exit's word is not enough.** An exit that is still heard from is not down because one prober says so: with two exits, one that
+was broken into could otherwise report the other down and take all its visitors. It takes a second prober, which with two exits is
+the controller. Where the controller cannot tell (it has no way out to the exits, or the rules let only some addresses in), the exit
+stays in the records and the exit-disputed alert says so. An exit that is not heard from needs no second word.
 
 A probe refused by the resource's rules proves the exit's proxy, its certificate and its firewall for the resource, not its targets;
 a 502, 503 or 504 says its targets do not answer from that exit.
@@ -42,7 +49,7 @@ import json
 import os
 import time
 
-from . import dnsrecords as dr, edgenet, resourceexits, store
+from . import dnsrecords as dr, edgenet, resourceexits, store, tokens
 
 KEY = 'failover'
 DEFAULTS = {'ttl': 60, 'heard_seconds': 150, 'down_after': 60, 'up_after': 180, 'probe_every': 30}
@@ -53,6 +60,8 @@ FAILOVER_EVERY = 15
 MODES = ('active', 'standby', 'last', 'none')
 BAD_HTTP = (502, 503, 504)
 MAX_PROBES = 500
+WITNESS = tokens.CONTROLLER          # the controller as a prober: a name no exit can have (tokens.check_name)
+WITNESS_WORKERS = 32
 
 
 class HealthError(ValueError):
@@ -104,8 +113,8 @@ def effective_ttl(ttl: int, caps: dict | None) -> int:
 
 # ── probes, as the exits report them (controller.take_logs) ─────────
 def take_probes(conn, prober: str, status: dict, now: int) -> int:
-    """Inside the caller's transaction: the probe results in an exit's status, each for an exit and a resource that exit lists, by
-    another exit. Returns how many were taken."""
+    """Inside the caller's transaction: the probe results in an exit's status (or the controller's own, witness), each for an exit and
+    a resource that exit lists, by another exit. Returns how many were taken."""
     n = 0
     listed = {(r, e) for r, e, _ in resourceexits.all_pairs(conn)}
     for p in ((status or {}).get('probes') or [])[:MAX_PROBES]:
@@ -124,8 +133,55 @@ def take_probes(conn, prober: str, status: dict, now: int) -> int:
     return n
 
 
-def _probe_verdicts(conn, exit_: str, resource: str, now: int, s: dict) -> list[dict]:
-    """[{prober, ok, path, detail}]: each prober's fresh verdict on this exit and resource."""
+def witness_probes(conn) -> list[dict]:
+    """What the controller probes itself: each resource on two exits or more that anyone may reach, at each exit's public address. One
+    whose rules let only some addresses in is left out: a gate that drops the controller would look like a dead exit."""
+    from . import compile_nginx as cn, edgeexits
+    network, lists, open_ = edgenet.load(conn), edgeexits.lists_of(conn), {}
+    out, seen = [], set()
+    for name in edgeexits._members(network):
+        for p in edgeexits.probes_for(conn, network, name):        # between them, every exit but a resource's only one
+            r = p['resource']
+            if (p['exit'], r) in seen or not p['public']:
+                continue
+            seen.add((p['exit'], r))
+            if r not in open_:
+                open_[r] = len(resourceexits.exits_of(conn, r)) > 1 and cn.gate([{'rules': edgeexits.rules_of(conn, r)}], lists) is None
+            if open_[r]:
+                out.append(p)
+    return sorted(out, key=lambda p: (p['resource'], p['exit']))
+
+
+def witness(ctl, now: int | None = None, run=None) -> int:
+    """The controller's own probes of the exits' public addresses, which serve runs every probe_every seconds in a thread of its own.
+    What it no longer probes is forgotten, so an old answer is never held against an exit. Returns how many were taken."""
+    from concurrent.futures import ThreadPoolExecutor
+    if run is None:
+        from .exit import probe as run
+    with ctl.connect() as conn:
+        jobs = witness_probes(conn)[:MAX_PROBES]
+        kept = conn.execute('SELECT 1 FROM edge_probes WHERE prober = ? LIMIT 1', (WITNESS,)).fetchone()
+    if not jobs and not kept:
+        return 0
+    answers = []
+    if jobs:
+        with ThreadPoolExecutor(max_workers=min(WITNESS_WORKERS, len(jobs))) as pool:
+            answers = list(pool.map(lambda p: run(p['public'], p['port'], p['protocol'], str(p['domain'] or '')), jobs))
+    now = int(now if now is not None else time.time())
+    with ctl.connect() as conn, store.tx(conn):
+        asked = {(p['exit'], p['resource']) for p in jobs}
+        for e, r in conn.execute('SELECT exit, resource FROM edge_probes WHERE prober = ?', (WITNESS,)).fetchall():
+            if (e, r) not in asked:
+                conn.execute('DELETE FROM edge_probes WHERE prober = ? AND exit = ? AND resource = ?', (WITNESS, e, r))
+        return take_probes(conn, WITNESS, {'probes': [
+            {'exit': p['exit'], 'resource': p['resource'], 'path': 'public', 'ok': bool(ok), 'detail': str(why), 'at': now}
+            for p, (ok, why) in zip(jobs, answers)]}, now)
+
+
+def _probe_verdicts(conn, exit_: str, resource: str, now: int, s: dict, down_since: int | None = None) -> list[dict]:
+    """[{prober, ok, path, detail, ok_at}]: each prober's fresh verdict on this exit and resource. down_since: since when the exit is
+    down for it. A public path that worked in the day before then is still believed, or an exit down for longer than PUBLIC_TRUST
+    would lose the probes that say so and come back into the records."""
     fresh = now - max(PROBE_FRESH * s['probe_every'], 3 * s['heard_seconds'] // 5)
     rows = {}
     for prober, path, ok, at, detail, ok_at in conn.execute(
@@ -134,10 +190,10 @@ def _probe_verdicts(conn, exit_: str, resource: str, now: int, s: dict) -> list[
     out = []
     for prober, paths in sorted(rows.items()):
         pub, mesh = paths.get('public'), paths.get('mesh')
-        if pub and pub['at'] >= fresh and pub['ok_at'] and now - pub['ok_at'] <= PUBLIC_TRUST:
-            out.append({'prober': prober, 'ok': pub['ok'], 'path': 'public', 'detail': pub['detail']})
+        if pub and pub['at'] >= fresh and pub['ok_at'] and (down_since or now) - pub['ok_at'] <= PUBLIC_TRUST:
+            out.append({'prober': prober, 'path': 'public', **{k: pub[k] for k in ('ok', 'detail', 'ok_at')}})
         elif mesh and mesh['at'] >= fresh:
-            out.append({'prober': prober, 'ok': mesh['ok'], 'path': 'mesh', 'detail': mesh['detail']})
+            out.append({'prober': prober, 'path': 'mesh', **{k: mesh[k] for k in ('ok', 'detail', 'ok_at')}})
     return out
 
 
@@ -147,25 +203,30 @@ def _heard(conn) -> dict:
 
 
 def observe(conn, now: int | None = None) -> dict:
-    """{(exit, resource): {'ok': bool, 'why': str, 'probes': [...]}} for every resource and each exit it lists: what is seen now."""
+    """{(exit, resource): {'ok': bool, 'why': str, 'probes': [...], 'disputed': the one prober that says down, or None}} for every
+    resource and each exit it lists: what is seen now."""
     now = int(now if now is not None else time.time())
     s = settings(conn)
     heard = _heard(conn)
+    down = {k: h['since'] for k, h in states(conn).items() if h['state'] == 'down'}
     out = {}
     for resource, exit_, _role in resourceexits.all_pairs(conn):
         at = heard.get(exit_)
         node_ok = bool(at) and now - at <= s['heard_seconds']
         node_why = 'not enrolled' if exit_ not in heard else ('never heard from' if not at else
                                                               f'last heard from {now - at} s ago')
-        probes = _probe_verdicts(conn, exit_, resource, now, s)
+        probes, disputed = _probe_verdicts(conn, exit_, resource, now, s, down.get((exit_, resource))), None
         if probes:
             bad = [p for p in probes if not p['ok']]
             ok = len(bad) * 2 <= len(probes)
+            if not ok and len(bad) == 1 and node_ok:
+                ok, disputed = True, bad[0]                # one prober's word against an exit that is heard from
             why = (f'{len(probes) - len(bad)} of {len(probes)} probes answered'
-                   + (f'; {bad[0]["prober"]} ({bad[0]["path"]}): {bad[0]["detail"]}' if bad else '') + f'; {node_why}')
+                   + (f'; {bad[0]["prober"]} ({bad[0]["path"]}): {bad[0]["detail"]}' if bad else '')
+                   + ('; no second prober confirms it' if disputed else '') + f'; {node_why}')
         else:
             ok, why = node_ok, node_why + ('' if node_ok else f' (more than {s["heard_seconds"]} s)') + '; no probe from another exit'
-        out[(exit_, resource)] = {'ok': ok, 'why': why[:300], 'probes': probes}
+        out[(exit_, resource)] = {'ok': ok, 'why': why[:300], 'probes': probes, 'disputed': disputed}
     return out
 
 
@@ -314,7 +375,8 @@ def tick(ctl, now: int | None = None, send=None) -> dict:
 
 # ── what the page and the alerts show ───────────────────────────────
 def alerts(conn, now: int | None = None) -> list[tuple[str, str, str, str, str]]:
-    """[(kind, subject, level, title, text)]: exits-all-down (crit), dns-failover (warn), exit-unhealthy (warn), dns-pinned-down."""
+    """[(kind, subject, level, title, text)]: exits-all-down (crit), dns-failover (warn), exit-unhealthy (warn), exit-disputed (warn),
+    dns-pinned-down."""
     now = int(now if now is not None else time.time())
     out = []
     health = states(conn)
@@ -327,6 +389,14 @@ def alerts(conn, now: int | None = None) -> list[tuple[str, str, str, str, str]]
         out.append(('exit-unhealthy', exit_, 'warn', f'Exit {exit_} is unhealthy',
                     f'Exit {exit_} is down for {", ".join(rs[:10])}{" and more" if len(rs) > 10 else ""}: {why}. Its address is out of '
                     'their records while it is, unless they are pinned.'))
+    hold = settings(conn)['down_after']
+    for (exit_, resource), o in sorted(observe(conn, now).items()):
+        d = o['disputed']
+        if d and now - (d['ok_at'] or 0) >= hold and resourceexits.role_on(conn, resource, exit_) != 'drain':
+            out.append(('exit-disputed', f'{exit_}/{resource}', 'warn', f'Only {d["prober"]} says exit {exit_} is down',
+                        f'{d["prober"]} says exit {exit_} does not serve {resource} ({d["detail"]}), and nothing else confirms it: the exit '
+                        'still reports to the controller, and the controller cannot check its public address itself. Its records are not '
+                        f'changed. Open {resource} through {exit_} yourself: drain {exit_} if it does not work, and look at {d["prober"]} if it does.'))
     for (name, pinned) in conn.execute('SELECT name, dns_pinned FROM edge_resources ORDER BY name').fetchall():
         st = last_set(conn, name)
         if not st:
