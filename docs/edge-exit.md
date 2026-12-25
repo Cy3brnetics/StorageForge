@@ -162,6 +162,12 @@ exits, and each exit has its own sign-in portal and sessions. How the records fo
   connection, a failed handshake, or a 502, 503 or 504 (its targets do not answer from that exit) is down. A prober's public probe
   counts once it has worked at least once in the last day; until then its probe over the edge network stands in. When fresh probes
   exist, the exit is down when more than half of the probers say so. With no probe (one exit, a UDP resource), heard decides.
+- **The controller's own probe**: for a resource on two exits or more that anyone may reach, the controller probes each exit's
+  public address too, as often, and counts as one more prober. It needs a way out to the exits' public addresses.
+- **One exit's word is not enough**: an exit that still reports to the controller is not down because a single prober says so.
+  Otherwise, with two exits, one that was broken into could report the other down and take all its visitors. When the controller
+  cannot check for itself (no way out, or rules that let only some addresses in), the exit stays in the records and an alert says
+  that only one prober finds it down: open the resource through that exit yourself, and drain it if it does not work.
 - **Hysteresis**: an exit has to look down for 60 seconds before it is down, and up for 180 seconds before it is up again; a blip
   shorter than that moves nothing. The controller looks every 15 seconds. All of these are on the Exits tab (admins).
 

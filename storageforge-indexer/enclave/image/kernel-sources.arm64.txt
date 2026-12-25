@@ -2617,7 +2617,6 @@ net/core/netevent.c
 net/core/netmem_priv.h
 net/core/of_net.c
 net/core/page_pool_priv.h
-net/core/request_sock.c
 net/core/rtnetlink.c
 net/core/scm.c
 net/core/secure_seq.c

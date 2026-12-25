@@ -734,6 +734,9 @@ lab-tested.
   address with TLS and the resource's name (`GET /`) and at the edge address; up is any answer but 502, 503 and 504, including the
   rules' 444; a prober's public verdict counts once it has answered in the last 24 hours, else its mesh verdict; with fresh probes,
   more than half down is down; with none, heard decides. The results come back in the exits' status (`controller.take_logs`).
+  Since 2026-12-24 the controller is a prober too (`exithealth.witness`, a thread of `serve`), at the public addresses of resources
+  on two exits or more whose rules let anyone in, and one prober alone never takes down an exit that is still heard from
+  (`exit-disputed` warns instead): with two exits, the word of one was enough to move the other's visitors to itself.
   **Hysteresis**: down after 60 s, up after 180 s, judged every 15 s by a thread of `serve` (`STORAGEFORGE_EDGE_FAILOVER_EVERY`).
   An exit with no health yet counts as up.
 - **The records** (`edgedns.managed_for`): `A` and `AAAA` of a public resource hold the healthy active exits' public addresses, else

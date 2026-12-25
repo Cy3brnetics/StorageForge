@@ -27,6 +27,7 @@ and per node, the alerts, and the notifier that sends them.
     device-egress   an exit dropped traffic a remote device tried to send anywhere but the exit's client address (to the internet,
                     or to a network behind the exit): the device's own config says more than its .conf did
     exit-unhealthy  an exit is down for one or more of its resources (exithealth.py: not heard from, or its probes fail)
+    exit-disputed   one prober alone says an exit is down that still reports: its records are not changed (exithealth.py)
     dns-failover    a resource's records follow its healthy exits: an exit of it is down and out of them, changed without a plan
     exits-all-down  every exit of a resource is down: its records keep the last set they had (crit)
     node-behind     an exit or a site runs an older release than the controller (as its last status says it; a node older than
@@ -573,6 +574,7 @@ def _title_of(kind: str, subject: str) -> str:
             'dns-sync': f'DNS of {subject} is updated again', 'dns-drift': f'DNS of {subject} matches what was pushed again',
             'dns-signatures': f'DNSSEC signatures of {subject} are fresh again',
             'cert-failed': f'Certificate {subject} was issued', 'node-behind': f'{subject} runs the controller\'s release',
+            'exit-disputed': f'Exit {subject}: no longer said to be down by one prober alone',
             'exit-unhealthy': f'Exit {subject} is healthy again', 'dns-failover': f'The records of {subject} hold its active exits again',
             'exits-all-down': f'An exit of {subject} is healthy again', 'dns-pinned-down': f'The pinned records of {subject} hold no down exit'}.get(kind, f'{kind} {subject}')
 

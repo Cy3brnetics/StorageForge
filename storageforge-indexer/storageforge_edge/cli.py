@@ -815,6 +815,7 @@ def _exits(args, ctl: Controller) -> int:
             return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, 'exit-drain', {'exit': args.exit, 'drain': args.sub == 'drain'},
                                                               _actor(), ALL)['id'], _actor(), ALL, reconfirm='cli'))
     if args.sub == 'check':
+        exithealth.witness(ctl)
         out = exithealth.tick(ctl)
         print(json.dumps({k: v for k, v in out.items() if k != 'alerts'}, indent=1, default=str))
         return 0
@@ -1102,7 +1103,21 @@ def _serve(args, ctl: Controller) -> int:
                 exithealth.tick(ctl)
             except Exception as exc:        # noqa: BLE001
                 print(f'exit health: {exc}', file=sys.stderr)
+    def witness():
+        # the controller's own probes of the exits, so that one exit's word is never all there is (exithealth.witness). In a thread of
+        # its own: exits that do not answer take a while to time out, and the failover does not wait for that
+        from . import exithealth
+        while True:
+            pause = exithealth.DEFAULTS['probe_every']
+            try:
+                exithealth.witness(ctl)
+                with ctl.connect() as conn:
+                    pause = exithealth.settings(conn)['probe_every']
+            except Exception as exc:        # noqa: BLE001
+                print(f'exit probes: {exc}', file=sys.stderr)
+            time.sleep(pause)
     if not args.no_upkeep:
+        threading.Thread(target=witness, daemon=True).start()
         threading.Thread(target=upkeep, daemon=True).start()
         threading.Thread(target=failover, daemon=True).start()
     try:

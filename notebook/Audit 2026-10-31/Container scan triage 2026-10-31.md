@@ -90,3 +90,13 @@ Grype (latest, CI) over the runtime image failed on three High findings in `glib
 | CVE-2026-146837 | glibc-2.44 | **Accepted, in `.grype.yaml`**. `catopen` follows `LANG` values with `/` or `..`; only someone who sets the process's environment can use it, and they can already run code there. |
 
 Remove the entries when Wolfi marks `glibc-2.44` fixed; decide them again if the image gains a setuid program or gconv modules.
+
+## Rescan, 2026-12-24: the enclave's kernel moves to 6.18.71, and two SQLite findings
+CI's Grype step failed on every branch on findings published after 0.6.17. The kernel's (fixed in 6.18.69 or decided per CVE) go with the move to 6.18.71 and a new `vex.json`; no kernel finding of High or Critical is left but CVE-2023-3640, accepted before. SQLite 3.55.0 is the newest release and Wolfi has no fixed build.
+
+| CVE | Package | Decision |
+| :-- | :-- | :-- |
+| CVE-2026-154739 | sqlite-libs | **Not reachable, in `.grype.yaml`**. A heap overflow in an FTS5 `NEAR` query on an index with `pgsz=65536`. The app's one FTS5 table (`file_fts`) is read with `LIKE` and a bound value only, and `pgsz` is never set. |
+| CVE-2026-154740 | sqlite-libs | **Not reachable, in `.grype.yaml`**. A heap overflow in a prefix `MATCH` query on a malformed index. The app has no `MATCH` query. A malformed index would have to come in a restored backup, which only someone who already runs commands as the app can start. |
+
+Remove the entries when Wolfi marks sqlite fixed. `tests/test_kernel_vex.py` fails if a `MATCH` query is added.

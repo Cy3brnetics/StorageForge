@@ -16,8 +16,8 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 ARCH=${ARCH:-x86_64}
 OUT=${1:-$HERE/image/out$([ "$ARCH" = x86_64 ] || echo "-$ARCH")}
 RUST_IMAGE=rust@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33      # rust 1.100.0 on Alpine 3.24: musl, so the program is static
-KERNEL=6.18.68
-KERNEL_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
+KERNEL=6.18.71
+KERNEL_SHA256=d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
 EPOCH=1794960000                 # 2026-11-17: every file in the image carries this time
 JOBS=${JOBS:-4}
 mkdir -p "$OUT"

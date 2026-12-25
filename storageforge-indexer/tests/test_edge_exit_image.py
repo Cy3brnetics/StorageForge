@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from storageforge_edge import compile_nginx as cn
 from storageforge_edge import exit as ex
-from storageforge_edge import samplemmdb
+from storageforge_edge import samplemmdb, tls
 
 IMAGE = os.environ.get('STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
 AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
@@ -221,7 +221,7 @@ class RulesInNginx(ServedCase):
         self.assertEqual(verdicts[('22', '/private/x', 403)], ('deny', '3'))
         self.assertEqual(verdicts[('25', '/', 403)], ('deny', 'default'))
         self.assertEqual(verdicts[('24', '/api/x', 200)], ('allow', '5'))
-        self.assertEqual({l['group'] for l in lines if l['tls']} - {'X25519MLKEM768'}, set(), 'curl here speaks the hybrid group')
+        self.assertEqual({l['group'] for l in lines if l['tls']} - set(tls.HYBRIDS), set(), 'curl here speaks a hybrid group (which one is its OpenSSL\'s choice)')
 
     def test_rules_by_country_and_network_with_the_databases(self):
         P = self.prefix
