@@ -1,4 +1,4 @@
-# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15, 2026-12-16 and 2026-12-17).
+# Grype findings decided in notebook/Audit 2026-10-31/Container scan triage 2026-10-31.md (Rescan, 2026-11-15, 2026-12-16, 2026-12-17 and 2026-12-24).
 # Grype reads this file from the directory it runs in, or with --config .grype.yaml. Each entry says when it comes out.
 ignore:
   # http.client accepts chunk sizes such as "-1" or "0x10". No released Python fixes it (3.16.0 will), and Wolfi has no
@@ -40,4 +40,17 @@ ignore:
   - vulnerability: CVE-2026-146837
     package:
       name: glibc-2.44
+      type: apk
+  # Two SQLite findings published 2026-12-17, both in FTS5; 3.55.0 is the newest release and Wolfi has no fixed build. One needs a NEAR
+  # query (on an index with pgsz=65536), the other a prefix MATCH query on a malformed index. StorageForge has one FTS5 table (file_fts, file names)
+  # and reads it only with LIKE and a bound value (search.py), which FTS5 answers as a plain phrase: no MATCH anywhere, pgsz not set,
+  # and nobody but the app runs SQL. Remove these entries when Wolfi's sqlite is marked fixed, and decide them again if a MATCH query
+  # is ever added (tests/test_kernel_vex.py fails then).
+  - vulnerability: CVE-2026-154739
+    package:
+      name: sqlite-libs
+      type: apk
+  - vulnerability: CVE-2026-154740
+    package:
+      name: sqlite-libs
       type: apk

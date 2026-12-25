@@ -59,5 +59,5 @@ Phase 5 (d225b6f8) is on main but **not yet merged into the other four branches*
 - Phase 2: the sfnet matrix is a snapshot from the 6-hourly reading.
 - The proxy has never run end to end. Lab tier 30 (`tests/lab/tiers_edge.py`) is "NOT RUN". The owner's own exit deployment this
   week is the first real run.
-- Already failing on main: test_wave_pqssh (4 ControllerSites). Accepted light-block failures: test_keyinstall x2,
+- test_wave_pqssh (4 ControllerSites) failed where the virtualenv was not activated (storageforge-askpass not on PATH): fixed 2026-12-24. Accepted light-block failures: test_keyinstall x2,
   test_props_cloudinit x1, the test_agent_monitoring browser flake, test_wave_shares smb cleanup (a stuck NFS mount on the dev machine).

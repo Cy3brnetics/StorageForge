@@ -6,6 +6,10 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; f
 
 ### Security
 - **A password alone no longer gets past the web UI's second factor.** The sign-in service lets one factor through to a person's own confirmation code (`/account/code`) and nowhere else, but the proxy, the sign-in service and the app read a crafted request target as different paths. With someone's password and a raw HTTP client, `/api/hosts#/../../account/code` opened `/api/hosts` with that person's role. What needs a fresh confirmation (consoles, starting deploys, keys, accounts) stayed closed. The proxy now refuses a target with a `#`, and hands the two one-factor paths to the app by name. Since 0.6.14, on every branch; SF Files' own sign-in was not affected.
+- **The key enclave's kernel is Linux 6.18.71** (from 6.18.68), for kernel vulnerabilities published since, and its VEX is made anew. The one mainline commit it carried is in that release and is no longer applied. The image's hashes change: where `STORAGEFORGE_ENCLAVE_IMAGE` pins the image's digest, pin the new one, and where `STORAGEFORGE_ENCLAVE_SIGNERS` is set, the new image needs its `SHA256SUMS.sig`, or the enclave is not started. Keys and the vault do not change. [Key enclave](docs/security.md#key-enclave)
+
+### Fixed
+- **Installing a key with a password works from a virtualenv that is not activated.** The password helper (`storageforge-askpass`) was looked for on `PATH` only; it is now also found beside the Python that runs StorageForge.
 
 ## 0.6.17 — 2026-12-21
 
