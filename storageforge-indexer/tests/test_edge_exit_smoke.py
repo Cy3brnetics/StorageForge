@@ -751,6 +751,12 @@ class SeveralExits(unittest.TestCase):
         # the exits probe each other; then exit2 is stopped and its address leaves the answer, without a plan
         self.wait('the probes reaching the controller', lambda: any(
             r.get('why', '').startswith(('1 of 1', '2 of 2')) for x in json.loads(self.edge('exits', '--json'))['exits'] for r in x['resources']), 90)
+        # the controller is a witness of its own where anyone may reach the resource: serve probes both exits' public addresses
+        self.plan('rules-set', resource='web', rules=[{'action': 'allow', 'match': {'source': ['any']}}])
+        q = 'import json, sqlite3; print(json.dumps(sqlite3.connect("/var/lib/storageforge-edge/edge.db").execute(' \
+            '"SELECT exit, path, ok FROM edge_probes WHERE prober = \'controller\' ORDER BY exit").fetchall()))'
+        self.wait('the controller\'s own probes answered by both exits', lambda: json.loads(docker('exec', n['ctl'], PY, '-c', q).stdout)
+                  == [['exit1', 'public', 1], ['exit2', 'public', 1]], 90)
         docker('stop', '-t', '2', n['exit2'])
         stopped = time.time()
         # heard_seconds 10 or a probe round (5) and the status (3), down_after 5, a failover tick (2): within about 25 s; 60 at most
