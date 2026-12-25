@@ -2,7 +2,7 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`; from 0.6.12 on, the `mcp`, `proxy` and `mcp-proxy` branches (and `sf-files` from 0.6.13) have their own tags of the same version, `vX.Y.Z-mcp` and so on. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.17.1 — 2026-12-24
 
 ### Security
 - **A password alone no longer gets past the web UI's second factor.** The sign-in service lets one factor through to a person's own confirmation code (`/account/code`) and nowhere else, but the proxy, the sign-in service and the app read a crafted request target as different paths. With someone's password and a raw HTTP client, `/api/hosts#/../../account/code` opened `/api/hosts` with that person's role. What needs a fresh confirmation (consoles, starting deploys, keys, accounts) stayed closed. The proxy now refuses a target with a `#`, and hands the two one-factor paths to the app by name. Since 0.6.14, on every branch; SF Files' own sign-in was not affected.
