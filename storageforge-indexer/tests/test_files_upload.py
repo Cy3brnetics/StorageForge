@@ -98,6 +98,10 @@ class FakeClamd(threading.Thread):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sffu-', dir='/tmp'))       # a short path: a Unix socket's is at most 107 bytes
+        real = shutil.disk_usage(self.tmp)          # half full, whatever this machine's /tmp holds: the staging area refuses near its end
+        usage = patch.object(shutil, 'disk_usage', return_value=type(real)(real.total, real.total // 2, real.total // 2))
+        usage.start()
+        self.addCleanup(usage.stop)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sock = str(self.tmp / 'clamd.sock')
         self.clamd = FakeClamd(self.sock)
