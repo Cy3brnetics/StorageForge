@@ -132,8 +132,14 @@ class InstallPublicKey(unittest.TestCase):
         (self.bin / 'ssh-copy-id').unlink()
         with mock.patch('shutil.which', lambda name: None), self.assertRaisesRegex(keyinstall.InstallError, 'openssh-client'):
             self.install()
-        with mock.patch('shutil.which', lambda name: None), self.assertRaisesRegex(keyinstall.InstallError, 'pip install'):
-            keyinstall.askpass_path()
+        with mock.patch('shutil.which', lambda name: None), mock.patch('sys.executable', str(self.bin / 'python')):
+            (self.bin / 'storageforge-askpass').unlink()
+            with self.assertRaisesRegex(keyinstall.InstallError, 'pip install'):
+                keyinstall.askpass_path()
+            beside = self.bin / 'storageforge-askpass'          # a virtualenv that is not activated: beside its Python, not on PATH
+            beside.write_text('#!/bin/sh\n')
+            beside.chmod(0o755)
+            self.assertEqual(keyinstall.askpass_path(), str(beside))
 
 
 if __name__ == '__main__':

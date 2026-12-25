@@ -5,6 +5,7 @@ except ImportError:      # run as tests.test_x from the project folder
 rootguard.install()      # first, before any import: never as root, never this machine (#32, tests/rootguard.py)
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -276,6 +277,20 @@ class KernelVex(unittest.TestCase):
             with open(out) as fh:
                 doc = json.load(fh)
             self.assertEqual([s["vulnerability"]["name"] for s in doc["statements"]], ["CVE-2025-0001"])
+
+
+class SqliteFindings(unittest.TestCase):
+    def test_no_query_uses_match(self):
+        """.grype.yaml leaves out CVE-2026-154739 and CVE-2026-154740 because no query of ours is an FTS5 MATCH. One that is needs them
+        decided again (or a fixed SQLite, and the entries taken out)."""
+        package = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "storageforge_index")
+        found = []
+        for folder, _, names in os.walk(package):
+            for name in names:
+                if name.endswith((".py", ".sql")):
+                    with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                        found += [f"{name}: {line.strip()}" for line in fh if re.search(r"\bMATCH\s*(?:[:?'\"]|\{)|\bfile_fts\s*(?:=|\()\s*[:?'\"]|pgsz", line)]
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":

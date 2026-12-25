@@ -1,0 +1,1 @@
+Commits of mainline Linux that the pinned release lacks and the build needs, unchanged, one file each (`NNNN-name.patch`; inside.sh applies them in order). None now: the one 6.18.68 needed (a90765c6f603) is in 6.18.71.
