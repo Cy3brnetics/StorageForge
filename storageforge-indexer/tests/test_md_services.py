@@ -190,6 +190,7 @@ class Bash(unittest.TestCase):
         fn = body[body.index('t_subvolume()'):]
         fn = fn[:fn.index('\n}\n') + 3]
         stub(self.bin, 'btrfs', 'exit 1')
+        stub(self.bin, 'stat', 'echo ext4')         # not on btrfs yet, also where this machine's temporary folder is
         out = self.run_bash(fn, f'PLANNED_MOUNTS=" {self.d}/top:btrfs"; t_subvolume {self.d}/top/@data', False)
         self.assertIn('later: ', out.stdout)
         self.assertIn('mounted by an earlier task', out.stdout)
